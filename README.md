@@ -1,6 +1,6 @@
 <div align="center">
   <h1>PrismFlow</h1>
-  <img src="assets/logo.svg" alt="PrismFlow PF 标志" width="128">
+  <img src="assets/logo.svg" alt="PrismFlow Pf 标志" width="128">
   <br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="GPLv3"></a>
   <a href="HANDOFF.md"><img src="https://img.shields.io/badge/source-internal.4-blue" alt="v4 内测源码"></a>
