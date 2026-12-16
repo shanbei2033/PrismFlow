@@ -1,0 +1,149 @@
+package io.github.shanbei2033.prismwave.nativeapp.catalog
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.URI
+import java.net.URL
+import java.net.URLEncoder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+enum class PublicSource { AUDIUS, NETEASE, QQ }
+enum class PublicSearchIssue { SIGN_IN_REQUIRED, ACCESS_DENIED, RATE_LIMITED, NETWORK_OR_PROTOCOL }
+enum class PublicEntitlement { PUBLIC_STREAM_OFFERED, PROVIDER_AUTHORIZATION_REQUIRED }
+data class PublicSearchItem(val track: CatalogTrack, val source: PublicSource, val entitlement: PublicEntitlement)
+data class PublicSearchResult(val items: List<PublicSearchItem>, val failures: Map<PublicSource, PublicSearchIssue>)
+data class PublicSearchResponse(val status: Int, val body: String)
+
+class PublicSearchRepository(private val transport: suspend (String) -> PublicSearchResponse = ::requestPublicSearch) {
+    /** Bind to collectLatest or cancel the previous UI job before calling for each edit. */
+    suspend fun search(query: String, debounceMs: Long = 300): PublicSearchResult = coroutineScope {
+        val text = query.trim().take(100)
+        if (text.isEmpty()) return@coroutineScope PublicSearchResult(emptyList(), emptyMap())
+        delay(debounceMs.coerceIn(0, 750))
+        val encoded = URLEncoder.encode(text, Charsets.UTF_8.name())
+        val jobs = PublicSource.entries.associateWith { source ->
+            async {
+                val endpoint = when (source) {
+                    PublicSource.AUDIUS -> "https://api.audius.co/v1/tracks/search?query=$encoded&limit=15&app_name=PrismWave"
+                    PublicSource.NETEASE -> "https://music.163.com/api/cloudsearch/pc?s=$encoded&type=1&limit=15"
+                    PublicSource.QQ -> "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=$encoded&format=json"
+                }
+                try { parsePublicSearch(source, transport(endpoint)) }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { PublicSearchResult(emptyList(), mapOf(source to PublicSearchIssue.NETWORK_OR_PROTOCOL)) }
+            }
+        }
+        val batches = jobs.values.map { it.await() }
+        PublicSearchResult(batches.flatMap { it.items }.distinctBy { it.track.id }, batches.flatMap { it.failures.entries }.associate { it.toPair() })
+    }
+}
+
+internal fun parsePublicSearch(source: PublicSource, response: PublicSearchResponse): PublicSearchResult {
+    fun failure(issue: PublicSearchIssue) = PublicSearchResult(emptyList(), mapOf(source to issue))
+    fun issue(code: Int) = when (code) {
+        301, 401 -> PublicSearchIssue.SIGN_IN_REQUIRED
+        403 -> PublicSearchIssue.ACCESS_DENIED
+        429 -> PublicSearchIssue.RATE_LIMITED
+        else -> PublicSearchIssue.NETWORK_OR_PROTOCOL
+    }
+    if (response.status !in 200..299) return failure(issue(response.status))
+    val json = JSONObject(response.body)
+    if (source == PublicSource.NETEASE && json.optInt("code") != 200)
+        return failure(issue(json.optInt("code")))
+    if (source == PublicSource.QQ && json.optInt("code", -1) != 0)
+        return failure(issue(json.optInt("code", -1)))
+    val data = when (source) {
+        PublicSource.AUDIUS -> json.optJSONArray("data")
+        PublicSource.NETEASE -> json.optJSONObject("result")?.optJSONArray("songs")
+        PublicSource.QQ -> json.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("itemlist")
+    } ?: return PublicSearchResult(emptyList(), emptyMap())
+    val items = (0 until data.length().coerceAtMost(25)).mapNotNull { index ->
+        val row = data.optJSONObject(index) ?: return@mapNotNull null
+        if (source == PublicSource.QQ) {
+            val mid = row.optString("mid").takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) } ?: return@mapNotNull null
+            val name = row.optString("name").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val track = CatalogTrack("qq:$mid", name, row.optString("singer"), "", 0,
+                provider = "qq", providerTrackId = mid)
+            return@mapNotNull PublicSearchItem(track, source, PublicEntitlement.PROVIDER_AUTHORIZATION_REQUIRED)
+        }
+        val id = row.optString("id")
+        val audius = source == PublicSource.AUDIUS
+        if (audius && !id.matches(Regex("[A-Za-z0-9]{1,32}")) || !audius && !isAlbumId(id)) return@mapNotNull null
+        val title = row.optString(if (audius) "title" else "name").takeIf(String::isNotBlank) ?: return@mapNotNull null
+        val album = row.optJSONObject("al") ?: row.optJSONObject("album")
+        val artists = row.optJSONArray("ar") ?: row.optJSONArray("artists")
+        val artist = if (audius) row.optJSONObject("user")?.optString("name").orEmpty()
+            else (0 until (artists?.length() ?: 0)).mapNotNull { artists?.optJSONObject(it)?.optString("name") }.joinToString(", ")
+        val url = if (audius && row.optBoolean("is_streamable", false) &&
+            !row.optBoolean("is_stream_gated", true) && !row.optBoolean("is_unlisted", true) &&
+            !row.optBoolean("is_delete") && !row.optBoolean("is_scheduled_release") &&
+            row.optJSONObject("access")?.optBoolean("stream", false) == true)
+            "https://api.audius.co/v1/tracks/$id/stream" else null
+        val art = if (audius) row.optJSONObject("artwork")?.optString("480x480")
+            else album?.optString("picUrl")
+        val artwork = art?.replaceFirst("http://", "https://")?.takeIf { candidate ->
+            runCatching { URI(candidate) }.getOrNull()?.let { it.scheme == "https" && !it.host.isNullOrBlank() && it.userInfo == null } == true
+        }
+        val key = if (audius) "audius" else "netease"
+        val duration = if (audius) row.optLong("duration").coerceIn(0, 86_400) * 1000 else row.optLong("dt", row.optLong("duration")).coerceAtLeast(0)
+        PublicSearchItem(CatalogTrack("$key:$id", title, artist, album?.optString("name").orEmpty(),
+            duration, artwork, url, key, id), source,
+            if (url != null) PublicEntitlement.PUBLIC_STREAM_OFFERED else PublicEntitlement.PROVIDER_AUTHORIZATION_REQUIRED)
+    }
+    return PublicSearchResult(items, emptyMap())
+}
+
+private val SearchPool = Executors.newFixedThreadPool(2) { thread -> Thread(thread, "public-search").apply { isDaemon = true } }
+
+private suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse = suspendCancellableCoroutine { continuation ->
+    val opened = AtomicReference<HttpsURLConnection?>()
+    val future = SearchPool.submit {
+        var active: HttpsURLConnection? = null
+        try {
+            if (!continuation.isActive) return@submit
+            val conn = URL(endpoint).openConnection() as HttpsURLConnection
+            active = conn
+            opened.set(conn)
+            if (!continuation.isActive) return@submit
+            conn.connectTimeout = 3500
+            conn.readTimeout = 4500
+            conn.instanceFollowRedirects = false
+            conn.setRequestProperty("Accept", "application/json")
+            if (conn.url.host == "music.163.com") conn.setRequestProperty("Referer", "https://music.163.com/")
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                continuation.resume(PublicSearchResponse(status, ""))
+                return@submit
+            }
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            val started = System.nanoTime()
+            conn.inputStream.use { input ->
+                while (continuation.isActive) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    if (bytes.size() + count > 1_048_576 || System.nanoTime() - started > 6_000_000_000L)
+                        throw IOException("Search response exceeded limits")
+                    bytes.write(buffer, 0, count)
+                }
+            }
+            if (continuation.isActive) continuation.resume(PublicSearchResponse(status, bytes.toString(Charsets.UTF_8.name())))
+        } catch (error: Exception) {
+            if (continuation.isActive) continuation.resumeWithException(error)
+        } finally {
+            active?.disconnect()
+            opened.set(null)
+        }
+    }
+    continuation.invokeOnCancellation { opened.getAndSet(null)?.disconnect(); future.cancel(true) }
+}

@@ -1,0 +1,442 @@
+package io.github.shanbei2033.prismwave.nativeapp.ui
+
+import android.content.res.Configuration
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.BoundsTransform
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+
+private val darkPrism = darkColorScheme(
+    primary = Color(0xFFB8B3FF), onPrimary = Color(0xFF201D45),
+    primaryContainer = Color(0xFF39395E), onPrimaryContainer = Color(0xFFF1EFFF),
+    background = Color(0xFF0E1017), onBackground = Color(0xFFF7F7FC),
+    surface = Color(0xFF141721), onSurface = Color(0xFFF7F7FC),
+    surfaceVariant = Color(0xFF1D202A), onSurfaceVariant = Color(0xFFBCBDCC),
+    outlineVariant = Color(0xFF343847), error = Color(0xFFFFABAA)
+)
+private val lightPrism = lightColorScheme(
+    primary = Color(0xFF575398), onPrimary = Color.White,
+    primaryContainer = Color(0xFFE5E2FF), onPrimaryContainer = Color(0xFF27244C),
+    background = Color(0xFFF8F8FE), onBackground = Color(0xFF1C1E29),
+    surface = Color.White, onSurface = Color(0xFF1C1E29),
+    surfaceVariant = Color(0xFFEAEAF5), onSurfaceVariant = Color(0xFF595C71),
+    outlineVariant = Color(0xFFD8D9E7), error = Color(0xFFAC262C)
+)
+
+
+@Composable
+private fun animatedPrismTheme(dark: Boolean): ColorScheme {
+    val target=if(dark)darkPrism else lightPrism
+    val time=if(android.animation.ValueAnimator.areAnimatorsEnabled())210 else 0
+    val bg by animateColorAsState(target.background,tween(time),label="theme backdrop")
+    val surface by animateColorAsState(target.surface,tween(time),label="theme surface")
+    val variant by animateColorAsState(target.surfaceVariant,tween(time),label="theme controls")
+    val primary by animateColorAsState(target.primary,tween(time),label="theme accent")
+    val primaryContainer by animateColorAsState(target.primaryContainer,tween(time),label="theme selection")
+    fun ink(fill: Color)=if(fill.luminance()>.179f) Color.Black else Color.White
+    // At the luminance crossover, pick the high-contrast foreground, not two faded colors
+    // crossing through the same gray. The surfaces still ease as the page state stays intact.
+    val finished=bg==target.background && surface==target.surface && variant==target.surfaceVariant
+    return if(finished) target else target.copy(
+        background=bg,surface=surface,surfaceVariant=variant,primary=primary,primaryContainer=primaryContainer,
+        onBackground=ink(bg),onSurface=ink(surface),onSurfaceVariant=ink(variant),
+        onPrimary=ink(primary),onPrimaryContainer=ink(primaryContainer)
+    )
+}
+
+internal val LocalPrismDark = staticCompositionLocalOf { true }
+internal val LocalPrismChinese = staticCompositionLocalOf { true }
+@Composable internal fun tr(zh: String, en: String) = if (LocalPrismChinese.current) zh else en
+
+@Composable
+fun PrismNativeApp(
+    state: PrismUiState = PrismUiState(),
+    onAction: (PrismAction) -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val cfg = LocalConfiguration.current
+    val dark = when (state.themeMode) {
+        PrismThemeMode.Light -> false
+        PrismThemeMode.Dark -> true
+        PrismThemeMode.System -> (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO
+    }
+    MaterialTheme(colorScheme = animatedPrismTheme(dark)) {
+        CompositionLocalProvider(
+            LocalPrismDark provides dark,
+            LocalPrismChinese provides (cfg.locales[0]?.language == "zh"),
+            LocalContentColor provides MaterialTheme.colorScheme.onBackground
+        ) {
+            PrismShell(state, onAction, modifier)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
+@Composable
+private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modifier: Modifier) {
+    var pickedPage by rememberSaveable { mutableStateOf<PrismPage?>(null) }
+    var fullscreen by rememberSaveable { mutableStateOf(false) }
+    var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var featuredId by rememberSaveable { mutableStateOf<String?>(null) }
+    var settingsReturn by rememberSaveable { mutableStateOf(PrismPage.More) }
+    var trackMenu by remember { mutableStateOf<PrismTrackMenuRequest?>(null) }
+    val routeStateHolder = rememberSaveableStateHolder()
+    LaunchedEffect(state.initialPage, pickedPage) {
+        when (pickedPage ?: state.initialPage) {
+            PrismPage.Favorites -> { pickedPage = PrismPage.Playlists; playlistId = FavoritePlaylistId }
+            else -> if (pickedPage == null) pickedPage = state.initialPage
+        }
+    }
+    val page = pickedPage
+    val fullOpen = fullscreen && state.current != null
+    val favorite = builtInFavorites(state)
+    val dark = LocalPrismDark.current
+    val glass = rememberPrismGlassBackdrop()
+    val density = LocalDensity.current
+    val keyboard = WindowInsets.ime.getBottom(density) > 0
+    val safeDrawing = WindowInsets.safeDrawing
+    val systemBottom = with(density) { safeDrawing.getBottom(this).toDp() }
+    val navigate: (PrismPage) -> Unit = { target ->
+        if(target==PrismPage.Settings) settingsReturn = when(page) {
+            PrismPage.Home -> PrismPage.Home
+            PrismPage.Library -> PrismPage.Library
+            else -> PrismPage.More
+        }
+        pickedPage = if (target==PrismPage.Favorites) PrismPage.Playlists else target
+        featuredId = null
+        playlistId = FavoritePlaylistId.takeIf { target==PrismPage.Favorites }
+    }
+    val goBack = {
+        when {
+            playlistId != null -> playlistId = null
+            featuredId != null -> featuredId = null
+            page == PrismPage.Search -> navigate(PrismPage.Home)
+            page == PrismPage.Albums -> navigate(PrismPage.Library)
+            page == PrismPage.Settings -> navigate(settingsReturn)
+            page == PrismPage.Radio -> navigate(PrismPage.More)
+            else -> navigate(if (state.onlineEnabled) PrismPage.Home else PrismPage.Library)
+        }
+    }
+    BackHandler(enabled = !fullOpen && page != null &&
+        (playlistId != null || featuredId != null || page != (if (state.onlineEnabled) PrismPage.Home else PrismPage.Library)), onBack = goBack)
+    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        SharedTransitionLayout(Modifier.fillMaxSize()) {
+        val sharedScope = this
+        AnimatedContent(
+            targetState = fullOpen, modifier = Modifier.fillMaxSize(), label = "open Full Play",
+            transitionSpec = {
+                if (targetState) {
+                    (fadeIn(tween(200)) + slideInVertically(tween(310,easing=FastOutSlowInEasing)){ it/12 }) togetherWith
+                        fadeOut(tween(170))
+                } else {
+                    fadeIn(tween(215)) togetherWith
+                        (fadeOut(tween(205)) + slideOutVertically(tween(300,easing=FastOutSlowInEasing)){ it/12 })
+                }
+            }
+        ) { showingFull ->
+        val visibilityScope = this
+        val sharedArt = sharedScope.rememberSharedContentState("playing-artwork")
+        val connectArtwork: (Modifier) -> Modifier = { mod ->
+            with(sharedScope) {
+                mod.sharedElement(sharedArt,visibilityScope,
+                    boundsTransform=BoundsTransform { _,_ -> tween(310,easing=FastOutSlowInEasing) })
+            }
+        }
+        if (showingFull) {
+            PrismFullPlay(state, action, coverMotion=connectArtwork) { fullscreen = false }
+        } else if (page == null) {
+            Box(Modifier.fillMaxSize(), contentAlignment=Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                    PrismGlyph(Glyph.Music, Modifier.size(32.dp), MaterialTheme.colorScheme.primary)
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                }
+            }
+        } else {
+            val bottom = if (keyboard) 12.dp else 154.dp + systemBottom
+            val onMenu: (PrismTrackMenuRequest) -> Unit = { trackMenu = it }
+            val allFeatures = state.features + listOfNotNull(state.home.today, state.home.dailyAlbum) + state.home.channels + state.home.explore
+            Box(Modifier.fillMaxSize().capturePrismGlassBackdrop(glass)) {
+                Crossfade(targetState = page, label = "native page", modifier = Modifier.fillMaxSize()) { route ->
+                    val routeStateKey = when (route) {
+                        PrismPage.Home -> featuredId?.let { "Home:feature:" + it } ?: "Home"
+                        PrismPage.Playlists -> playlistId?.let { "Playlists:detail:" + it } ?: "Playlists"
+                        else -> route.name
+                    }
+                    routeStateHolder.SaveableStateProvider(routeStateKey) {
+                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).imePadding()) {
+                            val feature = allFeatures.firstOrNull { it.id == featuredId }
+                            val playlist = if (playlistId == FavoritePlaylistId) favorite else state.playlists.firstOrNull { it.id == playlistId }
+                            if (route == PrismPage.Home && feature != null) {
+                                PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack)
+                            } else when (route) {
+                                PrismPage.Home -> PrismHome(state, bottom, action, navigate, onMenu) { featuredId = it }
+                                PrismPage.Search -> PrismSearch(state, bottom, action, onMenu, goBack)
+                                PrismPage.Library -> PrismLibrary(state, bottom, action, onMenu, onAlbums={ navigate(PrismPage.Albums) },onManage={ navigate(PrismPage.Settings) })
+                                PrismPage.Playlists -> if (playlist == null) {
+                                    PrismPlaylists(state, favorite, bottom, action) { playlistId = it }
+                                } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist)
+                                PrismPage.More -> PrismMore(bottom, navigate)
+                                PrismPage.Settings -> PrismSettings(state, bottom, action, goBack)
+                                PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite)
+                                PrismPage.Albums -> PrismGroupedTracks(tr("专辑", "Albums"), state.library, { it.album }, bottom, action, onMenu, goBack)
+                                PrismPage.Artists -> PrismArtists(state, bottom, action, onMenu)
+                                PrismPage.Radio -> PrismRadioPage(state.radio, bottom, action, goBack)
+                            }
+                        }
+                    }
+                }
+            }
+            if (!keyboard) Column(
+                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .padding(horizontal = 16.dp).padding(bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(64.dp), RoundedCornerShape(22.dp), PrismGlassKind.Player) {
+                    PrismDock(state, action, connectArtwork) { if (state.current != null) fullscreen = true else navigate(PrismPage.Library) }
+                }
+                PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(66.dp), RoundedCornerShape(24.dp), PrismGlassKind.Navigation) {
+                    PrismNavigation(page, navigate)
+                }
+            }
+        }
+        } // Keep the outgoing layer through the shared artwork's reverse transition.
+        }
+        state.notice?.takeIf { it.isNotBlank() }?.let { notice ->
+            Surface(
+                Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(horizontal = 18.dp, vertical = 12.dp),
+                shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant, shadowElevation = 4.dp
+            ) {
+                Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(notice, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    IconTap(Glyph.Close, tr("关闭提示", "Dismiss")) { action(PrismAction.DismissNotice) }
+                }
+            }
+        }
+    }
+    trackMenu?.let { PrismTrackMenu(it, state.playlists, action) { trackMenu = null } }
+}
+
+@Composable
+private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, coverMotion: (Modifier) -> Modifier, onOpen: () -> Unit) {
+    val track = state.current
+    val chrome = MaterialTheme.colorScheme.onSurface
+    Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(16.dp))
+                .clickable(role = Role.Button, onClickLabel = tr("打开播放页", "Open now playing"), onClick = onOpen),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            PrismArtwork(track?.artworkUri, if(track!=null)coverMotion(Modifier.size(43.dp)) else Modifier.size(43.dp), radius = 10.dp)
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(track?.title?.takeIf { it.isNotBlank() } ?: tr("未在播放", "Not Playing"),
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = chrome, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(track?.artist?.takeIf { it.isNotBlank() } ?: tr("PrismFlow 音乐", "PrismFlow Music"),
+                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Box(Modifier.size(46.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(36.dp).background(chrome.copy(alpha = .14f), CircleShape))
+            IconTap(if (state.playing) Glyph.Pause else Glyph.Play,
+                if (state.playing) tr("暂停", "Pause") else tr("播放", "Play"),
+                enabled = track != null, size = 46.dp) { action(PrismAction.TogglePlay) }
+        }
+        IconTap(Glyph.Next, tr("下一首", "Next"), enabled = state.canSkipNext, size = 46.dp) { action(PrismAction.Next) }
+    }
+}
+
+@Composable
+private fun PrismNavigation(page: PrismPage, onSelect: (PrismPage) -> Unit) {
+    val items = listOf(
+        Triple(PrismPage.Home, tr("首页","Home"), Glyph.Home),
+        Triple(PrismPage.Artists, tr("艺人","Artists"), Glyph.Artist),
+        Triple(PrismPage.Library, tr("曲库","Library"), Glyph.Music),
+        Triple(PrismPage.Playlists, tr("歌单","Playlists"), Glyph.List),
+        Triple(PrismPage.More, tr("更多","More"), Glyph.More),
+    )
+    val picked = when(page) {
+        PrismPage.Search -> PrismPage.Home
+        PrismPage.Albums -> PrismPage.Library
+        PrismPage.Favorites -> PrismPage.Playlists
+        else -> if (items.any { it.first == page }) page else PrismPage.More
+    }
+    Row(Modifier.fillMaxSize().padding(horizontal = 3.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        items.forEach { (item, label, glyph) ->
+            val active = item == picked
+            val tint = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+            Column(
+                Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(18.dp))
+                    .background(if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                    .clickable(role = Role.Tab) { onSelect(item) }
+                    .semantics { selected = active; contentDescription = label },
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
+            ) {
+                PrismGlyph(glyph, Modifier.size(21.dp), tint)
+                Spacer(Modifier.height(3.dp))
+                Text(label, color = tint, fontSize = 11.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: Dp = 14.dp, variant: Int = 0) {
+    Box(modifier.clip(RoundedCornerShape(radius))) {
+        AbstractCover(Modifier.matchParentSize(), variant)
+        if (!uri.isNullOrBlank()) AsyncImage(uri, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+    }
+}
+
+@Composable
+internal fun AbstractCover(modifier: Modifier, variant: Int = 0) {
+    val colors = when ((variant % 3 + 3) % 3) {
+        1 -> listOf(Color(0xFF2B3D66), Color(0xFF111D31), Color(0xFF8BBCD0))
+        2 -> listOf(Color(0xFF51384F), Color(0xFF26203B), Color(0xFFE09BAA))
+        else -> listOf(Color(0xFF3D3B69), Color(0xFF14192C), Color(0xFFA7A5EB))
+    }
+    Canvas(modifier) {
+        drawRect(Brush.linearGradient(listOf(colors[0], colors[1])))
+        val center = Offset(size.width * .74f, size.height * .30f)
+        val radius = size.minDimension * .67f
+        drawCircle(Brush.radialGradient(listOf(colors[2].copy(alpha = .41f), Color.Transparent),center,radius),radius,center)
+        for (i in 1..11) drawCircle(colors[2].copy(alpha = .22f - i * .013f),radius * (.16f+i*.083f),
+            center,style = Stroke(.8.dp.toPx()))
+        drawCircle(colors[2].copy(alpha = .68f), size.minDimension*.032f,center)
+    }
+}
+
+internal enum class Glyph {
+    Home, Search, Music, List, More, Play, Pause, Next, Prev, Back, Close, Heart, HeartFill,
+    Sequential, Shuffle, Repeat, RepeatOne, Folder, Download, Settings, Arrow, Radio, Refresh, Add, Check,
+    Album, Artist, Lyrics, Expand, Trash, Device, Offline
+}
+
+@Composable
+internal fun IconTap(glyph: Glyph, label: String, modifier: Modifier = Modifier,
+    tint: Color = MaterialTheme.colorScheme.onSurface, enabled: Boolean = true, size: Dp = 48.dp, onClick: () -> Unit) {
+    IconButton(onClick = onClick, modifier = modifier.size(size).semantics { contentDescription = label }, enabled = enabled) {
+        PrismGlyph(glyph, Modifier.size(21.dp), if (enabled) tint else tint.copy(alpha = .34f))
+    }
+}
+
+@Composable
+internal fun PrismGlyph(glyph: Glyph, modifier: Modifier, color: Color) {
+    Canvas(modifier) {
+        val u = size.width / 24
+        val v = size.height / 24
+        val stroke = Stroke(u * 1.75f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        fun p(x: Number, y: Number) = Offset(x.toFloat()*u, y.toFloat()*v)
+        fun lines(vararg pts: Pair<Number,Number>, closed:Boolean = false, fill:Boolean=false) {
+            val path = Path()
+            pts.forEachIndexed { i,(x,y) -> if(i==0) path.moveTo(p(x,y).x,p(x,y).y) else path.lineTo(p(x,y).x,p(x,y).y) }
+            if(closed) path.close()
+            if(fill) drawPath(path,color) else drawPath(path,color,style=stroke)
+        }
+        fun arc(x:Number,y:Number,n:Number,start:Float,sweep:Float) = drawArc(color,start,sweep,false,p(x,y),Size(n.toFloat()*u,n.toFloat()*v),style=stroke)
+        fun dot(x:Number,y:Number,r:Number,fill:Boolean=false) {
+            if(fill) drawCircle(color,r.toFloat()*u,p(x,y)) else drawCircle(color,r.toFloat()*u,p(x,y),style=stroke)
+        }
+        fun box(x:Number,y:Number,w:Number,h:Number,fill:Boolean=false) {
+            val s=Size(w.toFloat()*u,h.toFloat()*v)
+            if(fill) drawRoundRect(color,p(x,y),s,CornerRadius(u)) else drawRoundRect(color,p(x,y),s,CornerRadius(2*u),style=stroke)
+        }
+        when(glyph) {
+            Glyph.Home -> lines(4 to 10,12 to 3,20 to 10,20 to 21,4 to 21,closed=true)
+            Glyph.Search -> {dot(10,10,6); lines(15 to 15,21 to 21)}
+            Glyph.Music -> {lines(10 to 17,10 to 6,20 to 3,20 to 14);dot(7,17,3,true);dot(17,14,3,true)}
+            Glyph.List -> {lines(3 to 6,20 to 6);lines(3 to 11,17 to 11);lines(3 to 16,13 to 16);lines(17 to 14,21 to 17,17 to 20,closed=true,fill=true)}
+            Glyph.More -> {dot(5,12,1.35,true);dot(12,12,1.35,true);dot(19,12,1.35,true)}
+            Glyph.Play -> lines(7 to 4,20 to 12,7 to 20,closed=true,fill=true)
+            Glyph.Pause -> {box(7,5,3.7,14,true);box(14,5,3.7,14,true)}
+            Glyph.Next -> {lines(6 to 5,17 to 12,6 to 19,closed=true,fill=true);lines(19 to 5,19 to 19)}
+            Glyph.Prev -> {lines(18 to 5,7 to 12,18 to 19,closed=true,fill=true);lines(5 to 5,5 to 19)}
+            Glyph.Back -> {lines(20 to 12,5 to 12);lines(11 to 6,5 to 12,11 to 18)}
+            Glyph.Close -> {lines(6 to 6,18 to 18);lines(6 to 18,18 to 6)}
+            Glyph.Heart, Glyph.HeartFill -> {
+                val path=Path().apply {
+                    moveTo(12*u,20*v);cubicTo(9*u,17*v,3*u,13*v,3*u,8*v)
+                    cubicTo(3*u,4*v,8*u,2*v,12*u,7*v);cubicTo(16*u,2*v,21*u,4*v,21*u,8*v)
+                    cubicTo(21*u,13*v,15*u,17*v,12*u,20*v);close()
+                }
+                if(glyph==Glyph.HeartFill) drawPath(path,color) else drawPath(path,color,style=stroke)
+            }
+            Glyph.Sequential -> {lines(4 to 7,16 to 7);lines(4 to 12,16 to 12);lines(4 to 17,16 to 17);lines(18 to 4,21 to 7,18 to 10)}
+            Glyph.Shuffle -> {
+                val upper=Path().apply { moveTo(3.5f*u,7*v); lineTo(6*u,7*v); cubicTo(9.9f*u,7*v,11.7f*u,17*v,16*u,17*v); lineTo(20.5f*u,17*v) }
+                val lower=Path().apply { moveTo(3.5f*u,17*v); lineTo(6*u,17*v); cubicTo(9.9f*u,17*v,11.7f*u,7*v,16*u,7*v); lineTo(20.5f*u,7*v) }
+                drawPath(upper,color,style=stroke); drawPath(lower,color,style=stroke)
+                lines(17.8f to 4,20.8f to 7,17.8f to 10); lines(17.8f to 14,20.8f to 17,17.8f to 20)
+            }
+            Glyph.Repeat, Glyph.RepeatOne -> {lines(4 to 10,4 to 6,20 to 6);lines(17 to 3,20 to 6,17 to 9);lines(20 to 14,20 to 18,4 to 18);lines(7 to 15,4 to 18,7 to 21);if(glyph==Glyph.RepeatOne)lines(12 to 10,12 to 14)}
+            Glyph.Folder -> lines(3 to 7,3 to 19,20 to 19,21 to 8,12 to 8,10 to 5,3 to 5,closed=true)
+            Glyph.Download -> {lines(12 to 4,12 to 15);lines(7 to 10,12 to 15,17 to 10);lines(4 to 16,4 to 20,20 to 20,20 to 16)}
+            Glyph.Settings -> {dot(12,12,3);dot(12,12,7);lines(12 to 2,12 to 5);lines(12 to 19,12 to 22);lines(2 to 12,5 to 12);lines(19 to 12,22 to 12);lines(5 to 5,7 to 7);lines(17 to 17,19 to 19);lines(19 to 5,17 to 7);lines(7 to 17,5 to 19)}
+            Glyph.Arrow -> lines(9 to 6,15 to 12,9 to 18)
+            Glyph.Radio -> {dot(12,12,2,true);arc(5,5,14,-44f,88f);arc(5,5,14,136f,88f);arc(1,1,22,-44f,88f);arc(1,1,22,136f,88f)}
+            Glyph.Refresh -> {arc(4,4,16,-25f,285f);lines(20 to 3,20 to 9,14 to 9)}
+            Glyph.Add -> {lines(12 to 5,12 to 19);lines(5 to 12,19 to 12)}
+            Glyph.Check -> lines(5 to 12,10 to 17,20 to 7)
+            Glyph.Album -> {box(3,3,18,18);dot(12,12,4);dot(12,12,1,true)}
+            Glyph.Artist -> {dot(12,8,3.5);arc(4,14,16,180f,180f)}
+            Glyph.Lyrics -> {box(4,4,16,16);lines(8 to 8,16 to 8);lines(8 to 12,16 to 12);lines(8 to 16,13 to 16)}
+            Glyph.Expand -> {lines(4 to 9,4 to 4,9 to 4);lines(15 to 4,20 to 4,20 to 9);lines(20 to 15,20 to 20,15 to 20);lines(9 to 20,4 to 20,4 to 15)}
+            Glyph.Trash -> {lines(7 to 7,8 to 20,16 to 20,17 to 7);lines(5 to 7,19 to 7);lines(10 to 7,10 to 4,14 to 4,14 to 7);lines(11 to 10,11 to 17);lines(14 to 10,14 to 17)}
+            Glyph.Device -> {box(6,3,12,18);dot(12,17,1,true)}
+            Glyph.Offline -> {lines(5 to 5,19 to 19);lines(5 to 12,9 to 9,15 to 9,19 to 12);lines(8 to 15,12 to 13,16 to 15);dot(12,18,1,true)}
+        }
+    }
+}
+internal fun duration(ms: Long): String {
+    val sec = ms.coerceAtLeast(0L) / 1000L
+    val seconds = (sec % 60).toString().padStart(2, '0')
+    val minutes = (sec / 60 % 60).toString()
+    return if (sec >= 3600) (sec / 3600).toString() + ":" + minutes.padStart(2, '0') + ":" + seconds else minutes + ":" + seconds
+}
+
