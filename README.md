@@ -1,28 +1,91 @@
-# PrismFlow
+<div align="center">
+  <h1>PrismFlow</h1>
+  <img src="assets/logo.svg" alt="PrismFlow PF 标志" width="128">
+  <br>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="GPLv3"></a>
+  <a href="HANDOFF.md"><img src="https://img.shields.io/badge/source-internal.4-blue" alt="v4 内测源码"></a>
+  <a href="https://kotlinlang.org/"><img src="https://img.shields.io/badge/Kotlin-2.3.10-blue" alt="Kotlin"></a>
+  <a href="https://developer.android.com/compose"><img src="https://img.shields.io/badge/Compose-1.10-blueviolet" alt="Jetpack Compose"></a>
+</div>
 
-**PrismFlow 是 PrismWave 的安卓版。** 它用 Kotlin、Jetpack Compose 和 Media3 重写手机界面和播放流程，最低支持 Android 10（API 29，系统验收待完成）。桌面对照为 [PrismWave v2.4.0](https://github.com/shanbei2033/PrismWave/releases/tag/v2.4.0)；无需编译 Windows 版。
+[PrismWave 桌面版说明](https://github.com/shanbei2033/PrismWave/blob/d2f7b8335a518c38200051664cb74ed3d7fde0f4/README_zh.md)
 
-当前源码对应 `0.1.0-prismflow-internal.4`（v4 内测）。APK 已签名，48 项宿主单元测试通过；Android 11 云模拟器在安装时系统崩溃，本包未完成安装、启动或截图。在线歌词来源未配置。具体实测范围、回归步骤和剩余问题见 [交接文档](HANDOFF.md)，后续门禁见 [路线图](ROADMAP.md)。
+PrismFlow 是 **PrismWave 的安卓版**，使用 **Kotlin + Jetpack Compose + Media3**，最低支持 Android 10（API 29）。在手机上管理本地曲库、浏览歌单和艺术家、打开全屏播放页看歌词与队列，不需要构建桌面版。
 
-## 本地开发
+## v4 内测更新
 
-准备 JDK 21、Gradle 8.13、Android SDK Platform 36、Build Tools 36.0.0 和 Platform Tools。用 Android Studio 配置 SDK，或设置 `ANDROID_HOME`；不提交本机 SDK 路径。源码不含 Gradle Wrapper，命令使用本机 Gradle。
+仓库主分支的源码版本为 `0.1.0-prismflow-internal.4`。以下为该版本的改动：
 
-```sh
-gradle :app:testDebugUnitTest
-gradle :app:assembleDebug
-adb devices -l
-adb -s <设备序列号> install app/build/outputs/apk/debug/app-debug.apk
+- 曲库重新扫描时保留已有的艺术家、专辑标签及有效封面，不被空值清掉。长按曲目打开操作菜单。
+- 从筛选后的列表点歌，按当前列表顺序建立播放队列；用同一个按钮切换顺序、列表循环、单曲循环和随机。
+- 歌单使用大卡片，「我最爱的」对应收藏；封面支持首曲取色或自选歌曲拼贴。
+- Full Play 加入封面触摸回弹、随封面取色的背景和可拖动的细进度条；左滑歌词，右滑队列。
+
+## 功能
+
+- 本地音乐库扫描、目录授权和文件导入；曲库包含专辑，底部有独立的艺术家、歌单入口。
+- 联网时进入在线首页，离线时进入曲库。首页包含今日趋势 TOP100、为你推荐、每日专辑、频道和流派探索。
+  - 首页与 HITS 电台节目表由 [prismwave-hits](https://github.com/shanbei2033/prismwave-hits) 提供。在线播放取决于是否有可播来源。
+- 首页放大镜可搜索本地和在线曲目；独立播放 Dock 支持播放／暂停、下一首和进入 Full Play。
+- 本地歌词优先使用手选 LRC，再尝试带时间戳的嵌入歌词或已授权同目录的同名 LRC；支持手动调偏移。v4 尚未配置在线歌词来源。
+- 深浅主题、在线音频缓存管理和诊断日志导出。兼容设备上的液态玻璃需 Android 13 或更新版本，Android 10–12 使用半透明样式。
+
+## 技术栈
+
+- Kotlin 2.3.10、JDK 21
+- Jetpack Compose 1.10.3（界面和动画）
+- AndroidX Media3 1.8.1（播放、队列和媒体会话）
+- Android 存储访问框架（曲库目录、音频和歌词文件）
+- Coil（封面加载）、Kyant0 Backdrop（液态玻璃）
+
+## 项目结构
+
+```text
+PrismFlow/
+  app/src/main/java/     界面、曲库、播放、歌词和电台
+  app/src/main/res/      Android 图标与界面资源
+  app/src/test/          宿主单元测试
+  assets/                README 标志
+  docs/                  依赖许可和声明
+  HANDOFF.md             交接与验收
+  ROADMAP.md             路线图
 ```
 
-安装后从启动器打开 PrismFlow。本地编译用各自的调试签名，请在干净的测试设备或独立测试环境运行。不要卸载已有版、清数据或尝试用本地构建覆盖不同签名的 QA 包。v4 与旧原生版并行安装，旧版保存的曲库、收藏、歌单和授权不会自动迁入。
+## 运行
 
-在「设置 → 本地曲库 → 添加文件夹」选择有权读取的音乐文件夹。「导入音乐文件」适合选单个或多个文件；自动找同目录 LRC 需要文件夹授权。无需给应用整个存储空间的权限。日志可主动从「设置 → 诊断 → 保存日志到下载」导出至「文件 → 下载 → PrismWave」。
+用 Android Studio 打开仓库，选一台 Android 10 或更新版本的测试设备，运行 `app`。首次导入从「设置 → 本地曲库 → 添加文件夹」开始；只导入单文件时，旁边的 LRC 需另行选择，或授权所在目录。
 
-## 使用范围
+## 构建与测试
 
-手机布局采用首页横幅、曲库和艺人列表、歌单大卡片以及独立的播放 Dock。点 Dock 进入 Full Play：封面页左滑到歌词，右滑到播放队列。兼容的 Android 13+ 硬件由 [Kyant0 Backdrop](https://github.com/Kyant0/AndroidLiquidGlass) 提供液态玻璃；Android 10–12 用有色半透明效果，控件一致。Android 使用系统媒体输出，没有 Windows WASAPI 模式。真实在线播放取决于来源提供的可播地址及使用权限。
+准备 JDK 21、Gradle 8.13、Android SDK Platform 36、Build Tools 36.0.0。用 Android Studio 配置 SDK，或设置 `ANDROID_HOME`。仓库不带 Gradle Wrapper，在根目录运行：
 
-## 许可
+```sh
+gradle :app:assembleDebug :app:testDebugUnitTest
+```
 
-项目沿用上游 GPL-3.0；见 [LICENSE](LICENSE)、[第三方声明](THIRD_PARTY_NOTICES.md) 和 [Backdrop 声明](docs/BACKDROP-NOTICE.md)。源码不含个人音频、账号数据或签名密钥。项目许可不授予第三方歌曲、封面、歌词或在线音源的使用权。
+## 版本与下载
+
+[GitHub Releases](https://github.com/shanbei2033/PrismFlow/releases) 暂无正式安装包。主分支为 v4：48 项宿主测试通过，当时的 Android 11 模拟器未能完成安装。单独发放的 v5 内测包已在 Android 11 模拟器验证本地导入、播放和歌词，相关源码尚未合入主分支。v4 的版本和验收记录见 [交接文档](HANDOFF.md)，后续工作见 [路线图](ROADMAP.md)。
+
+## 本地打包
+
+```sh
+gradle :app:assembleDebug
+adb devices -l
+adb -s YOUR_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
+```
+
+把 `YOUR_DEVICE_SERIAL` 替换成测试设备的序列号。本机构建使用本地调试签名，可能无法覆盖内测包；遇到签名冲突请换干净的测试环境，不要先卸载已有版本。
+
+## 音频说明
+
+播放由 Media3 和 Android 系统管理，沿用系统的扬声器、有线耳机与蓝牙输出；不提供 Windows WASAPI 共享或独占模式。
+
+## 鸣谢
+
+- [PrismWave](https://github.com/shanbei2033/PrismWave)：桌面版播放器、项目标志与交互参考。
+- [Kyant0 AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass)：Backdrop 液态玻璃组件。
+
+## 许可证
+
+[GPL-3.0](LICENSE)。第三方依赖和许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [Backdrop 声明](docs/BACKDROP-NOTICE.md)。

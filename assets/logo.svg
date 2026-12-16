@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 1254 1254" role="img" aria-labelledby="title">
+  <title id="title">PrismFlow PF</title>
+  <rect x="8" y="8" width="1238" height="1238" rx="227" fill="#fff"/>
+  <path fill="#000" fill-rule="evenodd" d="M294,395 H440 C555,395 626,454 626,553 C626,649 554,714 440,714 H389 V860 H294 Z M389,477 V631 H429 C489,631 530,604 530,553 C530,504 493,477 433,477 Z"/>
+  <path fill="#000" d="M671,396 H963 V481 H768 V582 H934 V671 H768 V862 H671 Z"/>
+</svg>
