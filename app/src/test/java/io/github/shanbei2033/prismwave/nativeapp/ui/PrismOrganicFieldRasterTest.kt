@@ -2,6 +2,7 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import kotlin.math.abs
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,10 +23,13 @@ class PrismOrganicFieldRasterTest {
     @Test fun organicFlowIsDeterministicSmoothAndSlow() {
         val colors = mesh()
         val raster = PrismOrganicFieldRaster(seed = 713)
-        val first = raster.render(0f, colors).copyOf()
-        val repeated = raster.render(0f, colors).copyOf()
+        val buffer = raster.render(0f, colors)
+        val first = buffer.copyOf()
+        val repeatedBuffer = raster.render(0f, colors)
+        val repeated = repeatedBuffer.copyOf()
         val next = raster.render(.042f, colors)
 
+        assertSame(buffer, repeatedBuffer)
         assertArrayEquals(first, repeated)
         assertTrue(first.indices.maxOf { colorDistance(first[it], next[it]) } <= 8)
         for (row in 0 until raster.height - 1) for (column in 0 until raster.width - 1) {

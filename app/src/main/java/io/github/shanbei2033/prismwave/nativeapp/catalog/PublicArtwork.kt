@@ -57,6 +57,31 @@ internal fun matchingPublicArtwork(hint: PublicArtworkHint, rows: List<CatalogTr
         .firstNotNullOfOrNull { it.artworkUri?.let { value -> publicImageUrl(value) } }
 }
 
+internal sealed interface SupplementalArtImageResult {
+    data class Found(val url: String) : SupplementalArtImageResult
+    data object NoMatch : SupplementalArtImageResult
+    data object Unavailable : SupplementalArtImageResult
+    data object Skipped : SupplementalArtImageResult
+}
+
+internal fun SupplementalArtImageResult.urlOrNull(): String? =
+    (this as? SupplementalArtImageResult.Found)?.url
+
+internal fun supplementalArtImageResponse(
+    status: Int,
+    body: String,
+    artist: String,
+    album: String?,
+): SupplementalArtImageResult {
+    if (status != 200) return SupplementalArtImageResult.Unavailable
+    return try {
+        parseAudioDbImage(JSONObject(body), artist, album)?.let(SupplementalArtImageResult::Found)
+            ?: SupplementalArtImageResult.NoMatch
+    } catch (_: Exception) {
+        SupplementalArtImageResult.Unavailable
+    }
+}
+
 internal suspend fun netEaseArtRows(title: String, artist: String?): List<CatalogTrack> {
     val safe = networkTitle(title) ?: return emptyList()
     val query = URLEncoder.encode(listOfNotNull(safe,networkHint(artist)).joinToString(" ").take(100),"UTF-8")
@@ -84,20 +109,22 @@ internal object SupplementalArt {
     }
 
     // Public v1 developer endpoint. Exact album/artist only. Do not upload local files.
-    suspend fun image(app: Context, artist: String, album: String? = null): String? {
-        val a = networkHint(artist) ?: return null
-        val b = if (album == null) null else networkHint(album) ?: return null
-        if (!enabled(app) || !permit()) return null
+    suspend fun image(app: Context, artist: String, album: String? = null): SupplementalArtImageResult {
+        val a = networkHint(artist) ?: return SupplementalArtImageResult.Skipped
+        val b = if (album == null) null else networkHint(album) ?: return SupplementalArtImageResult.Skipped
+        if (!enabled(app)) return SupplementalArtImageResult.Skipped
+        if (!permit()) return SupplementalArtImageResult.Unavailable
         val path = if (b == null) "search.php?s=" + URLEncoder.encode(a,"UTF-8")
             else "searchalbum.php?s=" + URLEncoder.encode(a,"UTF-8") + "&a=" + URLEncoder.encode(b,"UTF-8")
         return try {
             val answer = withTimeoutOrNull(3_400L) {
                 requestPublicSearch("https://www.theaudiodb.com/api/v1/json/123/$path")
-            } ?: return null
+            } ?: return SupplementalArtImageResult.Unavailable
             if (answer.status == 429) synchronized(this) { blockedUntil = android.os.SystemClock.elapsedRealtime()+60_000L }
-            if (answer.status != 200 || !enabled(app)) null else parseAudioDbImage(JSONObject(answer.body),a,b)
+            if (!enabled(app)) SupplementalArtImageResult.Skipped
+            else supplementalArtImageResponse(answer.status, answer.body, a, b)
         } catch (cancelled: CancellationException) { throw cancelled }
-          catch (_: Exception) { null }
+          catch (_: Exception) { SupplementalArtImageResult.Unavailable }
     }
 }
 

@@ -1,7 +1,6 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.activity.compose.BackHandler
-import android.animation.ValueAnimator
 import android.os.Build
 import android.os.SystemClock
 import androidx.compose.animation.core.animate
@@ -97,7 +96,7 @@ internal fun PrismFullPlay(
     var wideOptIn by rememberSaveable { mutableStateOf(false) }
     val latestClose by rememberUpdatedState(onClose)
     val density = LocalDensity.current
-    val moves = ValueAnimator.areAnimatorsEnabled()
+    val moves = rememberSystemAnimationsEnabled()
     val progress = remember { mutableFloatStateOf(if (moves) 1f else 0f) }
     var motion by remember { mutableStateOf(if (moves) PlayerTransition.Opening else PlayerTransition.Idle) }
     var settleJob by remember { mutableStateOf<Job?>(null) }
@@ -133,6 +132,22 @@ internal fun PrismFullPlay(
 
     LaunchedEffect(Unit) {
         if (motion == PlayerTransition.Opening) settle(shouldClose = false, springBack = false)
+    }
+    LaunchedEffect(moves) {
+        if (moves || motion == PlayerTransition.Idle || motion == PlayerTransition.Pulling) return@LaunchedEffect
+        settleJob?.cancel()
+        when (motion) {
+            PlayerTransition.Opening, PlayerTransition.Returning -> {
+                progress.floatValue = 0f
+                motion = PlayerTransition.Idle
+            }
+            PlayerTransition.Closing -> {
+                progress.floatValue = 1f
+                motion = PlayerTransition.Idle
+                latestClose()
+            }
+            else -> Unit
+        }
     }
 
     BoxWithConstraints(
@@ -225,13 +240,15 @@ internal fun PrismFullPlay(
                                 CoverPage(state, action, art, compact = true, coverMotion = coverMotion, pull = pull,
                                     surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
                             }
-                            Box(Modifier.weight(1.02f).fillMaxHeight()) { LyricsPage(state, action) { lyricTools = true } }
+                            Box(Modifier.weight(1.02f).fillMaxHeight()) {
+                                LyricsPage(state, action, moves) { lyricTools = true }
+                            }
                         }
                     } else {
                         HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth().weight(1f), key = { it }) { index ->
                             when (index) {
                                 0 -> QueuePage(state, action)
-                                2 -> LyricsPage(state, action) { lyricTools = true }
+                                2 -> LyricsPage(state, action, moves) { lyricTools = true }
                                 else -> CoverPage(state, action, art, compact = false, coverMotion = coverMotion, pull = pull,
                                     surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
                             }
@@ -575,7 +592,12 @@ private fun Transport(state:PrismUiState,action:(PrismAction)->Unit,compact:Bool
 }
 
 @Composable
-private fun LyricsPage(state: PrismUiState, action: (PrismAction) -> Unit, tools: () -> Unit) {
+private fun LyricsPage(
+    state: PrismUiState,
+    action: (PrismAction) -> Unit,
+    animationsEnabled: Boolean,
+    tools: () -> Unit,
+) {
     LaunchedEffect(state.current?.id) { action(PrismAction.LyricsOpened) }
     val size = rememberLyricSizeSp()
     val lines = remember(state.lyrics) { state.lyrics.sortedBy { it.atMs } }
@@ -600,19 +622,15 @@ private fun LyricsPage(state: PrismUiState, action: (PrismAction) -> Unit, tools
             }
         }
     }
-    LaunchedEffect(ll, active, lines, dragging, resumeAt) {
+    LaunchedEffect(ll, active, lines, dragging, resumeAt, animationsEnabled) {
         if (active < 0 || dragging || !timed) return@LaunchedEffect
         delay((resumeAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-        if (ValueAnimator.areAnimatorsEnabled()) ll.animateScrollToItem(active)
+        if (animationsEnabled) ll.animateScrollToItem(active)
         else ll.scrollToItem(active)
     }
-    // White karaoke ink on both themes. Fade the contrast wash into the toolbar
-    // rather than drawing an opaque panel over the cover's fluid field.
-    val backdrop = if (lines.isEmpty() && state.plainLyrics.isEmpty()) Modifier
-        else if (MaterialTheme.colorScheme.surface.luminance() < .40f) Modifier
-        else Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(
-            0f to Color.Transparent, .16f to Color.Black.copy(alpha = .52f),
-            1f to Color.Black.copy(alpha = .52f)))
+    val lyricScrim = Color.Black.copy(alpha = PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA)
+    val backdrop = Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(
+        0f to Color.Transparent, .16f to lyricScrim, 1f to lyricScrim))
     BoxWithConstraints(Modifier.fillMaxSize().then(backdrop)) {
         if (lines.isEmpty() && state.plainLyrics.isNotEmpty()) {
             PrismPlainLyrics(state.plainLyrics, tools, state.lyricCredit, size)
@@ -623,7 +641,7 @@ private fun LyricsPage(state: PrismUiState, action: (PrismAction) -> Unit, tools
                 PrismLyricsEmpty(state, action)
             }
         } else {
-            val lineInk = Color.White
+            val lineInk = MaterialTheme.colorScheme.onSurface
             val canBlur = Build.VERSION.SDK_INT >= 31
             val shadowRadius = with(LocalDensity.current) { 2.dp.toPx() }
             LazyColumn(
@@ -637,7 +655,8 @@ private fun LyricsPage(state: PrismUiState, action: (PrismAction) -> Unit, tools
                     val emphasize = !timed || index == active || (active < 0 && index == 0)
                     val intensity by animateFloatAsState(if (emphasize) 1f else 0f, tween(185), label = "lyric focus")
                     val softness = (1f - intensity) * 1.20f
-                    val alpha = if (canBlur) .51f + .49f * intensity else .38f + .62f * intensity
+                    val alpha = PRISM_FULL_PLAY_LYRIC_MIN_ALPHA +
+                        (1f - PRISM_FULL_PLAY_LYRIC_MIN_ALPHA) * intensity
                     val inactiveShadow = if (!canBlur && softness > .05f)
                         Shadow(lineInk.copy(alpha = .55f * (1f - intensity)), Offset.Zero, shadowRadius)
                     else Shadow(Color.Black.copy(alpha = .50f), Offset.Zero, shadowRadius)
@@ -658,7 +677,8 @@ private fun LyricsPage(state: PrismUiState, action: (PrismAction) -> Unit, tools
                         if (!line.translation.isNullOrBlank()) {
                             Text(line.translation, fontSize = (size / 2).coerceAtLeast(13).sp,
                                 lineHeight = ((size / 2).coerceAtLeast(13) + 6).sp,
-                                color = lineInk.copy(alpha = alpha * .78f), modifier = softModifier.padding(top = 5.dp),
+                                color = lineInk.copy(alpha = alpha * PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR),
+                                modifier = softModifier.padding(top = 5.dp),
                                 style = TextStyle(shadow = inactiveShadow))
                         }
                     }

@@ -115,7 +115,7 @@ internal object ArtworkLookup {
                 return@withPermit if (SupplementalArt.enabled(app)) matched to it else null
             }
             if (hint.album.isNotBlank() && SupplementalArt.enabled(app)) {
-                val extra = SupplementalArt.image(app,hint.artist,hint.album)
+                val extra = SupplementalArt.image(app,hint.artist,hint.album).urlOrNull()
                 if (extra != null && extra != already && SupplementalArt.enabled(app))
                     fetch(extra)?.let { return@withPermit if (SupplementalArt.enabled(app)) extra to it else null }
             }

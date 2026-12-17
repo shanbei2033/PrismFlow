@@ -1,6 +1,5 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
-import android.animation.ValueAnimator
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.RectF
@@ -145,8 +144,16 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
         resumed = true
         onPauseOrDispose { resumed = false }
     }
-    val moving = resumed && movingAllowed && ValueAnimator.areAnimatorsEnabled()
-    val frame = remember { mutableStateOf<Bitmap?>(null) }
+    val systemAnimationsEnabled = rememberSystemAnimationsEnabled()
+    val moving = resumed && movingAllowed && systemAnimationsEnabled
+    val frame = remember(landscape) { mutableStateOf<Bitmap?>(null) }
+    val frameRevision = remember(landscape) { mutableLongStateOf(0L) }
+    val frameBitmap = remember(landscape) {
+        Bitmap.createBitmap(if (landscape) 104 else 72, if (landscape) 72 else 104, Bitmap.Config.ARGB_8888)
+    }
+    DisposableEffect(frameBitmap, frame) {
+        onDispose { frame.value = null }
+    }
     val transitionBlur = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG) }
     val destination = remember { RectF() }
@@ -155,18 +162,25 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
     val seed = remember(mesh) {
         mesh.rgb.take(18).fold(0x51a7c3d9) { hash, channel -> hash * 31 + channel.toBits() }
     }
-    LaunchedEffect(mesh, moving, movingAllowed, landscape) {
+    LaunchedEffect(mesh, moving, movingAllowed, landscape, frameBitmap) {
         if (!movingAllowed && frame.value != null) return@LaunchedEffect
         val field = if (landscape) PrismOrganicFieldRaster(104, 72, seed)
             else PrismOrganicFieldRaster(72, 104, seed)
-        suspend fun render(colors: PrismFlowMesh, elapsed: Long): Bitmap = withContext(Dispatchers.Default) {
-            val pixels = field.render(elapsed / 1_000_000_000f, colors)
-            Bitmap.createBitmap(pixels, field.width, field.height, Bitmap.Config.ARGB_8888)
+        suspend fun present(colors: PrismFlowMesh, elapsed: Long) {
+            val pixels = withContext(Dispatchers.Default) {
+                field.render(elapsed / 1_000_000_000f, colors)
+            }
+            withContext(Dispatchers.Main.immediate) {
+                frameBitmap.setPixels(pixels, 0, field.width, 0, 0, field.width, field.height)
+                frame.value = frameBitmap
+                frameRevision.longValue += 1L
+                presented.value = colors
+                clock.longValue = elapsed
+            }
         }
         if (!moving) {
             transitionBlur.floatValue = 0f
-            frame.value = render(mesh, clock.longValue)
-            presented.value = mesh
+            present(mesh, clock.longValue)
             return@LaunchedEffect
         }
         val base = withFrameNanos { it }
@@ -181,9 +195,7 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
             val colors = prior.blend(mesh, blend)
             transitionBlur.floatValue = if (progress < 1f) sin(Math.PI * progress).toFloat() * 1.1f else 0f
             val elapsed = start + now - base
-            frame.value = render(colors, elapsed)
-            presented.value = colors
-            clock.longValue = elapsed
+            present(colors, elapsed)
             previous = now
         }
     }
@@ -193,6 +205,7 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
             BlurEffect(radius, radius, TileMode.Clamp) else null
     }) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
+        frameRevision.longValue
         val image = frame.value
         if (image == null) drawRect(prismAmbientSurfaceColor(mesh))
         else drawIntoCanvas {
@@ -204,8 +217,8 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
             .11f to Color.Black.copy(alpha = .20f),
             .27f to Color.Transparent,
             .57f to Color.Transparent,
-            .76f to Color.Black.copy(alpha = .42f),
-            1f to Color.Black.copy(alpha = .48f),
+            .76f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
+            1f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
         )))
     }
 }

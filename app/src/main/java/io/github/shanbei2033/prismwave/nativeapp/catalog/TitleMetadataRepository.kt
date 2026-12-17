@@ -109,9 +109,10 @@ internal class TitleMetadataRepository(context: Context) {
                     try {
                         val image = SupplementalArt.image(app,queryArtist,queryAlbum)
                         if (!allowed() || !SupplementalArt.enabled(app)) return@async MetadataSourceOutcome()
-                        if (image == null) MetadataSourceOutcome(attempted = true)
-                        else MetadataSourceOutcome(listOf(TrackMetadataCandidate("album-art",queryTitle,
-                            queryArtist,queryAlbum,0,provider,image)), attempted = true, available = true)
+                        val candidate = (image as? SupplementalArtImageResult.Found)?.let {
+                            TrackMetadataCandidate("album-art",queryTitle,queryArtist,queryAlbum,0,provider,it.url)
+                        }
+                        metadataArtworkOutcome(image, candidate)
                     } catch (cancelled: CancellationException) { throw cancelled }
                       catch (_: Exception) { MetadataSourceOutcome(attempted = true) }
                 }

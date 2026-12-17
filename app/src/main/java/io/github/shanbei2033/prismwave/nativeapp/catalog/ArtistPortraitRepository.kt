@@ -49,7 +49,7 @@ internal class ArtistPortraitRepository(context: Context) {
     private suspend fun portraits(query: String, key: String, source: PortraitSource, manual: Boolean): List<String>? {
         if (!allowed(source)) return null
         if (source == PortraitSource.TheAudioDB)
-            return SupplementalArt.image(app,query)?.let { listOf(it) }
+            return SupplementalArt.image(app,query).urlOrNull()?.let { listOf(it) }
         return extractArtistPortraits(readPortraitSearch(query,source),key,source,manual)
     }
     // Unlike a cell-local counter, this survives scroll, rotation and navigation. Coil's
