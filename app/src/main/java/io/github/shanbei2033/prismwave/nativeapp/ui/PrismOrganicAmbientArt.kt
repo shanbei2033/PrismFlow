@@ -31,6 +31,9 @@ internal class PrismOrganicFieldRaster(
 
     private val output = IntArray(width * height)
     private val color = FloatArray(3)
+    private val broadFront = FloatArray(width * height)
+    private val broadBack = FloatArray(width * height)
+    private var broadCellZ = Int.MIN_VALUE
     private val dither = FloatArray(width * height) { index ->
         val column = index % width
         val row = index / width
@@ -43,13 +46,20 @@ internal class PrismOrganicFieldRaster(
         val last = PrismFlowMesh.TEXTURE - 1
         val stride = PrismFlowMesh.TEXTURE * 3
         val safeTime = if (seconds.isFinite()) seconds.coerceAtLeast(0f) else 0f
+        val broadCoordinateZ = safeTime * .16f
+        val currentBroadCellZ = floor(broadCoordinateZ).toInt()
+        if (currentBroadCellZ != broadCellZ) {
+            rebuildBroadNoiseLayers(currentBroadCellZ)
+            broadCellZ = currentBroadCellZ
+        }
+        val broadBlendZ = smooth(broadCoordinateZ - currentBroadCellZ)
 
         for (row in 0 until height) {
             val normalizedY = (row + .5f) / height
             for (column in 0 until width) {
                 val normalizedX = (column + .5f) / width
-                val broad = valueNoise(normalizedX * 1.8f, normalizedY * 2.0f,
-                    safeTime * .16f, 0x13579bdf)
+                val index = row * width + column
+                val broad = mix(broadFront[index], broadBack[index], broadBlendZ) * 2f - 1f
                 val detail = valueNoise(normalizedX * 3.2f + broad * .32f,
                     normalizedY * 3.4f - broad * .22f, safeTime * .24f, 0x2468ace1)
                 val lower = valueNoise(normalizedX * 1.35f + detail * .16f,
@@ -78,7 +88,6 @@ internal class PrismOrganicFieldRaster(
                 val highlightCompression = .76f / (1f + max(0f, luminance - .42f) * 1.7f)
                 val light = highlightCompression * (.985f + lower * .025f) * organicControlScale(normalizedY)
                 val shimmer = 255f * .006f * (.5f + .5f * lower)
-                val index = row * width + column
                 var packed = 0xff000000.toInt()
                 for (channel in 0..2) {
                     val value = color[channel] * light + shimmer + dither[index]
@@ -90,6 +99,28 @@ internal class PrismOrganicFieldRaster(
         return output
     }
 
+    private fun rebuildBroadNoiseLayers(cellZ: Int) {
+        for (row in 0 until height) {
+            val normalizedY = (row + .5f) / height
+            val coordinateY = normalizedY * 2.0f
+            val cellY = floor(coordinateY).toInt()
+            val blendY = smooth(coordinateY - cellY)
+            for (column in 0 until width) {
+                val normalizedX = (column + .5f) / width
+                val coordinateX = normalizedX * 1.8f
+                val cellX = floor(coordinateX).toInt()
+                val blendX = smooth(coordinateX - cellX)
+                val index = row * width + column
+                broadFront[index] = interpolateNoisePlane(
+                    cellX, cellY, cellZ, 0x13579bdf, blendX, blendY,
+                )
+                broadBack[index] = interpolateNoisePlane(
+                    cellX, cellY, cellZ + 1, 0x13579bdf, blendX, blendY,
+                )
+            }
+        }
+    }
+
     private fun valueNoise(coordinateX: Float, coordinateY: Float, coordinateZ: Float, salt: Int): Float {
         val cellX = floor(coordinateX).toInt()
         val cellY = floor(coordinateY).toInt()
@@ -97,17 +128,24 @@ internal class PrismOrganicFieldRaster(
         val blendX = smooth(coordinateX - cellX)
         val blendY = smooth(coordinateY - cellY)
         val blendZ = smooth(coordinateZ - cellZ)
-        val front = mix(
+        val front = interpolateNoisePlane(cellX, cellY, cellZ, salt, blendX, blendY)
+        val back = interpolateNoisePlane(cellX, cellY, cellZ + 1, salt, blendX, blendY)
+        return mix(front, back, blendZ) * 2f - 1f
+    }
+
+    private fun interpolateNoisePlane(
+        cellX: Int,
+        cellY: Int,
+        cellZ: Int,
+        salt: Int,
+        blendX: Float,
+        blendY: Float,
+    ): Float {
+        return mix(
             mix(lattice(cellX, cellY, cellZ, salt), lattice(cellX + 1, cellY, cellZ, salt), blendX),
             mix(lattice(cellX, cellY + 1, cellZ, salt), lattice(cellX + 1, cellY + 1, cellZ, salt), blendX),
             blendY,
         )
-        val back = mix(
-            mix(lattice(cellX, cellY, cellZ + 1, salt), lattice(cellX + 1, cellY, cellZ + 1, salt), blendX),
-            mix(lattice(cellX, cellY + 1, cellZ + 1, salt), lattice(cellX + 1, cellY + 1, cellZ + 1, salt), blendX),
-            blendY,
-        )
-        return mix(front, back, blendZ) * 2f - 1f
     }
 
     private fun lattice(cellX: Int, cellY: Int, cellZ: Int, salt: Int): Float =

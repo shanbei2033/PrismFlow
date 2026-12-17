@@ -39,6 +39,23 @@ class PrismOrganicFieldRasterTest {
         }
     }
 
+    @Test fun cachedBroadNoiseMatchesBaselineAcrossTimeLayerBoundary() {
+        val colors = mesh()
+        val raster = PrismOrganicFieldRaster(9, 13, 713)
+        val checksums = LongArray(4)
+        for ((index, seconds) in listOf(0f, 6.24f, 6.25f, 6.292f).withIndex()) {
+            var checksum = 1L
+            for (pixel in raster.render(seconds, colors)) checksum = checksum * 31 + pixel
+            checksums[index] = checksum
+        }
+        assertArrayEquals(longArrayOf(
+            1712171346578176226L,
+            -2034465118399062389L,
+            8919340534557218187L,
+            837212452703889546L,
+        ), checksums)
+    }
+
     @Test fun controlWashLeavesPaletteCenterBrightAndKeepsEdgesDark() {
         assertTrue(organicControlScale(.02f) < organicControlScale(.45f))
         assertTrue(organicControlScale(.97f) < organicControlScale(.45f))
