@@ -514,7 +514,7 @@ class MainActivity : ComponentActivity() {
         return track.copy(
             artist = hand?.artist ?: usefulTag(track.artist) ?: suggestion?.artist ?: track.artist,
             album = hand?.album ?: usefulTag(track.album) ?: suggestion?.album ?: track.album,
-            artworkUri = hand?.artworkUri ?: track.artworkUri ?: suggestion?.cover
+            artworkUri = preferredArtworkUri(hand?.artworkUri, track.artworkUri, suggestion?.cover)
         )
     }
     private fun uiTrack(track: CatalogTrack): PrismTrack {

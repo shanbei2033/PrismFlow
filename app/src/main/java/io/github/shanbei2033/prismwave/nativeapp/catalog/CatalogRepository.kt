@@ -20,6 +20,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -78,7 +79,7 @@ class CatalogRepository(context: Context) {
                 ?: "已授权的文件夹"
             val before = roots[key]?.trackIds.orEmpty()
             roots[key] = StoredRoot(treeUri.toString(), name, before + docs.map(::stableId), lyricLocations)
-            scan(docs, keepDocumentGrants = false).also { write(it.snapshot) }
+            scan(docs, keepDocumentGrants = false, treeLocations = lyricLocations).also { write(it.snapshot) }
         } catch (error: SecurityException) {
             CatalogImportResult(read(), 0, 1, "无法访问该文件夹，请重新授权。")
         } catch (error: IOException) {
@@ -125,7 +126,8 @@ class CatalogRepository(context: Context) {
                 val docs = enumerateTree(Uri.parse(source.uri), lyricLocations)
                 roots[key] = source.copy(trackIds = source.trackIds + docs.map(::stableId), lyricLocations = lyricLocations)
                 val unread = docs.filterNot { stableId(it) in succeeded }
-                val result = scan(unread, keepDocumentGrants = false, succeeded = succeeded, unreadableManual = unreadableManual)
+                val result = scan(unread, keepDocumentGrants = false, succeeded = succeeded,
+                    unreadableManual = unreadableManual, treeLocations = lyricLocations)
                 attempted += unread.map(::stableId)
                 snapshot = result.snapshot
                 imports += result.imported
@@ -203,7 +205,7 @@ class CatalogRepository(context: Context) {
 
     private suspend fun scan(
         uris: List<Uri>, keepDocumentGrants: Boolean, succeeded: MutableSet<String>? = null,
-        unreadableManual: Set<String> = emptySet()
+        unreadableManual: Set<String> = emptySet(), treeLocations: Map<String, TreeLyricLocation> = emptyMap()
     ): CatalogImportResult {
         val old = read()
         val tracks = old.tracks.associateByTo(LinkedHashMap()) { it.id }
@@ -224,7 +226,7 @@ class CatalogRepository(context: Context) {
                 failed++
                 continue
             }
-            val result = try { readTrack(uri, id, tracks[id]?.title) }
+            val result = try { readTrack(uri, id, tracks[id]?.title, treeLocations[id]) }
                 catch (error: CancellationException) { throw error }
                 catch (_: SecurityException) { TrackRead(null, CatalogMetadataStats(permissionFailures = 1)) }
                 catch (_: IOException) { TrackRead(null, CatalogMetadataStats(readFailures = 1)) }
@@ -271,7 +273,9 @@ class CatalogRepository(context: Context) {
 
     private data class TrackRead(val track: CatalogTrack?, val stats: CatalogMetadataStats = CatalogMetadataStats())
 
-    private fun readTrack(uri: Uri, id: String, previousTitle: String?): TrackRead {
+    private fun readTrack(
+        uri: Uri, id: String, previousTitle: String?, treeLocation: TreeLyricLocation? = null
+    ): TrackRead {
         var lookupIssue = false
         var readerIssue = false
         // Provider display-name queries are optional. A failing cursor must not hide readable audio.
@@ -339,10 +343,17 @@ class CatalogRepository(context: Context) {
               catch (_: RuntimeException) { readerIssue = true; EmbeddedAudioTags() }
         } else EmbeddedAudioTags()
         val tags = native.then(fallback)
-        val cover = nativeCover ?: try { coverThumbnail(id) { fallback.artwork } }
+        val embeddedCover = nativeCover ?: try { coverThumbnail(id) { fallback.artwork } }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: IOException) { readerIssue = true; null }
             catch (_: RuntimeException) { readerIssue = true; null }
+        val sidecarCover = if (embeddedCover == null && treeLocation != null) try {
+            sidecarCoverThumbnail(id, uri, treeLocation)
+        } catch (cancelled: CancellationException) { throw cancelled }
+          catch (_: SecurityException) { readerIssue = true; null }
+          catch (_: IOException) { readerIssue = true; null }
+          catch (_: RuntimeException) { readerIssue = true; null } else null
+        val cover = preferredLocalArtwork(embeddedCover, sidecarCover)
         val artist = tags.artist ?: nativeAlbumArtist
         val populated = listOf(tags.title, artist, tags.album, cover).count { it != null }
         val hasReadableSource = platformAccepted || fallback.title != null || fallback.artist != null ||
@@ -369,7 +380,8 @@ class CatalogRepository(context: Context) {
         val now = read()
         val previous = now.tracks.firstOrNull { it.id == trackId } ?: return@locked null
         val uri = previous.playbackUri?.let(Uri::parse) ?: return@locked null
-        val verified = try { readTrack(uri, trackId, previous.title).track }
+        val treeLocation = roots.values.firstNotNullOfOrNull { it.lyricLocations[trackId] }
+        val verified = try { readTrack(uri, trackId, previous.title, treeLocation).track }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: IOException) { null }
             catch (_: RuntimeException) { null } ?: return@locked null
@@ -447,6 +459,70 @@ class CatalogRepository(context: Context) {
             } finally { if (image !== source) image.recycle() }
         } finally { source.recycle() }
         return Uri.fromFile(file).toString()
+    }
+
+    private fun sidecarCoverThumbnail(id: String, audio: Uri, indexed: TreeLyricLocation): String? {
+        if (indexed.documentUri != audio.toString() || audio.scheme != ContentResolver.SCHEME_CONTENT ||
+            !DocumentsContract.isTreeUri(audio)) return null
+        val authority = audio.authority ?: return null
+        val treeId = DocumentsContract.getTreeDocumentId(audio)
+        val tree = DocumentsContract.buildTreeDocumentUri(authority, treeId)
+        val hasTreeReadPermission = resolver.persistedUriPermissions.any {
+            it.isReadPermission && it.uri == tree
+        }
+        if (!hasTreeReadPermission) return null
+
+        val audioId = DocumentsContract.getDocumentId(audio)
+        val children = ArrayList<SidecarChild>()
+        var exceededLimit = false
+        val cursor = resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, indexed.parentId),
+            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE),
+            null, null, null) ?: return null
+        cursor.use {
+            while (it.moveToNext()) {
+                if (it.position >= MAX_SIDECAR_CHILDREN) {
+                    exceededLimit = true
+                    break
+                }
+                val childId = it.getString(0) ?: continue
+                val name = it.getString(1) ?: continue
+                children += SidecarChild(childId, name,
+                    it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
+            }
+        }
+        if (exceededLimit) return null
+
+        for (sidecar in selectArtworkChildren(audioId, children, hasTreeReadPermission)) {
+            val sidecarUri = DocumentsContract.buildDocumentUriUsingTree(tree, sidecar.id)
+            val bytes = try { readBoundedArtwork(sidecarUri) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: SecurityException) { null }
+                catch (_: IOException) { null }
+                catch (_: RuntimeException) { null } ?: continue
+            val cover = try { coverThumbnail(id) { bytes } }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: IOException) { null }
+                catch (_: RuntimeException) { null }
+            if (cover != null) return cover
+        }
+        return null
+    }
+
+    private fun readBoundedArtwork(uri: Uri): ByteArray? {
+        val input = resolver.openInputStream(uri) ?: return null
+        input.use { stream ->
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count < 0) break
+                if (count == 0) continue
+                if (bytes.size() + count > MaxTagArtworkBytes) return null
+                bytes.write(buffer, 0, count)
+            }
+            return bytes.toByteArray().takeIf { it.isNotEmpty() }
+        }
     }
 
     private fun coverFile(id: String): File = File(coverDir, "${id.removePrefix("saf:")}.jpg")
@@ -558,6 +634,7 @@ class CatalogRepository(context: Context) {
         const val COVER_EDGE = 256
         const val MAX_TRACKS = 10_000
         const val MAX_TREE_ROWS = 25_000
+        const val MAX_SIDECAR_CHILDREN = 10_000
         const val MAX_DECODE_PIXELS = 64_000_000L
         const val MAX_CACHE_BYTES = 64L * 1024 * 1024
     }

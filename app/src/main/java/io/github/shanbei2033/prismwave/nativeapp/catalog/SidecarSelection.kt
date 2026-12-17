@@ -9,6 +9,16 @@ internal fun selectLrcChild(audioId: String, children: List<SidecarChild>): Stri
 internal fun selectLyricChildren(
     audioId: String, children: List<SidecarChild>,
     extensions: List<String> = listOf("yrc", "qrc", "lrc", "txt")
+): List<SidecarChild> = selectSidecarChildren(audioId, children, extensions)
+
+internal fun selectArtworkChildren(
+    audioId: String, children: List<SidecarChild>, hasTreeReadPermission: Boolean
+): List<SidecarChild> = if (!hasTreeReadPermission) emptyList() else selectSidecarChildren(
+    audioId, children, listOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heic")
+)
+
+private fun selectSidecarChildren(
+    audioId: String, children: List<SidecarChild>, extensions: List<String>
 ): List<SidecarChild> {
     val audio = children.singleOrNull { it.id == audioId && !it.directory } ?: return emptyList()
     val dot = audio.name.lastIndexOf('.')

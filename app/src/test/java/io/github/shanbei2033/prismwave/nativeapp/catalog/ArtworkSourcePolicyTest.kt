@@ -5,6 +5,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ArtworkSourcePolicyTest {
+    @Test fun artworkSidecarsNeedTreePermissionAndExactSameDirectoryBasenames() {
+        val children = listOf(SidecarChild("audio", "Track.MP3"),
+            SidecarChild("prefix", "Track remix.jpg"), SidecarChild("folder", "Track.png", directory = true),
+            SidecarChild("jpeg", "track.JPEG"), SidecarChild("png", "Track.PNG"))
+
+        assertTrue(selectArtworkChildren("audio", children, hasTreeReadPermission = false).isEmpty())
+        assertEquals(listOf("jpeg", "png"), selectArtworkChildren(
+            "audio", children, hasTreeReadPermission = true).map(SidecarChild::id))
+        assertTrue(selectArtworkChildren("missing", children, hasTreeReadPermission = true).isEmpty())
+    }
+
+    @Test fun existingAndManualArtworkKeepPriorityAndMissingSidecarAllowsOnlineFallback() {
+        assertEquals("embedded", preferredLocalArtwork("embedded", "sidecar"))
+        assertEquals("old-valid", preferredLocalArtwork("old-valid", null))
+        assertEquals("sidecar", preferredLocalArtwork(null, "sidecar"))
+        assertEquals("picked", preferredArtworkUri("picked", "sidecar", "online"))
+        assertEquals("old-valid", preferredArtworkUri(
+            null, preferredLocalArtwork("old-valid", null), "online"))
+        assertEquals("sidecar", preferredArtworkUri(null, "sidecar", "online"))
+
+        val noMatch = selectArtworkChildren("audio", listOf(SidecarChild("audio", "Track.mp3"),
+            SidecarChild("other", "Another.png")), hasTreeReadPermission = true).firstOrNull()?.id
+        assertNull(noMatch)
+        assertEquals("online", preferredArtworkUri(null, preferredLocalArtwork(null, noMatch), "online"))
+    }
+
     @Test fun artworkAlternativesRequireExactPublicIdentityAndKnownStaticHosts() {
         val art = "https://p1.music.126.net/Ln5%3D%3D/32983.jpg"
         val hint = PublicArtworkHint("Yellow","Coldplay","Parachutes",266000L)
