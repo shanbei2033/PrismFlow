@@ -25,7 +25,8 @@ internal data class EmbeddedAudioTags(
 /**
  * Small, read-only fallback when the framework retriever cannot see a tag. Input is already
  * authorized by the picker. Never downloads media, seeks blindly past an unbounded payload
- * or infers an artist from a filename. Supported: ID3v2, native FLAC and Vorbis/Opus comments.
+ * or infers an artist from a filename. Supported: ID3v2, RIFF/WAVE INFO, native FLAC and
+ * Vorbis/Opus comments.
  */
 internal fun readEmbeddedAudioTags(input: InputStream): EmbeddedAudioTags {
     val header = input.readExactOrNull(4) ?: return EmbeddedAudioTags()
@@ -33,6 +34,7 @@ internal fun readEmbeddedAudioTags(input: InputStream): EmbeddedAudioTags {
         header.ascii(0, 3) == "ID3" -> readId3(input, header + input.required(6))
         header.ascii(0, 4) == "fLaC" -> readFlac(input)
         header.ascii(0, 4) == "OggS" -> readOgg(input, header)
+        header.ascii(0, 4) == "RIFF" -> readWave(input)
         else -> EmbeddedAudioTags()
     }
 }
@@ -41,6 +43,7 @@ private const val MAX_TAG = 14 * 1024 * 1024
 private const val MAX_HEADERS = 32 * 1024 * 1024
 private const val MAX_COMMENT = 512 * 1024
 private const val MAX_FIELD = 2048
+private const val MAX_WAVE_INFO = MAX_COMMENT
 private val id3MetadataFrames = setOf("TIT2","TT2","TPE1","TP1","TPE2","TP2","TALB","TAL","APIC","PIC")
 
 private class TagBuilder {
@@ -180,6 +183,84 @@ private fun readFlac(input: InputStream): EmbeddedAudioTags {
     return tags.tags()
 }
 
+private fun readWave(input: InputStream): EmbeddedAudioTags {
+    val header = input.required(8)
+    if (header.ascii(4, 4) != "WAVE") return EmbeddedAudioTags()
+    val riffSize = header.unsignedIntLittleEndian(0)
+    if (riffSize < 4) return EmbeddedAudioTags()
+
+    val tags = TagBuilder()
+    var remaining = riffSize - 4
+    var traversed = 0L
+    while (remaining >= 8 && traversed <= MAX_HEADERS) {
+        if (MAX_HEADERS - traversed < 8) return tags.tags()
+        val chunk = input.required(8)
+        traversed += 8
+        remaining -= 8
+
+        val length = chunk.unsignedIntLittleEndian(4)
+        val paddedLength = length + (length and 1L)
+        if (paddedLength > remaining || paddedLength > MAX_HEADERS - traversed) return tags.tags()
+
+        when (chunk.ascii(0, 4)) {
+            "LIST" -> {
+                if (length in 4..MAX_WAVE_INFO.toLong()) {
+                    if (!readWaveListInfo(input, length.toInt(), tags)) return tags.tags()
+                    if (length and 1L != 0L && !input.skipWaveBytes(1)) return tags.tags()
+                } else if (!input.skipWaveBytes(paddedLength)) {
+                    return tags.tags()
+                }
+            }
+            else -> if (!input.skipWaveBytes(paddedLength)) return tags.tags()
+        }
+        traversed += paddedLength
+        remaining -= paddedLength
+    }
+    return tags.tags()
+}
+
+private fun readWaveListInfo(input: InputStream, length: Int, tags: TagBuilder): Boolean {
+    if (length < 4) return input.skipWaveBytes(length.toLong())
+    val listType = input.required(4)
+    var remaining = length - 4
+    if (listType.ascii(0, 4) != "INFO") return input.skipWaveBytes(remaining.toLong())
+
+    while (remaining > 0) {
+        if (remaining < 8) return false
+        val subchunk = input.required(8)
+        remaining -= 8
+        val size = subchunk.unsignedIntLittleEndian(4)
+        val paddedSize = size + (size and 1L)
+        if (paddedSize > remaining) return false
+
+        val field = when (subchunk.ascii(0, 4)) {
+            "INAM" -> "TITLE"
+            "IART" -> "ARTIST"
+            "IPRD" -> "ALBUM"
+            else -> null
+        }
+        if (field != null && size <= MAX_FIELD * 4L) {
+            val value = input.required(size.toInt())
+            tags.text(field, String(value, Charsets.UTF_8))
+        } else if (!input.skipWaveBytes(size)) {
+            return false
+        }
+        if (size and 1L != 0L && !input.skipWaveBytes(1)) return false
+        remaining -= paddedSize.toInt()
+    }
+    return true
+}
+
+private fun InputStream.skipWaveBytes(length: Long): Boolean {
+    var remaining = length
+    while (remaining > 0) {
+        val skipped = skip(remaining)
+        if (skipped <= 0 || skipped > remaining) return false
+        remaining -= skipped
+    }
+    return true
+}
+
 private fun flacPicture(bytes: ByteArray, tags: TagBuilder) {
     var at = 0
     fun size(): Int {
@@ -277,6 +358,10 @@ private fun readOgg(input: InputStream, first: ByteArray): EmbeddedAudioTags {
 private fun ByteArray.startsWithAscii(prefix: String) = size >= prefix.length && ascii(0,prefix.length) == prefix
 private fun ByteArray.ascii(offset: Int, length: Int) = String(this, offset, length, Charsets.ISO_8859_1)
 private fun ByteArray.u(at: Int) = this[at].toInt() and 255
+private fun ByteArray.unsignedIntLittleEndian(offset: Int): Long =
+    u(offset).toLong() or (u(offset + 1).toLong() shl 8) or
+        (u(offset + 2).toLong() shl 16) or (u(offset + 3).toLong() shl 24)
+
 private fun ByteArray.integer(offset: Int, length: Int, bits: Int = 8): Int {
     var result = 0L
     for (i in 0 until length) {

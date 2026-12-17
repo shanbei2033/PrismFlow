@@ -7,6 +7,67 @@ import java.io.EOFException
 import java.io.File
 
 class EmbeddedAudioTagsTest {
+    @Test fun readsWaveInfoAcrossOddSubchunkPaddingWithoutReadingAudioData() {
+        val leadingJunk = waveChunk("JUNK", byteArrayOf(1, 2, 3))
+        val firstInfo = waveChunk("LIST", "INFO".asciiBytes() + infoSubchunk("INAM", "Wave title"))
+        val audioPayload = ByteArray(32) { it.toByte() }
+        val audio = waveChunk("data", audioPayload)
+        val trailingInfo = waveChunk("LIST", "INFO".asciiBytes() +
+            infoSubchunk("IART", "Wave artist") + infoSubchunk("IPRD", "Wave album"))
+        val bytes = wave(leadingJunk, firstInfo, audio, trailingInfo)
+        val audioStart = 12 + leadingJunk.size + firstInfo.size + 8
+        val input = ReadTrackingInputStream(bytes)
+
+        val tags = input.use(::readEmbeddedAudioTags)
+
+        assertEquals("Wave title", tags.title)
+        assertEquals("Wave artist", tags.artist)
+        assertEquals("Wave album", tags.album)
+        assertFalse(input.readPositions.any { it in audioStart until audioStart + audioPayload.size })
+    }
+
+    @Test fun missingAndEmptyWaveInfoFieldsRemainNull() {
+        val list = "INFO".asciiBytes() + infoSubchunk("INAM", byteArrayOf()) +
+            infoSubchunk("IART", byteArrayOf(0))
+        val tags = wave(waveChunk("LIST", list)).inputStream().use(::readEmbeddedAudioTags)
+
+        assertNull(tags.title)
+        assertNull(tags.artist)
+        assertNull(tags.album)
+    }
+
+    @Test fun truncatedWaveInfoValueFailsWithTheExistingSafeEofError() {
+        val truncatedList = "INFO".asciiBytes() + "INAM".asciiBytes() + littleEndian32(5)
+        val listHeader = "LIST".asciiBytes() + littleEndian32(18)
+        val bytes = "RIFF".asciiBytes() + littleEndian32(30) + "WAVE".asciiBytes() +
+            listHeader + truncatedList
+
+        assertThrows(EOFException::class.java) {
+            bytes.inputStream().use(::readEmbeddedAudioTags)
+        }
+    }
+
+    @Test fun rejectsWaveChunksOutsideRiffBoundsAndOverLimitLengths() {
+        val overrun = "RIFF".asciiBytes() + littleEndian32(12) + "WAVE".asciiBytes() +
+            "LIST".asciiBytes() + littleEndian32(100)
+        assertNull(overrun.inputStream().use(::readEmbeddedAudioTags).title)
+
+        val oversizedLength = 512 * 1024 + 1L
+        val oversizedList = "RIFF".asciiBytes() + littleEndian32(4 + 8 + oversizedLength + 1) +
+            "WAVE".asciiBytes() + "LIST".asciiBytes() + littleEndian32(oversizedLength)
+        assertNull(oversizedList.inputStream().use(::readEmbeddedAudioTags).title)
+
+        val unsignedOverflow = "RIFF".asciiBytes() + littleEndian32(0xffff_ffffL) +
+            "WAVE".asciiBytes() + "LIST".asciiBytes() + littleEndian32(0xffff_ffffL)
+        assertNull(unsignedOverflow.inputStream().use(::readEmbeddedAudioTags).title)
+    }
+
+    @Test fun nonWaveRiffFormHasNoWaveInfoTags() {
+        val bytes = "RIFF".asciiBytes() + littleEndian32(4) + "AVI ".asciiBytes()
+
+        assertNull(bytes.inputStream().use(::readEmbeddedAudioTags).title)
+    }
+
     @Test fun ordinaryMediaWithoutRecognizedTagsHasNoInventedAttributes() {
         val bytes = ByteArray(20).apply { this[0] = 0x7f }
         val tags = bytes.inputStream().use(::readEmbeddedAudioTags)
@@ -62,4 +123,39 @@ class EmbeddedAudioTagsTest {
             assertEquals("Comment Album",tags.album)
         }
     }
+}
+
+private class ReadTrackingInputStream(bytes: ByteArray) : java.io.ByteArrayInputStream(bytes) {
+    val readPositions = mutableListOf<Int>()
+
+    override fun read(): Int {
+        val position = pos
+        return super.read().also { if (it >= 0) readPositions += position }
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        val position = pos
+        return super.read(buffer, offset, length).also { count ->
+            if (count > 0) readPositions.addAll(position until position + count)
+        }
+    }
+}
+
+private fun String.asciiBytes() = encodeToByteArray()
+
+private fun littleEndian32(value: Long): ByteArray = byteArrayOf(
+    value.toByte(), (value shr 8).toByte(), (value shr 16).toByte(), (value shr 24).toByte()
+)
+
+private fun infoSubchunk(id: String, value: ByteArray): ByteArray = id.asciiBytes() +
+    littleEndian32(value.size.toLong()) + value + if (value.size % 2 == 1) byteArrayOf(0) else byteArrayOf()
+
+private fun infoSubchunk(id: String, value: String) = infoSubchunk(id, value.encodeToByteArray())
+
+private fun waveChunk(id: String, payload: ByteArray): ByteArray = id.asciiBytes() +
+    littleEndian32(payload.size.toLong()) + payload + if (payload.size % 2 == 1) byteArrayOf(0) else byteArrayOf()
+
+private fun wave(vararg chunks: ByteArray): ByteArray {
+    val body = chunks.fold(ByteArray(0)) { combined, chunk -> combined + chunk }
+    return "RIFF".asciiBytes() + littleEndian32(4L + body.size) + "WAVE".asciiBytes() + body
 }
