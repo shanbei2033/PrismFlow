@@ -84,7 +84,7 @@ internal fun titleMetadataRows(json: JSONObject, source: MetadataSource): List<T
         MetadataSource.Deezer -> json.optJSONArray("data")
         MetadataSource.NetEase, MetadataSource.TheAudioDB -> return null // Typed, permission-gated lookup.
     } ?: return null
-    return (0 until minOf(rows.length(), 24)).mapNotNull { index ->
+    val parsed = (0 until minOf(rows.length(), 24)).mapNotNull { index ->
         val row = rows.optJSONObject(index) ?: return@mapNotNull null
         val id = row.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
         val title = usefulTag(row.optString("title")) ?: return@mapNotNull null
@@ -116,6 +116,7 @@ internal fun titleMetadataRows(json: JSONObject, source: MetadataSource): List<T
                 listOf(releaseId.orEmpty(),groupId.orEmpty()).joinToString(":").takeIf { releaseId != null || groupId != null })
         }
     }.distinctBy { it.id }
+    return if (rows.length() > 0 && parsed.isEmpty()) null else parsed
 }
 
 private val mbId = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")

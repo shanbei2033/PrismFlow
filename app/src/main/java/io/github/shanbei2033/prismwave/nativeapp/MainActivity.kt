@@ -894,7 +894,8 @@ class MainActivity : ComponentActivity() {
                         .filter { normalizeTrackTag(it.artist) == normalizeTrackTag(best.artist) &&
                             (usefulTag(known.album) ?: usefulTag(best.album))?.let(::normalizeTrackTag) ==
                                 usefulTag(it.album)?.let(::normalizeTrackTag) }
-                val cover = if (now != null && known.artworkUri.isNullOrBlank() && candidates.isNotEmpty())
+                val hasCoverSource = safeCoverCandidates(candidates).isNotEmpty()
+                val cover = if (now != null && known.artworkUri.isNullOrBlank() && hasCoverSource)
                     titleMetadata.cover(candidates) else null
                 if (dropEnrichedArtwork(titleMetadata.takeEvictedArtwork())) {
                     persistEnrichedArtwork()
@@ -909,9 +910,10 @@ class MainActivity : ComponentActivity() {
                     cover?.takeIf { latest.artworkUri.isNullOrBlank() } ?: before.cover
                 )
                 if (enrichmentRetry.size >= 384) enrichmentRetry.remove(enrichmentRetry.keys.first())
+                val retryableFailure = response.retryableFailure || !response.providerAvailable ||
+                    (latest.artworkUri.isNullOrBlank() && hasCoverSource && cover == null)
                 enrichmentRetry[request.id] = android.os.SystemClock.elapsedRealtime() +
-                    (if (!response.providerAvailable || (latest.artworkUri.isNullOrBlank() && cover == null))
-                        45_000L else 15 * 60_000L)
+                    metadataRetryDelay(retryableFailure)
                 if (after != before) {
                     enriched = (enriched.toMutableMap().apply { remove(request.id); put(request.id,after) }).entries
                         .toList().takeLast(1024).associate { it.toPair() }

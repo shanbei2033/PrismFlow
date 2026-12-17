@@ -29,7 +29,11 @@ import java.security.MessageDigest
 import java.util.Locale
 
 internal data class TrackMetadataPatch(val artist: String? = null, val album: String? = null, val cover: String? = null)
-internal data class TrackMetadataLookup(val rows: List<TrackMetadataCandidate>, val providerAvailable: Boolean)
+internal data class TrackMetadataLookup(
+    val rows: List<TrackMetadataCandidate>,
+    val providerAvailable: Boolean,
+    val retryableFailure: Boolean = false,
+)
 
 internal class TitleMetadataRepository(context: Context) {
     private val app = context.applicationContext
@@ -82,58 +86,75 @@ internal class TitleMetadataRepository(context: Context) {
         val queryAlbum = networkHint(album)
         val results = coroutineScope { MetadataSource.entries.map { provider -> async {
             currentCoroutineContext().ensureActive()
-            if (!allowed()) return@async null
-            val url = when (provider) {
+            if (!allowed()) return@async MetadataSourceOutcome()
+            when (provider) {
                 MetadataSource.NetEase -> {
-                    if (!SupplementalArt.enabled(app)) return@async null
-                    return@async try {
+                    if (!SupplementalArt.enabled(app)) return@async MetadataSourceOutcome()
+                    try {
                         val rows = netEaseArtRows(queryTitle, queryArtist)
-                        if (!allowed() || !SupplementalArt.enabled(app)) return@async null
-                        rows.mapNotNull { row ->
+                        if (!allowed() || !SupplementalArt.enabled(app)) return@async MetadataSourceOutcome()
+                        val candidates = rows.mapNotNull { row ->
                             val art = row.artworkUri?.let { publicImageUrl(it) } ?: return@mapNotNull null
                             TrackMetadataCandidate(row.id,row.title,row.artist,row.album,row.durationMs,provider,art)
                         }
+                        MetadataSourceOutcome(candidates, attempted = true, available = true)
                     } catch (cancelled: CancellationException) { throw cancelled }
-                      catch (_: Exception) { null }
+                      catch (_: Exception) { MetadataSourceOutcome(attempted = true) }
                 }
                 MetadataSource.TheAudioDB -> {
                     // Only supplement an already identified artist + album. Never use an album
                     // match to assign a missing artist or invent a track on that album.
-                    if (queryArtist == null || queryAlbum == null || !SupplementalArt.enabled(app)) return@async null
-                    val image = SupplementalArt.image(app,queryArtist,queryAlbum) ?: return@async null
-                    if (!allowed() || !SupplementalArt.enabled(app)) return@async null
-                    return@async listOf(TrackMetadataCandidate("album-art",queryTitle,queryArtist,
-                        queryAlbum,0,provider,image))
+                    if (queryArtist == null || queryAlbum == null || !SupplementalArt.enabled(app))
+                        return@async MetadataSourceOutcome()
+                    try {
+                        val image = SupplementalArt.image(app,queryArtist,queryAlbum)
+                        if (!allowed() || !SupplementalArt.enabled(app)) return@async MetadataSourceOutcome()
+                        if (image == null) MetadataSourceOutcome(attempted = true)
+                        else MetadataSourceOutcome(listOf(TrackMetadataCandidate("album-art",queryTitle,
+                            queryArtist,queryAlbum,0,provider,image)), attempted = true, available = true)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                      catch (_: Exception) { MetadataSourceOutcome(attempted = true) }
                 }
-                MetadataSource.MusicBrainz -> {
-                    val expr = "recording:${literal(queryTitle)}" + queryArtist?.let { " AND artist:${literal(it)}" }.orEmpty()
-                    "https://musicbrainz.org/ws/2/recording/?query=${escaped(expr)}&fmt=json&limit=18"
-                }
-                MetadataSource.Deezer -> {
-                    val expr = "track:${literal(queryTitle)}" + queryArtist?.let { " artist:${literal(it)}" }.orEmpty() +
-                        queryAlbum?.takeIf { queryArtist != null }?.let { " album:${literal(it)}" }.orEmpty()
-                    "https://api.deezer.com/search/track?q=${escaped(expr)}&limit=18"
+                MetadataSource.MusicBrainz, MetadataSource.Deezer -> {
+                    val url = when (provider) {
+                        MetadataSource.MusicBrainz -> {
+                            val expr = "recording:${literal(queryTitle)}" +
+                                queryArtist?.let { " AND artist:${literal(it)}" }.orEmpty()
+                            "https://musicbrainz.org/ws/2/recording/?query=${escaped(expr)}&fmt=json&limit=18"
+                        }
+                        MetadataSource.Deezer -> {
+                            val expr = "track:${literal(queryTitle)}" +
+                                queryArtist?.let { " artist:${literal(it)}" }.orEmpty() +
+                                queryAlbum?.takeIf { queryArtist != null }?.let { " album:${literal(it)}" }.orEmpty()
+                            "https://api.deezer.com/search/track?q=${escaped(expr)}&limit=18"
+                        }
+                    }
+                    try {
+                        val rows = if (provider == MetadataSource.MusicBrainz) mbGate.withLock {
+                            delay((lastMb + 1050L - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                            currentCoroutineContext().ensureActive()
+                            if (!allowed()) return@withLock null
+                            lastMb = SystemClock.elapsedRealtime()
+                            titleMetadataRows(JSONObject(fetchMetadataHttps(url, 640 * 1024, false).decodeToString()), provider)
+                        } else titleMetadataRows(JSONObject(fetchMetadataHttps(url, 640 * 1024, false).decodeToString()), provider)
+                        if (rows == null) MetadataSourceOutcome(attempted = true)
+                        else MetadataSourceOutcome(rows, attempted = true, available = true)
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                      catch (_: Exception) { MetadataSourceOutcome(attempted = true) }
                 }
             }
-            try {
-                if (provider == MetadataSource.MusicBrainz) mbGate.withLock {
-                    delay((lastMb + 1050L - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
-                    currentCoroutineContext().ensureActive()
-                    if (!allowed()) return@withLock null
-                    lastMb = SystemClock.elapsedRealtime()
-                    titleMetadataRows(JSONObject(fetchMetadataHttps(url, 640 * 1024, false).decodeToString()), provider)
-                } else titleMetadataRows(JSONObject(fetchMetadataHttps(url, 640 * 1024, false).decodeToString()), provider)
-            }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { null }
         } }.awaitAll() }
         // A slower primary may still be pending when consent for a faster source is revoked.
         if (!allowed()) return@withContext TrackMetadataLookup(emptyList(), false)
         val extraAllowed = SupplementalArt.enabled(app)
-        val permitted = results.filterNotNull().flatten().filter {
+        val permitted = results.flatMap(MetadataSourceOutcome::rows).filter {
             extraAllowed || (it.source != MetadataSource.NetEase && it.source != MetadataSource.TheAudioDB)
         }
-        TrackMetadataLookup(permitted, results.any { it != null })
+        TrackMetadataLookup(
+            permitted,
+            providerAvailable = results.any { it.attempted && it.available },
+            retryableFailure = metadataHasRetryableFailure(results),
+        )
     }
 
     suspend fun cover(options: List<TrackMetadataCandidate>): String? = withContext(Dispatchers.IO) {

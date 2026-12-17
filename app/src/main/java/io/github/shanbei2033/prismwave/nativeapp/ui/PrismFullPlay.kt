@@ -208,7 +208,7 @@ internal fun PrismFullPlay(
             anchors.scene = it
             refreshArtworkBounds()
         }) {
-            PrismAmbientField(Modifier.matchParentSize(), art.mesh, movingAllowed = motion == PlayerTransition.Idle, landscape = isWide)
+            PrismOrganicAmbientField(Modifier.matchParentSize(), art.mesh, movingAllowed = motion == PlayerTransition.Idle, landscape = isWide)
             PlayerForeground {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     Box(Modifier.fillMaxWidth().height(54.dp).fullPlayPullDown(pull).padding(horizontal = 11.dp),

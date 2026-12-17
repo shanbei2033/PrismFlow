@@ -34,6 +34,11 @@ android {
         buildConfigField("boolean", "PERSONAL_UNISON_LYRICS",
             (providers.gradleProperty("prismflowPersonalLyrics").orNull == "true").toString())
     }
+    buildTypes.create("localtest") {
+        initWith(buildTypes.getByName("debug"))
+        applicationIdSuffix = ".localtest"
+        matchingFallbacks += listOf("debug")
+    }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
