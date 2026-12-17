@@ -96,38 +96,60 @@ class CatalogRepository(context: Context) {
         var snapshot = read()
         var imports = 0
         var failures = 0
+        var metadata = CatalogMetadataStats()
+        val attempted = mutableSetOf<String>()
+        val succeeded = mutableSetOf<String>()
         val permissions = resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
-        val manualDocs = snapshot.tracks.filter { it.id in manualIds }
-            .mapNotNull { entry -> entry.playbackUri?.takeIf(permissions::contains)?.let { entry.id to Uri.parse(it) } }
-            .toMap()
+        // Determine independently persisted picker grants from the provider, not the
+        // currently working playback URI (which may have been repaired through a tree).
+        val manualDocs = permissions.asSequence().map(Uri::parse)
+            .filterNot(DocumentsContract::isTreeUri).associateBy(::stableId).filterKeys(manualIds::contains)
         if (manualDocs.isNotEmpty()) {
-            val scanned = scan(manualDocs.values.toList(), keepDocumentGrants = false)
+            val scanned = scan(manualDocs.values.toList(), keepDocumentGrants = false, succeeded = succeeded)
             snapshot = scanned.snapshot
             imports += scanned.imported
             failures += scanned.failed
+            metadata += scanned.metadata
+            attempted += manualDocs.keys
         }
-        if (roots.isEmpty()) failures += (manualIds.size - manualDocs.size).coerceAtLeast(0)
+        val unreadableManual = manualDocs.keys - succeeded
         for ((key, source) in roots.toMap()) {
             currentCoroutineContext().ensureActive()
             if (source.uri !in permissions) {
                 failures++
+                metadata += CatalogMetadataStats(permissionFailures = 1)
                 continue
             }
             try {
                 val lyricLocations = linkedMapOf<String, TreeLyricLocation>()
                 val docs = enumerateTree(Uri.parse(source.uri), lyricLocations)
                 roots[key] = source.copy(trackIds = source.trackIds + docs.map(::stableId), lyricLocations = lyricLocations)
-                val result = scan(docs.filterNot { stableId(it) in manualDocs }, keepDocumentGrants = false)
+                val unread = docs.filterNot { stableId(it) in succeeded }
+                val result = scan(unread, keepDocumentGrants = false, succeeded = succeeded, unreadableManual = unreadableManual)
+                attempted += unread.map(::stableId)
                 snapshot = result.snapshot
                 imports += result.imported
                 failures += result.failed
-            } catch (_: SecurityException) { failures++ }
-            catch (_: IOException) { failures++ }
-            catch (_: IllegalArgumentException) { failures++ }
+                metadata += result.metadata
+            } catch (_: SecurityException) {
+                failures++
+                metadata += CatalogMetadataStats(permissionFailures = 1)
+            } catch (_: IOException) {
+                failures++
+                metadata += CatalogMetadataStats(readFailures = 1)
+            } catch (_: IllegalArgumentException) {
+                failures++
+                metadata += CatalogMetadataStats(lookupIssues = 1)
+            }
+        }
+        val missingManual = (manualIds - attempted).size
+        if (missingManual > 0) {
+            failures += missingManual
+            metadata += CatalogMetadataStats(permissionFailures = missingManual)
         }
         if (roots.isNotEmpty()) write(snapshot)
         CatalogImportResult(snapshot, imports, failures,
-            if (failures > 0) "部分来源无法读取；已有记录保留，请检查文件或文件夹授权。" else null)
+            if (failures > 0) "部分来源无法读取；已有记录保留，请检查文件或文件夹授权。" else null, metadata)
     }
 
     suspend fun removeSource(id: String): CatalogSnapshot = locked {
@@ -179,12 +201,16 @@ class CatalogRepository(context: Context) {
     private suspend fun <T> locked(action: suspend () -> T): T =
         withContext(Dispatchers.IO) { lock.withLock { action() } }
 
-    private suspend fun scan(uris: List<Uri>, keepDocumentGrants: Boolean): CatalogImportResult {
+    private suspend fun scan(
+        uris: List<Uri>, keepDocumentGrants: Boolean, succeeded: MutableSet<String>? = null,
+        unreadableManual: Set<String> = emptySet()
+    ): CatalogImportResult {
         val old = read()
         val tracks = old.tracks.associateByTo(LinkedHashMap()) { it.id }
         var added = 0
         var failed = 0
         var unavailableGrant = false
+        var stats = CatalogMetadataStats()
         val persistedFiles = if (keepDocumentGrants || manualIds.isEmpty()) emptySet() else
             resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
         for (uri in uris) {
@@ -198,29 +224,42 @@ class CatalogRepository(context: Context) {
                 failed++
                 continue
             }
-            val track = try { readTrack(uri, id, tracks[id]?.title) } catch (error: CancellationException) { throw error }
-                catch (_: RuntimeException) { null } catch (_: IOException) { null }
+            val result = try { readTrack(uri, id, tracks[id]?.title) }
+                catch (error: CancellationException) { throw error }
+                catch (_: SecurityException) { TrackRead(null, CatalogMetadataStats(permissionFailures = 1)) }
+                catch (_: IOException) { TrackRead(null, CatalogMetadataStats(readFailures = 1)) }
+                catch (_: RuntimeException) { TrackRead(null, CatalogMetadataStats(readFailures = 1)) }
+            stats += result.stats
+            val track = result.track
             if (track == null) {
                 failed++
                 continue
             }
             if (keepDocumentGrants && !keepGrant(uri)) {
                 unavailableGrant = true
+                stats += CatalogMetadataStats(permissionFailures = 1)
                 failed++
                 continue
             }
             val previous = tracks[id]
             // Keep an independently granted picker URI, but always enrich its tags.
-            val preserveManualUri = !keepDocumentGrants && id in manualIds && previous?.playbackUri in persistedFiles
+            val preserveManualUri = !keepDocumentGrants && id in manualIds && id !in unreadableManual &&
+                previous?.playbackUri in persistedFiles
             if (keepDocumentGrants) manualIds.add(id)
             tracks[id] = mergeScannedMetadata(previous, track, preserveManualUri)
+            succeeded?.add(id)
             added++
         }
         currentCoroutineContext().ensureActive()
         if (added > 0) trimArt()
         val merged = CatalogSnapshot(tracks.values.map { dropMissingCachedCover(it, ::cachedCoverExists) }, old.favoriteIds)
         if (added > 0 || merged != old) write(merged)
-        return CatalogImportResult(merged, added, failed, if (unavailableGrant) "部分文件没有持久访问授权，请用系统文件选择器重新导入。" else null)
+        val warning = when {
+            unavailableGrant || stats.permissionFailures > 0 -> "部分文件未获持久访问授权，请用系统文件选择器重新授权；已有曲库保留。"
+            stats.readFailures > 0 -> "读到 ${added} 首；另有 ${stats.readFailures} 首读取出错，已有曲库保留。"
+            else -> null
+        }
+        return CatalogImportResult(merged, added, failed, warning, stats)
     }
 
     private fun keepGrant(uri: Uri): Boolean = try {
@@ -230,25 +269,115 @@ class CatalogRepository(context: Context) {
         resolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri }
     } catch (_: IllegalArgumentException) { false }
 
-    private fun readTrack(uri: Uri, id: String, previousTitle: String?): CatalogTrack? {
-        val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) c.getStringOrNull(OpenableColumns.DISPLAY_NAME) else null
-        } ?: "音频"
-        val mime = resolver.getType(uri)
-        if (mime?.startsWith("audio/") != true &&
-            name.substringAfterLast('.', "").lowercase(Locale.ROOT) !in allowedAudioExtensions) return null
+    private data class TrackRead(val track: CatalogTrack?, val stats: CatalogMetadataStats = CatalogMetadataStats())
 
-        return MediaMetadataRetriever().use { metadata ->
-            metadata.setDataSource(app, uri)
-            fun field(key: Int) = metadata.extractMetadata(key)?.trim()?.takeIf(String::isNotEmpty)
-            val title = field(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: previousTitle ?: name.substringBeforeLast('.').ifBlank { "音频" }
-            val artist = field(MediaMetadataRetriever.METADATA_KEY_ARTIST) ?: "未知艺术家"
-            val album = field(MediaMetadataRetriever.METADATA_KEY_ALBUM) ?: "未知专辑"
-            val duration = field(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.coerceAtLeast(0) ?: 0
-            val cover = try { coverThumbnail(id) { metadata.embeddedPicture } } catch (_: IOException) { null }
-                catch (_: RuntimeException) { null }
-            CatalogTrack(id, title, artist, album, duration, cover, uri.toString())
+    private fun readTrack(uri: Uri, id: String, previousTitle: String?): TrackRead {
+        var lookupIssue = false
+        var readerIssue = false
+        // Provider display-name queries are optional. A failing cursor must not hide readable audio.
+        fun <T> optionalLookup(block: () -> T): T? = try { block() }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: RuntimeException) { lookupIssue = true; null }
+        val queriedName = optionalLookup {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getStringOrNull(OpenableColumns.DISPLAY_NAME) else null
+            }
         }
+        if (queriedName == null) lookupIssue = true
+        val name = queriedName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "音频"
+        val mime = optionalLookup { resolver.getType(uri) }
+        val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        if (!lookupIssue && mime?.startsWith("audio/") != true && extension !in allowedAudioExtensions) return TrackRead(null)
+
+        val existingCover = coverFile(id).takeIf { it.isFile && it.length() > 0 }?.let { Uri.fromFile(it).toString() }
+        var platformAccepted = false
+        var nativeAlbumArtist: String? = null
+        val native = try {
+            MediaMetadataRetriever().use { metadata ->
+                // Android's URI overload can fall back to a media-server URI after provider
+                // errors. Keep the picker descriptor/its offset explicit so we preserve the
+                // grant and can distinguish descriptor failure from blank tag fields.
+                resolver.openAssetFileDescriptor(uri, "r")?.use { fd ->
+                    if (fd.declaredLength >= 0L) metadata.setDataSource(fd.fileDescriptor, fd.startOffset, fd.declaredLength)
+                    else metadata.setDataSource(fd.fileDescriptor)
+                    platformAccepted = true
+                    fun field(key: Int): String? = try {
+                        metadata.extractMetadata(key)?.trim()?.takeIf { it.isNotEmpty() && '�' !in it }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                      catch (_: RuntimeException) { readerIssue = true; null }
+                    val picture = if (existingCover == null) try {
+                        metadata.embeddedPicture?.takeIf { it.size <= MaxTagArtworkBytes }
+                    } catch (cancelled: CancellationException) { throw cancelled }
+                      catch (_: RuntimeException) { readerIssue = true; null } else null
+                    val artist = field(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                    if (artist == null) nativeAlbumArtist = field(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+                    EmbeddedAudioTags(field(MediaMetadataRetriever.METADATA_KEY_TITLE), artist,
+                        field(MediaMetadataRetriever.METADATA_KEY_ALBUM),
+                        field(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull()?.coerceAtLeast(0) ?: 0L,
+                        picture)
+                } ?: throw IOException("No access to audio descriptor")
+            }
+        } catch (cancelled: CancellationException) { throw cancelled }
+          catch (forbidden: SecurityException) { throw forbidden }
+          catch (_: IOException) { readerIssue = true; EmbeddedAudioTags() }
+          catch (_: RuntimeException) { readerIssue = true; EmbeddedAudioTags() }
+
+        val nativeCover = existingCover ?: try { coverThumbnail(id) { native.artwork } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: IOException) { readerIssue = true; null }
+            catch (_: RuntimeException) { readerIssue = true; null }
+
+        val fallback = if (native.title == null || native.artist == null || native.album == null ||
+            native.durationMs <= 0 || nativeCover == null) {
+            try { resolver.openInputStream(uri)?.buffered()?.use(::readEmbeddedAudioTags) ?: throw IOException("No audio stream") }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (forbidden: SecurityException) {
+                if (!platformAccepted) throw forbidden
+                readerIssue = true
+                EmbeddedAudioTags()
+            } catch (_: IOException) { readerIssue = true; EmbeddedAudioTags() }
+              catch (_: RuntimeException) { readerIssue = true; EmbeddedAudioTags() }
+        } else EmbeddedAudioTags()
+        val tags = native.then(fallback)
+        val cover = nativeCover ?: try { coverThumbnail(id) { fallback.artwork } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: IOException) { readerIssue = true; null }
+            catch (_: RuntimeException) { readerIssue = true; null }
+        val artist = tags.artist ?: nativeAlbumArtist
+        val populated = listOf(tags.title, artist, tags.album, cover).count { it != null }
+        val hasReadableSource = platformAccepted || fallback.title != null || fallback.artist != null ||
+            fallback.album != null || fallback.durationMs > 0 || fallback.artwork != null
+        val recovered = (native.title == null && fallback.title != null) ||
+            (native.artist == null && fallback.artist != null) || (native.album == null && fallback.album != null) ||
+            (nativeCover == null && cover != null)
+        val stats = CatalogMetadataStats(
+            fallbackRecovered = if (recovered) 1 else 0,
+            noTagsDetected = if (populated == 0 && !readerIssue && hasReadableSource) 1 else 0,
+            partialTags = if (populated in 1..3) 1 else 0,
+            lookupIssues = if (lookupIssue) 1 else 0,
+            readerIssues = if (readerIssue) 1 else 0,
+            readFailures = if (!hasReadableSource) 1 else 0
+        )
+        if (!hasReadableSource) return TrackRead(null, stats)
+        val title = tags.title ?: previousTitle ?: name.substringBeforeLast('.').ifBlank { "音频" }
+        return TrackRead(CatalogTrack(id, title, artist ?: "未知艺术家", tags.album ?: "未知专辑",
+            tags.durationMs, cover, uri.toString()), stats)
+    }
+
+    /** Retry one sparse selected local entry, off the UI thread, without changing its source or memberships. */
+    suspend fun repairSelected(trackId: String): CatalogSnapshot? = locked {
+        val now = read()
+        val previous = now.tracks.firstOrNull { it.id == trackId } ?: return@locked null
+        val uri = previous.playbackUri?.let(Uri::parse) ?: return@locked null
+        val verified = try { readTrack(uri, trackId, previous.title).track }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: IOException) { null }
+            catch (_: RuntimeException) { null } ?: return@locked null
+        val next = mergeScannedMetadata(previous, verified, preserveManualUri = true)
+        if (next == previous) return@locked null
+        currentCoroutineContext().ensureActive()
+        trimArt()
+        now.copy(tracks = now.tracks.map { dropMissingCachedCover(if (it.id == trackId) next else it, ::cachedCoverExists) }).also(::write)
     }
 
     private suspend fun enumerateTree(tree: Uri, lyricLocations: MutableMap<String, TreeLyricLocation>): List<Uri> {
@@ -264,7 +393,9 @@ class CatalogRepository(context: Context) {
             val id = pending.removeFirst()
             if (!seen.add(id)) continue
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
-            resolver.query(children, columns, null, null, null)?.use { cursor ->
+            val childrenCursor = resolver.query(children, columns, null, null, null)
+                ?: throw IOException("No folder listing from documents provider")
+            childrenCursor.use { cursor ->
                 while (cursor.moveToNext() && result.size < MAX_TRACKS && visited < MAX_TREE_ROWS) {
                     visited++
                     if (visited % 64 == 0) currentCoroutineContext().ensureActive()
@@ -288,7 +419,7 @@ class CatalogRepository(context: Context) {
         val file = coverFile(id)
         if (file.isFile && file.length() > 0L) return Uri.fromFile(file).toString()
         val bytes = readEmbedded()
-        if (bytes == null || bytes.isEmpty() || bytes.size > MAX_EMBEDDED_BYTES) return null
+        if (bytes == null || bytes.isEmpty() || bytes.size > MaxTagArtworkBytes) return null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
@@ -428,7 +559,6 @@ class CatalogRepository(context: Context) {
         const val MAX_TRACKS = 10_000
         const val MAX_TREE_ROWS = 25_000
         const val MAX_DECODE_PIXELS = 64_000_000L
-        const val MAX_EMBEDDED_BYTES = 12 * 1024 * 1024
         const val MAX_CACHE_BYTES = 64L * 1024 * 1024
     }
 }

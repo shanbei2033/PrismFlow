@@ -18,7 +18,8 @@ internal data class StationState(
     val active: Boolean = false,
     val loading: Boolean = false,
     val error: Boolean = false,
-    val queuedAfterStation: Int = 0
+    val queuedAfterStation: Int = 0,
+    val buffering: Boolean = false
 )
 
 /** Main-thread, process-local link to the bound service; the service owns the only player and ticker. */
@@ -99,11 +100,19 @@ internal class StationController(
             delay(1000)
             val loaded = schedule ?: continue
             val previous = NativeStation.state.value
-            if (previous.loading || previous.error) continue
             val position = session.tick(loaded, Instant.now())
-            publish(position)
+            // Do not freeze the programme clock while the schedule is being refreshed.
+            publish(position, previous.loading, previous.error)
             if (active && position.status == HitsStatus.SCHEDULE_EXPIRED &&
                 android.os.SystemClock.elapsedRealtime() - lastFetchAt >= 60_000) refresh()
+        }
+    }
+
+    fun ensureSchedule() {
+        val now = Instant.now()
+        val loaded = schedule
+        if (loaded == null || loaded.date != now.atZone(java.time.ZoneOffset.UTC).toLocalDate()) {
+            if (lastFetchAt == 0L || android.os.SystemClock.elapsedRealtime() - lastFetchAt >= 15_000) refresh()
         }
     }
 
@@ -129,13 +138,15 @@ internal class StationController(
 
     fun start() {
         val loaded = schedule ?: return refresh()
-        if (active) return
+        val now = Instant.now()
+        if (active || loaded.position(now).status != HitsStatus.LIVE) return
         beforeStart()
-        publish(session.start(loaded, Instant.now()))
+        publish(session.start(loaded, now))
     }
 
     fun retry() {
-        if (NativeStation.state.value.error) refresh()
+        val state = NativeStation.state.value
+        if (state.error || state.position?.status == HitsStatus.SCHEDULE_EXPIRED) refresh()
         else schedule?.let { publish(session.retry(it, Instant.now())) } ?: refresh()
     }
 
@@ -189,7 +200,7 @@ internal class StationController(
 
     private inline fun guarded(block: () -> Unit) = block()
 
-    private fun publish(position: HitsPosition?) = NativeStation.publish(
-        StationState(position, active, queuedAfterStation = queueEdits.count)
-    )
+    private fun publish(position: HitsPosition?, loading: Boolean = false, error: Boolean = false) =
+        NativeStation.publish(StationState(position, active, loading, error, queueEdits.count,
+            buffering = active && player.playWhenReady && player.playbackState == Player.STATE_BUFFERING))
 }

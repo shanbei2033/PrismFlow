@@ -13,3 +13,13 @@ PrismFlow is the native Android adaptation of [PrismWave](https://github.com/sha
 - [JUnit 4](https://junit.org/junit4/) and [JSON-java](https://github.com/stleary/JSON-java): host test dependencies only, not bundled in the application. Their exact coordinates are pinned in `app/build.gradle.kts`; refer to their upstream license notices.
 
 The Android app may access public metadata or artwork. Project and dependency licenses do not confer rights to third-party songs, artwork, lyrics, or online playback; those remain subject to the original provider and rightsholder terms. This source package does not bundle user songs, media fixtures, account data, or signing credentials.
+
+## Optional AMLL lyrics (private Debug)
+
+The [community TTML database](https://github.com/amll-dev/amll-ttml-db) is accessed through its [documented public HTTP API](https://amll.dev/reference/http-api/native) for the current track after opt-in. Results are attributed to AMLL and the credited contributors, not to a music catalog used for an identifier. This archive contains no database content. [Integration details](docs/AMLL-LYRICS.md).
+
+## Optional artwork (owner-only v10 testing)
+
+[TheAudioDB](https://www.theaudiodb.com/) v1 is used only for opt-in development testing, subject to [its terms](https://www.theaudiodb.com/docs_terms_of_use.php). The development endpoint must not be used for a store or public build. No third-party artwork is bundled or licensed by PrismFlow. Enabling this optional source is independent of the existing artist-name lookup and lyric preferences.
+
+The six-region palette is adapted from [PrismWave](https://github.com/shanbei2033/PrismWave/tree/13d6b52398da6bab9f1b895997cdb782bb2b124d) for Android.

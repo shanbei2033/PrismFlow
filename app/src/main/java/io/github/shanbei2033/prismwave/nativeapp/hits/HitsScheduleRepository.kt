@@ -1,71 +1,146 @@
 package io.github.shanbei2033.prismwave.nativeapp.hits
 
-import java.io.IOException
 import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
+import java.io.IOException
 import java.net.URI
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.HttpsURLConnection
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
 class HitsScheduleRepository(
-    private val fetch: (String) -> String = ::fetchOfficial
+    private val fetch: suspend (String) -> String = ::fetchHitsResource
 ) {
     suspend fun load(now: Instant = Instant.now()): HitsSchedule = withContext(Dispatchers.IO) {
-        val manifest = JSONObject(fetch("${Root}latest.json"))
-        val active = LocalDate.parse(manifest.getString("active_edition_date"))
-        val declared = manifest.getString("schedule_url")
-        require(declared == scheduleUrl(active)) { "节目单位置无效。" }
         val today = now.atZone(ZoneOffset.UTC).toLocalDate()
-        // Prefer today's schedule; a stale published date is retained as explicit expired state.
-        val urls = listOf(scheduleUrl(today), declared).distinct()
-        var failure: Exception? = null
-        for (url in urls) {
+        // The latest manifest can point to tomorrow, even during today's live broadcast.
+        // Try today's fixed path first rather than making the manifest a prerequisite.
+        val todayFailure = try {
+            return@withContext loadDate(today)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            error
+        }
+        val active = try {
+            val manifest = JSONObject(fetch("latest.json"))
+            LocalDate.parse(manifest.getString("active_edition_date")).also { date ->
+                require(manifest.getString("schedule_url") == "${RawRoot}schedules/$date.json") {
+                    "Invalid HITS schedule location"
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            throw IOException("Could not read the HITS schedule", error)
+        }
+        if (active == today) throw IOException("Could not read today's HITS schedule", todayFailure)
+        loadDate(active)
+    }
+
+    private suspend fun loadDate(date: LocalDate): HitsSchedule = parseHitsSchedule(fetch("schedules/$date.json")).also {
+        require(it.date == date) { "HITS schedule date does not match its path" }
+    }
+}
+
+private const val RawRoot = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/"
+private const val ApiRoot = "https://api.github.com/repos/shanbei2033/prismwave-hits/contents/"
+private const val MaxBytes = 4 * 1024 * 1024
+private val hitsRequests = Executors.newFixedThreadPool(2) { job ->
+    Thread(job, "prism-hits-feed").apply { isDaemon = true }
+}
+
+private suspend fun fetchHitsResource(path: String): String = coroutineScope {
+    require(path == "latest.json" || Regex("schedules/\\d{4}-\\d{2}-\\d{2}\\.json").matches(path))
+    val results = Channel<Result<String>>(2)
+    val attempts = listOf(RawRoot + path, ApiRoot + path + "?ref=main").mapIndexed { index, url ->
+        launch {
+            if (index > 0) delay(1250L)
             try {
-                val schedule = parseHitsSchedule(fetch(url))
-                require(url == scheduleUrl(schedule.date)) { "节目单日期不匹配。" }
-                return@withContext schedule
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                failure = e
+                val body = requestHitsText(url, viaContentsApi = index > 0)
+                // A successful HTTP response from a broken/stale edge is not a usable programme.
+                val json = JSONObject(body.trimStart('\uFEFF'))
+                if (path == "latest.json") {
+                    val date = LocalDate.parse(json.getString("active_edition_date"))
+                    require(json.getString("schedule_url") == "${RawRoot}schedules/$date.json")
+                } else {
+                    require(path == "schedules/${LocalDate.parse(json.getString("edition_date"))}.json")
+                    require(json.optJSONArray("tracks") != null && (json.optInt("schema_version", 1) == 1))
+                }
+                results.send(Result.success(body))
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                results.send(Result.failure(error))
             }
         }
-        throw IOException("无法读取 HITS 节目单。", failure)
     }
-}
-
-private const val Root = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/"
-private fun scheduleUrl(date: LocalDate) = "${Root}schedules/$date.json"
-
-private fun fetchOfficial(url: String): String {
-    require(url.startsWith(Root))
-    val connection = URI(url).toURL().openConnection() as HttpURLConnection
-    return try {
-        connection.instanceFollowRedirects = false
-        connection.connectTimeout = 5000
-        connection.readTimeout = 8000
-        connection.setRequestProperty("Accept", "application/json")
-        if (connection.responseCode != 200) throw IOException("HTTP ${connection.responseCode}")
-        connection.inputStream.use { input ->
-            val output = ByteArrayOutputStream()
-            val buffer = ByteArray(8192)
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                if (output.size() + count > 4 * 1024 * 1024) throw IOException("节目单太大。")
-                output.write(buffer, 0, count)
-            }
-            output.toByteArray().toString(Charsets.UTF_8)
-        }
+    try {
+        withTimeoutOrNull(18_000L) {
+            val first = results.receive()
+            first.getOrNull() ?: results.receive().getOrElse { throw first.exceptionOrNull() ?: it }
+        } ?: throw IOException("HITS feed request timed out")
     } finally {
-        connection.disconnect()
+        attempts.forEach { it.cancel() }
+        results.cancel()
     }
 }
+
+private suspend fun requestHitsText(url: String, viaContentsApi: Boolean): String =
+    suspendCancellableCoroutine { consumer ->
+        val active = AtomicReference<HttpsURLConnection?>()
+        val task = hitsRequests.submit {
+            var conn: HttpsURLConnection? = null
+            try {
+                if (!consumer.isActive) return@submit
+                conn = URI(url).toURL().openConnection() as HttpsURLConnection
+                active.set(conn)
+                if (!consumer.isActive) return@submit
+                conn.instanceFollowRedirects = false
+                conn.connectTimeout = 8500
+                conn.readTimeout = 11_000
+                conn.setRequestProperty("Accept", if (viaContentsApi) "application/vnd.github.raw+json" else "application/json")
+                if (conn.responseCode != 200) throw IOException("HITS feed HTTP ${conn.responseCode}")
+                if (conn.contentLength > MaxBytes) throw IOException("HITS feed exceeds size limit")
+                val result = conn.inputStream.use { input ->
+                    val output = ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    while (consumer.isActive) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (output.size() + count > MaxBytes) throw IOException("HITS feed exceeds size limit")
+                        output.write(buffer, 0, count)
+                    }
+                    output.toByteArray().decodeToString(throwOnInvalidSequence = true)
+                }
+                if (consumer.isActive) consumer.resume(result)
+            } catch (error: Exception) {
+                if (consumer.isActive) consumer.resumeWithException(error)
+            } finally {
+                active.set(null)
+                conn?.disconnect()
+            }
+        }
+        consumer.invokeOnCancellation {
+            task.cancel(true)
+            active.getAndSet(null)?.disconnect()
+        }
+    }
 
 internal fun parseHitsSchedule(raw: String): HitsSchedule {
     val json = JSONObject(raw.trimStart('\uFEFF'))
@@ -77,7 +152,8 @@ internal fun parseHitsSchedule(raw: String): HitsSchedule {
         val window = item.window() ?: return@mapNotNull null
         val provider = item.string("audio_provider") ?: "HITS"
         val explicit = item.string("audio_url")?.takeIf(::validHttps)
-        // Match the desktop's public Audius stream rule; other missing providers remain unavailable.
+        // The published Audius public stream may issue a normal HTTPS redirect to its media host.
+        // Do not guess streams for other providers or substitute previews/private URLs.
         val audius = item.string("provider_track_id")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) }
         val url = explicit ?: if (provider.equals("audius", true) && audius != null)
             "https://api.audius.co/v1/tracks/$audius/stream" else null
@@ -99,5 +175,5 @@ private fun JSONObject.window(): HitsWindow? = runCatching {
 
 private fun validHttps(raw: String): Boolean = runCatching {
     val uri = URI(raw)
-    uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.userInfo == null
+    uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.userInfo == null && uri.port in setOf(-1, 443)
 }.getOrDefault(false)

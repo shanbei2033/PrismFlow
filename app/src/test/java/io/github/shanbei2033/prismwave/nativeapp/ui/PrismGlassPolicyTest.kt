@@ -17,6 +17,14 @@ class PrismGlassPolicyTest {
         assertTrue(enablesPrismGlass(true, 36, true))
     }
 
+    @Test fun rendererStatusSeparatesPreferenceFromItsActualDrawingPath() {
+        assertEquals(PrismGlassRenderer.Off, prismGlassRenderer(false, 35, true, false))
+        assertEquals(PrismGlassRenderer.CompatibilityVersion, prismGlassRenderer(true, 30, true, false))
+        assertEquals(PrismGlassRenderer.CompatibilitySoftware, prismGlassRenderer(true, 35, false, false))
+        assertEquals(PrismGlassRenderer.CompatibilityReducedMotion, prismGlassRenderer(true, 35, true, true))
+        assertEquals(PrismGlassRenderer.Refracting, prismGlassRenderer(true, 35, true, false))
+    }
+
     @Test fun legacyMaterialsStayTranslucentAndRetainReadableForeground() {
         for (kind in PrismGlassKind.entries) {
             val dark = prismGlassTint(true, kind, false)
@@ -30,6 +38,21 @@ class PrismGlassPolicyTest {
             assertTrue(contrast(Color(0xFFBCBDCC), worstDarkBackground) >= 4.5f)
             assertTrue(contrast(Color(0xFF595C71), worstLightBackground) >= 4.5f)
             assertTrue(prismGlassTint(true, kind, true).alpha > dark.alpha)
+        }
+    }
+
+    @Test fun refractionTintDoesNotCoverTheRecordedSceneOrLoseLegibility() {
+        for (kind in PrismGlassKind.entries) {
+            val dark = prismGlassTint(true, kind, true, refracted = false)
+            val light = prismGlassTint(false, kind, true, refracted = false)
+            assertEquals(dark, prismGlassTint(true, kind, true, refracted = true))
+            assertEquals(light, prismGlassTint(false, kind, true, refracted = true))
+            val glassDark = prismGlassTint(true, kind, false, refracted = true)
+            val glassLight = prismGlassTint(false, kind, false, refracted = true)
+            assertTrue(glassDark.alpha < prismGlassTint(true,kind,false).alpha)
+            assertTrue(glassLight.alpha < prismGlassTint(false,kind,false).alpha)
+            assertTrue(contrast(Color(0xFFBCBDCC), glassDark.compositeOver(Color.White)) >= 4.5f)
+            assertTrue(contrast(Color(0xFF595C71), glassLight.compositeOver(Color.Black)) >= 4.5f)
         }
     }
 

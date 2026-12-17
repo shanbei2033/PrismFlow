@@ -1,6 +1,11 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import android.os.Build
+import android.animation.ValueAnimator
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,13 +34,26 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.Shadow
 
 enum class PrismGlassKind { Player, Navigation }
 
+internal enum class PrismGlassRenderer { Off, CompatibilityVersion, CompatibilitySoftware, CompatibilityReducedMotion, Refracting }
+
+internal fun prismGlassRenderer(enabled: Boolean, sdk: Int, hardwareAccelerated: Boolean, reducedMotion: Boolean): PrismGlassRenderer = when {
+    !enabled -> PrismGlassRenderer.Off
+    sdk < 33 -> PrismGlassRenderer.CompatibilityVersion
+    !hardwareAccelerated -> PrismGlassRenderer.CompatibilitySoftware
+    reducedMotion -> PrismGlassRenderer.CompatibilityReducedMotion
+    else -> PrismGlassRenderer.Refracting
+}
+
 internal fun enablesPrismGlass(enabled: Boolean, sdk: Int, hardwareAccelerated: Boolean): Boolean =
-    enabled && hardwareAccelerated && sdk >= 33
+    prismGlassRenderer(enabled, sdk, hardwareAccelerated, reducedMotion = false) == PrismGlassRenderer.Refracting
+
+internal data class PrismGlassScene(val renderer: PrismGlassRenderer, val backdrop: LayerBackdrop?)
 
 /**
  * Remember one shared scene recorder. Attach [capturePrismGlassBackdrop] to the scene-only
@@ -43,37 +61,56 @@ internal fun enablesPrismGlass(enabled: Boolean, sdk: Int, hardwareAccelerated: 
  * includes the glass overlays: the backdrop must not record its own consumers.
  */
 @Composable
-fun rememberPrismGlassBackdrop(enabled: Boolean = true): LayerBackdrop? {
-    if (!enabled || Build.VERSION.SDK_INT < 33) return null
-
+internal fun rememberPrismGlassScene(enabled: Boolean): PrismGlassScene {
     val view = LocalView.current
     var hardware by remember(view) { mutableStateOf(view.isHardwareAccelerated) }
+    var animationsEnabled by remember(view) { mutableStateOf(ValueAnimator.areAnimatorsEnabled()) }
     DisposableEffect(view) {
         val listener = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) { hardware = v.isHardwareAccelerated }
             override fun onViewDetachedFromWindow(v: View) { hardware = false }
         }
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                animationsEnabled = ValueAnimator.areAnimatorsEnabled()
+            }
+        }
+        val resolver = view.context.contentResolver
+        val observesPolicy = runCatching {
+            resolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer)
+        }.isSuccess
         view.addOnAttachStateChangeListener(listener)
         hardware = view.isHardwareAccelerated
-        onDispose { view.removeOnAttachStateChangeListener(listener) }
+        animationsEnabled = ValueAnimator.areAnimatorsEnabled()
+        onDispose {
+            view.removeOnAttachStateChangeListener(listener)
+            if (observesPolicy) resolver.unregisterContentObserver(observer)
+        }
     }
-    return if (enablesPrismGlass(enabled, Build.VERSION.SDK_INT, hardware)) {
-        rememberLayerBackdrop()
-    } else {
-        null
-    }
+    val renderer = prismGlassRenderer(
+        enabled = enabled,
+        sdk = Build.VERSION.SDK_INT,
+        hardwareAccelerated = hardware,
+        reducedMotion = !animationsEnabled,
+    )
+    val backdrop = if (renderer == PrismGlassRenderer.Refracting) rememberLayerBackdrop() else null
+    return PrismGlassScene(renderer, backdrop)
 }
 
 fun Modifier.capturePrismGlassBackdrop(backdrop: LayerBackdrop?): Modifier =
     if (backdrop == null) this else layerBackdrop(backdrop)
 
-internal fun prismGlassTint(dark: Boolean, kind: PrismGlassKind, reduced: Boolean): Color {
+internal fun prismGlassTint(dark: Boolean, kind: PrismGlassKind, reduced: Boolean, refracted: Boolean = false): Color {
     val alpha = when {
         reduced -> 0.97f
-        dark && kind == PrismGlassKind.Navigation -> 0.79f
-        dark -> 0.71f
-        kind == PrismGlassKind.Navigation -> 0.91f
-        else -> 0.88f
+        refracted && dark && kind == PrismGlassKind.Navigation -> 0.78f
+        refracted && dark -> 0.74f
+        refracted && kind == PrismGlassKind.Navigation -> 0.89f
+        refracted -> 0.86f
+        dark && kind == PrismGlassKind.Navigation -> 0.86f
+        dark -> 0.81f
+        kind == PrismGlassKind.Navigation -> 0.95f
+        else -> 0.93f
     }
     return (if (dark) Color.Black else Color.White).copy(alpha = alpha)
 }
@@ -91,30 +128,42 @@ fun PrismGlassSurface(
     shape: Shape = RoundedCornerShape(28.dp),
     kind: PrismGlassKind = PrismGlassKind.Player,
     reducedTransparency: Boolean = false,
+    preferenceEnabled: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val tint = prismGlassTint(dark, kind, reducedTransparency)
+    val canRefract = preferenceEnabled && backdrop != null && !reducedTransparency && shape is CornerBasedShape
+    val tint = prismGlassTint(dark, kind, reducedTransparency, refracted = canRefract)
+    val opticalTint = remember(tint, dark) {
+        // Reveal clear refracted shoulders, but keep the central strip under labels/buttons readable.
+        val shoulder = tint.copy(alpha = if (dark) 0.39f else 0.43f)
+        Brush.verticalGradient(0f to shoulder, .13f to tint, .87f to tint, 1f to shoulder)
+    }
     val material = when {
+        !preferenceEnabled -> Modifier
+            .shadow(4.dp, shape, clip = false)
+            .clip(shape)
+            .background(if (dark) Color(0xFF171922) else Color(0xFFF8F8FE))
         backdrop != null && !reducedTransparency && shape is CornerBasedShape -> Modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
             effects = {
                 // Upstream observes effects on node attachment, before the first measured draw.
                 if (size != Size.Unspecified && size.width > 0f && size.height > 0f) {
-                    blur(if (kind == PrismGlassKind.Player) 5.dp.toPx() else 4.dp.toPx())
+                    vibrancy()
+                    blur(if (kind == PrismGlassKind.Player) 9.dp.toPx() else 7.dp.toPx())
                     lens(
-                        refractionHeight = if (kind == PrismGlassKind.Player) 7.dp.toPx() else 5.dp.toPx(),
-                        refractionAmount = if (kind == PrismGlassKind.Player) 13.dp.toPx() else 9.dp.toPx(),
+                        refractionHeight = if (kind == PrismGlassKind.Player) 12.dp.toPx() else 10.dp.toPx(),
+                        refractionAmount = if (kind == PrismGlassKind.Player) 21.dp.toPx() else 16.dp.toPx(),
                     )
                 }
             },
             highlight = {
-                Highlight(width = 0.65.dp, alpha = if (dark) 0.45f else 0.65f)
+                Highlight(width = 1.dp, alpha = if (dark) 0.66f else 0.82f)
             },
             shadow = {
                 Shadow(radius = 14.dp, color = Color.Black.copy(alpha = if (dark) 0.30f else 0.13f))
             },
-            onDrawSurface = { drawRect(tint) },
+            onDrawSurface = { drawRect(opticalTint) },
         )
         else -> {
             val shoulder = if (dark) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.85f)
@@ -123,6 +172,11 @@ fun PrismGlassSurface(
                 .shadow(if (kind == PrismGlassKind.Player) 7.dp else 4.dp, shape, clip = false)
                 .clip(shape)
                 .background(tint)
+                .background(Brush.verticalGradient(listOf(
+                    Color.White.copy(alpha = if (dark) 0.09f else 0.40f),
+                    Color.Transparent,
+                    Color.Black.copy(alpha = if (dark) 0.055f else 0.04f),
+                )))
                 .border(0.65.dp, Brush.verticalGradient(listOf(shoulder, lowerEdge)), shape)
         }
     }

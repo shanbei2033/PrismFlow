@@ -2,6 +2,7 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.material3.ripple
 import androidx.compose.foundation.clickable
@@ -43,6 +44,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -91,13 +93,15 @@ internal fun SectionTitle(title: String, actionText: String? = null, action: (()
 @Composable
 internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit,
     navigate: (PrismPage) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, onFeature: (String) -> Unit) {
-    val today = state.home.today ?: state.features.firstOrNull { it.id in setOf("trending", "top-playlist", "global-top100") }
+    val trend = tr("趋势", "Trending")
+    val today = (state.home.today ?: state.features.firstOrNull {
+        it.id in setOf("daily-top-100", "trending", "top-playlist", "global-top100")
+    })?.let { if (it.title == trend) it else it.copy(title = trend) }
     val recommended = state.home.recommended
     val daily = state.home.dailyAlbum
     val channels = state.home.channels
     val explore = state.home.explore
-    val title = tr("首页", "Home")
-    val trends = tr("今日趋势", "Today’s trends")
+    val title = "PrismFlow"
     val forYou = tr("为你推荐", "For you")
     val album = tr("每日专辑", "Album of the day")
     val channelTitle = tr("频道", "Channels")
@@ -126,13 +130,13 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                 }
             }
         } else {
-            item("hero-label") { SectionTitle(trends) }
+            item("hero-label") { SectionTitle(tr("首页", "Home")) }
             when {
                 today != null -> item("today") {
                     Box(Modifier.padding(horizontal = 20.dp)) {
                         EditorialCard(today, Modifier.fillMaxWidth().heightIn(min = 186.dp, max = 240.dp).aspectRatio(1.60f, matchHeightConstraintsFirst = true),
                             variant = 1,
-                            label = trends, onOpen = { onFeature(today.id) },
+                            onOpen = { onFeature(today.id) },
                             onPlay = if (today.tracks.any { it.isPlayable }) ({ action(PrismAction.PlayAll(today.tracks.filter { it.isPlayable })) }) else null)
                     }
                 }
@@ -154,10 +158,20 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                     TextButton(onClick={action(PrismAction.RefreshHome)},enabled=!state.home.loading) { Text(tr("刷新","Refresh")) }
                 }
             }
-            if (recommended.isNotEmpty() || today != null) {
-                item("recommended-label") { SectionTitle(forYou) }
+            if (state.onlineEnabled || recommended.isNotEmpty()) {
+                item("recommended-label") {
+                    SectionTitle(forYou, tr("换一批", "Refresh")) { action(PrismAction.RefreshRecommendations) }
+                    if (recommended.isNotEmpty()) Text(
+                        if (state.home.recommendationsFromLibrary) tr("根据你的曲库", "Based on your library")
+                        else tr("发现好歌", "Discover music"),
+                        Modifier.padding(horizontal = 22.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall
+                    )
+                }
                 if (recommended.isEmpty()) item("recommendation-empty") {
-                    Text(tr("暂时没有更多歌曲", "No recommendations available yet"), Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
+                    Text(if (state.home.loading) tr("正在寻找好歌…", "Finding music…")
+                        else tr("暂未找到可播放的推荐，稍后可换一批。", "No playable picks yet. Try refreshing later."),
+                        Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 } else items(recommended.take(7), key = { "recommended:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=recommendedOrder) }
             }
@@ -180,6 +194,12 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                 item("explore-rail") { FeatureRail(explore, onFeature) }
             }
         }
+        item("radio-label") { SectionTitle(tr("电台", "Radio")) }
+        item("hits-radio-card") {
+            val dispatch by rememberUpdatedState(action)
+            LaunchedEffect(state.onlineEnabled) { if (state.onlineEnabled) dispatch(PrismAction.RadioPreview) }
+            HomeRadioCard(state.radio, action) { navigate(PrismPage.Radio) }
+        }
     }
 }
 
@@ -200,9 +220,11 @@ private fun FeatureRail(features: List<PrismFeature>, onFeature: (String) -> Uni
 private fun EditorialCard(feature: PrismFeature, modifier: Modifier, variant: Int, label: String? = null,
     onOpen: () -> Unit, onPlay: (() -> Unit)? = null) {
     val shape = RoundedCornerShape(18.dp)
-    val artwork = feature.artworkUri ?: feature.tracks.firstNotNullOfOrNull { it.artworkUri }
+    val candidates = remember(feature.artworkUri, feature.tracks) {
+        variedArtworkCandidates(feature.artworkUri, feature.tracks.mapNotNull { it.artworkUri })
+    }
     Box(modifier.clip(shape).clickable(role = Role.Button, onClick = onOpen)) {
-        PrismArtwork(artwork, Modifier.matchParentSize(), radius = 18.dp, variant = variant)
+        PrismEditorialArtwork(feature.id, candidates, Modifier.matchParentSize(), variant)
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(
             Color.Transparent, Color.Transparent, Color(0xBB080B13), Color(0xF8060810)
         ))))
@@ -232,7 +254,7 @@ private fun PrismTrackMenuRequest.playAction(): PrismAction =
 
 @Composable
 internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit,
-    order: List<String> = emptyList(), relatedCover: String? = null) {
+    order: List<String> = emptyList(), relatedCover: String? = null, showInformationBadge: Boolean = true) {
     val rowShape = RoundedCornerShape(14.dp)
     val accent = MaterialTheme.colorScheme.primary
     val safeTitle=track.title.ifBlank { tr("未知曲目","Unknown track") }
@@ -264,10 +286,10 @@ internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismA
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)) {
             Text(safeTitle,fontSize=15.sp,lineHeight=18.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis,
                 color=if(selected)accent else MaterialTheme.colorScheme.onSurface)
-            val detail=listOfNotNull(track.artist.takeIf{it.isNotBlank()}, track.album.takeIf{it.isNotBlank()&&it!=track.title})
-                .joinToString(" • ").ifBlank{tr("未知艺人","Unknown artist")}
-            Text(detail,fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
-            if(!track.isPlayable)Text(tr("仅曲目信息","Track information only"),style=MaterialTheme.typography.labelSmall,
+            val detail=listOf(track.artist, track.album.takeUnless{it==track.title}.orEmpty())
+                .map(String::trim).filter{it.isNotEmpty() && !it.equals("unknown",true)}.distinct().joinToString(" • ")
+            if(detail.isNotBlank()) Text(detail,fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+            if(showInformationBadge && !track.isPlayable)Text(tr("仅曲目信息","Track information only"),style=MaterialTheme.typography.labelSmall,
                 color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -299,34 +321,45 @@ private fun PrismTrack.matches(query: String) = query.isBlank() ||
     title.contains(query, ignoreCase = true) || artist.contains(query, ignoreCase = true) || album.contains(query, ignoreCase = true)
 
 @Composable
-internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, onAlbums: () -> Unit, onManage: () -> Unit) {
+internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, onManage: () -> Unit, enrichThisViewport: Boolean = true) {
     var query by rememberSaveable { mutableStateOf("") }
-    val matches = remember(state.library, query) { state.library.filter { it.matches(query.trim()) } }
-    val playable = matches.filter { it.isPlayable }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    val trimmed = query.trim()
+    val matches = remember(state.library, trimmed) { state.library.filter { it.matches(trimmed) } }
+    val playable = remember(matches) { matches.filter { it.isPlayable } }
     val order = remember(matches) { matches.playContextIds() }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    val visibleIds by remember(listState) {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.takeIf { key -> key.startsWith("music:") }?.removePrefix("music:") } }
+    }
+    androidx.activity.compose.BackHandler(enabled = searchOpen) {
+        searchOpen = false
+        query = ""
+    }
+    LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item("library-title") {
             PageTitle(tr("曲库", "Library"), tr(state.library.size.toString() + " 首歌曲", state.library.size.toString() + " tracks")) {
+                IconTap(
+                    if (searchOpen) Glyph.Close else Glyph.Search,
+                    if (searchOpen) tr("关闭曲库搜索", "Close library search") else tr("搜索曲库", "Search library"),
+                    modifier = Modifier.testTag("prism_library_search_button"),
+                ) {
+                    if (searchOpen) query = ""
+                    searchOpen = !searchOpen
+                }
                 if (playable.isNotEmpty()) PlayPill { action(PrismAction.PlayAll(playable)) }
             }
         }
-        item("library-search") { PrismSearchField(query, { query = it }, tr("搜索曲库", "Search library")) }
-        item("library-albums") {
-            Row(Modifier.fillMaxWidth().padding(horizontal=19.dp), horizontalArrangement=Arrangement.Start) {
-                TextButton(onClick=onAlbums) {
-                    PrismGlyph(Glyph.Album,Modifier.size(17.dp),MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(7.dp));Text(tr("专辑","Albums"))
-                }
-            }
-        }
+        if (searchOpen) item("library-search") { PrismSearchField(query, { query = it }, tr("搜索曲库", "Search library")) }
         if (matches.isEmpty()) item("library-empty") {
             if (state.library.isEmpty()) InlineState(tr("曲库还是空的", "Your library is empty"),
                 tr("你可以在设置的「本地曲库」导入音乐。", "Import music under Local Library in Settings."), Glyph.Music,
                 tr("打开设置", "Open Settings"), onManage)
             else InlineState(tr("没有找到匹配歌曲", "No matching songs"), tr("换个歌名、艺人或专辑试试。", "Try a different title, artist or album."), Glyph.Search)
         }
-        items(matches, key = { it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=order) }
+        items(matches, key = { "music:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=order) }
     }
+    if (enrichThisViewport) PrismVisibleEnrichment(visibleIds, action)
 }
 
 @Composable
@@ -390,7 +423,7 @@ internal fun InlineState(title: String, detail: String, glyph: Glyph, button: St
 
 @Composable
 internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp, action: (PrismAction) -> Unit,
-    menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit, playlist: PrismPlaylist? = null) {
+    menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit, playlist: PrismPlaylist? = null, showInformationBadge: Boolean = true) {
     var options by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
     var delete by remember { mutableStateOf(false) }
@@ -411,7 +444,7 @@ internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp,
             InlineState(tr("暂无曲目", "No tracks yet"), tr("这里还没有可显示的歌曲。", "There are no songs here yet."), Glyph.Music)
         }
         itemsIndexed(tracks, key = { index, track -> index.toString() + ":" + track.id }) { index, track ->
-            if (playlist == null || playlist.isSystem) PrismTrackRow(track, false, action, menu, order, relatedCover)
+            if (playlist == null || playlist.isSystem) PrismTrackRow(track, false, action, menu, order, relatedCover, showInformationBadge)
             else {
                 var trackOptions by remember { mutableStateOf(false) }
                 PrismTrackRow(track, false, action, { trackOptions=true }, order, relatedCover)
@@ -508,44 +541,39 @@ private fun PlaylistCollageDialog(playlist: PrismPlaylist,dismiss:()->Unit,save:
     }
     val ready = picks.size==4 && picks.mapNotNull { id -> candidates.find { it.id==id }?.artworkUri }.distinct().size==4
 
-    AlertDialog(
-        onDismissRequest=dismiss,
-        title={ Text(tr("四宫格封面","Four-cover collage")) },
-        text={
-            Column {
-                Text(tr("依次选择 4 张不同的专辑封面。","Choose four distinct album covers in the order you want them."),
-                    style=MaterialTheme.typography.bodySmall)
-                Text(tr("已选 "+picks.size+"/4",picks.size.toString()+" of 4 selected"),
-                    modifier=Modifier.padding(top=6.dp,bottom=6.dp),style=MaterialTheme.typography.labelLarge)
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max=292.dp)) {
-                    items(candidates,key={ it.id }) { track ->
-                        val number=picks.indexOf(track.id)
-                        val available = number>=0 || (picks.size<4 && picks.none { id ->
-                            candidates.find { it.id==id }?.artworkUri==track.artworkUri
-                        })
-                        Row(Modifier.fillMaxWidth().heightIn(min=52.dp)
-                            .clip(RoundedCornerShape(8.dp)).toggleable(value=number>=0,enabled=available,role=Role.Checkbox,
-                                onValueChange={ included -> picks=if(included)picks+track.id else picks.filterNot{it==track.id} }),
-                            verticalAlignment=Alignment.CenterVertically) {
-                            PrismArtwork(track.artworkUri,Modifier.size(35.dp),radius=5.dp)
-                            Column(Modifier.weight(1f).padding(horizontal=9.dp)) {
-                                Text(track.title,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                if(track.artist.isNotBlank()) Text(track.artist,maxLines=1,overflow=TextOverflow.Ellipsis,
-                                    style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            if(number>=0)Text((number+1).toString(),Modifier.padding(horizontal=5.dp),color=MaterialTheme.colorScheme.primary)
-                            Checkbox(checked=number>=0,onCheckedChange=null,enabled=available)
+    PrismSimpleSheet(tr("四宫格封面","Four-cover collage"), dismiss) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp)) {
+            Text(tr("依次选择 4 张不同的专辑封面。","Choose four distinct album covers in the order you want them."),
+                style=MaterialTheme.typography.bodySmall)
+            Text(tr("已选 "+picks.size+"/4",picks.size.toString()+" of 4 selected"),
+                modifier=Modifier.padding(top=6.dp,bottom=6.dp),style=MaterialTheme.typography.labelLarge)
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max=292.dp)) {
+                items(candidates,key={ it.id }) { track ->
+                    val number=picks.indexOf(track.id)
+                    val available = number>=0 || (picks.size<4 && picks.none { id ->
+                        candidates.find { it.id==id }?.artworkUri==track.artworkUri
+                    })
+                    Row(Modifier.fillMaxWidth().heightIn(min=52.dp)
+                        .clip(RoundedCornerShape(8.dp)).toggleable(value=number>=0,enabled=available,role=Role.Checkbox,
+                            onValueChange={ included -> picks=if(included)picks+track.id else picks.filterNot{it==track.id} }),
+                        verticalAlignment=Alignment.CenterVertically) {
+                        PrismArtwork(track.artworkUri,Modifier.size(35.dp),radius=5.dp)
+                        Column(Modifier.weight(1f).padding(horizontal=9.dp)) {
+                            Text(track.title,maxLines=1,overflow=TextOverflow.Ellipsis)
+                            if(track.artist.isNotBlank()) Text(track.artist,maxLines=1,overflow=TextOverflow.Ellipsis,
+                                style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                         }
+                        if(number>=0)Text((number+1).toString(),Modifier.padding(horizontal=5.dp),color=MaterialTheme.colorScheme.primary)
+                        Checkbox(checked=number>=0,onCheckedChange=null,enabled=available)
                     }
                 }
-                if(playlist.collageTrackIds.isNotEmpty()) {
-                    TextButton(onClick={ save(emptyList()) }) { Text(tr("恢复默认封面","Use default cover")) }
-                }
             }
-        },
-        confirmButton={ TextButton(onClick={ save(picks) },enabled=ready) { Text(tr("保存","Save")) } },
-        dismissButton={ TextButton(onClick=dismiss) { Text(tr("取消","Cancel")) } },
-    )
+            if(playlist.collageTrackIds.isNotEmpty()) {
+                TextButton(onClick={ save(emptyList()) }) { Text(tr("恢复默认封面","Use default cover")) }
+            }
+        }
+        PanelActions(tr("保存", "Save"), dismiss, ready) { save(picks) }
+    }
 }
 
 @Composable
@@ -610,74 +638,51 @@ private fun PlaylistArt(playlist: PrismPlaylist,modifier: Modifier,radius: Dp) {
     }
 }
 
-private data class ArtistGroup(val key:String,val name:String,val tracks: List<PrismTrack>)
-
 @Composable
-internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Unit,menu:(PrismTrackMenuRequest)->Unit) {
-    val groups=remember(state.library) {
-        val items=linkedMapOf<String,Pair<String,MutableList<PrismTrack>>>()
-        state.library.forEach { track ->
-            prismArtistNames(track.artist).forEach{ name ->
-                val key=name.lowercase(Locale.ROOT)
-                items.getOrPut(key){name to mutableListOf()}.second.add(track)
-            }
-        }
-        val names=java.text.Collator.getInstance()
-        items.map{(id,pair)->ArtistGroup(id,pair.first,pair.second.distinctBy{it.id})}.sortedWith{a,b->names.compare(a.name,b.name)}
-    }
-    var chosen by rememberSaveable{mutableStateOf<String?>(null)}
-    val galleryScroll=rememberLazyGridState()
-    val artist=groups.firstOrNull{it.key==chosen}
-    androidx.activity.compose.BackHandler(enabled=artist!=null){chosen=null}
-    if(artist!=null) {
-        PrismTrackPage(artist.name,artist.tracks,bottom,action,menu,back={chosen=null})
-        return
-    }
-    LazyVerticalGrid(columns=GridCells.Adaptive(122.dp),state=galleryScroll,modifier=Modifier.fillMaxSize(),
-        contentPadding=PaddingValues(start=19.dp,end=19.dp,bottom=bottom),verticalArrangement=Arrangement.spacedBy(17.dp),
-        horizontalArrangement=Arrangement.spacedBy(13.dp)) {
-        item(key="artist-title",span={GridItemSpan(maxLineSpan)}) {
-            Text(tr("艺人","Artists"),Modifier.fillMaxWidth().padding(top=17.dp,bottom=4.dp),fontSize=31.sp,fontWeight=FontWeight.Bold)
-        }
-        if(groups.isEmpty())item(key="artist-empty",span={GridItemSpan(maxLineSpan)}) {
-            InlineState(tr("还没有艺人","No artists yet"),tr("从曲库已导入歌曲的艺人标签整理。","Artists appear from the tags in your library."),Glyph.Artist)
-        }
-        gridItems(groups,key={it.key}){ group ->
-            val photo=state.artistArtwork[group.key]?:state.artistArtwork[group.name]
-            val source=group.tracks.firstOrNull()?.artworkUri
-            Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).clickable(role=Role.Button){chosen=group.key},
-                horizontalAlignment=Alignment.CenterHorizontally) {
-                Box(Modifier.fillMaxWidth().aspectRatio(1f).clip(CircleShape),contentAlignment=Alignment.Center) {
-                    if(photo.isNullOrBlank()) {
-                        PrismGeneratedCover(Modifier.matchParentSize(),"artist:"+group.key,source,subdued=true)
-                        val initial=group.name.substring(0,group.name.offsetByCodePoints(0,1)).uppercase(Locale.ROOT)
-                        Text(initial,color=Color(0xFFF6F5FF),fontSize=37.sp,fontWeight=FontWeight.SemiBold)
-                    } else PrismArtwork(photo,Modifier.matchParentSize(),radius=0.dp)
-                }
-                Text(group.name,Modifier.padding(top=7.dp,start=2.dp,end=2.dp),fontSize=15.sp,fontWeight=FontWeight.SemiBold,
-                    maxLines=2,textAlign=TextAlign.Center,overflow=TextOverflow.Ellipsis)
-                Text(tr(group.tracks.size.toString()+" 首歌曲",group.tracks.size.toString()+" tracks"),fontSize=12.sp,
-                    color=MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
-}
-
-@Composable
-internal fun PrismGroupedTracks(title:String,tracks:List<PrismTrack>,group:(PrismTrack)->String,bottom:Dp,
-    action:(PrismAction)->Unit,menu:(PrismTrackMenuRequest)->Unit,back:()->Unit) {
-    val groups=tracks.filter{group(it).isNotBlank()}.groupBy(group).toSortedMap(String.CASE_INSENSITIVE_ORDER)
+internal fun PrismAlbums(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit,
+    menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit, enrichThisViewport: Boolean = true) {
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    val current=selected
-    val groupScroll=rememberLazyListState()
-    androidx.activity.compose.BackHandler(enabled=current!=null) { selected=null }
-    if(current!=null) {
-        PrismTrackPage(current,groups[current].orEmpty(),bottom,action,menu,{selected=null})
-        return
+    val albums = remember(state.library) { albumsForLibrary(state.library) }
+    val grid = rememberLazyGridState()
+    val visibleKeys by remember(grid) {
+        derivedStateOf { grid.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.takeIf { key -> key.startsWith("album:") }?.removePrefix("album:") } }
     }
-    LazyColumn(Modifier.fillMaxSize(),state=groupScroll,contentPadding=PaddingValues(bottom=bottom)) {
-        item("groups-title"){PageTitle(title,back=back)}
-        items(groups.keys.toList(),key={it}){name->OptionRow(Glyph.Album,name,subtitle=tr(groups[name].orEmpty().size.toString()+" 首歌曲",groups[name].orEmpty().size.toString()+" tracks")){selected=name}}
+    val active = albums.firstOrNull { it.key == selected }
+    val visibleTracks = if (active != null) active.tracks.take(8).map { it.id } else {
+        val wanted = visibleKeys.toSet()
+        albums.asSequence().filter { it.key in wanted && it.artwork == null }.flatMap { it.tracks.take(2).asSequence() }.take(12).map { it.id }.toList()
+    }
+    if (enrichThisViewport) PrismVisibleEnrichment(visibleTracks, action)
+    androidx.activity.compose.BackHandler(enabled=active!=null) { selected=null }
+    androidx.compose.animation.AnimatedContent(
+        active?.key, modifier = Modifier.fillMaxSize(),
+        transitionSpec = {
+            val duration = if(android.animation.ValueAnimator.areAnimatorsEnabled()) 175 else 0
+            androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(duration)) togetherWith
+                androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(duration / 2))
+        }, label = "album detail",
+    ) { route ->
+        val album = albums.firstOrNull { it.key == route }
+        if (album != null) {
+            PrismTrackPage(album.title,album.tracks,bottom,action,menu,{selected=null},showInformationBadge=false)
+        } else LazyVerticalGrid(
+            columns = GridCells.Adaptive(142.dp), state = grid, modifier = Modifier.fillMaxSize().testTag("prism_album_grid"),
+            contentPadding = PaddingValues(start=20.dp,end=20.dp,bottom=bottom),
+            horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            item("albums-title",span={GridItemSpan(maxLineSpan)}) { PageTitle(tr("专辑","Albums"),back=back) }
+            if (albums.isEmpty()) item("albums-empty",span={GridItemSpan(maxLineSpan)}) {
+                InlineState(tr("还没有专辑","No albums yet"),tr("导入带专辑信息的歌曲后会显示在这里。","Albums appear after importing songs with album information."),Glyph.Album)
+            }
+            gridItems(albums,key={ "album:" + it.key }) { entry ->
+                Column(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role=Role.Button){selected=entry.key}) {
+                    PrismArtwork(entry.artwork,Modifier.fillMaxWidth().aspectRatio(1f),radius=16.dp,variant=entry.key.hashCode())
+                    Text(entry.title,Modifier.padding(start=3.dp,top=8.dp),fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    if(entry.artist.isNotBlank()) Text(entry.artist,Modifier.padding(start=3.dp, top=2.dp),
+                        style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+                }
+            }
+        }
     }
 }
 
@@ -686,12 +691,14 @@ internal fun PrismMore(bottom: Dp, nav: (PrismPage) -> Unit) {
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         item("more-title") { PageTitle(tr("更多","More")) }
         item("more-settings") { OptionRow(Glyph.Settings,tr("设置","Settings"),subtitle=tr("外观、本地曲库、音频与诊断","Appearance, local library, audio, and diagnostics")) {nav(PrismPage.Settings)} }
+        item("more-albums") { OptionRow(Glyph.Album,tr("专辑","Albums")) {nav(PrismPage.Albums)} }
         item("more-radio") { OptionRow(Glyph.Radio,tr("电台","Radio")) {nav(PrismPage.Radio)} }
     }
 }
 
 @Composable
-internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit) {
+internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit,
+    glassRenderer: PrismGlassRenderer) {
     var entry by rememberSaveable(state.cacheLimitGb) { mutableStateOf(state.cacheLimitGb.toString()) }
     var clear by remember { mutableStateOf(false) }
     val number = entry.trim().map { ch -> when(ch){in '０'..'９'->'0'+(ch-'０');'．',',','，'->'.';else->ch} }.joinToString("").toDoubleOrNull()
@@ -705,6 +712,29 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
                     val label = when(mode) { PrismThemeMode.Dark->tr("深色","Dark");PrismThemeMode.Light->tr("浅色","Light");PrismThemeMode.System->tr("跟随系统","System") }
                     FilterChip(selected=state.themeMode==mode,onClick={action(PrismAction.SetTheme(mode))},label={Text(label)})
                 }
+            }
+        }
+        item("settings-liquid-glass") {
+            val toggleLabel = tr("液态玻璃", "Liquid glass")
+            val description = when (glassRenderer) {
+                PrismGlassRenderer.Off -> tr("已关闭 · 使用普通底栏", "Off · Plain bars")
+                PrismGlassRenderer.CompatibilityVersion -> tr("兼容样式 · 当前系统不支持实时折射", "Compatibility · This Android version does not support refraction")
+                PrismGlassRenderer.CompatibilitySoftware -> tr("兼容样式 · 当前窗口未启用硬件绘图", "Compatibility · Hardware drawing is unavailable")
+                PrismGlassRenderer.CompatibilityReducedMotion -> tr("兼容样式 · 系统已减少动态效果", "Compatibility · System animations are reduced")
+                PrismGlassRenderer.Refracting -> tr("已启用 · 硬件背景模糊与折射", "Enabled · Hardware backdrop blur and refraction")
+            }
+            Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 3.dp)
+                .testTag("prism_liquid_glass_setting")
+                .toggleable(value = state.liquidGlass, role = Role.Switch,
+                    onValueChange = { action(PrismAction.SetLiquidGlass(it)) })
+                .padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(toggleLabel, fontWeight = FontWeight.SemiBold)
+                    Text(description, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = state.liquidGlass, onCheckedChange = null)
             }
         }
         item("settings-library-title") { SectionTitle(tr("本地曲库","Local library")) }
@@ -722,6 +752,19 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
                 action(PrismAction.SetOutput(output.id))
             }
         }
+        item("settings-network-enrichment") {
+            OptionRow(Glyph.RadioRefresh, tr("自动补齐资料", "Fill missing music details"),
+                subtitle = tr("控制在线封面、艺人和专辑的查询。", "Manage online artwork, artists, and album lookups.")) {
+                action(PrismAction.ConfigureMetadataEnrichment)
+            }
+        }
+        item("settings-lyrics-size") { LyricSizeSetting() }
+        if (state.amllAvailable) item("settings-lyrics-amll") {
+            PrismAmllSetting(state, action)
+        }
+        if (state.privateNetEaseAvailable) item("settings-lyrics-netease") {
+            PrismPrivateNetEaseSetting(state, action)
+        }
         item("settings-cache-title") { SectionTitle(tr("在线歌曲缓存", "Online music cache")) }
         item("settings-cache-path") {
             Text(tr("保存在应用的固定缓存目录", "Stored in the app’s fixed cache directory"),
@@ -738,6 +781,7 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
                 Modifier.padding(horizontal=22.dp),color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
         }
         item("settings-clear") { OptionRow(Glyph.Trash,tr("清除缓存歌曲","Clear cached songs")){clear=true} }
+        item("settings-artwork") { ArtworkSettings(action) }
         item("settings-logs-title") { SectionTitle(tr("诊断","Diagnostics")) }
         item("settings-logs") { OptionRow(Glyph.Download,tr("保存日志到下载","Save log to Downloads"),
             subtitle=tr("文件 → 下载 → PrismWave","Files → Downloads → PrismWave")) {action(PrismAction.ExportLog)} }
@@ -764,9 +808,23 @@ internal fun OptionRow(icon:Glyph,title:String,subtitle:String?=null,enabled:Boo
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PrismSimpleSheet(title:String, dismiss:()->Unit, body:@Composable ColumnScope.()->Unit) {
-    ModalBottomSheet(onDismissRequest=dismiss,containerColor=MaterialTheme.colorScheme.surface) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom=20.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
-            Text(title,Modifier.padding(start=22.dp,end=22.dp,bottom=9.dp),fontSize=20.sp,fontWeight=FontWeight.SemiBold)
+    ModalBottomSheet(
+        onDismissRequest = dismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 10.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f), fontSize = 20.sp, lineHeight = 26.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                IconTap(Glyph.Close, tr("关闭", "Close"), onClick = dismiss)
+            }
             body()
         }
     }
@@ -798,16 +856,10 @@ internal fun PrismTrackMenu(request: PrismTrackMenuRequest, playlists: List<Pris
 
 @Composable
 private fun NameDialog(title:String, initial:String, dismiss:()->Unit, submit:(String)->Unit) {
-    var name by rememberSaveable{mutableStateOf(initial)}
-    AlertDialog(onDismissRequest=dismiss,title={Text(title)},text={
-        OutlinedTextField(name,{name=it.take(80)},label={Text(tr("歌单名称","Playlist name"))},singleLine=true)
-    },confirmButton={TextButton(onClick={submit(name.trim())},enabled=name.isNotBlank()){Text(tr("保存","Save"))}},
-        dismissButton={TextButton(onClick=dismiss){Text(tr("取消","Cancel"))}})
-}
-@Composable
-private fun ConfirmDialog(title:String, detail:String, dismiss:()->Unit, confirm:()->Unit) {
-    AlertDialog(onDismissRequest=dismiss,title={Text(title)},text={Text(detail)},confirmButton={
-        TextButton(onClick=confirm){Text(tr("确认","Confirm"))}
-    },dismissButton={TextButton(onClick=dismiss){Text(tr("取消","Cancel"))}})
+    PrismTextEditor(title, tr("歌单名称", "Playlist name"), initial, 80, dismiss, submit)
 }
 
+@Composable
+internal fun ConfirmDialog(title:String, detail:String, dismiss:()->Unit, confirm:()->Unit) {
+    PrismConfirmSheet(title, detail, tr("确认", "Confirm"), dismiss, confirm)
+}

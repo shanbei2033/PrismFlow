@@ -5,7 +5,9 @@ import java.io.InputStream
 private const val MaxTag = 2 * 1024 * 1024
 
 /** Read only the leading, unsplit ID3v2.3/v2.4 tag. Non-timed lyrics are not made up. */
-internal fun embeddedId3Lyrics(input: InputStream): List<TimedLyric> {
+internal fun embeddedId3Lyrics(input: InputStream): List<TimedLyric> = embeddedId3LyricText(input).lines
+
+internal fun embeddedId3LyricText(input: InputStream): LocalLyricText {
     fun exact(length: Int): ByteArray? {
         val bytes = ByteArray(length)
         var i = 0
@@ -16,23 +18,23 @@ internal fun embeddedId3Lyrics(input: InputStream): List<TimedLyric> {
         }
         return bytes
     }
-    val header = exact(10) ?: return emptyList()
-    if (header.copyOfRange(0, 3).decodeToString() != "ID3") return emptyList()
+    val header = exact(10) ?: return LocalLyricText()
+    if (header.copyOfRange(0, 3).decodeToString() != "ID3") return LocalLyricText()
     val version = header[3].toInt()
-    if (version !in 3..4 || header[5].toInt() != 0) return emptyList()
-    val length = tagInt(header, 6, true).takeIf { it in 1..MaxTag } ?: return emptyList()
-    val tag = exact(length) ?: return emptyList()
+    if (version !in 3..4 || header[5].toInt() != 0) return LocalLyricText()
+    val length = tagInt(header, 6, true).takeIf { it in 1..MaxTag } ?: return LocalLyricText()
+    val tag = exact(length) ?: return LocalLyricText()
     var i = 0
-    var lrc = emptyList<TimedLyric>()
+    var lrc = LocalLyricText()
     while (i + 10 <= tag.size) {
         val name = tag.copyOfRange(i, i + 4).decodeToString()
         val size = tagInt(tag, i + 4, version == 4)
         if (size <= 0 || size > tag.size - i - 10) break
         if (tag[i + 9].toInt() == 0 && name in listOf("USLT", "SYLT")) {
             val data = tag.copyOfRange(i + 10, i + 10 + size)
-            val result = if (name == "SYLT") synchronizedWords(data) else lrcFrame(data)
-            if (result.isNotEmpty() && name == "SYLT") return result
-            if (result.isNotEmpty() && lrc.isEmpty()) lrc = result
+            val result = if (name == "SYLT") LocalLyricText(synchronizedWords(data)) else lrcFrame(data)
+            if (result.lines.hasWordTiming) return result
+            if (result.quality > lrc.quality || name == "SYLT" && result.quality == 2) lrc = result
         }
         i += 10 + size
     }
@@ -71,11 +73,11 @@ private class Id3Text(private val bytes: ByteArray, private val encoding: Int) {
     }
 }
 
-private fun lrcFrame(data: ByteArray): List<TimedLyric> {
-    if (data.size < 5 || data[0].toInt() !in 0..3) return emptyList()
+private fun lrcFrame(data: ByteArray): LocalLyricText {
+    if (data.size < 5 || data[0].toInt() !in 0..3) return LocalLyricText()
     val reader = Id3Text(data, data[0].toInt())
-    val next = reader.field(4)?.second ?: return emptyList()
-    return parseLrc(reader.decode(next, data.size).trimEnd('\u0000')).filter { it.text.isNotBlank() }
+    val next = reader.field(4)?.second ?: return LocalLyricText()
+    return parseLocalLyricText(reader.decode(next, data.size).trimEnd('\u0000'))
 }
 
 private fun synchronizedWords(data: ByteArray): List<TimedLyric> {

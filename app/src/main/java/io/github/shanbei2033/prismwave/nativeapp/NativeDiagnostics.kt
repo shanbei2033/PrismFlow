@@ -3,6 +3,7 @@ package io.github.shanbei2033.prismwave.nativeapp
 import android.content.ContentValues
 import android.content.Context
 import android.provider.MediaStore
+import io.github.shanbei2033.prismwave.nativeapp.catalog.CatalogMetadataStats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -20,6 +21,16 @@ internal class NativeDiagnostics(private val context: Context) {
         synchronized(entries) {
             if (entries.size == 500) entries.removeFirst()
             entries.addLast("${System.currentTimeMillis()} ${event.name}")
+        }
+    }
+
+    fun recordCatalogMetadata(stats: CatalogMetadataStats) {
+        synchronized(entries) {
+            if (entries.size == 500) entries.removeFirst()
+            entries.addLast("${System.currentTimeMillis()} CatalogMetadata recovered=${stats.fallbackRecovered}" +
+                " noTagsDetected=${stats.noTagsDetected} partial=${stats.partialTags}" +
+                " cursorOrLookup=${stats.lookupIssues} reader=${stats.readerIssues}" +
+                " permission=${stats.permissionFailures} unreadable=${stats.readFailures}")
         }
     }
 

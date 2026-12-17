@@ -1,0 +1,113 @@
+package io.github.shanbei2033.prismwave.nativeapp.catalog
+
+import android.content.Context
+import io.github.shanbei2033.prismwave.nativeapp.BuildConfig
+import java.net.URI
+import java.net.URLEncoder
+import java.util.Locale
+import org.json.JSONObject
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** Only unedited data from the public genre feed enters this map. */
+internal data class PublicArtworkHint(val title: String, val artist: String, val album: String, val durationMs: Long)
+internal object PublicArtworkSeeds {
+    private val records = object : LinkedHashMap<String, PublicArtworkHint>(128, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PublicArtworkHint>?) = size > 768
+    }
+    private val deezerAlbum = Regex("""https://api\.deezer\.com/album/[0-9]{1,20}/image""")
+
+    @Synchronized fun rememberSection(sectionId: String, tracks: List<CatalogTrack>) {
+        if (!sectionId.startsWith("style-")) return
+        for (track in tracks) {
+            if (!track.id.startsWith("editorial:$sectionId:") || track.playbackUri != null) continue
+            val link = track.artworkUri?.takeIf { it.matches(deezerAlbum) } ?: continue
+            val title = networkTitle(track.title) ?: continue
+            val artist = networkHint(track.artist) ?: continue
+            if (title.length + artist.length > 99) continue
+            records[link] = PublicArtworkHint(title, artist, networkHint(track.album).orEmpty(), track.durationMs)
+        }
+    }
+    @Synchronized operator fun get(url: String): PublicArtworkHint? = records[url]
+}
+
+internal fun publicImageUrl(value: String, audioDb: Boolean = false): String? {
+    val uri = runCatching { URI(value) }.getOrNull() ?: return null
+    val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+    val path = uri.rawPath.orEmpty()
+    val allowed = if (audioDb) host in setOf("www.theaudiodb.com","theaudiodb.com","r2.theaudiodb.com") &&
+        (path.startsWith("/images/media/artist/thumb/") || path.startsWith("/images/media/album/thumb/"))
+        else host.endsWith(".music.126.net")
+    if (!allowed || uri.scheme != "https" || uri.port !in setOf(-1,443) || uri.rawUserInfo != null ||
+        uri.rawFragment != null || uri.rawQuery != null || value.length > 512 ||
+        !path.replace("%3D","=",ignoreCase=true).matches(Regex("""/[A-Za-z0-9/_=-]+\.(?:jpe?g|png|webp)""",RegexOption.IGNORE_CASE))) return null
+    return value
+}
+
+internal fun matchingPublicArtwork(hint: PublicArtworkHint, rows: List<CatalogTrack>): String? {
+    val title = normalizeTrackTag(hint.title)
+    val artist = normalizeTrackTag(hint.artist)
+    if (title.isBlank() || artist.isBlank()) return null
+    val album = normalizeTrackTag(hint.album)
+    return rows.asSequence().filter {
+        it.provider == "netease" && normalizeTrackTag(it.title) == title && normalizeTrackTag(it.artist) == artist &&
+            (it.durationMs <= 0 || hint.durationMs <= 0 || abs(it.durationMs - hint.durationMs) <= 5_000L)
+    }.sortedByDescending { album.isNotBlank() && normalizeTrackTag(it.album) == album }
+        .firstNotNullOfOrNull { it.artworkUri?.let { value -> publicImageUrl(value) } }
+}
+
+internal suspend fun netEaseArtRows(title: String, artist: String?): List<CatalogTrack> {
+    val safe = networkTitle(title) ?: return emptyList()
+    val query = URLEncoder.encode(listOfNotNull(safe,networkHint(artist)).joinToString(" ").take(100),"UTF-8")
+    val reply = requestPublicSearch("https://music.163.com/api/cloudsearch/pc?s=$query&type=1&limit=8")
+    val result = parsePublicSearch(PublicSource.NETEASE,reply)
+    if (result.failures.isNotEmpty()) throw java.io.IOException("Artwork provider unavailable")
+    return result.items.map { it.track }
+}
+
+/** Supplemental services require independent permission. TheAudioDB is private debug only. */
+internal object SupplementalArt {
+    private fun prefs(app: Context) = app.getSharedPreferences("extra-artwork-v1",Context.MODE_PRIVATE)
+    fun enabled(app: Context) = BuildConfig.PERSONAL_ARTWORK && prefs(app).getBoolean("artwork-opt-in",false)
+    fun setEnabled(app: Context, value: Boolean) {
+        prefs(app).edit().putBoolean("artwork-opt-in",BuildConfig.PERSONAL_ARTWORK && value).apply()
+    }
+    private val calls = ArrayDeque<Long>()
+    private var blockedUntil = 0L
+    @Synchronized private fun permit(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        while (calls.isNotEmpty() && now - calls.first() >= 60_000L) calls.removeFirst()
+        if (calls.size >= 28 || now < blockedUntil) return false
+        calls.addLast(now)
+        return true
+    }
+
+    // Public v1 developer endpoint. Exact album/artist only. Do not upload local files.
+    suspend fun image(app: Context, artist: String, album: String? = null): String? {
+        val a = networkHint(artist) ?: return null
+        val b = if (album == null) null else networkHint(album) ?: return null
+        if (!enabled(app) || !permit()) return null
+        val path = if (b == null) "search.php?s=" + URLEncoder.encode(a,"UTF-8")
+            else "searchalbum.php?s=" + URLEncoder.encode(a,"UTF-8") + "&a=" + URLEncoder.encode(b,"UTF-8")
+        return try {
+            val answer = withTimeoutOrNull(3_400L) {
+                requestPublicSearch("https://www.theaudiodb.com/api/v1/json/123/$path")
+            } ?: return null
+            if (answer.status == 429) synchronized(this) { blockedUntil = android.os.SystemClock.elapsedRealtime()+60_000L }
+            if (answer.status != 200 || !enabled(app)) null else parseAudioDbImage(JSONObject(answer.body),a,b)
+        } catch (cancelled: CancellationException) { throw cancelled }
+          catch (_: Exception) { null }
+    }
+}
+
+internal fun parseAudioDbImage(root: JSONObject, artist: String, album: String?): String? {
+    val rows = root.optJSONArray(if (album == null) "artists" else "album") ?: return null
+    val artistKey = artistPortraitKey(artist)
+    if (artistKey.isBlank()) return null
+    return (0 until minOf(rows.length(), 20)).mapNotNull { rows.optJSONObject(it) }
+        .filter { artistPortraitKey(it.optString("strArtist")) == artistKey &&
+            (album == null || artistPortraitKey(it.optString("strAlbum")) == artistPortraitKey(album)) }
+        .singleOrNull()?.optString(if (album == null) "strArtistThumb" else "strAlbumThumb")
+        ?.let { publicImageUrl(it,true) }
+}

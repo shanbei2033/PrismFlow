@@ -5,43 +5,60 @@ internal data class PrismPalette(val left: PrismSwatch, val right: PrismSwatch, 
     val colors: List<PrismSwatch> get() = listOf(left, right, lower)
 }
 
-/** Three spatial samples inspired by the desktop color field. Neutral art stays neutral. */
+/** Retain both photographic neutrals and smaller, genuine cover accents. A single
+ * uniform hue is varied only in lightness; no unrelated hue is invented. */
 internal fun extractPalette(width: Int, height: Int, argb: IntArray, seed: String): PrismPalette {
     if (width <= 0 || height <= 0 || width.toLong() * height > argb.size) return identityPalette(seed)
-    val regions = arrayOf(floatArrayOf(0f,0f,.55f,.55f),floatArrayOf(.45f,0f,1f,.58f),floatArrayOf(.18f,.42f,.82f,1f))
-    val result = regions.map { (left, top, right, bottom) ->
-        val x0 = (left * width).toInt().coerceIn(0,width-1)
-        val x1 = (right * width).toInt().coerceIn(x0+1,width)
-        val y0 = (top * height).toInt().coerceIn(0,height-1)
-        val y1 = (bottom * height).toInt().coerceIn(y0+1,height)
-        var red=0L
-        var green=0L
-        var blue=0L
-        var count=0
-        var sawOpaque=false
-        for (y in y0 until y1 step maxOf(1,(y1-y0)/12)) for (x in x0 until x1 step maxOf(1,(x1-x0)/12)) {
-            val p = argb[y*width+x]
-            if ((p ushr 24) < 24) continue
-            sawOpaque=true
-            val r=(p shr 16) and 255; val g=(p shr 8) and 255; val b=p and 255
-            val brightness=(maxOf(r,g,b)+minOf(r,g,b))*.5f
-            if (brightness < 13f || brightness > 244f) continue
-            red += r; green += g; blue += b; count++
-        }
-        if (count == 0) {
-            if(sawOpaque) PrismSwatch(0f,0f,.34f) else null
-        } else toHsl(red.toFloat()/count/255f,green.toFloat()/count/255f,blue.toFloat()/count/255f).let {
-            it.copy(
-                saturation=if(it.saturation<.08f)0f else (it.saturation*1.4f).coerceIn(.20f,.86f),
-                lightness=(it.lightness*1.12f).coerceIn(.32f,.60f)
-            )
+    class Bucket {
+        var count = 0
+        var r = 0
+        var g = 0
+        var b = 0
+        fun average() = toHsl(r / (255f * count), g / (255f * count), b / (255f * count))
+    }
+    val buckets = mutableMapOf<Int, Bucket>()
+    var weight = 0
+    for (y in 0 until height step maxOf(1, height / 48)) {
+        for (x in 0 until width step maxOf(1, width / 48)) {
+            val p = argb[y * width + x]
+            if (p ushr 24 < 160) continue
+            val r = (p shr 16) and 255
+            val g = (p shr 8) and 255
+            val b = p and 255
+            val tone = toHsl(r / 255f, g / 255f, b / 255f)
+            val lightBin = (tone.lightness * 6).toInt().coerceIn(0, 5)
+            // A slight color cast should not crowd genuine cover accent bins.
+            val hasChroma = maxOf(r, g, b) - minOf(r, g, b) >= 23 && tone.saturation >= .16f
+            val colorBin = if (hasChroma) 1 + (wrap(tone.hue + 12f) / 30f).toInt() else 0
+            val bucket = buckets.getOrPut(colorBin * 6 + lightBin) { Bucket() }
+            bucket.r += r; bucket.g += g; bucket.b += b; bucket.count++
+            weight++
         }
     }
-    val firstColor=result.firstNotNullOfOrNull { it } ?: return identityPalette(seed)
-    val a=result[0]?:firstColor
-    val b=diverge(result[1]?:firstColor,listOf(a),18f,.095f)
-    val c=diverge(result[2]?:firstColor,listOf(a,b),-19f,-.105f)
-    return PrismPalette(a,b,c)
+    val ranked = buckets.entries.sortedWith(compareByDescending<Map.Entry<Int, Bucket>> { it.value.count }
+        .thenBy { it.key })
+    val largest = ranked.firstOrNull() ?: return identityPalette(seed)
+    val candidates = ranked.filter { it.value.count >= (weight / 30).coerceAtLeast(1) }
+        .map { it.key to it.value.average() }
+    val base = largest.value.average()
+    val accent = candidates.firstOrNull { (key, color) -> key >= 6 && differs(color, base) }?.second
+    val secondary = candidates.firstOrNull { (_, color) ->
+        differs(color, base) && (accent == null || differs(color, accent))
+    }?.second
+    fun soften(color: PrismSwatch) = color.copy(
+        hue = if (color.saturation < .09f) 0f else color.hue,
+        saturation = if (color.saturation < .09f) 0f else color.saturation.coerceAtMost(.83f),
+        lightness = color.lightness.coerceIn(.11f, .89f),
+    )
+    val a = soften(base)
+    val lighter = base.lightness < .57f
+    val second = accent ?: secondary
+    val b = second?.let(::soften) ?: a.copy(lightness = (a.lightness + if (lighter) .15f else -.15f).coerceIn(.11f, .89f))
+    val c = if (accent != null && secondary != null) soften(secondary)
+        else if (accent != null) a.copy(lightness = (a.lightness + if (lighter) .15f else -.15f).coerceIn(.11f, .89f))
+        else if (secondary != null) a.copy(lightness = (a.lightness + if (lighter) .13f else -.13f).coerceIn(.11f, .89f))
+        else a.copy(lightness = (a.lightness + if (lighter) .29f else -.29f).coerceIn(.11f, .89f))
+    return PrismPalette(a, b, c)
 }
 
 internal fun identityPalette(seed: String): PrismPalette {
@@ -49,16 +66,11 @@ internal fun identityPalette(seed: String): PrismPalette {
     return PrismPalette(PrismSwatch(wrap(h-14f),.53f,.38f),PrismSwatch(wrap(h+26f),.59f,.56f),PrismSwatch(wrap(h-46f),.44f,.44f))
 }
 
-private fun diverge(color: PrismSwatch, from: List<PrismSwatch>, shift: Float, light: Float): PrismSwatch {
-    val close=from.any { other ->
-        val hueDifference=kotlin.math.abs(other.hue-color.hue).let { minOf(it,360f-it) }
-        kotlin.math.abs(other.lightness-color.lightness)<.075f &&
-        kotlin.math.abs(other.saturation-color.saturation)<.14f &&
-        (color.saturation<.08f || hueDifference<19f)
-    }
-    if(!close) return color
-    return color.copy(hue=if(color.saturation==0f)0f else wrap(color.hue+shift),
-        lightness=(color.lightness+light).coerceIn(.23f,.70f))
+private fun differs(color: PrismSwatch, other: PrismSwatch): Boolean {
+    val hue = kotlin.math.abs(other.hue - color.hue).let { minOf(it, 360f - it) }
+    return kotlin.math.abs(other.lightness - color.lightness) >= .16f ||
+        kotlin.math.abs(other.saturation - color.saturation) >= .15f ||
+        (minOf(other.saturation, color.saturation) >= .16f && hue >= 24f)
 }
 private fun wrap(value: Float)=(value+360f)%360f
 private fun toHsl(r: Float,g: Float,b: Float): PrismSwatch {

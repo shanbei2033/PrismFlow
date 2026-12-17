@@ -11,7 +11,8 @@ data class CatalogTrack(
     val artworkUri: String? = null,
     val playbackUri: String? = null,
     val provider: String? = null,
-    val providerTrackId: String? = null
+    val providerTrackId: String? = null,
+    val isrc: String? = null
 )
 
 data class CatalogSnapshot(
@@ -36,8 +37,26 @@ data class CatalogImportResult(
     val imported: Int,
     val failed: Int,
     /** SAF providers can omit persistent grants or disallow tree access. */
-    val warning: String? = null
+    val warning: String? = null,
+    /** Count-only diagnostics: no media name, path, tag text, or provider URI. */
+    val metadata: CatalogMetadataStats = CatalogMetadataStats()
 )
+
+data class CatalogMetadataStats(
+    val fallbackRecovered: Int = 0,
+    val noTagsDetected: Int = 0,
+    val partialTags: Int = 0,
+    val lookupIssues: Int = 0,
+    val readerIssues: Int = 0,
+    val permissionFailures: Int = 0,
+    val readFailures: Int = 0
+) {
+    internal operator fun plus(other: CatalogMetadataStats) = CatalogMetadataStats(
+        fallbackRecovered + other.fallbackRecovered, noTagsDetected + other.noTagsDetected,
+        partialTags + other.partialTags, lookupIssues + other.lookupIssues, readerIssues + other.readerIssues,
+        permissionFailures + other.permissionFailures, readFailures + other.readFailures
+    )
+}
 
 /** The catalog identity and playback entitlement are separate, even for the same provider. */
 interface CatalogProvider {

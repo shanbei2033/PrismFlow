@@ -208,8 +208,9 @@ internal fun parsePublicHome(raw: String, language: String): PublicHomeFeed {
             }?.toString()
             CatalogTrack(if (trackId != null && provider != null) "$provider:$trackId" else "editorial:$key:$i",
                 title, row.optString("artist"), row.optString("album"), row.optLong("durationMs").coerceAtLeast(0),
-                uri(row.optString("coverUrl"))?.toString(), playback, provider, trackId)
+                uri(row.optString("coverUrl"))?.toString(), playback, provider, trackId, row.optString("isrc").takeIf { it.isNotBlank() })
         }
+        PublicArtworkSeeds.rememberSection(key, tracks)
         return PublicHomeSection(key, text(obj, "title"), text(obj, "subtitle"), tracks.distinctBy(CatalogTrack::id))
     }
     val sections = root.optJSONArray("sections")

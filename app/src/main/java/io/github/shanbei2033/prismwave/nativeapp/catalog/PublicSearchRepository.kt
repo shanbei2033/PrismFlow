@@ -105,7 +105,7 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
 
 private val SearchPool = Executors.newFixedThreadPool(2) { thread -> Thread(thread, "public-search").apply { isDaemon = true } }
 
-private suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse = suspendCancellableCoroutine { continuation ->
+internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse = suspendCancellableCoroutine { continuation ->
     val opened = AtomicReference<HttpsURLConnection?>()
     val future = SearchPool.submit {
         var active: HttpsURLConnection? = null

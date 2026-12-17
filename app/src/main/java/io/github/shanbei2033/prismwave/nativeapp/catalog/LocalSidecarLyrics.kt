@@ -15,7 +15,7 @@ data class TreeLyricLocation(val documentUri: String, val parentId: String)
 
 enum class SidecarFailure { NOT_FOUND, UNSUPPORTED, PERMISSION_LOST, INVALID, LIMIT, IO, STALE }
 sealed interface SidecarLyricsResult {
-    data class Found(val lines: List<TimedLyric>) : SidecarLyricsResult
+    data class Found(val lines: List<TimedLyric>, val plainLines: List<String> = emptyList()) : SidecarLyricsResult
     data class Unavailable(val reason: SidecarFailure) : SidecarLyricsResult
 }
 
@@ -60,34 +60,47 @@ class LocalSidecarLyrics(context: Context) {
                     children += SidecarChild(id, name, it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
                 }
             }
-            val sidecar = selectLrcChild(audioId, children) ?: return@withContext unavailable(SidecarFailure.NOT_FOUND)
-            if (!isCurrent()) return@withContext unavailable(SidecarFailure.STALE)
-            val stream = resolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, sidecar))
-                ?: return@withContext unavailable(SidecarFailure.IO)
-            val content = stream.use {
-                val bytes = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    if (!isCurrent()) return@withContext unavailable(SidecarFailure.STALE)
-                    val n = it.read(buffer)
-                    if (n < 0) break
-                    if (bytes.size() + n > 512 * 1024) return@withContext unavailable(SidecarFailure.LIMIT)
-                    bytes.write(buffer, 0, n)
+            val candidates = selectLyricChildren(audioId, children)
+            var best = LocalLyricText()
+            var failure = SidecarFailure.NOT_FOUND
+            for (sidecar in candidates) {
+                currentCoroutineContext().ensureActive()
+                if (!isCurrent()) return@withContext unavailable(SidecarFailure.STALE)
+                val text = try {
+                    val uri = DocumentsContract.buildDocumentUriUsingTree(tree, sidecar.id)
+                    resolver.openInputStream(uri)?.use { input ->
+                        val bytes = ByteArrayOutputStream()
+                        val buffer = ByteArray(8192)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            if (!isCurrent()) return@withContext unavailable(SidecarFailure.STALE)
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            if (bytes.size() + n > 512 * 1024) {
+                                failure = SidecarFailure.LIMIT
+                                return@use null
+                            }
+                            bytes.write(buffer, 0, n)
+                        }
+                        val decoded = decodeLocalLyricText(bytes.toByteArray())
+                        // Do not display encrypted/binary wrappers as plain-text lyrics.
+                        if (sidecar.name.substringAfterLast('.').lowercase() in setOf("qrc", "yrc") &&
+                            !decoded.lines.hasWordTiming) LocalLyricText() else decoded
+                    }
+                } catch (_: SecurityException) { failure = SidecarFailure.PERMISSION_LOST; null }
+                  catch (_: IOException) { failure = SidecarFailure.IO; null }
+                  catch (_: IllegalArgumentException) { failure = SidecarFailure.INVALID; null }
+                if (text == null) {
+                    if (failure == SidecarFailure.NOT_FOUND) failure = SidecarFailure.IO
+                    continue
                 }
-                val raw = bytes.toByteArray()
-                when {
-                    raw.size >= 2 && raw[0] == 0xff.toByte() && raw[1] == 0xfe.toByte() ->
-                        String(raw, 2, raw.size - 2, Charsets.UTF_16LE)
-                    raw.size >= 2 && raw[0] == 0xfe.toByte() && raw[1] == 0xff.toByte() ->
-                        String(raw, 2, raw.size - 2, Charsets.UTF_16BE)
-                    else -> raw.decodeToString().removePrefix("\uFEFF")
-                }
+                if (text.isEmpty()) failure = SidecarFailure.INVALID
+                if (text.quality > best.quality) best = text
+                if (best.lines.hasWordTiming) break
             }
-            val lines = parseLrc(content).filter { it.text.isNotBlank() }
             if (!isCurrent()) unavailable(SidecarFailure.STALE)
-            else if (lines.isEmpty()) unavailable(SidecarFailure.INVALID)
-            else SidecarLyricsResult.Found(lines)
+            else if (best.isEmpty()) unavailable(failure)
+            else SidecarLyricsResult.Found(best.lines, best.plainLines)
         } catch (_: SecurityException) { unavailable(SidecarFailure.PERMISSION_LOST) }
           catch (_: UnsupportedOperationException) { unavailable(SidecarFailure.UNSUPPORTED) }
           catch (_: IllegalArgumentException) { unavailable(SidecarFailure.UNSUPPORTED) }

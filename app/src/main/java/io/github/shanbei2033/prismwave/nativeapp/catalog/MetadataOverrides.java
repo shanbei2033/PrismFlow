@@ -9,10 +9,11 @@ import java.util.*;
 /** App-local presentation metadata only. Never opens a provider URI for writing. */
 public final class MetadataOverrides {
     public static final class Value {
-        private final String album, artworkUri;
-        Value(String album, String artworkUri) { this.album=album; this.artworkUri=artworkUri; }
+        private final String album, artworkUri, artist;
+        Value(String album, String artworkUri, String artist) { this.album=album; this.artworkUri=artworkUri; this.artist=artist; }
         public String getAlbum() { return album; }
         public String getArtworkUri() { return artworkUri; }
+        public String getArtist() { return artist; }
     }
     private final Path root;
     private final Path index;
@@ -35,7 +36,7 @@ public final class MetadataOverrides {
                 Path object = root.resolve(cover);
                 if (Files.isRegularFile(object)) uri = object.toUri().toString();
             }
-            result.put(p.getProperty(key), new Value(p.getProperty(k+".album"), uri));
+            result.put(p.getProperty(key), new Value(p.getProperty(k+".album"), uri, p.getProperty(k+".artist")));
         }
         return Collections.unmodifiableMap(result);
     }
@@ -49,6 +50,19 @@ public final class MetadataOverrides {
         for (String id : trackIds) {
             String key = key(id);
             p.setProperty(key+".id", id); p.setProperty(key+".album", title);
+        }
+        save(p);
+    }
+
+    public synchronized void renameArtist(Collection<String> trackIds, String input) throws IOException {
+        String name = Objects.requireNonNull(input).trim();
+        if (name.isEmpty() || name.length()>255 || name.codePoints().anyMatch(Character::isISOControl))
+            throw new IllegalArgumentException("艺人名称须为 1 到 255 个字符，不能包含控制字符。");
+        if (trackIds.isEmpty()) throw new IllegalArgumentException("没有选中曲目。");
+        Properties p = read();
+        for (String id : trackIds) {
+            String key = key(id);
+            p.setProperty(key+".id", id); p.setProperty(key+".artist", name);
         }
         save(p);
     }
@@ -75,7 +89,7 @@ public final class MetadataOverrides {
         Properties p = read();
         for (String id:trackIds) {
             String k=key(id);
-            p.remove(k+".id"); p.remove(k+".album"); p.remove(k+".cover");
+            p.remove(k+".id"); p.remove(k+".album"); p.remove(k+".cover"); p.remove(k+".artist");
         }
         save(p);
     }

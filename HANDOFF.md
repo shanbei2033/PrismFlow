@@ -1,130 +1,59 @@
-# PrismFlow 开发交接 | v4 内测
+# PrismFlow 开发交接 | v10 私人内测
 
-## 1. 交付标识
+本次基于 [v9 私测源码快照](docs/V10-ACCEPTANCE.md)，保留原有 QA 应用 ID。对照基准：v9 基于 v8 恢复版，新增[桌面歌词移植](docs/DESKTOP-LYRICS.md)与 [AMLL 逐字歌词](docs/AMLL-LYRICS.md)。两项不属于旧 v8 APK；AMLL 仅在 Debug 中提供独立开关。
 
-| 项目 | 值 |
+## 版本与范围
+
+- 源码起点：已保留的 v5 提交 `cca440bde3f9b83d8a8c2ae56ec85d0a169322ce`。v6 的原源码未找回；不能把 v8 写成该源码的直接后继。v6 安装包及仅替换 Pf 图标的同版安装包仍保留。
+- v10 应用 ID：`io.github.shanbei2033.prismwave.nativeapp.prismflowqa`。源码声明 `0.1.0-prismflow-internal.10`，versionCode 10，minSdk 29，targetSdk 36。
+- 构建：JDK 21、Gradle 8.13、AGP 8.13.2、Kotlin 2.3.10、Compose 1.10.3、Media3 1.8.1、Android SDK Platform 36、Build Tools 36.0.0。
+- 当前版本的签名、包指纹和实测独立记录。未填入本次设备证据的操作均为待验，不沿用旧版结果。
+
+## v10 开发说明
+
+- [逐行验收清单](docs/V10-ACCEPTANCE.md)包含缓存、流派、头像、封面清晰度、六色、查词、字号、弹窗、标题和安装升级。
+- 本人私测版使用下列三个构建属性。只在首两项同时启用且没有保存对应偏好时，默认打开自动查词、AMLL 和网易云；原来关闭过的选项优先。最后一项仅提供可选图源，使用前需单独选择。
+- 聊天记录中的 APK 与宿主检测数字不可套用到新源码。
+
+## 历史记录：v9 私测
+
+- APK 文件：PrismFlow-v9-AMLL-private.apk，SHA-256 为 3fa3e5d09e3a35e1bf92e40618a9baba2dcd4737d05768efbc8d4bb78f6a0b17。
+- Gradle 单元测试：27 组，132 项，失败 0，错误 0，跳过 0。复跑使用 135 首合成 MP3／FLAC 与两首额外 Ogg／Opus。这是宿主 JVM 结果，不含手机安装、UI、手势或在线播放验收。
+- 这次私测确认以 AMLL 为独立来源，不等待 QQ 官方歌词。开启 AMLL 时会同时启用 LRCLIB；网易云和 Unison 需单独选择，私测配置不授权公开发布。
+
+## 保留用户数据
+
+同一应用 ID 和相同证书是覆盖安装的必要条件，不代表升级已通过。先在独立 Android 测试设备验证：旧版授权一个合成音乐目录，建立收藏、歌单及手选封面后，从 v9 覆盖安装同一签名的 v10。对照曲库条目、目录授权、收藏、歌单、封面和播放队列；还要冷启动两次确认。不要删除用户已有版本，不清数据，不把用户库拷出设备做测试。出厂版签名与本地调试签名不混用。
+
+曲库自动补齐写入应用内信息，不改原文件的标签、音频或者用户选定的结果。在线请求需要明确授权，只发送查询当前歌曲或当前艺人所需的数据；不上传音频、照片原文件、文件路径、全库或者账号信息。QQ 音乐及网易云音乐的 Android 接口资格未核实，不能把桌面端可调用路径当成授权，也不能填假歌词。
+
+普通 Debug 可按需开启 AMLL，Release 不开放此入口。仅供个人使用的私有 Debug 可用 `gradle :app:assembleDebug -PprismflowPersonalLyrics=true` 加入 Unison；默认关闭，Release 始终关闭。应用内再次确认后才会联网查询，返回结果保留来源与贡献者信息，不打包歌词样本、账号或密钥。用已知公开曲目核对直接 ID、纯歌名搜索、超时回退、撤销同意和重启后的设置；仅证明服务请求成功不代表 Android 播放页已验收。
+
+## v10 设备验收
+
+下表为验收条件，均用同一交付 APK。单元测试通过和静态截图分别记录，不用前者证明设备手势、用后者证明动画或流畅度。
+
+| 范围 | 最小验收操作 |
 | --- | --- |
-| APK | `PrismFlow-0.1.0-internal-4.apk`，38,438,007 字节 |
-| APK SHA-256 | `b8ab3160ef5c27af7f6d1862fc607cb9195958459fd92f8fa34800e3248b0671` |
-| QA 证书 SHA-256 | `9c2135183f1431150062a29c68f807762853fe4e0b9c12af666e9e784e6fb7e1` |
-| 应用 | PrismFlow；`io.github.shanbei2033.prismwave.nativeapp.prismflowqa` |
-| 版本 | `0.1.0-prismflow-internal.4`，versionCode 4，minSdk 29，targetSdk 36 |
-| 构建基线 | JDK 21 / Gradle 8.13 / AGP 8.13.2 / Kotlin 2.3.10 / Compose 1.10.3 / Media3 1.8.1；SDK Platform 36、Build Tools 36.0.0 |
-| 桌面对照 | [PrismWave v2.4.0](https://github.com/shanbei2033/PrismWave/releases/tag/v2.4.0)，源码参照提交 `d2f7b8335a518c38200051664cb74ed3d7fde0f4` |
+| 安装与启动 | 从实际 APK 校验 SHA-256、签名和版本；干净安装后冷启动。记录完整启动结果和系统超时。覆盖升级另测，不以干净安装替代。 |
+| Full Play 退出 | 播放合成歌，从曲库或首页进 Full Play。分别点左上返回、系统返回、下拉松手：底部应露出原界面，同一张封面连续缩回 Dock；短下拉应回弹。用短录屏证明，左右歌词／队列滑动仍能切页。 |
+| 封面取色 | 顺序播放冷色、暖色和低饱和度的已知嵌入封面；背景随实际图变化，恢复或手选新封面后重算，不能永久用备用色。截图用于比颜色，动效另用录屏。进度条未播段应跟随背景，已播段白色且不画深色轮廓。 |
+| 艺人／缺标签 | 用至少一个已知能返回合法结果的公共艺人；合成合作署名应拆开，不损坏短标点单体艺人键。验证在线命中、超时缓存、无遮挡长按徽章、手选头像重开仍保留。只含歌名的合成曲目测试尝试补封面、艺人和专辑，匹配错误可用手动值覆盖。 |
+| 歌词 | 用手选 LRC、嵌入歌词、目录内同名 LRC 分开测；仅有歌名也要开始授权后的在线查询，不要求手按。分别测匹配的定时歌词、仅有纯文本、同名歧义、确定无结果、断网及超时。查询中或来源异常不写成「没有歌词」。 |
+| 首页与 HITS | 首页验证顶栏、分区、横幅为独立文案；渠道和流派详情不显示「仅曲目信息」的小字，无法播放的出错提示仍保留。分别令 Pop、R&B／灵魂乐首图请求失败，确认备用来源与已有效缓存；真实联网装置才确认线上图。HITS 封面不叠「Prism Wave Radio」，刷新图标和动作单独验证。 |
+| 版式回归 | 保留曲库搜索、专辑、艺人、歌单等已认可入口和双层 Dock；用浅色／深色和小屏试走。桌面图标以白底大写 P＋小写 f 核对；应用间不共用音乐授权。 |
+| 液态玻璃 | 从设置分别开启、关闭并重开应用，确认开关可保留。分别验证硬件折射路径和标准兼容样式；系统动效从开启改为减少时不用重启。没有支持折射的设备就只记兼容测试，不能说折射已验。 |
 
-## 2. 实测到哪一步
+`tools/make-metadata-fixtures.py` 用于重建合成音频。按脚本提示准备 Python 3、FFmpeg 和 ffprobe，在空目录生成。备份源码不包含生成音频；任何实拍不露出用户的账号、库、目录或设备信息。
 
-- **v4 宿主检查完成：** 48/48 项单元测试通过，无跳过。APK 对齐、V2 签名、Manifest 和上述文件指纹已核对。纯逻辑检查涉及元数据合并、队列模式、本地歌词解析、首页数据和 UI 策略。目录、框架、触控和实际播放未由宿主测试覆盖。
-- **v4 Android 11 未运行：** APK 已传入云模拟器，设备内文件的 SHA-256 与交付 APK 一致。安装过程中 Android 系统进程崩溃，PackageManager 返回 `Broken pipe (32)`。没有确认安装成功，没有启动应用，没有 v4 截图。135 首扫描、实际切歌、歌词滚动、动效、性能和 Android 在线请求都未在 v4 上跑通。Android 10 和硬件加速的 Android 13+ 路径也未运行。
-- **更早的 v3 Android 11 验证单独记录：** 曾通过系统选择器导入两首本地音乐、观察播放进度、打开 Full Play 两侧页面并切换深浅主题。旧版实测不能代替 v4。
-- **真实数据源探测：** 云端分别请求官方公开首页原始地址和 GitHub Contents 接口，两处返回字节相同的 schema 8 响应（223,973 字节，榜单 100 条，全响应中有 33 个流媒体地址）。这是云端一次探测，不是用户手机的联网或播放结果。公开元数据不等于每首都有可播来源。
-- **实际合成媒体：** 宿主 `ffprobe` 检查了 130 首 MP3/FLAC/M4A：文件编号 054–063 特意只留标题，其他 120 首有艺人、专辑和嵌入封面。另有五首较长音频，其中中间一首带同名 LRC。云模拟器在本轮安装失败时未挂载共享音乐存储，这批文件没有被 v4 导入。
-
-## 3. 代码中已落地的改动
-
-| 模块 | v4 源码现在做什么 | 后续须实测 / 明确缺口 |
-| --- | --- | --- |
-| 首页、联网 | 进入时有已验证网络就开首页，无网进曲库；无在线开关、无「继续听」。「今日趋势」使用同一官方数据的两条访问路径，有超时/响应/格式等错误分类；保留最近可用榜单，每日专辑独立加载。横幅后为「为你推荐」「每日专辑」「频道」「流派探索」。 | 用用户网络重测「今日趋势」；核对「流派探索」与桌面探索模块的数据和文案。目前没有伪造推荐，新装或缺数据时「为你推荐」可实际为空。 |
-| 曲库与封面 | 扫描按稳定歌曲身份合并。旧标签已知时，稀疏读取不清空；可复用有效缓存封面。手动和目录扫描重新读取已授权文件。曲目操作由长按菜单提供，保留可访问入口；专辑留在曲库。 | 区分原文件真的缺标签、权限/解码读取失败与应用丢标签。未确认用户观察的第 55 首附近的原因；用真实设备验证冷缓存、重扫、排序和长列表性能。 |
-| 搜索、艺人、歌单 | 首页放大镜在设置左侧；原底部搜索位置改为艺人，使用大圆图。歌单用大卡片，默认首位「我最爱的」映射收藏，移除重复入口。封面支持取色/拼贴；无任何封面可取时用确定的渐变占位。 | 验证旧逻辑内的收藏去重、清空/再次加歌以及大字体布局；旧包数据不自动迁移。 |
-| 播放、队列 | 点歌按当前视图的过滤和显示顺序建立队列，所点歌曲为起点；使用 Media3 时间线切歌。单按钮依次切换顺序 → 列表循环 → 单曲循环 → 随机。快照恢复不主动开始播放。 | 用较长文件验证前后切歌、启动恢复、锁屏、队列首尾和切模式不重播。 |
-| Dock 与 Full Play | Dock 放封面、播放/暂停和下一首，队列在 Full Play。封面页左滑歌词，右滑队列；合适尺寸的横屏支持选择并排。加入进入/退出过渡、封面触控回弹、两到三种封面色的慢速流光和换歌渐变；白色细进度条扩大触摸区域。 | 运行后拍深浅主题、横竖屏；录短片看流光、进入/退出、触摸冲突、关动效后表现。折射仅走 API 33+ 硬件路径，旧系统是半透明降级。 |
-| 歌词 | 优先使用手选 LRC，再尝试支持的带时间戳的嵌入 ID3 歌词（USLT 中 LRC 或 SYLT），然后匹配已授权同目录同名 LRC。歌词长按可打开工具、选择来源、调时间偏移。 | 「搜索歌词」会提示尚未配置在线歌词来源；不能当作能在线搜索。未验证设备读取，同名查找只访问系统已授权目录。 |
-| 设置 | 文件管理集中在设置，固定在线缓存目录，用数字设置上限，可单独清除在线缓存。日志可手动保存于下载目录。深浅主题加入过渡；音频输出仍由 Android 管理，本轮不改路线。 | 到系统文件应用核对日志能取得且无敏感信息；验证清缓存不会影响曲库与歌单；检查小屏和中文文案。 |
-
-### 维护入口
-
-- `MainActivity.kt` 接应用启动、系统文件选择、应用动作和状态；`NativeConnectivity.kt` 处理网络状态，`NativeDiagnostics.kt` 管诊断。
-- `catalog/` 管授权导入、标签与歌词解析、首页和公开搜索；`playback/` 管 Media3 会话、队列、缓存与续播快照；`hits/` 对接公开电台时刻表。
-- `ui/PrismNativeApp.kt` 管导航和 Dock；`PrismMobilePages.kt` 管首页/曲库/歌单/设置；`PrismFullPlay.kt`、`PrismAmbientArt.kt`、`PrismPalette.kt`、`PrismGlassSurface.kt` 管全屏、取色和玻璃。配套宿主测试在 `app/src/test/`。许可和第三方归属见仓库根目录。
-
-## 4. 接手后怎么在设备跑
-
-1. **验包。** 核对 SHA-256（macOS/Linux 用 `shasum -a 256` 或 `sha256sum`；Windows PowerShell 用 `Get-FileHash -Algorithm SHA256`）。用 Android SDK Build Tools 的 `apksigner verify --verbose --print-certs 文件名.apk` 核对证书。选择独立 QA 设备或干净模拟器，显式指定序列号；安装后从启动器开 PrismFlow。设备系统崩溃则换健康环境或实际手机，不把文件传输成功写成应用已运行。
-2. **首页。** 已能访问 Internet 时首次冷启动进首页；保存「今日趋势」横幅、推荐、每日专辑和错误/重试的实际表现。用可用的公开来源实际点播并确认进度前进。关闭 Wi-Fi/移动数据冷启动应进曲库；播放中断网不强行跳页；恢复网络后手动重试或重新进入首页。仅能加载列表、不支持播放的条目标明原因。
-3. **135 首。** 按下一节制作无个人数据的样本。先用「设置 → 本地曲库 → 导入音乐文件」选少量，再添加整组文件夹。排序要记录：核对按文件编号识别的 053、054–063、064 和 100+，不能拿「第几行」代替文件身份。已嵌艺人、专辑、封面的行全部应读出；有意缺标签的行应如实显示。切换排序、停止后重开、重新扫描。再次加入同一来源时检查无重复、收藏和已有元数据未丢；在小屏快速滑，记录首次/二次见封面耗时与滚动卡顿。
-4. **从列表到播放。** 把长样本筛出来，点中间的 `Queue-03`，全屏右滑核对队列和起点。通过 Full Play 或系统媒体通知切到上/下一首，验证切到 `Queue-02` / `Queue-04` 和实际声音/进度；再测过滤顺序、队列尾部、四种模式、锁屏控制。暂停后重启，恢复进度但不自动播。进入 HITS 再返回，核对原队列恢复。
-5. **歌词两种入口。** 从单选文件导入 `queue-03.mp3` 时，不期待自动能读邻居。进入 Full Play 左滑歌词，长按歌词工具并通过系统选择器手选 `queue-03.lrc`，查看同步、高亮、长按和偏移。再用另一个干净测试 profile 添加包含两者的文件夹，确认无需手选即可读同名 LRC；老记录不能侧扫时，重新授予文件夹并重扫。同一个测试 profile 若保留手选过的关联，会优先命中手选，不能拿它证明自动发现。单独加入有已知时间戳的嵌入 ID3 样本测试优先级和快速切歌。无歌词、文件损坏或权限撤回应给可理解结果，不跨授权目录搜。
-6. **界面及留档。** 收集首页、曲库、艺人、歌单、Dock，以及 Full Play 封面、歌词、队列的同版本实拍；验证亮/暗、小屏/大字、旋转、TalkBack 与系统减少动效。测试 Android 10/11 的玻璃降级和 Android 13+ 真机折射，实测帧耗后再评价性能。记录设备型号、系统、包 SHA、结果；真实截图和片段不得露出测试者账号、音乐库或设备隐私。按 [路线图](ROADMAP.md) 标记失败或未测项。
-
-### 可重建的 135 首样本
-
-以下方案重建相同的边界与格式分布，生成全新的音频字节，不需要旧 QA 样本。需要 Python 3 和带 `libmp3lame` 的 FFmpeg/ffprobe。生成 130 首短测试音（其中 054–063 无艺人/专辑/封面），另加五首足够完成切歌的长测试音、封面两套色和中间曲目的 `.lrc`。在空工作目录运行，把生成的 `PrismFlow-QA135` 复制到手机的「Music」下，再通过系统文件选择器授权这个目录。不要把样本目录或用户歌曲提交到仓库。
+## 构建与恢复
 
 ```sh
-python3 - <<'PY'
-import json
-import subprocess as sp
-import struct
-import tempfile
-import zlib
-from pathlib import Path
-
-out = Path("PrismFlow-QA135")
-out.mkdir()  # 已有同名目录时停下，避免覆盖
-fmt = {"flac": "flac", "m4a": "aac", "mp3": "libmp3lame"}
-
-def png(path, base):
-    def chunk(kind, body):
-        return (struct.pack(">I", len(body)) + kind + body
-                + struct.pack(">I", zlib.crc32(kind + body)))
-    rows = bytearray()
-    for y in range(96):
-        rows.append(0)
-        for x in range(96):
-            rows.extend(min(255, c + x // 3 + y // 4) for c in base)
-    path.write_bytes(b"\x89PNG\r\n\x1a\n"
-                     + chunk(b"IHDR", struct.pack(">IIBBBBB", 96, 96, 8, 2, 0, 0, 0))
-                     + chunk(b"IDAT", zlib.compress(rows))
-                     + chunk(b"IEND", b""))
-
-def write(target, duration, title, group=None, cover=None, codec=None):
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
-           "-f", "lavfi", "-i", f"sine=frequency=330:sample_rate=44100:duration={duration}"]
-    if cover:
-        cmd += ["-i", str(cover)]
-    cmd += ["-map", "0:a:0", "-map_metadata", "-1", "-c:a",
-            codec or fmt[target.suffix[1:]], "-metadata", f"title={title}"]
-    if cover:
-        cmd += ["-map", "1:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic",
-                "-metadata", f"artist=QA {group} Artist", "-metadata", f"album=QA {group} Album"]
-    sp.run(cmd + [str(target)], check=True)
-
-with tempfile.TemporaryDirectory() as d:
-    blue, violet = Path(d) / "blue.png", Path(d) / "violet.png"
-    png(blue, (8, 55, 125))
-    png(violet, (116, 22, 94))
-    for n in range(1, 131):
-        ext = ("flac", "m4a", "mp3")[(n - 1) % 3]
-        tagged = not 54 <= n <= 63
-        write(out / f"{n:03}.{ext}", .18, f"Fixture {n:03}",
-              "Blue" if tagged else None, blue if tagged else None)
-    for n, (ext, codec) in enumerate(
-            (("m4a", "alac"), ("flac", "flac"), ("mp3", "libmp3lame"),
-             ("m4a", "aac"), ("mp3", "libmp3lame")), 1):
-        group, cover = ("Blue", blue) if n in (1, 2, 4) else ("Violet", violet)
-        write(out / f"queue-{n:02}.{ext}", 55, f"Queue-{n:02}", group, cover, codec)
-    (out / "queue-03.lrc").write_text(
-        "[00:01.00]Synthetic lyric one\n[00:08.50]Synthetic lyric two\n"
-        "[00:24.00]Synthetic lyric three\n", encoding="utf-8")
-
-files = sorted(p for p in out.iterdir() if p.suffix[1:] in fmt)
-assert len(files) == 135
-for p in files:
-    m = json.loads(sp.check_output(["ffprobe", "-v", "error", "-of", "json",
-                                   "-show_format", "-show_streams", str(p)]))
-    tags = {k.lower(): v for k, v in m["format"]["tags"].items()}
-    number = int(p.stem) if p.stem.isdigit() else 0
-    tagged = not 54 <= number <= 63
-    assert tags.get("title"), p
-    assert bool(tags.get("artist")) == bool(tags.get("album")) == tagged, p
-    assert any(s.get("disposition", {}).get("attached_pic") for s in m["streams"]) == tagged, p
-print(f"{len(files)} audio files; 10 deliberately sparse tags; 1 matching LRC")
-PY
+gradle -PprismflowOwnerWordLyricsDefaults=true -PprismflowPersonalNetEaseLyrics=true -PprismflowPersonalArtwork=true :app:testDebugUnitTest :app:assembleDebug
 ```
 
-## 5. 签名、并行安装和数据
+如需完整运行元数据测试，先执行 python3 tools/make-metadata-fixtures.py /tmp/pf10-samples，并在 Gradle 命令前设置环境变量 PRISMFLOW_METADATA_FIXTURES=/tmp/pf10-samples。
 
-旧原生 v3 的应用 ID 是 `io.github.shanbei2033.prismwave.nativeapp`，旧 QA 签名私钥不可用。v4 使用新的应用 ID 和 QA 证书，设计为与旧版并行安装，**不是覆盖升级**。旧应用的曲库索引、歌单、收藏、缓存、账号和 SAF 文件授权都不会自动搬到 v4。保留旧版和原始文件；在新包中通过文件选择器重新授权，需要的歌单/收藏仍留在旧版直到迁移验证通过。不要清除旧版数据、卸载旧包或承诺一个未验证的迁移路径。本地贡献者调试包同为 v4 应用 ID，证书不同，请用干净的测试环境，不能强行覆盖内测包。
+用源码备份核对提交、树和压缩包 SHA-256 后在独立目录解压。源码以已核对的 v9 私人测试快照为准，并保留构建配置、许可证和测试脚本；不含签名私钥、本机配置、日志、构建缓存、用户媒体、录屏或二进制安装包。开发者用自己的 SDK 和调试签名构建，结果不保证与维护者的签名包字节一致。若有新整合版本，在卸载或重配测试环境前先备份已提交源码，并验证另一干净目录可恢复。
 
-正式发布前固定应用 ID、签名、升级与备份策略，在测试副本上证明迁移能保留数据。交付源码只供重建应用内容，不含 QA 私钥、账号、媒体样本、个人路径、构建输出或调试日志。重建的 APK 签名和文件指纹可与本次维护者包不同。
+旧版测试记录仅供回归对照。

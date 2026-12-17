@@ -1,0 +1,309 @@
+package io.github.shanbei2033.prismwave.nativeapp.catalog
+
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.URLEncoder
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONException
+import org.json.JSONObject
+
+/**
+ * Personal, explicitly enabled desktop compatibility path only. The Windows PrismWave sources
+ * are LyricsService.cs (GetNeteaseCandidate, SearchNeteaseLyricsAsync, FetchNeteaseLyricsAsync)
+ * and LyricsParser.cs (ParseYrc), revision d2f7b8335a51. This is not a licensed Android SDK.
+ * No account, cookie, referrer injection, mirror, redirects, client key, or playback access.
+ */
+internal data class DesktopNetEaseHit(
+    val result: OnlineLyricResult,
+    val wordSynced: Boolean = false
+)
+
+private const val Host = "music.163.com"
+private const val MaxText = 96 * 1024
+private const val MaxLines = 2_000
+private val validId = Regex("[1-9][0-9]{0,19}")
+private val feat = Regex("""\b(?:feat(?:uring)?|ft)\b\.?""", RegexOption.IGNORE_CASE)
+private val yrcLine = Regex("""^\[([0-9]{1,8}),[0-9]{1,8}]""")
+private val yrcTag = Regex("""\(([0-9]{1,8}),([0-9]{1,8}),[0-9]{1,8}\)""")
+
+
+private fun identity(value: String) = canonical(value).filter { it.isLetterOrDigit() }
+private fun artists(value: String) = feat.replace(canonical(value), "&")
+    .split('&', '/', '\\', ',', '，', '、', ';', '；', '·', '~')
+    .map(::identity).filter(String::isNotBlank).toSet()
+
+private fun unavailable(reason: OnlineLyricIssue) = DesktopNetEaseHit(OnlineLyricResult.Unavailable(reason))
+private class Invalid(val reason: OnlineLyricIssue = OnlineLyricIssue.INVALID_RESPONSE) : Exception()
+
+private data class Candidate(
+    val id: String, val title: String, val artist: String, val album: String, val seconds: Double?
+) {
+    fun accepts(key: OnlineLyricKey): Boolean {
+        if (identity(title).isEmpty() || identity(title) != identity(key.title)) return false
+        val known = key.artist
+        if (known != null) {
+            val exactName = identity(known).isNotEmpty() && identity(known) == identity(artist)
+            val knownArtists = artists(known)
+            if (!exactName && (knownArtists.isEmpty() || knownArtists != artists(artist))) return false
+        }
+        val hint = key.durationSeconds ?: return true
+        // An untagged recording needs a tighter time window than an exact title + artist.
+        val actual = seconds ?: return known != null
+        return abs(hint - actual) <= (if (known == null) 2.0 else 10.0)
+    }
+
+    fun score(key: OnlineLyricKey): Int {
+        val delta = if (key.durationSeconds == null || seconds == null) Double.MAX_VALUE
+            else abs(key.durationSeconds - seconds)
+        val albumPoints = if (key.album != null && identity(key.album).isNotEmpty() &&
+            identity(key.album) == identity(album)) 12 else 0
+        return albumPoints + when {
+            delta <= 2 -> 16
+            delta <= 5 -> 10
+            delta <= 10 -> 5
+            else -> 0
+        }
+    }
+}
+
+private fun JSONObject.text(name: String) = (opt(name) as? String)?.trim().orEmpty()
+private fun candidate(row: JSONObject): Candidate? {
+    val id = row.optString("id").takeIf(validId::matches) ?: return null
+    val title = row.text("name").takeIf { it.length in 1..512 } ?: return null
+    val group = row.optJSONArray("artists") ?: row.optJSONArray("ar") ?: return null
+    if (group.length() !in 1..64) return null
+    val artist = (0 until group.length()).mapNotNull { i ->
+        group.optJSONObject(i)?.text("name")?.takeIf { it.length in 1..512 }
+    }.joinToString(" / ").takeIf(String::isNotEmpty) ?: return null
+    val album = (row.optJSONObject("album") ?: row.optJSONObject("al"))?.text("name").orEmpty()
+    val ms = row.optDouble("duration").takeIf { it.isFinite() && it > 0 } ?: row.optDouble("dt")
+    if (ms.isFinite() && ms > 3_600_000) return null
+    return Candidate(id, title, artist, album, ms.takeIf { it.isFinite() && it > 0 }?.div(1000.0))
+}
+
+private fun selections(root: JSONObject, key: OnlineLyricKey): List<Candidate> {
+    val result = root.optJSONObject("result") ?: throw Invalid()
+    val rows = result.optJSONArray("songs")
+    if (rows == null) {
+        if (result.optInt("songCount", -1) == 0) return emptyList()
+        throw Invalid()
+    }
+    if (rows.length() > 30) throw Invalid()
+    val decoded = (0 until rows.length()).mapNotNull { i -> rows.optJSONObject(i)?.let(::candidate) }
+    if (decoded.isEmpty() && (rows.length() > 0 || result.optInt("songCount", 0) > 0)) throw Invalid()
+    val matches = decoded.filter { it.accepts(key) }.distinctBy { it.id }
+    if (matches.isEmpty()) return emptyList()
+    if (key.artist == null) {
+        val names = matches.map { artists(it.artist) }.distinct()
+        val durations = matches.mapNotNull { it.seconds }
+        if (names.size != 1 || names.first().isEmpty() ||
+            (matches.size > 1 && (durations.size != matches.size ||
+                durations.maxOrNull()!! - durations.minOrNull()!! > 2.0))) {
+            throw Invalid(OnlineLyricIssue.AMBIGUOUS)
+        }
+    }
+    // With an exact title and artist, desktop's remaining tie-breakers are album and duration.
+    // Limit lyric calls to two, serial, for the one current song on mobile.
+    return matches.sortedWith(compareByDescending<Candidate> { it.score(key) }
+        .thenBy { abs((it.seconds ?: 0.0) - (key.durationSeconds ?: 0.0)) }).take(2)
+}
+
+internal fun parsePlainYrc(contents: String): List<TimedLyric> = parseDesktopYrc(contents, 3_602_000L)
+
+/** Preserve provider timing, including the zero-duration syllable floor used by PrismWave. */
+private fun parseDesktopYrc(text: String, maxMs: Long): List<TimedLyric> {
+    if (text.length > MaxText) return emptyList()
+    return text.removePrefix("\uFEFF").lineSequence().mapNotNull { raw ->
+        val line = raw.trim()
+        val mark = yrcLine.find(line) ?: return@mapNotNull null
+        val start = mark.groupValues[1].toLong()
+        if (start > maxMs) return@mapNotNull null
+        val tags = yrcTag.findAll(line, mark.range.last + 1).toList()
+        if (tags.size !in 1..512) return@mapNotNull null
+        val words = ArrayList<TimedLyricWord>()
+        for ((index, tag) in tags.withIndex()) {
+            val at = tag.groupValues[1].toLong()
+            val length = tag.groupValues[2].toLong().coerceAtLeast(10L)
+            val word = line.substring(tag.range.last + 1, tags.getOrNull(index + 1)?.range?.first ?: line.length)
+            if (at < (words.lastOrNull()?.startMs ?: start) || at + length > maxMs ||
+                word.any { it.isISOControl() && it != '\t' })
+                return@mapNotNull null
+            if (word.isNotEmpty()) words += TimedLyricWord(at, at + length, word)
+        }
+        if (words.none { it.text.isNotBlank() }) null
+        else TimedLyric(start, words.joinToString("") { it.text }, words)
+    }.take(MaxLines).sortedBy { it.startMs }.toList()
+}
+
+private fun parseLyrics(root: JSONObject, seconds: Double?): DesktopNetEaseHit {
+    val limit = ((seconds ?: 3600.0) * 1000).toLong() + 2_000L
+    val yrc = root.optJSONObject("yrc")?.text("lyric").orEmpty()
+    val words = parseDesktopYrc(yrc, limit)
+    if (words.isNotEmpty()) return DesktopNetEaseHit(OnlineLyricResult.Found(words), wordSynced = true)
+    val lrc = root.optJSONObject("lrc")?.text("lyric").orEmpty()
+    if (lrc.length > MaxText) throw Invalid()
+    if (lrc.isNotBlank()) {
+        val clean = lrc.lineSequence()
+            .filterNot { it.trimStart().startsWith("{") }.joinToString("\n")
+        val parsed = parseLocalLyricText(clean)
+        val timed = parsed.lines.filter { it.startMs <= limit }.take(MaxLines)
+        if (timed.isNotEmpty()) return DesktopNetEaseHit(OnlineLyricResult.Found(timed),
+            wordSynced = timed.any { it.words.isNotEmpty() })
+        if (parsed.plainLines.isNotEmpty()) return DesktopNetEaseHit(
+            OnlineLyricResult.Found(emptyList(), parsed.plainLines.take(MaxLines)))
+        throw Invalid()
+    }
+    return when {
+        root.optBoolean("nolyric") -> unavailable(OnlineLyricIssue.INSTRUMENTAL)
+        root.optBoolean("uncollected") -> unavailable(OnlineLyricIssue.NOT_FOUND)
+        else -> throw Invalid()
+    }
+}
+
+internal class DesktopNetEaseLyrics(
+    private val request: suspend (URL) -> LyricHttpResult = { requestLyricsHttps(it, Host) },
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val spacingMs: Long = 300L
+) {
+    private data class Query(val key: OnlineLyricKey, val directId: String?)
+    private data class Entry(val hit: DesktopNetEaseHit, val expires: Long)
+    private val mutex = Mutex()
+    private val cache = LinkedHashMap<Query, Entry>(16, .75f, true)
+    private var retryAt: Long? = null
+    private var nextAt: Long? = null
+
+    suspend fun get(key: OnlineLyricKey): OnlineLyricResult = lookup(key).result
+    suspend fun byId(key: OnlineLyricKey, providerTrackId: String): OnlineLyricResult =
+        lookup(key, providerTrackId).result
+
+    /** Call when opting out. Do not drop the provider's backoff period. */
+    suspend fun clear() = mutex.withLock { cache.clear() }
+
+    /** Direct IDs must originate from a NetEase catalog track, never arbitrary file paths. */
+    suspend fun lookup(key: OnlineLyricKey, providerTrackId: String? = null): DesktopNetEaseHit =
+        withContext(Dispatchers.Default) {
+            if (providerTrackId != null && !validId.matches(providerTrackId))
+                return@withContext unavailable(OnlineLyricIssue.MISMATCH)
+            val query = Query(key, providerTrackId)
+            mutex.withLock {
+                cache[query]?.takeIf { nowMs() < it.expires }?.let { return@withLock it.hit }
+                cache.remove(query)
+                val outcome = try {
+                    withTimeoutOrNull(12_000L) {
+                        if (providerTrackId != null) fetch(providerTrackId, key.durationSeconds)
+                        else find(key)
+                    } ?: unavailable(OnlineLyricIssue.TIMEOUT)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Invalid) {
+                    unavailable(e.reason)
+                } catch (_: JSONException) {
+                    unavailable(OnlineLyricIssue.INVALID_RESPONSE)
+                } catch (_: java.nio.charset.CharacterCodingException) {
+                    unavailable(OnlineLyricIssue.INVALID_RESPONSE)
+                } catch (_: SocketTimeoutException) {
+                    unavailable(OnlineLyricIssue.TIMEOUT)
+                } catch (_: IOException) {
+                    unavailable(OnlineLyricIssue.NETWORK)
+                }
+                currentCoroutineContext().ensureActive()
+                val ttl = when (val result = outcome.result) {
+                    is OnlineLyricResult.Found -> 15 * 60_000L
+                    is OnlineLyricResult.Unavailable -> if (result.issue.definitive) 60_000L else 0L
+                }
+                if (ttl != 0L) {
+                    cache[query] = Entry(outcome, nowMs() + ttl)
+                    while (cache.size > 16) cache.remove(cache.keys.first())
+                }
+                outcome
+            }
+        }
+
+    private suspend fun find(key: OnlineLyricKey): DesktopNetEaseHit {
+        var choices = search(key)
+        if (choices.isEmpty()) key.withoutTrackNumber()?.let { choices = search(it) }
+        if (choices.isEmpty()) return unavailable(OnlineLyricIssue.NOT_FOUND)
+        var best: DesktopNetEaseHit? = null
+        for (candidate in choices) {
+            val hit = try {
+                val previous = best
+                if (previous?.result is OnlineLyricResult.Found) {
+                    withTimeoutOrNull(2_000L) { fetch(candidate.id, key.durationSeconds ?: candidate.seconds) }
+                        ?: return previous
+                } else fetch(candidate.id, key.durationSeconds ?: candidate.seconds)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                if (e !is Invalid && e !is IOException && e !is JSONException) throw e
+                if (best?.result is OnlineLyricResult.Found) return requireNotNull(best)
+                throw e
+            }
+            if (hit.wordSynced) return hit
+            if (hit.result is OnlineLyricResult.Found) {
+                if (hit.result.lines.isNotEmpty() || best?.result !is OnlineLyricResult.Found) best = hit
+            } else if (best == null) best = hit
+        }
+        return best ?: unavailable(OnlineLyricIssue.NOT_FOUND)
+    }
+
+    private suspend fun search(key: OnlineLyricKey): List<Candidate> {
+        // Re-validate even if callers constructed/copied a key without going through from().
+        val sanitized = OnlineLyricKey.from(key.title, key.artist.orEmpty(), "", 0)
+            ?: throw Invalid(OnlineLyricIssue.MISMATCH)
+        val query = listOfNotNull(sanitized.title, sanitized.artist).joinToString(" ")
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        return selections(read("/api/cloudsearch/pc?s=$encoded&type=1&limit=30&offset=0"), key)
+    }
+
+    private suspend fun fetch(id: String, seconds: Double?): DesktopNetEaseHit {
+        require(validId.matches(id))
+        val data = read("/api/song/lyric/v1?id=$id&cp=false&tv=-1&lv=-1&rv=-1&kv=-1&yv=-1&ytv=-1&yrv=-1")
+        return parseLyrics(data, seconds)
+    }
+
+    private suspend fun read(path: String): JSONObject {
+        val now = nowMs()
+        if (retryAt?.let { it > now } == true) throw Invalid(OnlineLyricIssue.THROTTLED)
+        nextAt?.let { if (it > now) delay(it - now) }
+        currentCoroutineContext().ensureActive()
+        val response = try {
+            request(URL("https://$Host$path"))
+        } finally {
+            nextAt = nowMs() + spacingMs.coerceIn(0L, 2_000L)
+        }
+        if (response.status == 429 || response.status == 503) throttle(response)
+        if (response.status != 200) throw Invalid(OnlineLyricIssue.PROVIDER)
+        val bytes = response.body ?: throw Invalid()
+        if (bytes.size > 512 * 1024 ||
+            !response.contentType.orEmpty().substringBefore(';').trim().equals("application/json", true))
+            throw Invalid()
+        val root = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
+        return when (root.optInt("code", -1)) {
+            200 -> root
+            429, 503 -> throttle(response)
+            -1 -> throw Invalid()
+            else -> throw Invalid(OnlineLyricIssue.PROVIDER)
+        }
+    }
+
+    private fun throttle(response: LyricHttpResult): Nothing {
+        val wait = parseRetryAfterMilliseconds(response.retryAfter, System.currentTimeMillis()) ?: 60_000L
+        val now = nowMs()
+        retryAt = if (now > Long.MAX_VALUE - wait) Long.MAX_VALUE else now + wait
+        throw Invalid(OnlineLyricIssue.THROTTLED)
+    }
+
+    companion object {
+        val shared by lazy { DesktopNetEaseLyrics() }
+    }
+}

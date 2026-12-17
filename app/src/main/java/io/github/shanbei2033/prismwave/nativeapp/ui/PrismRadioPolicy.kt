@@ -10,7 +10,8 @@ data class PrismRadioState(
     val canStart: Boolean = false,
     val artworkUri: String? = null,
     val elapsedMs: Long = 0L,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val buffering: Boolean = false
 )
 
 internal enum class RadioPhase {

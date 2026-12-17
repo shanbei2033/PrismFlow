@@ -1,0 +1,181 @@
+package io.github.shanbei2033.prismwave.nativeapp.ui
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.util.LruCache
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.Dp
+import androidx.core.graphics.drawable.toBitmap
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import coil.size.Scale
+import io.github.shanbei2033.prismwave.nativeapp.catalog.AndroidMetadataCover
+import io.github.shanbei2033.prismwave.nativeapp.catalog.MaxTagArtworkBytes
+import io.github.shanbei2033.prismwave.nativeapp.catalog.readEmbeddedAudioTags
+import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal data class PrismPlayerArt(val bitmap: Bitmap?, val mesh: PrismFlowMesh)
+
+// Avoid reading the same audio file on every expand/collapse. Eviction never
+// recycles a bitmap, because the outgoing morph may still reference it.
+private val embeddedCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
+}
+
+private suspend fun readOriginal(context: Context, source: String, key: String, edge: Int): Bitmap? {
+    embeddedCache.get(key)?.let { return it }
+    val resolver = context.contentResolver
+    val uri = Uri.parse(source)
+    if (uri.scheme != "content") return null
+    val native = try {
+        MediaMetadataRetriever().use { reader ->
+            resolver.openAssetFileDescriptor(uri, "r")?.use { fd ->
+                if (fd.declaredLength >= 0L) reader.setDataSource(fd.fileDescriptor, fd.startOffset, fd.declaredLength)
+                else reader.setDataSource(fd.fileDescriptor)
+                reader.embeddedPicture?.takeIf { it.size in 1..MaxTagArtworkBytes }
+            }
+        }
+    } catch (cancelled: CancellationException) { throw cancelled }
+      catch (_: Exception) { null }
+    currentCoroutineContext().ensureActive()
+    val bytes = native ?: resolver.openInputStream(uri)?.buffered()?.use(::readEmbeddedAudioTags)?.artwork
+        ?: return null
+    currentCoroutineContext().ensureActive()
+    return AndroidMetadataCover.decodeCover(bytes, edge).also { embeddedCache.put(key, it) }
+}
+
+private suspend fun decodeUri(context: Context, uri: String, edge: Int, revision: String): Bitmap? {
+    val request = ImageRequest.Builder(context).data(uri).size(edge, edge)
+        .scale(Scale.FIT).allowHardware(false)
+        // The Dock's decoded thumbnail must never satisfy the full-size request.
+        .memoryCacheKey("player-art:" + edge + ":" + uri + ":" + revision)
+        .build()
+    return (context.imageLoader.execute(request) as? SuccessResult)?.drawable?.toBitmap()
+}
+
+private suspend fun tryLoad(block: suspend () -> Bitmap?): Bitmap? = try {
+    block()
+} catch (cancelled: CancellationException) { throw cancelled }
+  catch (_: Exception) { null }
+
+private fun bitmapPalette(bitmap: Bitmap): PrismFlowMesh {
+    val sample = Bitmap.createScaledBitmap(bitmap, 96, 96, true)
+    val pixels = IntArray(96 * 96)
+    try {
+        sample.getPixels(pixels, 0, 96, 0, 0, 96, 96)
+    } finally {
+        if (sample !== bitmap) sample.recycle()
+    }
+    return PrismFlowMesh.sample(96, 96, pixels)
+}
+
+@Composable
+internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlayerArt> {
+    val context = LocalContext.current.applicationContext
+    val edge = ((widthPx + 127) / 128 * 128).coerceIn(384, 1536)
+    val online = LocalArtworkOnline.current
+    val uri = track.artworkUri
+    val audio = track.embeddedArtSource
+    val fallback = remember(track.id) {
+        val ink = identityPalette(track.id).colors.map { it.color().toArgb() }
+        PrismPlayerArt(null, PrismFlowMesh.sample(24, 16, IntArray(384) { ink[(it % 24) / 8] }))
+    }
+    // Reset the visible bitmap synchronously on a song or cover change.
+    return key(track.id, uri, audio, edge) {
+        produceState(fallback, online) {
+            if (uri.isNullOrBlank()) return@produceState
+            val parsed = Uri.parse(uri)
+            val file = parsed.path?.takeIf { parsed.scheme == "file" }?.let(::File)
+            if (parsed.scheme == "https") {
+                // Resolve the same verified alternate and disk entry as the genre grid.
+                // A small in-memory thumbnail is not the final full-screen bitmap.
+                val remote = ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge)
+                if (remote != null) value = withContext(Dispatchers.Default) {
+                    PrismPlayerArt(remote, bitmapPalette(remote))
+                }
+                return@produceState
+            }
+            var loadedRevision: String? = null
+            var attempts = 0
+            while (isActive) {
+                val revision = withContext(Dispatchers.IO) {
+                    file?.let { it.lastModified().toString() + ":" + it.length() }.orEmpty()
+                }
+                if (revision != loadedRevision) {
+                    val art = withContext(Dispatchers.IO) {
+                        val original = if (audio != null) tryLoad {
+                            readOriginal(context, audio, audio + "|" + uri + "|" + revision + "|" + edge, edge)
+                        } else null
+                        val bitmap = original ?: withTimeoutOrNull(7_000L) {
+                            tryLoad { decodeUri(context, uri, edge, revision) }
+                        }
+                        bitmap?.let { PrismPlayerArt(it, bitmapPalette(it)) }
+                    }
+                    if (art != null) {
+                        value = art
+                        loadedRevision = revision
+                        attempts = 0
+                    } else if (++attempts < 3) {
+                        delay(if (attempts == 1) 500L else 1_500L)
+                        continue
+                    } else {
+                        loadedRevision = revision
+                        attempts = 0
+                    }
+                }
+                if (file == null) break
+                // Atomic replacements can retain their path. Watch just this visible file.
+                delay(2_000L)
+            }
+        }
+    }
+}
+
+private val playerScheme = darkColorScheme(
+    onSurface = Color.White, onSurfaceVariant = Color.White.copy(alpha = .88f),
+    primary = Color(0xFFDAD8FF), error = Color(0xFFFFDFD9)
+)
+
+/** The water field compresses highlights in either app theme. Settings keep the app theme. */
+@Composable
+internal fun PlayerForeground(content: @Composable () -> Unit) {
+    MaterialTheme(colorScheme = playerScheme) {
+        CompositionLocalProvider(LocalPrismDark provides true, LocalContentColor provides Color.White, content = content)
+    }
+}
+
+@Composable
+internal fun PlayerArtwork(art: PrismPlayerArt, track: PrismTrack, modifier: Modifier, radius: Dp) {
+    val bitmap = art.bitmap
+    if (bitmap == null) {
+        PrismArtwork(track.artworkUri, modifier, radius, track.title.hashCode())
+    } else {
+        Image(remember(bitmap) { bitmap.asImageBitmap() }, contentDescription = null,
+            modifier = modifier.clip(RoundedCornerShape(radius)), contentScale = ContentScale.Crop,
+            filterQuality = FilterQuality.Medium)
+    }
+}

@@ -1,14 +1,23 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.activity.compose.BackHandler
+import android.animation.ValueAnimator
+import android.os.Build
+import android.os.SystemClock
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -16,6 +25,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -23,95 +33,317 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
+private enum class PlayerTransition { Opening, Idle, Pulling, Returning, Closing }
+
+private class ArtworkAnchors {
+    var scene: LayoutCoordinates? = null
+    var cover: LayoutCoordinates? = null
+}
+
 @Composable
-internal fun PrismFullPlay(state: PrismUiState, action: (PrismAction) -> Unit,
-    coverMotion: (Modifier) -> Modifier = { it }, onClose: () -> Unit) {
+internal fun PrismFullPlay(
+    state: PrismUiState,
+    action: (PrismAction) -> Unit,
+    // Kept for the previous app-shell call until the new measured Dock supplies its bounds.
+    coverMotion: (Modifier) -> Modifier = { it },
+    dockCoverBounds: Rect = Rect.Zero,
+    onClose: () -> Unit,
+) {
     val track = state.current ?: return
     val pager = rememberPagerState(initialPage = 1) { 3 }
     val scope = rememberCoroutineScope()
     var menu by rememberSaveable { mutableStateOf(false) }
-    var lyricTools by rememberSaveable { mutableStateOf(false) }
+    var lyricTools by rememberSaveable(track.id) { mutableStateOf(false) }
     var wideOptIn by rememberSaveable { mutableStateOf(false) }
-    val dark = LocalPrismDark.current
-    val palette by rememberPrismPalette(track.artworkUri, track.id, retainDuringLoad=true)
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        PrismAmbientField(Modifier.matchParentSize(), palette, dark, playing = state.playing)
+    val latestClose by rememberUpdatedState(onClose)
+    val density = LocalDensity.current
+    val moves = ValueAnimator.areAnimatorsEnabled()
+    val progress = remember { mutableFloatStateOf(if (moves) 1f else 0f) }
+    var motion by remember { mutableStateOf(if (moves) PlayerTransition.Opening else PlayerTransition.Idle) }
+    var settleJob by remember { mutableStateOf<Job?>(null) }
+    var rawPull by remember { mutableFloatStateOf(0f) }
+    var fullCoverBounds by remember { mutableStateOf(Rect.Zero) }
+    var hostOrigin by remember { mutableStateOf(Offset.Zero) }
+    val anchors = remember { ArtworkAnchors() }
+
+    fun settle(shouldClose: Boolean, springBack: Boolean) {
+        settleJob?.cancel()
+        motion = when {
+            shouldClose -> PlayerTransition.Closing
+            springBack -> PlayerTransition.Returning
+            else -> PlayerTransition.Opening
+        }
+        if (!moves) {
+            progress.floatValue = if (shouldClose) 1f else 0f
+            if (shouldClose) latestClose() else motion = PlayerTransition.Idle
+            return
+        }
+        settleJob = scope.launch {
+            val target = if (shouldClose) 1f else 0f
+            val remaining = abs(target - progress.floatValue)
+            val time = (320f * (.55f + remaining * .45f)).roundToInt()
+            val animation = if (springBack) spring<Float>(stiffness = 480f, dampingRatio = .86f)
+                else tween(durationMillis = time, easing = FastOutSlowInEasing)
+            animate(progress.floatValue, target, animationSpec = animation) { value, _ ->
+                progress.floatValue = value.coerceIn(0f, 1f)
+            }
+            if (shouldClose) latestClose() else motion = PlayerTransition.Idle
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (motion == PlayerTransition.Opening) settle(shouldClose = false, springBack = false)
+    }
+
+    BoxWithConstraints(
+        Modifier.fillMaxSize().clipToBounds().onGloballyPositioned { hostOrigin = it.positionInRoot() }
+            .testTag("prism_full_play").pointerInput(Unit) {
+                // The top overlay wins sibling hit testing even where its scene has moved.
+                // Do not consume here: this ancestor is also in the player controls' hit path.
+                awaitPointerEventScope {
+                    while (true) awaitPointerEvent(PointerEventPass.Final)
+                }
+            },
+    ) {
+        val heightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val dismissDistance = with(density) { 116.dp.toPx() }.coerceAtMost(heightPx * .32f)
+        val dismissVelocity = with(density) { 920.dp.toPx() }
+        val pull = FullPlayPull(
+            canStart = { motion == PlayerTransition.Idle && !menu && !lyricTools },
+            onStart = {
+                settleJob?.cancel()
+                rawPull = 0f
+                motion = PlayerTransition.Pulling
+            },
+            onDrag = { delta ->
+                rawPull = (rawPull + delta).coerceIn(0f, heightPx)
+                progress.floatValue = prismPullProgress(rawPull, heightPx)
+            },
+            onFinish = { velocity, cancelled ->
+                if (motion == PlayerTransition.Pulling) {
+                    val dismiss = !cancelled && prismShouldDismiss(rawPull, dismissDistance, velocity, dismissVelocity)
+                    settle(shouldClose = dismiss, springBack = !dismiss)
+                }
+            },
+        )
         val isWide = maxWidth >= 560.dp && maxWidth > maxHeight
         LaunchedEffect(isWide) { if (!isWide) wideOptIn = false }
         val split = isWide && wideOptIn
         val backAction: () -> Unit = {
             if (lyricTools) lyricTools = false
             else if (menu) menu = false
+            else if (motion == PlayerTransition.Closing) Unit
             else if (!split && pager.currentPage != 1) scope.launch { pager.animateScrollToPage(1) }.let { }
-            else onClose()
+            else settle(shouldClose = true, springBack = false)
         }
         BackHandler(onBack = backAction)
-        Column(
-            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
-        ) {
-            Box(Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 11.dp), contentAlignment = Alignment.Center) {
-                IconTap(Glyph.Back,tr("返回","Back"),Modifier.align(Alignment.CenterStart),onClick=backAction)
-                Text(
-                    if(split)tr("正在播放","Now Playing") else when(pager.currentPage) {
-                        0 -> tr("播放队列","Up Next")
-                        2 -> tr("歌词","Lyrics")
-                        else -> tr("正在播放","Now Playing")
-                    },fontSize=16.sp,fontWeight=FontWeight.SemiBold
-                )
-                IconTap(Glyph.More,tr("播放选项","Playback options"),Modifier.align(Alignment.CenterEnd)){menu=true}
+        val morphing = moves && motion != PlayerTransition.Idle && (split || pager.settledPage == 1) &&
+            dockCoverBounds.width > 0f && dockCoverBounds.height > 0f &&
+            fullCoverBounds.width > 0f && fullCoverBounds.height > 0f
+        val refreshArtworkBounds: () -> Unit = {
+            // Position within the same translated scene: neither the scene's graphics layer
+            // nor gesture-driven vertical offset is part of these logical layout bounds.
+            val scene = anchors.scene?.takeIf { it.isAttached }
+            val cover = anchors.cover?.takeIf { it.isAttached }
+            if (scene != null && cover != null &&
+                (motion == PlayerTransition.Idle || motion == PlayerTransition.Opening)) {
+                val point = hostOrigin + scene.localPositionOf(cover, Offset.Zero)
+                val next = Rect(point.x, point.y, point.x + cover.size.width, point.y + cover.size.height)
+                if (fullCoverBounds != next) fullCoverBounds = next
             }
-            if(split) {
-                Row(Modifier.fillMaxWidth().weight(1f)) {
-                    Box(Modifier.weight(.98f).fillMaxHeight()) { CoverPage(state,action,compact=true,coverMotion=coverMotion) }
-                    Box(Modifier.weight(1.02f).fillMaxHeight()) { LyricsPage(state,action){lyricTools=true} }
-                }
-            } else {
-                // Page 0 is spatially left: a rightward swipe from cover exposes queue.
-                // Page 2 is spatially right: a leftward swipe from cover exposes lyrics.
-                HorizontalPager(state=pager,modifier=Modifier.fillMaxWidth().weight(1f),key={it}){ index ->
-                    when(index) {
-                        0->QueuePage(state,action)
-                        2->LyricsPage(state,action){lyricTools=true}
-                        else->CoverPage(state,action,compact=false,coverMotion=coverMotion)
+        }
+        val marker: (LayoutCoordinates) -> Unit = {
+            anchors.cover = it
+            refreshArtworkBounds()
+        }
+        // The Dock, queue and lists keep their small images. Only the foreground
+        // and its closing morph use this screen-sized, original-resolution load.
+        val artEdge = with(density) { (maxWidth - 44.dp).coerceIn(1.dp, 400.dp).roundToPx() }
+        val art by rememberPlayerArt(track, artEdge)
+        val restingSurface = remember(art.mesh) { prismAmbientSurfaceColor(art.mesh) }
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            val amount = progress.floatValue
+            translationY = heightPx * amount
+        }.onGloballyPositioned {
+            anchors.scene = it
+            refreshArtworkBounds()
+        }) {
+            PrismAmbientField(Modifier.matchParentSize(), art.mesh, movingAllowed = motion == PlayerTransition.Idle, landscape = isWide)
+            PlayerForeground {
+                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    Box(Modifier.fillMaxWidth().height(54.dp).fullPlayPullDown(pull).padding(horizontal = 11.dp),
+                        contentAlignment = Alignment.Center) {
+                        IconTap(Glyph.Back, tr("返回", "Back"), Modifier.align(Alignment.CenterStart), onClick = backAction)
+                        if (!split && pager.currentPage == 0) {
+                            Text(tr("播放队列", "Up Next"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        IconTap(Glyph.More, tr("播放选项", "Playback options"), Modifier.align(Alignment.CenterEnd)) { menu = true }
+                    }
+                    if (split) {
+                        Row(Modifier.fillMaxWidth().weight(1f)) {
+                            Box(Modifier.weight(.98f).fillMaxHeight()) {
+                                CoverPage(state, action, art, compact = true, coverMotion = coverMotion, pull = pull,
+                                    surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
+                            }
+                            Box(Modifier.weight(1.02f).fillMaxHeight()) { LyricsPage(state, action) { lyricTools = true } }
+                        }
+                    } else {
+                        HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth().weight(1f), key = { it }) { index ->
+                            when (index) {
+                                0 -> QueuePage(state, action)
+                                2 -> LyricsPage(state, action) { lyricTools = true }
+                                else -> CoverPage(state, action, art, compact = false, coverMotion = coverMotion, pull = pull,
+                                    surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
+                            }
+                        }
                     }
                 }
             }
         }
+        if (morphing) {
+            val source = fullCoverBounds
+            val end = dockCoverBounds
+            val width = with(density) { source.width.toDp() }
+            val height = with(density) { source.height.toDp() }
+            val baseX = (source.left - hostOrigin.x).roundToInt()
+            val baseY = (source.top - hostOrigin.y).roundToInt()
+            PlayerArtwork(art, track, Modifier.absoluteOffset { IntOffset(baseX, baseY) }
+                .requiredSize(width, height).graphicsLayer {
+                    val t = progress.floatValue
+                    val frame = prismArtworkFrame(
+                        ArtworkFrame(source.left, source.top, source.width, source.height),
+                        ArtworkFrame(end.left, end.top, end.width, end.height),
+                        t,
+                    )
+                    scaleX = (frame.width / source.width).coerceAtLeast(.01f)
+                    scaleY = (frame.height / source.height).coerceAtLeast(.01f)
+                    transformOrigin = TransformOrigin(0f, 0f)
+                    translationX = frame.left - hostOrigin.x - baseX
+                    translationY = frame.top - hostOrigin.y - baseY
+                    shape = RoundedCornerShape((prismUnitLerp(18f, 10f, t) / scaleX).dp)
+                    clip = true
+                }, radius = 0.dp)
+        }
         if (menu) PrismSimpleSheet(tr("播放选项","Playback options"),{menu=false}) {
-            OptionRow(Glyph.Music,tr("封面","Cover")){menu=false;wideOptIn=false;scope.launch{pager.animateScrollToPage(1)}}
-            OptionRow(Glyph.Lyrics,tr("歌词","Lyrics")){menu=false;if(!split)scope.launch{pager.animateScrollToPage(2)}}
+            OptionRow(Glyph.Music, tr("更换封面", "Change cover")) {
+                menu = false
+                scope.launch {
+                    withFrameNanos { }
+                    action(PrismAction.ChooseTrackCover(track))
+                }
+            }
+            OptionRow(Glyph.Artist, tr("编辑艺人和专辑", "Edit artist and album")) {
+                menu = false
+                scope.launch {
+                    withFrameNanos { }
+                    action(PrismAction.EditTrackMetadata(track))
+                }
+            }
+            // Jumping to the current pager index used to dismiss the menu without opening anything.
+            // Keep one destination on the cover, queue, lyrics and wide split layouts alike.
+            OptionRow(Glyph.Lyrics, tr("歌词", "Lyrics"), tr("调整歌词 · 重新查找", "Adjust lyrics · Search again")) {
+                menu = false
+                lyricTools = true
+                if (!split && pager.currentPage != 2) scope.launch { pager.animateScrollToPage(2) }
+            }
             OptionRow(Glyph.List,tr("播放队列","Up Next")){menu=false;wideOptIn=false;scope.launch{pager.animateScrollToPage(0)}}
             if(isWide)OptionRow(Glyph.Expand,if(split)tr("恢复单页","Return to single page")else tr("并排显示封面与歌词","Show cover and lyrics side by side")) {
                 menu=false;wideOptIn=!wideOptIn
             }
-            if(split || pager.currentPage==2)OptionRow(Glyph.Settings,tr("歌词工具","Lyric tools")){menu=false;lyricTools=true}
             OptionRow(if(track.isFavorite)Glyph.HeartFill else Glyph.Heart,
                 if(track.isFavorite)tr("取消收藏","Remove favorite")else tr("收藏","Favorite")){menu=false;action(PrismAction.Favorite(track))}
         }
-        if(lyricTools) PrismSimpleSheet(tr("歌词工具","Lyric tools"),{lyricTools=false}) {
-            OptionRow(Glyph.Search,tr("搜索歌词","Search lyrics")){lyricTools=false;action(PrismAction.SearchLyrics)}
-            OptionRow(Glyph.Lyrics,tr("选择歌词来源","Choose lyrics source")){lyricTools=false;action(PrismAction.ChooseLyrics)}
-            OptionRow(Glyph.Prev,tr("歌词提前 0.2 秒","Show lyrics 0.2 s earlier")){action(PrismAction.SetLyricOffset((state.lyricOffsetMs-200).coerceAtLeast(-120_000L)))}
-            OptionRow(Glyph.Next,tr("歌词延后 0.2 秒","Show lyrics 0.2 s later")){action(PrismAction.SetLyricOffset((state.lyricOffsetMs+200).coerceAtMost(120_000L)))}
-            OptionRow(Glyph.Refresh,tr("重置歌词偏移","Reset lyric offset"),subtitle=offsetLabel(state.lyricOffsetMs)){action(PrismAction.SetLyricOffset(0))}
+        if (lyricTools) PrismSimpleSheet(tr("调整歌词", "Adjust lyrics"), { lyricTools = false }) {
+            PanelDescription(track.title)
+            LyricSizeSetting()
+            LyricTiming(state.lyricOffsetMs) { action(PrismAction.SetLyricOffset(it)) }
+            OptionRow(Glyph.Search,
+                if (state.onlineLyricsLoading) tr("正在找歌词…", "Searching for lyrics…")
+                else tr("重新查找歌词","Search online again"), enabled = !state.onlineLyricsLoading) {
+                lyricTools = false
+                action(PrismAction.SearchLyrics)
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).toggleable(
+                value = state.automaticOnlineLyrics, role = Role.Switch,
+                onValueChange = { action(PrismAction.SetAutomaticOnlineLyrics(it)) },
+            ).padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text(tr("自动在线找歌词", "Automatically find lyrics online"),
+                        style = MaterialTheme.typography.bodyMedium)
+                    Text(tr("向 LRCLIB 及下方已开启的来源查询当前歌曲。不上传音频或文件路径。",
+                        "Search LRCLIB and the enabled sources below for the current song. No audio or file paths are uploaded."),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(checked = state.automaticOnlineLyrics, onCheckedChange = null)
+            }
+            PrismAmllSetting(state, action)
+            PrismPrivateNetEaseSetting(state, action)
+            PrismPrivateUnisonSetting(state, action)
+            OptionRow(Glyph.Lyrics, tr("选择本地歌词文件", "Choose local lyrics file")) {
+                lyricTools = false
+                action(PrismAction.ChooseLyrics)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricTiming(offset: Long, update: (Long) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(offsetLabel(offset), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            TextButton(onClick = { update(0) }, enabled = offset != 0L) { Text(tr("重置", "Reset")) }
+        }
+        Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FilledTonalButton(onClick = { update((offset - 200).coerceAtLeast(-120_000L)) },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp), enabled = offset > -120_000L) {
+                Text(tr("提前 0.2 秒", "0.2 s earlier"))
+            }
+            FilledTonalButton(onClick = { update((offset + 200).coerceAtMost(120_000L)) },
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp), enabled = offset < 120_000L) {
+                Text(tr("延后 0.2 秒", "0.2 s later"))
+            }
         }
     }
 }
@@ -121,8 +353,69 @@ internal fun PrismFullPlay(state: PrismUiState, action: (PrismAction) -> Unit,
     return tr("当前偏移 "+value+" 秒","Current offset "+value+" s")
 }
 
+private class FullPlayPull(
+    val canStart: () -> Boolean,
+    val onStart: () -> Unit,
+    val onDrag: (Float) -> Unit,
+    val onFinish: (velocity: Float, cancelled: Boolean) -> Unit,
+)
+
+/** Only the header and artwork/title region handle a downward pull. Seek, lyric scroll,
+ * queue scroll, user navigation and the pager never have to share a vertical drag target. */
 @Composable
-private fun CoverPage(state:PrismUiState,action:(PrismAction)->Unit,compact:Boolean,coverMotion:(Modifier)->Modifier) {
+private fun Modifier.fullPlayPullDown(pull: FullPlayPull): Modifier {
+    val current by rememberUpdatedState(pull)
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            if (down.type != PointerType.Touch || !current.canStart()) return@awaitEachGesture
+            val velocity = VelocityTracker()
+            var velocityPosition = down.position
+            velocity.addPosition(down.uptimeMillis, velocityPosition)
+            val slop = viewConfiguration.touchSlop
+            var captured = false
+            var released = false
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val contact = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (event.changes.count { it.pressed } > 1 || contact.isConsumed) break
+                    // Track displacement in a stable frame even as the whole page follows the touch.
+                    velocityPosition += contact.position - contact.previousPosition
+                    velocity.addPosition(contact.uptimeMillis, velocityPosition)
+                    if (!contact.pressed) {
+                        if (captured) {
+                            contact.consume()
+                            released = true
+                            current.onFinish(velocity.calculateVelocity().y, false)
+                        }
+                        break
+                    }
+                    if (captured) {
+                        current.onDrag(contact.position.y - contact.previousPosition.y)
+                        contact.consume()
+                    } else {
+                        val delta = contact.position - down.position
+                        if (delta.y > slop && delta.y > abs(delta.x) * 1.25f) {
+                            current.onStart()
+                            captured = true
+                            current.onDrag(delta.y - slop)
+                            contact.consume()
+                        } else if (abs(delta.x) > slop || delta.y < -slop) break
+                    }
+                }
+            } finally {
+                if (captured && !released) current.onFinish(0f, true)
+            }
+        }
+    }
+}
+
+@Composable
+private fun CoverPage(state:PrismUiState,action:(PrismAction)->Unit,art:PrismPlayerArt,compact:Boolean,coverMotion:(Modifier)->Modifier,
+    pull: FullPlayPull, surface: Color, hiddenArtwork: Boolean,
+    onCoverMeasured: (LayoutCoordinates) -> Unit,
+) {
     val track=state.current?:return
     val coverScroll=rememberScrollState()
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -131,15 +424,21 @@ private fun CoverPage(state:PrismUiState,action:(PrismAction)->Unit,compact:Bool
             .coerceAtMost((maxWidth - 44.dp).coerceAtLeast(1.dp)).coerceAtMost(400.dp)
         Column(Modifier.fillMaxSize().verticalScroll(coverScroll).padding(horizontal=22.dp)
             .padding(top=if(compact)8.dp else 22.dp,bottom=18.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-            ReactiveCover(track,coverMotion(Modifier.size(artWidth)))
+            Column(Modifier.fillMaxWidth().fullPlayPullDown(FullPlayPull(
+                canStart = { coverScroll.value == 0 && pull.canStart() },
+                onStart = pull.onStart, onDrag = pull.onDrag, onFinish = pull.onFinish,
+            )), horizontalAlignment = Alignment.CenterHorizontally) {
+            ReactiveCover(track, art, coverMotion(Modifier.size(artWidth).onGloballyPositioned(onCoverMeasured))
+                .graphicsLayer { alpha = if (hiddenArtwork) 0f else 1f })
             Spacer(Modifier.height(if(compact)10.dp else 24.dp))
             Text(track.title.ifBlank {tr("未知曲目","Unknown track")},fontSize=if(compact)21.sp else 30.sp,
                 lineHeight=if(compact)25.sp else 34.sp,fontWeight=FontWeight.Bold,maxLines=2,overflow=TextOverflow.Ellipsis,
                 textAlign=androidx.compose.ui.text.style.TextAlign.Center)
             if(track.artist.isNotBlank())Text(track.artist,Modifier.padding(top=4.dp),fontSize=if(compact)13.sp else 16.sp,
                 lineHeight=20.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+            }
             Spacer(Modifier.height(if(compact)3.dp else 16.dp))
-            PlaybackSeek(state,action,Modifier.fillMaxWidth())
+            PlaybackSeek(state,action,Modifier.fillMaxWidth(),surface)
             Spacer(Modifier.height(if(compact)3.dp else 14.dp))
             Transport(state,action,compact)
             if(state.buffering) CircularProgressIndicator(Modifier.padding(top=8.dp).size(18.dp),strokeWidth=2.dp)
@@ -153,7 +452,7 @@ private fun CoverPage(state:PrismUiState,action:(PrismAction)->Unit,compact:Bool
 }
 
 @Composable
-private fun ReactiveCover(track:PrismTrack, modifier:Modifier) {
+private fun ReactiveCover(track:PrismTrack, art:PrismPlayerArt, modifier:Modifier) {
     var pressed by remember { mutableStateOf(false) }
     var point by remember { mutableStateOf(Offset.Zero) }
     val tiltX by animateFloatAsState(if(pressed)-point.y*6f else 0f,spring(),label="cover tilt X")
@@ -182,21 +481,31 @@ private fun ReactiveCover(track:PrismTrack, modifier:Modifier) {
             }
         }
     }) {
-        PrismArtwork(track.artworkUri,Modifier.matchParentSize().graphicsLayer {
+        PlayerArtwork(art,track,Modifier.matchParentSize().graphicsLayer {
             rotationX=tiltX;rotationY=tiltY;scaleX=scale;scaleY=scale;cameraDistance=15f*density
-        },radius=18.dp,variant=track.title.hashCode())
+        },radius=18.dp)
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:Modifier) {
+private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:Modifier, surface:Color) {
     val total = state.durationMs.takeIf { it > 0 } ?: state.current?.durationMs ?: 0L
-    val seekable = total > 0L && !state.radio.active
+    val showsProgress = total > 0L && !state.radio.active
+    val seekable = showsProgress && state.canSeek
     var pending by remember(state.current?.id, seekable) { mutableStateOf<Float?>(null) }
-    val fraction = pending ?: if (seekable) (state.positionMs.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
+    val fraction = pending ?: if (showsProgress) (state.positionMs.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
     val label = tr("播放进度", "Playback position")
-    val needsDarkRim = !LocalPrismDark.current
+    val pale = surface.luminance() >= .39f
+    val seekTrack = lerp(surface, if (pale) Color(0xFF9293A2) else Color.White,
+        if (pale) .36f else if (seekable) .31f else .21f)
+    val interaction = remember { MutableInteractionSource() }
+    val dragging by interaction.collectIsDraggedAsState()
+    val pressed by interaction.collectIsPressedAsState()
+    val height by animateFloatAsState(
+        if (seekable && (dragging || pressed)) 13f else 6f,
+        animationSpec = spring(stiffness = 560f), label = "seek track thickness",
+    )
     Column(modifier) {
         Slider(
             value = fraction,
@@ -206,33 +515,30 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
                 pending = null
             },
             enabled = seekable,
+            interactionSource = interaction,
             modifier = Modifier.fillMaxWidth().requiredHeightIn(min = 48.dp)
                 .semantics { contentDescription = label },
-            thumb = {
-                Canvas(Modifier.size(width = 12.dp, height = 13.dp)) {
-                    if (seekable) {
-                        if (needsDarkRim) drawCircle(Color.Black.copy(alpha=.62f), 6.dp.toPx())
-                        drawCircle(Color.White, 4.25.dp.toPx())
-                    }
-                }
-            },
+            // The fill edge is the position indicator; reserve no space for a thumb.
+            thumb = { Spacer(Modifier.size(0.dp)) },
             track = {
-                Canvas(Modifier.fillMaxWidth().height(13.dp)) {
-                    val y = size.height / 2
+                Canvas(Modifier.fillMaxWidth().height(16.dp)) {
+                    val h = height.dp.toPx().coerceIn(1f, size.height)
+                    val y = (size.height - h) / 2f
                     val rtl = layoutDirection == LayoutDirection.Rtl
-                    val start = Offset(if (rtl) size.width else 0f, y)
-                    val end = Offset(if (rtl) 0f else size.width, y)
-                    val active = Offset(if (rtl) size.width * (1 - fraction) else size.width * fraction, y)
-                    if (needsDarkRim) drawLine(Color.Black.copy(alpha=.56f), start, end, 6.dp.toPx(), StrokeCap.Round)
-                    drawLine(Color.White.copy(alpha=if(seekable).31f else .2f), start, end, 2.dp.toPx(), StrokeCap.Round)
-                    if (seekable && fraction > 0f) drawLine(Color.White, start, active, 2.dp.toPx(), StrokeCap.Round)
+                    drawRoundRect(seekTrack,
+                        Offset(0f, y), Size(size.width, h), CornerRadius(h / 2f))
+                    val progress = (size.width * fraction).coerceIn(0f, size.width)
+                    if (showsProgress && progress > 0f) {
+                        drawRoundRect(Color.White, Offset(if (rtl) size.width - progress else 0f, y),
+                            Size(progress, h), CornerRadius(minOf(progress, h) / 2f))
+                    }
                 }
             },
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(if (seekable) duration((fraction * total).roundToLong()) else "—:—",
+            Text(if (showsProgress) duration((fraction * total).roundToLong()) else "—:—",
                 fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(if (state.radio.active) tr("直播","Live") else if (seekable) duration(total) else "—:—",
+            Text(if (state.radio.active) tr("直播","Live") else if (showsProgress) duration(total) else "—:—",
                 fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
@@ -240,7 +546,7 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
 
 @Composable
 private fun Transport(state:PrismUiState,action:(PrismAction)->Unit,compact:Boolean) {
-    val primary=MaterialTheme.colorScheme.primary
+    val controlInk=MaterialTheme.colorScheme.onSurface
     val active=if(compact)52.dp else 64.dp
     val playLabel = if (state.playing) tr("暂停", "Pause") else tr("播放", "Play")
     val (modeGlyph,modeLabel) = when (state.playbackMode) {
@@ -252,62 +558,122 @@ private fun Transport(state:PrismUiState,action:(PrismAction)->Unit,compact:Bool
     val track = state.current
     Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.SpaceEvenly) {
         IconTap(modeGlyph,modeLabel + tr("，切换播放模式",", change playback mode"),
-            tint=if(state.playbackMode==PrismPlaybackMode.SEQUENTIAL)MaterialTheme.colorScheme.onSurface else primary) {
+            tint=controlInk) {
             action(PrismAction.CyclePlaybackMode)
         }
         IconTap(Glyph.Prev,tr("上一首","Previous"),enabled=state.canSkipPrevious){action(PrismAction.Previous)}
         FilledIconButton(onClick={action(PrismAction.TogglePlay)},modifier=Modifier.size(active).semantics{
             contentDescription=playLabel
-        },colors=IconButtonDefaults.filledIconButtonColors(containerColor=primary,contentColor=MaterialTheme.colorScheme.onPrimary)){
-            PrismGlyph(if(state.playing)Glyph.Pause else Glyph.Play,Modifier.size(26.dp),MaterialTheme.colorScheme.onPrimary)
+        },colors=IconButtonDefaults.filledIconButtonColors(containerColor=Color.White,contentColor=Color(0xFF181922))){
+            PrismGlyph(if(state.playing)Glyph.Pause else Glyph.Play,Modifier.size(26.dp),Color(0xFF181922))
         }
         IconTap(Glyph.Next,tr("下一首","Next"),enabled=state.canSkipNext){action(PrismAction.Next)}
         if (track != null) IconTap(if (track.isFavorite) Glyph.HeartFill else Glyph.Heart,
             if (track.isFavorite) tr("取消收藏","Remove favorite") else tr("收藏","Favorite"),
-            tint = if(track.isFavorite) primary else MaterialTheme.colorScheme.onSurface) { action(PrismAction.Favorite(track)) }
+            tint = controlInk) { action(PrismAction.Favorite(track)) }
     }
 }
 
 @Composable
-private fun LyricsPage(state:PrismUiState,action:(PrismAction)->Unit,tools:()->Unit) {
-    val lines=remember(state.lyrics){state.lyrics.sortedBy {it.atMs}}
-    val ll=rememberLazyListState()
-    val playback=(state.positionMs-state.lyricOffsetMs).coerceAtLeast(0)
-    val active=lines.indexOfLast {it.atMs<=playback}.coerceAtLeast(0)
-    var manualUntil by remember{mutableLongStateOf(0L)}
+private fun LyricsPage(state: PrismUiState, action: (PrismAction) -> Unit, tools: () -> Unit) {
+    LaunchedEffect(state.current?.id) { action(PrismAction.LyricsOpened) }
+    val size = rememberLyricSizeSp()
+    val lines = remember(state.lyrics) { state.lyrics.sortedBy { it.atMs } }
+    val ll = key(state.current?.id) { rememberLazyListState() }
+    val wordTimed = remember(lines) { lines.any { it.words.isNotEmpty() } }
+    val timed = wordTimed || remember(lines) { lines.any { it.atMs > 0L } }
+    val clock = rememberLyricClock(state, wordTimed)
+    val active by remember(lines, clock) {
+        derivedStateOf { activeLyricIndex(lines, clock.longValue) }
+    }
+    var dragging by remember(ll) { mutableStateOf(false) }
+    var resumeAt by remember(ll) { mutableLongStateOf(0L) }
     LaunchedEffect(ll) {
         ll.interactionSource.interactions.collect { event ->
-            if(event is DragInteraction.Start)manualUntil=android.os.SystemClock.elapsedRealtime()+6500L
-        }
-    }
-    LaunchedEffect(active,lines) {
-        if(lines.isNotEmpty() && !ll.isScrollInProgress && android.os.SystemClock.elapsedRealtime()>=manualUntil)
-            ll.animateScrollToItem((active-1).coerceAtLeast(0))
-    }
-    Column(Modifier.fillMaxSize()) {
-        if(lines.isEmpty()) {
-            Box(Modifier.fillMaxWidth().weight(1f),contentAlignment=Alignment.Center) {
-                InlineState(tr("没有歌词","No lyrics available"),tr("可以为这首歌导入 LRC 歌词文件。","You can import an LRC file for this song."),Glyph.Lyrics,
-                    tr("导入歌词文件","Import lyric file")){action(PrismAction.ChooseLyrics)}
-            }
-        } else LazyColumn(
-            Modifier.fillMaxWidth().weight(1f), state=ll,
-            contentPadding=PaddingValues(horizontal=22.dp,vertical=22.dp),verticalArrangement=Arrangement.spacedBy(10.dp)
-        ) {
-            itemsIndexed(lines,key={i,line->i.toString()+":"+line.atMs}){ index,line ->
-                val activeLine=index==active
-                val normal=MaterialTheme.colorScheme.onSurface
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(13.dp)).combinedClickable(
-                    onLongClick=tools,onClick={action(PrismAction.Seek((line.atMs+state.lyricOffsetMs).coerceAtLeast(0)))}
-                ).padding(vertical=6.dp,horizontal=4.dp)) {
-                    Text(line.text,fontSize=if(activeLine)25.sp else 20.sp,lineHeight=if(activeLine)33.sp else 28.sp,
-                        color=normal.copy(alpha=if(activeLine)1f else .61f),fontWeight=if(activeLine)FontWeight.Bold else FontWeight.Medium)
-                    if(!line.translation.isNullOrBlank())Text(line.translation,fontSize=13.sp,lineHeight=19.sp,
-                        color=MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.padding(top=4.dp))
+            when (event) {
+                is DragInteraction.Start -> dragging = true
+                is DragInteraction.Stop, is DragInteraction.Cancel -> {
+                    dragging = false
+                    resumeAt = SystemClock.elapsedRealtime() + 6500L
                 }
+                else -> Unit
             }
         }
-        MiniPlayerFooter(state,action)
+    }
+    LaunchedEffect(ll, active, lines, dragging, resumeAt) {
+        if (active < 0 || dragging || !timed) return@LaunchedEffect
+        delay((resumeAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+        if (ValueAnimator.areAnimatorsEnabled()) ll.animateScrollToItem(active)
+        else ll.scrollToItem(active)
+    }
+    // White karaoke ink on both themes. Fade the contrast wash into the toolbar
+    // rather than drawing an opaque panel over the cover's fluid field.
+    val backdrop = if (lines.isEmpty() && state.plainLyrics.isEmpty()) Modifier
+        else if (MaterialTheme.colorScheme.surface.luminance() < .40f) Modifier
+        else Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(
+            0f to Color.Transparent, .16f to Color.Black.copy(alpha = .52f),
+            1f to Color.Black.copy(alpha = .52f)))
+    BoxWithConstraints(Modifier.fillMaxSize().then(backdrop)) {
+        if (lines.isEmpty() && state.plainLyrics.isNotEmpty()) {
+            PrismPlainLyrics(state.plainLyrics, tools, state.lyricCredit, size)
+        } else if (lines.isEmpty()) {
+            Box(Modifier.fillMaxSize().combinedClickable(onClick = tools, onLongClick = tools,
+                onLongClickLabel = tr("歌词工具", "Lyric tools")).padding(horizontal = 24.dp),
+                contentAlignment = Alignment.Center) {
+                PrismLyricsEmpty(state, action)
+            }
+        } else {
+            val lineInk = Color.White
+            val canBlur = Build.VERSION.SDK_INT >= 31
+            val shadowRadius = with(LocalDensity.current) { 2.dp.toPx() }
+            LazyColumn(
+                Modifier.fillMaxSize(), state = ll,
+                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = maxHeight * .30f,
+                    bottom = maxHeight * .58f),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                itemsIndexed(lines, key = { i, line -> i.toString() + ":" + line.atMs }) { index, line ->
+                    // Fixed font metrics prevent neighboring lines from moving when highlight changes.
+                    val emphasize = !timed || index == active || (active < 0 && index == 0)
+                    val intensity by animateFloatAsState(if (emphasize) 1f else 0f, tween(185), label = "lyric focus")
+                    val softness = (1f - intensity) * 1.20f
+                    val alpha = if (canBlur) .51f + .49f * intensity else .38f + .62f * intensity
+                    val inactiveShadow = if (!canBlur && softness > .05f)
+                        Shadow(lineInk.copy(alpha = .55f * (1f - intensity)), Offset.Zero, shadowRadius)
+                    else Shadow(Color.Black.copy(alpha = .50f), Offset.Zero, shadowRadius)
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).combinedClickable(
+                        onLongClickLabel = tr("歌词工具", "Lyric tools"), onLongClick = tools,
+                        onClick = if (timed) { { action(PrismAction.Seek((line.atMs + state.lyricOffsetMs).coerceAtLeast(0))) } }
+                            else tools,
+                    ).padding(vertical = 6.dp, horizontal = 3.dp)) {
+                        val softModifier = if (canBlur && softness > .05f)
+                            Modifier.blur(softness.dp, BlurredEdgeTreatment.Unbounded) else Modifier
+                        if (emphasize && line.words.isNotEmpty()) {
+                            PrismWordLyric(line, clock, softModifier, Color.White, inactiveShadow, size)
+                        } else {
+                            Text(line.text, modifier = softModifier, fontSize = size.sp, lineHeight = (size + 8).sp,
+                                color = lineInk.copy(alpha = alpha), fontWeight = FontWeight.Bold,
+                                style = TextStyle(shadow = inactiveShadow))
+                        }
+                        if (!line.translation.isNullOrBlank()) {
+                            Text(line.translation, fontSize = (size / 2).coerceAtLeast(13).sp,
+                                lineHeight = ((size / 2).coerceAtLeast(13) + 6).sp,
+                                color = lineInk.copy(alpha = alpha * .78f), modifier = softModifier.padding(top = 5.dp),
+                                style = TextStyle(shadow = inactiveShadow))
+                        }
+                    }
+                }
+                state.lyricCredit?.let { credit -> item { PrismLyricsCredit(credit) } }
+            }
+            if (state.onlineLyricsLoading && state.lyricAvailability == PrismLyricAvailability.Searching &&
+                lines.none { it.words.isNotEmpty() }) {
+                Text(tr("正在匹配逐字歌词…", "Looking for word timing…"),
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
+                        .background(Color.Black.copy(alpha = .40f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                    fontSize = 12.sp, color = Color.White)
+            }
+        }
     }
 }
 

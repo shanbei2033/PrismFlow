@@ -2,6 +2,7 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -15,6 +16,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -22,6 +24,48 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+/** The Home shortcut never starts audio without an explicit Play tap. */
+@Composable
+internal fun HomeRadioCard(state: PrismRadioState, action: (PrismAction) -> Unit, open: () -> Unit) {
+    val controls = radioControls(state)
+    val description = if (controls.showSchedule) state.title?.takeIf(String::isNotBlank) else null
+    val shape = RoundedCornerShape(18.dp)
+    val title = tr("HITS 电台", "HITS Radio")
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant, shape = shape,
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).clip(shape)
+            .clickable(role = Role.Button, onClick = open)
+    ) {
+        Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp).heightIn(min = 56.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (description != null && state.artworkUri != null) {
+                PrismArtwork(state.artworkUri, Modifier.size(48.dp), radius = 11.dp)
+            } else {
+                Box(Modifier.size(48.dp).background(MaterialTheme.colorScheme.secondaryContainer,
+                    RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                    PrismGlyph(Glyph.Radio, Modifier.size(23.dp), MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+            }
+            Column(Modifier.weight(1f)) {
+                Text(title, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text(description ?: when (controls.phase) {
+                    RadioPhase.Offline -> tr("网络未连接", "You’re offline")
+                    RadioPhase.Loading -> tr("正在读取节目表", "Loading the schedule")
+                    RadioPhase.Error -> tr("未能加载节目表", "Couldn’t load the schedule")
+                    RadioPhase.OffAir -> tr("当前时段未开播", "Off air for now")
+                    else -> tr("查看当前节目", "View the broadcast schedule")
+                }, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            when {
+                controls.canStop -> IconTap(Glyph.Close, tr("退出电台", "Leave station")) { action(PrismAction.RadioStop) }
+                controls.canStart -> IconTap(Glyph.Play, tr("收听直播", "Listen live")) { action(PrismAction.RadioStart) }
+                else -> IconTap(Glyph.Arrow, tr("打开电台", "Open radio"), onClick = open)
+            }
+        }
+    }
+}
 
 /** This route requests schedule metadata on entry. Only its Start button starts the station. */
 @Composable
@@ -38,7 +82,7 @@ internal fun PrismRadioPage(state: PrismRadioState, bottom: Dp, action: (PrismAc
     ) {
         item("radio-title") {
             PageTitle(title, tr("电台", "Radio"), back) {
-                IconTap(Glyph.Refresh, tr("刷新节目表", "Refresh schedule"), enabled = phase != RadioPhase.Loading) {
+                IconTap(Glyph.RadioRefresh, tr("刷新节目表", "Refresh schedule"), enabled = phase != RadioPhase.Loading) {
                     action(PrismAction.RadioRefresh)
                 }
             }
@@ -72,7 +116,8 @@ internal fun PrismRadioPage(state: PrismRadioState, bottom: Dp, action: (PrismAc
                     maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
                 val detail = when (phase) {
-                    RadioPhase.Live -> state.subtitle?.takeIf(String::isNotBlank) ?: tr("按节目表实时收听。","Listen live on the station schedule.")
+                    RadioPhase.Live -> if (state.buffering) tr("正在连接音源…", "Connecting to audio…") else
+                        state.subtitle?.takeIf(String::isNotBlank) ?: tr("按节目表实时收听。","Listen live on the station schedule.")
                     RadioPhase.Unavailable -> tr("该节目已排播，暂没有可播放的音源。","This program is scheduled, but it has no playable source.")
                     RadioPhase.OffAir -> tr("当前时段未开播。","There’s no broadcast in this time slot.")
                     RadioPhase.Standby -> tr("开播后可加入直播。","Join the station when the next program begins.")
@@ -181,11 +226,6 @@ private fun StationArtwork(uri: String?, modifier: Modifier, showProgram: Boolea
         }
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent,Color(0x170A0D1D),Color(0xE4060812)))))
         Column(Modifier.align(Alignment.BottomStart).padding(horizontal=17.dp,vertical=15.dp)) {
-            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                PrismGlyph(Glyph.Radio,Modifier.size(18.dp),Color(0xFFE3E4FF))
-                Text("PRISMWAVE RADIO",color=Color(0xFFE3E4FF),fontSize=10.sp,fontWeight=FontWeight.SemiBold,letterSpacing=1.2.sp)
-            }
-            Spacer(Modifier.height(4.dp))
             Text(if(showProgram && uri!=null)program else "HITS",color=Color.White,fontSize=if(showProgram && uri!=null)25.sp else 36.sp,
                 lineHeight=if(showProgram && uri!=null)29.sp else 38.sp,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
         }

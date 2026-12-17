@@ -2,10 +2,11 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import android.animation.ValueAnimator
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Paint
+import android.graphics.RectF
 import android.net.Uri
 import android.util.LruCache
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -13,85 +14,161 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
+import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.math.PI
-import kotlin.math.cos
-import kotlin.math.sin
 
 private val paletteCache = LruCache<String,PrismPalette>(64)
 
 @Composable
 internal fun rememberPrismPalette(uri: String?, identity: String, retainDuringLoad: Boolean = false): State<PrismPalette> {
-    val context=LocalContext.current.applicationContext
-    val fallback=remember(identity){identityPalette(identity)}
-    return produceState(fallback,uri,identity,retainDuringLoad) {
-        if(!retainDuringLoad || uri.isNullOrBlank()) value=fallback
-        if(uri.isNullOrBlank())return@produceState
-        val result=withTimeoutOrNull(1600L) { withContext(Dispatchers.IO) {
-            val parsed=Uri.parse(uri)
-            // Local import art names are stable; include an observable file revision when a file is replaced.
-            val fileRevision=if(parsed.scheme=="file")parsed.path?.let{p->java.io.File(p).let{ f-> f.lastModified().toString()+":"+f.length() }} else null
-            val key=uri+"|"+(fileRevision?: "")
-            paletteCache.get(key)?:runCatching {
-                val request=ImageRequest.Builder(context).data(uri).size(48,48).allowHardware(false).build()
-                val result=context.imageLoader.execute(request) as? SuccessResult ?: return@runCatching null
-                val bmp=result.drawable.toBitmap(48,48,Bitmap.Config.ARGB_8888)
-                val pixels=IntArray(48*48);bmp.getPixels(pixels,0,48,0,0,48,48)
-                // Use the source as fallback seed for all realizations of the same cached cover.
-                extractPalette(48,48,pixels,key).also { paletteCache.put(key,it) }
-            }.getOrElse { error -> if(error is kotlinx.coroutines.CancellationException)throw error else null }
-        } }
-        value=result?:fallback
+    val context = LocalContext.current.applicationContext
+    val fallback = remember(identity) { identityPalette(identity) }
+    return produceState(fallback, uri, identity, retainDuringLoad) {
+        if (!retainDuringLoad || uri.isNullOrBlank()) value = fallback
+        if (uri.isNullOrBlank()) return@produceState
+        val parsed = Uri.parse(uri)
+        val localFile = parsed.path?.takeIf { parsed.scheme == "file" }?.let(::File)
+        var observedKey: String? = null
+        var attempt = 0
+        val retries = longArrayOf(400L, 1_100L)
+        while (isActive) {
+            // Imports and manual overrides can atomically replace the file behind the same cover URI.
+            val revision = withContext(Dispatchers.IO) {
+                localFile?.let { file -> "${file.lastModified()}:${file.length()}" }.orEmpty()
+            }
+            val key = "$uri|$revision"
+            if (key != observedKey) {
+                observedKey = key
+                attempt = 0
+            }
+            if (attempt < 3) {
+                val result = paletteCache.get(key) ?: withTimeoutOrNull(6_500L) {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val bitmap = if (localFile != null) decodeSmallPaletteBitmap(localFile)
+                                else {
+                                    val request = ImageRequest.Builder(context).data(parsed)
+                                        .size(64, 64).allowHardware(false).build()
+                                    (context.imageLoader.execute(request) as? SuccessResult)
+                                        ?.drawable?.toBitmap(64, 64, Bitmap.Config.ARGB_8888)
+                                } ?: return@runCatching null
+                            val width = bitmap.width
+                            val height = bitmap.height
+                            val pixels = IntArray(width * height)
+                            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+                            extractPalette(width, height, pixels, key).also { paletteCache.put(key, it) }
+                        }.getOrElse { error ->
+                            if (error is CancellationException) throw error
+                            null
+                        }
+                    }
+                }
+                if (result != null) {
+                    value = result
+                    attempt = 3
+                } else {
+                    attempt++
+                    if (retainDuringLoad && attempt < 3) {
+                        delay(retries[attempt - 1])
+                        continue
+                    }
+                    value = fallback
+                    attempt = 3
+                }
+            }
+            // Only the open player watches its active local file; lists do one bounded load.
+            if (!retainDuringLoad || localFile == null) break
+            delay(2_000L)
+        }
     }
 }
 
-internal fun PrismSwatch.color()=Color.hsl(hue,saturation,lightness)
+private fun decodeSmallPaletteBitmap(file: File): Bitmap? {
+    val path = file.absolutePath
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 128) sample *= 2
+    val decoded = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
+        inSampleSize = sample
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }) ?: return null
+    val reduced = Bitmap.createScaledBitmap(decoded, 64, 64, true)
+    if (reduced !== decoded) decoded.recycle()
+    return reduced
+}
+
+internal fun PrismSwatch.color() = Color.hsl(hue, saturation, lightness)
+
+internal fun prismAmbientSurfaceColor(mesh: PrismFlowMesh): Color {
+    // Lower centre of the actual field, not the app's theme color.
+    val colors = mesh.rgb
+    return lerp(Color(0xFF111114), Color(colors[12] / 255f, colors[13] / 255f, colors[14] / 255f), .48f)
+}
 
 @Composable
-internal fun PrismAmbientField(modifier: Modifier, palette: PrismPalette, dark: Boolean, playing: Boolean) {
+internal fun PrismAmbientField(modifier: Modifier, mesh: PrismFlowMesh, movingAllowed: Boolean, landscape: Boolean) {
     var resumed by remember { mutableStateOf(false) }
-    LifecycleResumeEffect(Unit) { resumed=true; onPauseOrDispose { resumed=false } }
-    val moving=resumed && playing && ValueAnimator.areAnimatorsEnabled()
-    val left by animateColorAsState(palette.left.color(), tween(480), label="left cover color")
-    val right by animateColorAsState(palette.right.color(), tween(480), label="right cover color")
-    val lower by animateColorAsState(palette.lower.color(), tween(480), label="lower cover color")
-    // Hold the last rendered phase on pause or background. Resume from the same phase without
-    // globally invalidating the Compose layout or stepping back to phase zero.
-    val phaseClock=remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(moving) {
-        if (!moving) return@LaunchedEffect
-        val baseTime = withFrameNanos { it }
-        val original = phaseClock.floatValue
-        while (true) withFrameNanos { tick ->
-            phaseClock.floatValue = (original + (tick-baseTime) / 22_000_000_000f) % 1f
+    LifecycleResumeEffect(Unit) {
+        resumed = true
+        onPauseOrDispose { resumed = false }
+    }
+    val moving = resumed && movingAllowed && ValueAnimator.areAnimatorsEnabled()
+    val frame = remember { mutableStateOf<Bitmap?>(null) }
+    val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG) }
+    val destination = remember { RectF() }
+    val clock = remember { mutableLongStateOf(0L) }
+    val presented = remember { mutableStateOf(mesh) }
+    LaunchedEffect(mesh, moving, movingAllowed, landscape) {
+        if (!movingAllowed && frame.value != null) return@LaunchedEffect
+        val field = if (landscape) PrismWaterRaster(104, 72) else PrismWaterRaster(72, 104)
+        suspend fun render(colors: PrismFlowMesh, elapsed: Long): Bitmap = withContext(Dispatchers.Default) {
+            val pixels = field.render(elapsed / 1_000_000_000f, colors)
+            Bitmap.createBitmap(pixels, field.width, field.height, Bitmap.Config.ARGB_8888)
+        }
+        if (!moving) {
+            frame.value = render(mesh, clock.longValue)
+            presented.value = mesh
+            return@LaunchedEffect
+        }
+        val base = withFrameNanos { it }
+        val start = clock.longValue
+        val prior = presented.value
+        var previous = base - 42_000_000L
+        while (isActive) {
+            val now = withFrameNanos { it }
+            if (now - previous < 42_000_000L) continue
+            val t = ((now - base) / 680_000_000f).coerceIn(0f, 1f)
+            val colors = prior.blend(mesh, t * t * (3f - 2f * t))
+            val elapsed = start + now - base
+            frame.value = render(colors, elapsed)
+            presented.value = colors
+            clock.longValue = elapsed
+            previous = now
         }
     }
     Canvas(modifier) {
-        val phase=phaseClock.floatValue
-        val a=(phase*2f*PI).toFloat()
-        val width=size.width;val height=size.height
-        if(width<=0f||height<=0f)return@Canvas
-        val floor=if(dark)Color(0xFF10121A)else Color(0xFFF4F4FC)
-        val weight=if(dark).58f else .20f
-        val c0=lerp(floor,left,weight)
-        val c1=lerp(floor,right,weight*.88f)
-        val c2=lerp(floor,lower,weight*.70f)
-        drawRect(Brush.linearGradient(listOf(c0,c1,c2),start=Offset(0f,height*.12f),end=Offset(width,height*.83f)))
-        val drift=Offset(width*(.31f+sin(a)*.22f),height*(.28f+cos(a)*.16f))
-        drawRect(Brush.radialGradient(listOf(right.copy(alpha=if(dark).25f else .16f),Color.Transparent),
-            center=drift,radius=maxOf(width,height)*.64f))
-        val band=width*(.29f+sin(a)*.42f)
-        drawRect(Brush.linearGradient(listOf(Color.Transparent,lower.copy(alpha=if(dark).14f else .10f),Color.Transparent),
-            start=Offset(band-width*.65f,0f),end=Offset(band+width*.52f,height*.45f)))
-        drawRect(Brush.verticalGradient(listOf(floor.copy(alpha=.12f),Color.Transparent,floor.copy(alpha=if(dark).72f else .53f))))
+        if (size.width <= 0f || size.height <= 0f) return@Canvas
+        val image = frame.value
+        if (image == null) drawRect(prismAmbientSurfaceColor(mesh))
+        else drawIntoCanvas {
+            destination.set(0f, 0f, size.width, size.height)
+            it.nativeCanvas.drawBitmap(image, null, destination, paint)
+        }
     }
 }
 

@@ -2,18 +2,14 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.BoundsTransform
-import androidx.compose.animation.ExperimentalSharedTransitionApi
-import androidx.compose.animation.SharedTransitionLayout
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -30,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -39,15 +36,21 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -98,7 +101,8 @@ internal val LocalPrismChinese = staticCompositionLocalOf { true }
 fun PrismNativeApp(
     state: PrismUiState = PrismUiState(),
     onAction: (PrismAction) -> Unit = {},
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    overlays: @Composable () -> Unit = {},
 ) {
     val cfg = LocalConfiguration.current
     val dark = when (state.themeMode) {
@@ -109,22 +113,38 @@ fun PrismNativeApp(
     MaterialTheme(colorScheme = animatedPrismTheme(dark)) {
         CompositionLocalProvider(
             LocalPrismDark provides dark,
+            LocalArtworkOnline provides state.onlineEnabled,
             LocalPrismChinese provides (cfg.locales[0]?.language == "zh"),
             LocalContentColor provides MaterialTheme.colorScheme.onBackground
         ) {
             PrismShell(state, onAction, modifier)
+            overlays()
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalSharedTransitionApi::class)
+private val DockHeight = 64.dp
+private val NavigationHeight = 66.dp
+private val ChromeGap = 8.dp
+private val ChromeBottomMargin = 8.dp
+private val ContentBelowChrome = 8.dp
+
+private data class PrismRouteFrame(val page: PrismPage, val detail: String? = null) {
+    val key: String get() = if (detail == null) page.name else page.name + ":detail:" + detail
+    val isDetail: Boolean get() = detail != null ||
+        page in setOf(PrismPage.Search, PrismPage.Settings, PrismPage.Radio, PrismPage.Albums)
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modifier: Modifier) {
     var pickedPage by rememberSaveable { mutableStateOf<PrismPage?>(null) }
     var fullscreen by rememberSaveable { mutableStateOf(false) }
+    var dockCoverBounds by remember { mutableStateOf(Rect.Zero) }
     var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
     var featuredId by rememberSaveable { mutableStateOf<String?>(null) }
     var settingsReturn by rememberSaveable { mutableStateOf(PrismPage.More) }
+    var radioReturn by rememberSaveable { mutableStateOf(PrismPage.More) }
     var trackMenu by remember { mutableStateOf<PrismTrackMenuRequest?>(null) }
     val routeStateHolder = rememberSaveableStateHolder()
     LaunchedEffect(state.initialPage, pickedPage) {
@@ -137,9 +157,14 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     val fullOpen = fullscreen && state.current != null
     val favorite = builtInFavorites(state)
     val dark = LocalPrismDark.current
-    val glass = rememberPrismGlassBackdrop()
+    val glassScene = rememberPrismGlassScene(state.liquidGlass)
+    val glass = glassScene.backdrop
     val density = LocalDensity.current
     val keyboard = WindowInsets.ime.getBottom(density) > 0
+    val animateMotion = android.animation.ValueAnimator.areAnimatorsEnabled()
+    LaunchedEffect(keyboard, state.current?.id) {
+        if (keyboard || state.current == null) dockCoverBounds = Rect.Zero
+    }
     val safeDrawing = WindowInsets.safeDrawing
     val systemBottom = with(density) { safeDrawing.getBottom(this).toDp() }
     val navigate: (PrismPage) -> Unit = { target ->
@@ -148,6 +173,8 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             PrismPage.Library -> PrismPage.Library
             else -> PrismPage.More
         }
+        if (target == PrismPage.Radio && page != PrismPage.Radio)
+            radioReturn = if (page == PrismPage.Home) PrismPage.Home else PrismPage.More
         pickedPage = if (target==PrismPage.Favorites) PrismPage.Playlists else target
         featuredId = null
         playlistId = FavoritePlaylistId.takeIf { target==PrismPage.Favorites }
@@ -157,40 +184,18 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             playlistId != null -> playlistId = null
             featuredId != null -> featuredId = null
             page == PrismPage.Search -> navigate(PrismPage.Home)
-            page == PrismPage.Albums -> navigate(PrismPage.Library)
+            page == PrismPage.Albums -> navigate(PrismPage.More)
             page == PrismPage.Settings -> navigate(settingsReturn)
-            page == PrismPage.Radio -> navigate(PrismPage.More)
+            page == PrismPage.Radio -> navigate(radioReturn)
             else -> navigate(if (state.onlineEnabled) PrismPage.Home else PrismPage.Library)
         }
     }
     BackHandler(enabled = !fullOpen && page != null &&
         (playlistId != null || featuredId != null || page != (if (state.onlineEnabled) PrismPage.Home else PrismPage.Library)), onBack = goBack)
-    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        SharedTransitionLayout(Modifier.fillMaxSize()) {
-        val sharedScope = this
-        AnimatedContent(
-            targetState = fullOpen, modifier = Modifier.fillMaxSize(), label = "open Full Play",
-            transitionSpec = {
-                if (targetState) {
-                    (fadeIn(tween(200)) + slideInVertically(tween(310,easing=FastOutSlowInEasing)){ it/12 }) togetherWith
-                        fadeOut(tween(170))
-                } else {
-                    fadeIn(tween(215)) togetherWith
-                        (fadeOut(tween(205)) + slideOutVertically(tween(300,easing=FastOutSlowInEasing)){ it/12 })
-                }
-            }
-        ) { showingFull ->
-        val visibilityScope = this
-        val sharedArt = sharedScope.rememberSharedContentState("playing-artwork")
-        val connectArtwork: (Modifier) -> Modifier = { mod ->
-            with(sharedScope) {
-                mod.sharedElement(sharedArt,visibilityScope,
-                    boundsTransform=BoundsTransform { _,_ -> tween(310,easing=FastOutSlowInEasing) })
-            }
-        }
-        if (showingFull) {
-            PrismFullPlay(state, action, coverMotion=connectArtwork) { fullscreen = false }
-        } else if (page == null) {
+    Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).semantics { testTagsAsResourceId = true }) {
+        // Full Play animates its own single artwork layer back to this real, measured Dock
+        // while the exact origin route (including scroll and navigation) stays composed.
+        if (page == null) {
             Box(Modifier.fillMaxSize(), contentAlignment=Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(18.dp)) {
                     PrismGlyph(Glyph.Music, Modifier.size(32.dp), MaterialTheme.colorScheme.primary)
@@ -198,56 +203,91 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                 }
             }
         } else {
-            val bottom = if (keyboard) 12.dp else 154.dp + systemBottom
-            val onMenu: (PrismTrackMenuRequest) -> Unit = { trackMenu = it }
-            val allFeatures = state.features + listOfNotNull(state.home.today, state.home.dailyAlbum) + state.home.channels + state.home.explore
-            Box(Modifier.fillMaxSize().capturePrismGlassBackdrop(glass)) {
-                Crossfade(targetState = page, label = "native page", modifier = Modifier.fillMaxSize()) { route ->
-                    val routeStateKey = when (route) {
-                        PrismPage.Home -> featuredId?.let { "Home:feature:" + it } ?: "Home"
-                        PrismPage.Playlists -> playlistId?.let { "Playlists:detail:" + it } ?: "Playlists"
-                        else -> route.name
+            // AnimatedContent has its own layout, not a Box. If scenes and chrome are
+            // emitted as siblings directly there, Modifier.align(BoxScope) is ignored.
+            // Keep the backdrop and its consumers as siblings within this viewport Box.
+            Box(Modifier.fillMaxSize()) {
+                val bottom = if (keyboard) 12.dp else
+                    DockHeight + NavigationHeight + ChromeGap + ChromeBottomMargin + ContentBelowChrome + systemBottom
+                val onMenu: (PrismTrackMenuRequest) -> Unit = { trackMenu = it }
+                val allFeatures = state.features + listOfNotNull(state.home.today, state.home.dailyAlbum) + state.home.channels + state.home.explore
+                Box(Modifier.fillMaxSize().capturePrismGlassBackdrop(glass)
+                    .background(MaterialTheme.colorScheme.background)) {
+                    val detail = when (page) {
+                        PrismPage.Home -> featuredId
+                        PrismPage.Playlists -> playlistId
+                        else -> null
                     }
-                    routeStateHolder.SaveableStateProvider(routeStateKey) {
-                        Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).imePadding()) {
-                            val feature = allFeatures.firstOrNull { it.id == featuredId }
-                            val playlist = if (playlistId == FavoritePlaylistId) favorite else state.playlists.firstOrNull { it.id == playlistId }
-                            if (route == PrismPage.Home && feature != null) {
-                                PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack)
-                            } else when (route) {
-                                PrismPage.Home -> PrismHome(state, bottom, action, navigate, onMenu) { featuredId = it }
-                                PrismPage.Search -> PrismSearch(state, bottom, action, onMenu, goBack)
-                                PrismPage.Library -> PrismLibrary(state, bottom, action, onMenu, onAlbums={ navigate(PrismPage.Albums) },onManage={ navigate(PrismPage.Settings) })
-                                PrismPage.Playlists -> if (playlist == null) {
-                                    PrismPlaylists(state, favorite, bottom, action) { playlistId = it }
-                                } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist)
-                                PrismPage.More -> PrismMore(bottom, navigate)
-                                PrismPage.Settings -> PrismSettings(state, bottom, action, goBack)
-                                PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite)
-                                PrismPage.Albums -> PrismGroupedTracks(tr("专辑", "Albums"), state.library, { it.album }, bottom, action, onMenu, goBack)
-                                PrismPage.Artists -> PrismArtists(state, bottom, action, onMenu)
-                                PrismPage.Radio -> PrismRadioPage(state.radio, bottom, action, goBack)
+                    val currentDestination = PrismRouteFrame(page, detail)
+                    AnimatedContent(
+                        targetState = currentDestination, label = "PrismFlow destination",
+                        modifier = Modifier.fillMaxSize().then(if (fullOpen) Modifier.clearAndSetSemantics {} else Modifier),
+                        contentKey = { it.key },
+                        transitionSpec = {
+                            if (!animateMotion) {
+                                fadeIn(tween(0)) togetherWith fadeOut(tween(0))
+                            } else {
+                                val direction = if (targetState.isDetail) 1 else -1
+                                if (targetState.isDetail || initialState.isDetail) {
+                                    (fadeIn(tween(190)) + slideInHorizontally(tween(245, easing = FastOutSlowInEasing)) {
+                                        direction * it / 7
+                                    }) togetherWith (fadeOut(tween(155)) + slideOutHorizontally(tween(210)) {
+                                        -direction * it / 10
+                                    })
+                                } else fadeIn(tween(140)) togetherWith fadeOut(tween(95))
+                            }
+                        },
+                    ) { destination ->
+                        val route = destination.page
+                        val ownsViewport = destination == currentDestination && !fullOpen
+                        routeStateHolder.SaveableStateProvider(destination.key) {
+                            Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).imePadding()) {
+                                val feature = allFeatures.firstOrNull { it.id == destination.detail }
+                                val playlist = if (destination.detail == FavoritePlaylistId) favorite else state.playlists.firstOrNull { it.id == destination.detail }
+                                if (route == PrismPage.Home && feature != null) {
+                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false)
+                                } else when (route) {
+                                    PrismPage.Home -> PrismHome(state, bottom, action, navigate, onMenu) { featuredId = it }
+                                    PrismPage.Search -> PrismSearch(state, bottom, action, onMenu, goBack)
+                                    PrismPage.Library -> PrismLibrary(state, bottom, action, onMenu, onManage={ navigate(PrismPage.Settings) }, enrichThisViewport = ownsViewport)
+                                    PrismPage.Playlists -> if (playlist == null) {
+                                        PrismPlaylists(state, favorite, bottom, action) { playlistId = it }
+                                    } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist)
+                                    PrismPage.More -> PrismMore(bottom, navigate)
+                                    PrismPage.Settings -> PrismSettings(state, bottom, action, goBack, glassScene.renderer)
+                                    PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite)
+                                    PrismPage.Albums -> PrismAlbums(state, bottom, action, onMenu, goBack, enrichThisViewport = ownsViewport)
+                                    PrismPage.Artists -> PrismArtists(state, bottom, action, onMenu)
+                                    PrismPage.Radio -> PrismRadioPage(state.radio, bottom, action, goBack)
+                                }
                             }
                         }
                     }
                 }
-            }
-            if (!keyboard) Column(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                    .padding(horizontal = 16.dp).padding(bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(64.dp), RoundedCornerShape(22.dp), PrismGlassKind.Player) {
-                    PrismDock(state, action, connectArtwork) { if (state.current != null) fullscreen = true else navigate(PrismPage.Library) }
-                }
-                PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(66.dp), RoundedCornerShape(24.dp), PrismGlassKind.Navigation) {
-                    PrismNavigation(page, navigate)
+                if (!keyboard) Column(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+                        .then(if (fullOpen) Modifier.clearAndSetSemantics {} else Modifier)
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                        .padding(horizontal = 16.dp).padding(bottom = ChromeBottomMargin),
+                    verticalArrangement = Arrangement.spacedBy(ChromeGap)
+                ) {
+                    PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(DockHeight).testTag("prism_playback_dock"), RoundedCornerShape(22.dp), PrismGlassKind.Player,
+                        preferenceEnabled = state.liquidGlass) {
+                        PrismDock(state, action, onArtworkPosition = { dockCoverBounds = it }) {
+                            if (state.current != null) {
+                                trackMenu = null
+                                fullscreen = true
+                            } else navigate(PrismPage.Library)
+                        }
+                    }
+                    PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(NavigationHeight).testTag("prism_bottom_navigation"), RoundedCornerShape(24.dp), PrismGlassKind.Navigation,
+                        preferenceEnabled = state.liquidGlass) {
+                        PrismNavigation(page, navigate)
+                    }
                 }
             }
         }
-        } // Keep the outgoing layer through the shared artwork's reverse transition.
-        }
+        if (fullOpen) PrismFullPlay(state, action, dockCoverBounds = dockCoverBounds) { fullscreen = false }
         state.notice?.takeIf { it.isNotBlank() }?.let { notice ->
             Surface(
                 Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(horizontal = 18.dp, vertical = 12.dp),
@@ -264,7 +304,7 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
 }
 
 @Composable
-private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, coverMotion: (Modifier) -> Modifier, onOpen: () -> Unit) {
+private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, onArtworkPosition: (Rect) -> Unit, onOpen: () -> Unit) {
     val track = state.current
     val chrome = MaterialTheme.colorScheme.onSurface
     Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -273,7 +313,12 @@ private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, coverM
                 .clickable(role = Role.Button, onClickLabel = tr("打开播放页", "Open now playing"), onClick = onOpen),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            PrismArtwork(track?.artworkUri, if(track!=null)coverMotion(Modifier.size(43.dp)) else Modifier.size(43.dp), radius = 10.dp)
+            PrismArtwork(track?.artworkUri, Modifier.size(43.dp).onGloballyPositioned { coordinates ->
+                if (track != null) {
+                    val origin = coordinates.positionInRoot()
+                    onArtworkPosition(Rect(origin.x, origin.y, origin.x + coordinates.size.width, origin.y + coordinates.size.height))
+                }
+            }, radius = 10.dp, variant = track?.title?.hashCode() ?: 0)
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(track?.title?.takeIf { it.isNotBlank() } ?: tr("未在播放", "Not Playing"),
@@ -303,7 +348,7 @@ private fun PrismNavigation(page: PrismPage, onSelect: (PrismPage) -> Unit) {
     )
     val picked = when(page) {
         PrismPage.Search -> PrismPage.Home
-        PrismPage.Albums -> PrismPage.Library
+        PrismPage.Albums -> PrismPage.More
         PrismPage.Favorites -> PrismPage.Playlists
         else -> if (items.any { it.first == page }) page else PrismPage.More
     }
@@ -330,7 +375,10 @@ private fun PrismNavigation(page: PrismPage, onSelect: (PrismPage) -> Unit) {
 internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: Dp = 14.dp, variant: Int = 0) {
     Box(modifier.clip(RoundedCornerShape(radius))) {
         AbstractCover(Modifier.matchParentSize(), variant)
-        if (!uri.isNullOrBlank()) AsyncImage(uri, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+        if (!uri.isNullOrBlank()) {
+            if (uri.startsWith("https://")) RemoteArtwork(listOf(uri), Modifier.matchParentSize())
+            else AsyncImage(uri, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+        }
     }
 }
 
@@ -355,7 +403,7 @@ internal fun AbstractCover(modifier: Modifier, variant: Int = 0) {
 internal enum class Glyph {
     Home, Search, Music, List, More, Play, Pause, Next, Prev, Back, Close, Heart, HeartFill,
     Sequential, Shuffle, Repeat, RepeatOne, Folder, Download, Settings, Arrow, Radio, Refresh, Add, Check,
-    Album, Artist, Lyrics, Expand, Trash, Device, Offline
+    Album, Artist, Lyrics, Expand, Trash, Device, Offline, RadioRefresh
 }
 
 @Composable
@@ -421,6 +469,12 @@ internal fun PrismGlyph(glyph: Glyph, modifier: Modifier, color: Color) {
             Glyph.Arrow -> lines(9 to 6,15 to 12,9 to 18)
             Glyph.Radio -> {dot(12,12,2,true);arc(5,5,14,-44f,88f);arc(5,5,14,136f,88f);arc(1,1,22,-44f,88f);arc(1,1,22,136f,88f)}
             Glyph.Refresh -> {arc(4,4,16,-25f,285f);lines(20 to 3,20 to 9,14 to 9)}
+            Glyph.RadioRefresh -> {
+                // Single, recognisable clockwise arrow (different from repeat/sync).
+                arc(4,4,16,18f,294f)
+                lines(17.35 to 6.05,19.3 to 8)
+                lines(19.3 to 4.4,19.3 to 8,15.7 to 8)
+            }
             Glyph.Add -> {lines(12 to 5,12 to 19);lines(5 to 12,19 to 12)}
             Glyph.Check -> lines(5 to 12,10 to 17,20 to 7)
             Glyph.Album -> {box(3,3,18,18);dot(12,12,4);dot(12,12,1,true)}

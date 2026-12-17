@@ -19,12 +19,12 @@ class EmbeddedLyricsReader(context: Context) {
         if (document.scheme != ContentResolver.SCHEME_CONTENT || document.authority.isNullOrBlank())
             return@withContext missing(SidecarFailure.UNSUPPORTED)
         try {
-            val lines = resolver.openInputStream(document)?.use(::embeddedId3Lyrics)
+            val text = resolver.openInputStream(document)?.use(::embeddedId3LyricText)
                 ?: return@withContext missing(SidecarFailure.IO)
             currentCoroutineContext().ensureActive()
             if (!isCurrent()) missing(SidecarFailure.STALE)
-            else if (lines.isEmpty()) missing(SidecarFailure.NOT_FOUND)
-            else SidecarLyricsResult.Found(lines)
+            else if (text.isEmpty()) missing(SidecarFailure.NOT_FOUND)
+            else SidecarLyricsResult.Found(text.lines, text.plainLines)
         } catch (_: SecurityException) { missing(SidecarFailure.PERMISSION_LOST) }
           catch (_: IOException) { missing(SidecarFailure.IO) }
           catch (_: IllegalArgumentException) { missing(SidecarFailure.UNSUPPORTED) }

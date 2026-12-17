@@ -16,10 +16,25 @@ android {
         applicationId = "io.github.shanbei2033.prismwave.nativeapp.prismflowqa"
         minSdk = 29
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.1.0-prismflow-internal.4"
+        versionCode = 10
+        versionName = "0.1.0-prismflow-internal.10"
+        buildConfigField("boolean", "PERSONAL_ARTWORK", "false")
+        buildConfigField("boolean", "OWNER_WORD_LYRICS_DEFAULTS", "false")
+        buildConfigField("boolean", "PERSONAL_UNISON_LYRICS", "false")
+        buildConfigField("boolean", "PERSONAL_NETEASE_LYRICS", "false")
     }
-    buildFeatures { compose = true }
+    // Explicit private, personal, non-commercial QA only. Normal/release builds never opt in here.
+    buildTypes.getByName("debug") {
+        buildConfigField("boolean", "OWNER_WORD_LYRICS_DEFAULTS",
+            (providers.gradleProperty("prismflowOwnerWordLyricsDefaults").orNull == "true").toString())
+        buildConfigField("boolean", "PERSONAL_ARTWORK",
+            (providers.gradleProperty("prismflowPersonalArtwork").orNull == "true").toString())
+        buildConfigField("boolean", "PERSONAL_NETEASE_LYRICS",
+            (providers.gradleProperty("prismflowPersonalNetEaseLyrics").orNull == "true").toString())
+        buildConfigField("boolean", "PERSONAL_UNISON_LYRICS",
+            (providers.gradleProperty("prismflowPersonalLyrics").orNull == "true").toString())
+    }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
