@@ -1,59 +1,90 @@
-# PrismFlow 开发交接 | v10 私人内测
+# PrismFlow v10｜交给下一位开发者
 
-本次基于 [v9 私测源码快照](docs/V10-ACCEPTANCE.md)，保留原有 QA 应用 ID。对照基准：v9 基于 v8 恢复版，新增[桌面歌词移植](docs/DESKTOP-LYRICS.md)与 [AMLL 逐字歌词](docs/AMLL-LYRICS.md)。两项不属于旧 v8 APK；AMLL 仅在 Debug 中提供独立开关。
+**接手入口：** [shanbei2033/PrismFlow · handoff/prismflow-v10](https://github.com/shanbei2033/PrismFlow/tree/handoff/prismflow-v10)，私人内测版，2026-12-17。先核对应用源码，再复现首次冷启动和联网问题。不要从旧版 APK 或默认分支猜测当前实现。
 
-## 版本与范围
+PrismFlow 是 [PrismWave](https://github.com/shanbei2033/PrismWave) 的 Android 版。新功能先核对桌面版对应源码和版本，移植业务规则，界面用 Kotlin / Jetpack Compose 适配触屏。不要改 Windows 工程。首页、趋势和电台数据来自独立的 [prismwave-hits](https://github.com/shanbei2033/prismwave-hits)；排查时先比对数据时间、客户端缓存和回退版本，不在手机端重排榜单。
 
-- 源码起点：已保留的 v5 提交 `cca440bde3f9b83d8a8c2ae56ec85d0a169322ce`。v6 的原源码未找回；不能把 v8 写成该源码的直接后继。v6 安装包及仅替换 Pf 图标的同版安装包仍保留。
-- v10 应用 ID：`io.github.shanbei2033.prismwave.nativeapp.prismflowqa`。源码声明 `0.1.0-prismflow-internal.10`，versionCode 10，minSdk 29，targetSdk 36。
-- 构建：JDK 21、Gradle 8.13、AGP 8.13.2、Kotlin 2.3.10、Compose 1.10.3、Media3 1.8.1、Android SDK Platform 36、Build Tools 36.0.0。
-- 当前版本的签名、包指纹和实测独立记录。未填入本次设备证据的操作均为待验，不沿用旧版结果。
+## 1. 确认你拿到的版本
 
-## v10 开发说明
-
-- [逐行验收清单](docs/V10-ACCEPTANCE.md)包含缓存、流派、头像、封面清晰度、六色、查词、字号、弹窗、标题和安装升级。
-- 本人私测版使用下列三个构建属性。只在首两项同时启用且没有保存对应偏好时，默认打开自动查词、AMLL 和网易云；原来关闭过的选项优先。最后一项仅提供可选图源，使用前需单独选择。
-- 聊天记录中的 APK 与宿主检测数字不可套用到新源码。
-
-## 历史记录：v9 私测
-
-- APK 文件：PrismFlow-v9-AMLL-private.apk，SHA-256 为 3fa3e5d09e3a35e1bf92e40618a9baba2dcd4737d05768efbc8d4bb78f6a0b17。
-- Gradle 单元测试：27 组，132 项，失败 0，错误 0，跳过 0。复跑使用 135 首合成 MP3／FLAC 与两首额外 Ogg／Opus。这是宿主 JVM 结果，不含手机安装、UI、手势或在线播放验收。
-- 这次私测确认以 AMLL 为独立来源，不等待 QQ 官方歌词。开启 AMLL 时会同时启用 LRCLIB；网易云和 Unison 需单独选择，私测配置不授权公开发布。
-
-## 保留用户数据
-
-同一应用 ID 和相同证书是覆盖安装的必要条件，不代表升级已通过。先在独立 Android 测试设备验证：旧版授权一个合成音乐目录，建立收藏、歌单及手选封面后，从 v9 覆盖安装同一签名的 v10。对照曲库条目、目录授权、收藏、歌单、封面和播放队列；还要冷启动两次确认。不要删除用户已有版本，不清数据，不把用户库拷出设备做测试。出厂版签名与本地调试签名不混用。
-
-曲库自动补齐写入应用内信息，不改原文件的标签、音频或者用户选定的结果。在线请求需要明确授权，只发送查询当前歌曲或当前艺人所需的数据；不上传音频、照片原文件、文件路径、全库或者账号信息。QQ 音乐及网易云音乐的 Android 接口资格未核实，不能把桌面端可调用路径当成授权，也不能填假歌词。
-
-普通 Debug 可按需开启 AMLL，Release 不开放此入口。仅供个人使用的私有 Debug 可用 `gradle :app:assembleDebug -PprismflowPersonalLyrics=true` 加入 Unison；默认关闭，Release 始终关闭。应用内再次确认后才会联网查询，返回结果保留来源与贡献者信息，不打包歌词样本、账号或密钥。用已知公开曲目核对直接 ID、纯歌名搜索、超时回退、撤销同意和重启后的设置；仅证明服务请求成功不代表 Android 播放页已验收。
-
-## v10 设备验收
-
-下表为验收条件，均用同一交付 APK。单元测试通过和静态截图分别记录，不用前者证明设备手势、用后者证明动画或流畅度。
-
-| 范围 | 最小验收操作 |
-| --- | --- |
-| 安装与启动 | 从实际 APK 校验 SHA-256、签名和版本；干净安装后冷启动。记录完整启动结果和系统超时。覆盖升级另测，不以干净安装替代。 |
-| Full Play 退出 | 播放合成歌，从曲库或首页进 Full Play。分别点左上返回、系统返回、下拉松手：底部应露出原界面，同一张封面连续缩回 Dock；短下拉应回弹。用短录屏证明，左右歌词／队列滑动仍能切页。 |
-| 封面取色 | 顺序播放冷色、暖色和低饱和度的已知嵌入封面；背景随实际图变化，恢复或手选新封面后重算，不能永久用备用色。截图用于比颜色，动效另用录屏。进度条未播段应跟随背景，已播段白色且不画深色轮廓。 |
-| 艺人／缺标签 | 用至少一个已知能返回合法结果的公共艺人；合成合作署名应拆开，不损坏短标点单体艺人键。验证在线命中、超时缓存、无遮挡长按徽章、手选头像重开仍保留。只含歌名的合成曲目测试尝试补封面、艺人和专辑，匹配错误可用手动值覆盖。 |
-| 歌词 | 用手选 LRC、嵌入歌词、目录内同名 LRC 分开测；仅有歌名也要开始授权后的在线查询，不要求手按。分别测匹配的定时歌词、仅有纯文本、同名歧义、确定无结果、断网及超时。查询中或来源异常不写成「没有歌词」。 |
-| 首页与 HITS | 首页验证顶栏、分区、横幅为独立文案；渠道和流派详情不显示「仅曲目信息」的小字，无法播放的出错提示仍保留。分别令 Pop、R&B／灵魂乐首图请求失败，确认备用来源与已有效缓存；真实联网装置才确认线上图。HITS 封面不叠「Prism Wave Radio」，刷新图标和动作单独验证。 |
-| 版式回归 | 保留曲库搜索、专辑、艺人、歌单等已认可入口和双层 Dock；用浅色／深色和小屏试走。桌面图标以白底大写 P＋小写 f 核对；应用间不共用音乐授权。 |
-| 液态玻璃 | 从设置分别开启、关闭并重开应用，确认开关可保留。分别验证硬件折射路径和标准兼容样式；系统动效从开启改为减少时不用重启。没有支持折射的设备就只记兼容测试，不能说折射已验。 |
-
-`tools/make-metadata-fixtures.py` 用于重建合成音频。按脚本提示准备 Python 3、FFmpeg 和 ffprobe，在空目录生成。备份源码不包含生成音频；任何实拍不露出用户的账号、库、目录或设备信息。
-
-## 构建与恢复
+远端 [v10 源码快照 18085d6](https://github.com/shanbei2033/PrismFlow/commit/18085d6a8ed5d49e04153486e969e25f18118106) 保留仓库主线历史，根树与原始构建快照相同。在已有仓库的干净工作区检出交接分支：
 
 ```sh
-gradle -PprismflowOwnerWordLyricsDefaults=true -PprismflowPersonalNetEaseLyrics=true -PprismflowPersonalArtwork=true :app:testDebugUnitTest :app:assembleDebug
+git fetch origin handoff/prismflow-v10
+git switch --detach FETCH_HEAD
+git rev-parse HEAD:app
+git diff --exit-code 18085d6a8ed5d49e04153486e969e25f18118106 HEAD -- app build.gradle.kts settings.gradle.kts gradle.properties
 ```
 
-如需完整运行元数据测试，先执行 python3 tools/make-metadata-fixtures.py /tmp/pf10-samples，并在 Gradle 命令前设置环境变量 PRISMFLOW_METADATA_FIXTURES=/tmp/pf10-samples。
+第三条应输出 `e57a4e79cd11e9a9bd3ced19e07b127326782175`。这是交付版 **app 子树**。最后一条检查应用及构建文件，应无差异。开发前用 `git switch -c work/next-iteration` 创建工作分支。更新交接文档会改变仓库根树和提交号，不影响 app 子树。以下指纹用于核对原始交付物，不要求新构建的 APK 逐字节相同。
 
-用源码备份核对提交、树和压缩包 SHA-256 后在独立目录解压。源码以已核对的 v9 私人测试快照为准，并保留构建配置、许可证和测试脚本；不含签名私钥、本机配置、日志、构建缓存、用户媒体、录屏或二进制安装包。开发者用自己的 SDK 和调试签名构建，结果不保证与维护者的签名包字节一致。若有新整合版本，在卸载或重配测试环境前先备份已提交源码，并验证另一干净目录可恢复。
+| 基线 | 标识 |
+| --- | --- |
+| 原始构建提交（未必在远端历史里） | `9d91b13b53c8f03dec426f01549c668f2f6051c9` |
+| 原始源码根树 / 122 个文件 | `f21716437e3034bd959eb9fc293ec68f8bcca18d` |
+| 原始源码归档 SHA-256 | `001af17391f7cb428a99ede46778fd0df79303da8d4d4c66586fc455fae85a98` |
+| `PrismFlow-v10-private.apk`，39,652,204 字节，SHA-256 | `9745360c76352f20114639bccff9dfe327a7c2cc989b2564a50b87e6cd6a0ca9` |
+| QA 签名证书 SHA-256（公开指纹，非私钥） | `9c2135183f1431150062a29c68f807762853fe4e0b9c12af666e9e784e6fb7e1` |
+| applicationId / 版本 | `io.github.shanbei2033.prismwave.nativeapp.prismflowqa` · `0.1.0-prismflow-internal.10` · versionCode 10 |
 
-旧版测试记录仅供回归对照。
+v10 继承 v9，v9 基于 v8 恢复版。v8 从保留下来的 v5 源码继续开发，**没有找回原 v6 源码**，不能把这些版本当作 v6 原分支的连续提交。
+
+## 2. 构建与运行
+
+根目录只有一个 `:app` 模块，无 Gradle Wrapper。使用 JDK 21（编译目标 JVM 17）、Gradle 8.13、Android SDK Platform 36、Build Tools 36.0.0，配置 `ANDROID_HOME`。最低 Android 10 / API 29，目标 API 36。版本以 [app/build.gradle.kts](app/build.gradle.kts) 和 [根构建文件](build.gradle.kts) 为准。
+
+```sh
+# 普通 Debug，不开启个人专用默认值
+gradle :app:testDebugUnitTest :app:assembleDebug
+
+# 完整宿主测试需要 Python 3、ffmpeg 和 ffprobe；未设变量时大样本用例会跳过
+export PRISMFLOW_METADATA_FIXTURES="$(mktemp -d)"
+python3 tools/make-metadata-fixtures.py "$PRISMFLOW_METADATA_FIXTURES"
+
+# 仅限已获授权的个人私测：匹配 v10 功能开关，不提供 QA 私钥
+gradle --rerun-tasks -PprismflowOwnerWordLyricsDefaults=true \
+  -PprismflowPersonalNetEaseLyrics=true -PprismflowPersonalArtwork=true \
+  :app:testDebugUnitTest :app:assembleDebug
+
+APK=app/build/outputs/apk/debug/app-debug.apk
+"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$APK"
+adb devices -l
+# 将 SERIAL 换成独立、空白的 Android 测试设备序列号
+adb -s SERIAL install "$APK"
+```
+
+以上为 POSIX shell 示例。测试报告见 `app/build/reports/tests/testDebugUnitTest/index.html`。签名配置读取 `PRISMFLOW_QA_KEYSTORE`，未提供时用本地调试签名。**不能用另一把签名覆盖旧包，也不要卸载用户已有安装或清数据。** 仅在专用测试环境用同签名新包执行 `adb -s SERIAL install -r "$APK"`。不提交签名文件、口令、本机配置、用户媒体、歌曲库、原始日志或 APK；私测开关不向 Release 扩展。
+
+## 3. 按问题定位源码
+
+以下路径相对于 [Android 源码目录](app/src/main/java/io/github/shanbei2033/prismwave/nativeapp)。测试位于 [app/src/test](app/src/test)。
+
+| 要查什么 | 先看哪里 |
+| --- | --- |
+| 启动、权限、状态与弹层 | `MainActivity.kt` 的 `onCreate`、`handle`、`considerEnrichment`、`applyLyrics`；`NativeConnectivity.kt`；`ui/PrismPanels.kt` |
+| 曲库、艺人、专辑和封面 | `catalog/` 下的 `CatalogRepository`、`EmbeddedAudioTags`、`TitleMetadataRepository`、`TitleMetadataPolicy`、`ArtistPortraitRepository`、`PublicArtwork`；`ui/` 下的 `PrismRemoteArtwork`、`PrismEditorialArtwork`、`PrismArtworkCache` |
+| 歌词匹配、计时、显示 | `catalog/OnlineLyricSources.kt`、`LyricLookupPolicy.kt`、`AmllTtml.kt`、`TimedLyrics.kt`；`ui/PrismWordLyric.kt`、`LyricSizeSetting.kt`、`PrismFullPlay.kt` |
+| 播放、队列、恢复、电台 | `playback/` 的 `PrismPlaybackService`（Media3）、`NativePlayback`、`PlaybackQueuePolicy`、`PlaybackSnapshot`、`StationController`；`hits/HitsScheduleRepository.kt` |
+| 首页、Dock、播放页动效 | `ui/` 的 `PrismMobilePages`、`PrismNativeApp`、`PrismGlassSurface`、`PrismPlayerMotion`、`PrismPlayerArt`、`PrismFlowMesh`、`PrismWaterRaster` |
+
+### 不要改退的行为
+
+- **歌词**：保留用户手选结果，先读已授权目录的同名歌词和内嵌歌词。缺逐字时并发查已启用来源，真实逐字时间戳优先，其次逐行、纯文本。拿到可信逐行后等 3.8 秒可临时显示，逐字一到就升级。单源请求上限 12.5 秒，不是全流程耗时承诺。自动查询遇网络、超时或服务异常最多再试两次，间隔 1.5 秒、6 秒。切歌、改资料、权限变化和恢复联网不能串歌或永久漏查。超时、限流、歧义不能报「没有歌词」。
+- **来源和授权**：LRCLIB、[AMLL 社区源](docs/AMLL-LYRICS.md)、[网易云私测路径](docs/DESKTOP-LYRICS.md) 分开处理。专用 Debug 在未保存偏好时默认开启自动歌词、AMLL 和网易云，不覆盖用户明确关闭的选项。Unison 未开启。**[QQ 官方歌词未接通](docs/QQ-LYRICS.md)**，原请求曾返回业务错误 `-1310`。按 QQ MID 查到的 AMLL 歌词仍署名 AMLL。不能伪造字符时间、绕过许可或把可搜歌误写成可取歌词。
+- **补图**：只补缺失信息，不改源文件和手动选择。授权后，当前或可见曲目可查 MusicBrainz / Cover Art Archive、Deezer；艺人头像独立授权，查网易云、Deezer。「备用图库」需私测构建属性和应用内单独同意，再按用途加入网易云、TheAudioDB。搜到地址不等于图片可解码；曲库缺图失败后短退避约 45 秒。勿上传音频、文件路径、账号或整库；撤回授权要停止对应请求。详情见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+- **播放页**：全屏按显示宽度单独取图，目标边长 384–1536 px，不放大 Dock 缩略图充当原图。取色参考桌面 `FullPlayArtworkProcessor.ExtractFlowPalette`（`13d6b523`），3×2 分区、512 色桶，背景约 680 ms 过渡。左滑歌词、右滑队列；下拉要露出底层页面并缩回 Dock。歌词高亮固定白色，字号 20–44 sp。应用内选择和编辑使用随主题变化的底部面板；系统文件选择器和权限弹窗除外。
+
+## 4. v10 实测边界与下一步
+
+[13 项验收单](docs/V10-ACCEPTANCE.md)是标准，不是通过记录。以下是原签名包的历史结论，本次交接未重新构建。宿主测试 30 组、147 项通过，失败／错误／跳过均为 0。设备结果来自 Android 11 **软件模拟器**和合成曲库；原始录像和日志未恢复，同一 APK 另补拍了曲库、Full Play、歌词、调整歌词、换封面 5 张静图。不能用静图证明动效或在线服务。
+
+| 优先级 / 清单编号 | 已观察 | 接手后还需验证 |
+| --- | --- | --- |
+| P0 · 13 启动和更新 | 首次干净安装出现 1 次 `PrismPlaybackService` ANR，随后恢复；两次强停冷启和一次 v9→v10 覆盖后启动未复现，约 17–20 秒。覆盖后 UID、首次安装时间保留。 | 在稳定设备上先重测原包，分别记录首次启动、连续冷启和覆盖安装；查目录授权、曲库、收藏、歌单、手选图及队列，不只看安装成功。 |
+| P0 · 01–04 缓存、头像、流派 | 手选头像 A→B 立即生效，清理和重启后保留；只在自动缓存为 0 时试过取消和确认。 | 让首图超时或返回无效图片、次源返回有效图；核对「流行」「R&B／灵魂乐」及其曲目，在线选头像，断网冷开看缓存，清非空缓存后确认只删自动图。单独记录大陆无 VPN 网络，不把云端结果当本地结果。 |
+| P0 · 08–09 歌词 | 全新私测安装三项默认开；v9 手动关 AMLL 后升级仍关，未选过的网易云开。模拟器联网超时，在线查词未验。 | 使用公开曲目测完整标签、仅歌名、晚到元数据、快速切歌、断网重连、撤权和旧版主开关关闭。记录首份歌词及逐字升级耗时、来源和请求次数。 |
+| P1 · 05–06、13 封面和手势 | 9 首合成 MP3 导入；内嵌大图清晰。多色背景约 15 秒采样有变化；下拉露出曲库，封面从约 340 px 缩至 44 px。 | 测在线大图、手选图、缺图、低饱和封面、快速换歌；录屏检查左上返回、系统返回、短拖回弹与帧时间。Android 11 仅兼容样式；Android 15 需硬件加速、开启动效和玻璃开关，再实看折射。 |
+| P1 · 07、10–12 阅读和界面 | 本地逐字及逐行白色高亮、纯文本可读；「播放选项 → 歌词」可开调整面板，30→32 sp、偏移 +0.2 秒重启保留。资料编辑和换封面是底部面板；中文首页为 `PrismFlow`。 | 测英文、小屏、横屏、大字体、键盘和全部入口。核对「首页」分区与「趋势」横幅、频道及流派详情无「仅曲目信息」。在线播放和 HITS 电台另测。 |
+
+**先复现 ANR，再决定是否改启动流程。** 当时系统也有多项 ANR，抓栈时应用主线程正在重组 Dock，不能据此断定根因。另存的延迟创建播放服务实验 `0b7dcf6` 没有合入、构建或实测，不在交付包里。若复现，保存脱敏 ANR 栈与启动时间线，再对比延迟连接方案，特别检查首个播放命令、暂停队列恢复、快速追加和电台重连。
+
+**下一次交付顺序：** 对照桌面实现与[路线图](ROADMAP.md)列出差异 → 改齐并独立审查、修复 → 冻结提交 → 同一签名包统一验收。每项分开写「已验证／部分验证／未验证」，附对应截图、录屏或脱敏日志，及时保存，再发私测包。改运行代码后必须重测，不沿用上一个包的结论。
