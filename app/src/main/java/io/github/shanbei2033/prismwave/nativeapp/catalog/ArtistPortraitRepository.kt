@@ -26,6 +26,57 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+internal class PortraitLookupException(
+    val failure: OnlineLookupFailure,
+    val status: Int? = null,
+    val retryAfterMillis: Long? = null,
+    val redirectHost: String? = null,
+) : IOException()
+
+internal suspend fun recordPortraitLookup(
+    provider: String,
+    clock: () -> Long,
+    lookup: suspend () -> OnlineLookupFailure,
+): OnlineLookupFailure {
+    val startedAt = clock()
+    var status: Int? = null
+    var retryAfter = "none"
+    var redirectHost: String? = null
+    var parse = "n/a"
+    val failure = try {
+        lookup()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: PortraitLookupException) {
+        status = failure.status
+        redirectHost = failure.redirectHost
+        parse = if (failure.failure == OnlineLookupFailure.PARSE) "invalid" else "n/a"
+        retryAfter = when (failure.failure) {
+            OnlineLookupFailure.RATE_LIMIT -> "rate-limited"
+            OnlineLookupFailure.TRANSIENT -> "scheduled"
+            else -> "none"
+        }
+        failure.failure
+    } catch (_: org.json.JSONException) {
+        parse = "invalid"
+        OnlineLookupFailure.PARSE
+    } catch (_: Exception) {
+        retryAfter = "scheduled"
+        OnlineLookupFailure.TRANSIENT
+    }
+    OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(
+        provider = provider,
+        status = status,
+        redirectHost = redirectHost,
+        parse = parse,
+        cache = "miss",
+        retry = retryAfter,
+        elapsedMs = (clock() - startedAt).coerceAtLeast(0L),
+        failure = failure,
+    ))
+    return failure
+}
+
 /**
  * Portrait lookups use the shared Online Materials control. The optional TheAudioDB
  * fallback additionally requires the private artwork build flag.
@@ -48,8 +99,15 @@ internal class ArtistPortraitRepository(context: Context) {
         hasOptIn() && (source != PortraitSource.TheAudioDB || SupplementalArt.enabled(app))
     private suspend fun portraits(query: String, key: String, source: PortraitSource, manual: Boolean): List<String>? {
         if (!allowed(source)) return null
-        if (source == PortraitSource.TheAudioDB)
-            return SupplementalArt.image(app,query).urlOrNull()?.let { listOf(it) }
+        if (source == PortraitSource.TheAudioDB) return when (val result = SupplementalArt.image(app,query)) {
+            is SupplementalArtImageResult.Found -> listOf(result.url)
+            is SupplementalArtImageResult.Failed -> throw PortraitLookupException(
+                result.failure, result.status, result.retryAfterMillis,
+            )
+            SupplementalArtImageResult.NoMatch -> emptyList()
+            SupplementalArtImageResult.Unavailable -> throw PortraitLookupException(OnlineLookupFailure.TRANSIENT)
+            SupplementalArtImageResult.Skipped -> throw PortraitLookupException(OnlineLookupFailure.PERMISSION)
+        }
         return extractArtistPortraits(readPortraitSearch(query,source),key,source,manual)
     }
     // Unlike a cell-local counter, this survives scroll, rotation and navigation. Coil's
@@ -106,39 +164,39 @@ internal class ArtistPortraitRepository(context: Context) {
             var allDefinitiveMisses = true
             val epoch = portraitBackoffEpoch.get()
             for (source in sources(key)) {
-                val startedAt = android.os.SystemClock.elapsedRealtime()
                 currentCoroutineContext().ensureActive()
                 if (!hasOptIn()) return@withPermit null
-                val results = try {
-                    portraits(query,key,source,false)
-                } catch (cancelled: CancellationException) { throw cancelled }
-                  catch (_: Exception) { null }
-                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(source.name.lowercase(),
-                    parse = if (results == null) "invalid" else "valid", cache = "miss",
-                    retry = if (results == null) "scheduled" else "none",
-                    elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt,
-                    failure = when {
-                        results == null -> OnlineLookupFailure.TRANSIENT
-                        results.isEmpty() -> OnlineLookupFailure.NO_MATCH
-                        else -> OnlineLookupFailure.NONE
-                    }))
-                // Empty search is a genuine miss. Any candidate that fails to download
-                // or decode, or an unavailable service, merits a shorter retry.
-                if (results == null || results.isNotEmpty()) allDefinitiveMisses = false
-                val urls = results.orEmpty()
-                for (url in urls.take(2)) {
-                    currentCoroutineContext().ensureActive()
-                    if (!allowed(source)) break
-                    val saved = try {
-                        val body = readHttps(url, IMAGE_LIMIT, source, image = true)
+                var stored = false
+                val outcome = recordPortraitLookup(source.diagnosticName(), { android.os.SystemClock.elapsedRealtime() }) {
+                    val results = portraits(query,key,source,false)
+                        ?: throw PortraitLookupException(OnlineLookupFailure.PARSE)
+                    if (results.isEmpty()) return@recordPortraitLookup OnlineLookupFailure.NO_MATCH
+                    var lastFailure: PortraitLookupException? = null
+                    for (url in results.take(2)) {
                         currentCoroutineContext().ensureActive()
-                        if (allowed(source)) storePortrait(file, body) else false
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                      catch (_: Exception) { false }
-                    if (saved) hit()?.let {
-                        synchronized(cooldowns) { cooldowns.remove(key) }
-                        return@withPermit it
+                        if (!allowed(source)) throw PortraitLookupException(OnlineLookupFailure.PERMISSION)
+                        try {
+                            val body = readHttps(url, IMAGE_LIMIT, source, image = true)
+                            currentCoroutineContext().ensureActive()
+                            if (storePortrait(file, body)) {
+                                stored = true
+                                return@recordPortraitLookup OnlineLookupFailure.NONE
+                            }
+                            lastFailure = PortraitLookupException(OnlineLookupFailure.PARSE, status = 200)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: PortraitLookupException) {
+                            lastFailure = failure
+                        } catch (_: Exception) {
+                            lastFailure = PortraitLookupException(OnlineLookupFailure.TRANSIENT)
+                        }
                     }
+                    throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.PARSE)
+                }
+                if (outcome != OnlineLookupFailure.NO_MATCH) allDefinitiveMisses = false
+                if (stored) hit()?.let {
+                    synchronized(cooldowns) { cooldowns.remove(key) }
+                    return@withPermit it
                 }
             }
             synchronized(cooldowns) {
@@ -196,31 +254,7 @@ internal class ArtistPortraitRepository(context: Context) {
             PortraitSource.TheAudioDB -> error("Use the private artwork supplemental client")
             PortraitSource.Deezer -> "https://api.deezer.com/search/artist?q=$encoded&limit=10"
         }
-        val startedAt = android.os.SystemClock.elapsedRealtime()
-        return try {
-            JSONObject(readHttps(url,JSON_LIMIT,source,image = false).decodeToString()).also { root ->
-                val matches = extractArtistPortraits(root, artistPortraitKey(query), source)
-                val valid = matches != null
-                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(source.name.lowercase(), status = 200,
-                    parse = if (valid) "valid" else "invalid", cache = "bypass",
-                    failure = when {
-                        !valid -> OnlineLookupFailure.PARSE
-                        matches.isNullOrEmpty() -> OnlineLookupFailure.NO_MATCH
-                        else -> OnlineLookupFailure.NONE
-                    },
-                    elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt, phase = "result"))
-                if (!valid) throw IOException("Invalid portrait response")
-            }
-        } catch (cancelled: CancellationException) { throw cancelled }
-          catch (failure: org.json.JSONException) {
-              OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(source.name.lowercase(),
-                  status = 200, parse = "invalid", cache = "bypass",
-                  failure = OnlineLookupFailure.PARSE,
-                  elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt, phase = "result"))
-              throw failure
-          } catch (failure: Exception) {
-              throw failure
-          }
+        return JSONObject(readHttps(url,JSON_LIMIT,source,image = false).decodeToString())
     }
 
     private fun storePortrait(file: File, bytes: ByteArray): Boolean {
@@ -287,6 +321,11 @@ internal fun portraitBackoffMillis(allDefinitiveMisses: Boolean) =
     if (allDefinitiveMisses) 15 * 60_000L else 45_000L
 
 internal enum class PortraitSource { NetEase, Deezer, TheAudioDB }
+private fun PortraitSource.diagnosticName() = when (this) {
+    PortraitSource.NetEase -> "netease-portrait"
+    PortraitSource.Deezer -> "deezer-portrait"
+    PortraitSource.TheAudioDB -> "audiodb-portrait"
+}
 internal fun orderedPortraitSources(key: String, country: String = Locale.getDefault().country): List<PortraitSource> =
     if (country.equals("CN",true) || key.any { it.code > 127 }) listOf(PortraitSource.NetEase, PortraitSource.Deezer)
     else listOf(PortraitSource.Deezer, PortraitSource.NetEase)
@@ -341,13 +380,7 @@ private suspend fun readHttps(initial: String, maxBytes: Int, source: PortraitSo
     repeat(3) {
         currentCoroutineContext().ensureActive()
         val current = URL(url)
-        val startedAt = android.os.SystemClock.elapsedRealtime()
-        val provider = when (source) {
-            PortraitSource.NetEase -> "netease-portrait"
-            PortraitSource.Deezer -> "deezer-portrait"
-            PortraitSource.TheAudioDB -> "audiodb-portrait"
-        }
-        if (current.protocol != "https") throw IOException("Insecure portrait response")
+        if (current.protocol != "https") throw PortraitLookupException(OnlineLookupFailure.TRANSIENT)
         val connection = current.openConnection() as HttpURLConnection
         var status: Int? = null
         var redirectHost: String? = null
@@ -364,24 +397,18 @@ private suspend fun readHttps(initial: String, maxBytes: Int, source: PortraitSo
                 runCatching { URI(url).resolve(location).host }.getOrNull()
             }
             if (status in 300..399 && image) {
-                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
-                    cache = "bypass", elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt,
-                    phase = "transport"))
-                val location = connection.getHeaderField("Location") ?: throw IOException("No portrait redirect target")
-                url = portraitUrl(URI(url).resolve(location).toASCIIString(), source) ?: throw IOException("Unexpected portrait host")
+                val location = connection.getHeaderField("Location")
+                    ?: throw PortraitLookupException(OnlineLookupFailure.TRANSIENT, status, redirectHost = redirectHost)
+                url = portraitUrl(URI(url).resolve(location).toASCIIString(), source)
+                    ?: throw PortraitLookupException(OnlineLookupFailure.PARSE, status, redirectHost = redirectHost)
                 return@repeat
             }
             if (status != 200 || connection.contentLengthLong > maxBytes) {
                 val failure = if (status == 200) OnlineLookupFailure.PARSE else onlineLookupFailure(status)
-                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
-                    parse = if (failure == OnlineLookupFailure.PARSE) "invalid" else "n/a",
-                    cache = "bypass", retry = when (failure) {
-                        OnlineLookupFailure.RATE_LIMIT -> "rate-limited"
-                        OnlineLookupFailure.TRANSIENT -> "scheduled"
-                        else -> "none"
-                    }, elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt,
-                    failure = failure, phase = "transport"))
-                throw IOException("Portrait not available")
+                val retryAfter = if (status == 429 || status == 503)
+                    parseRetryAfterMilliseconds(connection.getHeaderField("Retry-After"), System.currentTimeMillis())
+                else null
+                throw PortraitLookupException(failure, status, retryAfter, redirectHost)
             }
             val body = connection.inputStream.use { stream ->
                 val out = ByteArrayOutputStream()
@@ -395,18 +422,17 @@ private suspend fun readHttps(initial: String, maxBytes: Int, source: PortraitSo
                 }
                 out.toByteArray()
             }
-            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
-                cache = "bypass", elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt,
-                phase = "transport"))
             return body
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: Exception) {
-            if (status == null) OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider,
-                redirectHost = redirectHost, cache = "bypass", retry = "scheduled",
-                elapsedMs = android.os.SystemClock.elapsedRealtime() - startedAt,
-                failure = OnlineLookupFailure.TRANSIENT, phase = "transport"))
+        } catch (failure: PortraitLookupException) {
             throw failure
+        } catch (failure: Exception) {
+            throw PortraitLookupException(
+                OnlineLookupFailure.TRANSIENT,
+                status,
+                redirectHost = redirectHost,
+            )
         } finally { connection.disconnect() }
     }
     throw IOException("Too many portrait redirects")

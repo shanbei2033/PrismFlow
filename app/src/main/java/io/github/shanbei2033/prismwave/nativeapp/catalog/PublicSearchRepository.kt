@@ -22,7 +22,7 @@ enum class PublicSearchIssue { SIGN_IN_REQUIRED, ACCESS_DENIED, RATE_LIMITED, NE
 enum class PublicEntitlement { PUBLIC_STREAM_OFFERED, PROVIDER_AUTHORIZATION_REQUIRED }
 data class PublicSearchItem(val track: CatalogTrack, val source: PublicSource, val entitlement: PublicEntitlement)
 data class PublicSearchResult(val items: List<PublicSearchItem>, val failures: Map<PublicSource, PublicSearchIssue>)
-data class PublicSearchResponse(val status: Int, val body: String)
+data class PublicSearchResponse(val status: Int, val body: String, val retryAfter: String? = null)
 
 class PublicSearchRepository(private val transport: suspend (String) -> PublicSearchResponse = ::requestPublicSearch) {
     /** Bind to collectLatest or cancel the previous UI job before calling for each edit. */
@@ -113,7 +113,11 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
 
 private val SearchPool = Executors.newFixedThreadPool(2) { thread -> Thread(thread, "public-search").apply { isDaemon = true } }
 
-internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse = suspendCancellableCoroutine { continuation ->
+internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse = requestPublicSearch(endpoint, true)
+
+internal suspend fun requestPublicSearchQuietly(endpoint: String): PublicSearchResponse = requestPublicSearch(endpoint, false)
+
+private suspend fun requestPublicSearch(endpoint: String, reportDiagnostics: Boolean): PublicSearchResponse = suspendCancellableCoroutine { continuation ->
     val opened = AtomicReference<HttpsURLConnection?>()
     val future = SearchPool.submit {
         var active: HttpsURLConnection? = null
@@ -140,13 +144,13 @@ internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse
             val redirectHost = conn.getHeaderField("Location")?.let { location ->
                 runCatching { requestUri?.resolve(location)?.host }.getOrNull()
             }
-            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
+            if (reportDiagnostics) OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
                 parse = "n/a", cache = "bypass", retry = if (status == 429) "rate-limited"
                     else if (status in 500..599) "scheduled" else "none",
                 elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
                 failure = onlineLookupFailure(status)))
             if (status !in 200..299) {
-                continuation.resume(PublicSearchResponse(status, ""))
+                continuation.resume(PublicSearchResponse(status, "", conn.getHeaderField("Retry-After")))
                 return@submit
             }
             val bytes = ByteArrayOutputStream()
@@ -161,9 +165,11 @@ internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse
                     bytes.write(buffer, 0, count)
                 }
             }
-            if (continuation.isActive) continuation.resume(PublicSearchResponse(status, bytes.toString(Charsets.UTF_8.name())))
+            if (continuation.isActive) continuation.resume(PublicSearchResponse(
+                status, bytes.toString(Charsets.UTF_8.name()), conn.getHeaderField("Retry-After"),
+            ))
         } catch (error: Exception) {
-            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, parse = "n/a", cache = "bypass",
+            if (reportDiagnostics) OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, parse = "n/a", cache = "bypass",
                 retry = "scheduled", elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
                 failure = OnlineLookupFailure.TRANSIENT))
             if (continuation.isActive) continuation.resumeWithException(error)

@@ -3,6 +3,8 @@ package io.github.shanbei2033.prismwave.nativeapp.catalog
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.SocketTimeoutException
+import kotlinx.coroutines.runBlocking
 
 class ArtistPortraitRepositoryTest {
     @Test fun onlyExactUnambiguousArtistCanGetPicture() {
@@ -31,5 +33,37 @@ class ArtistPortraitRepositoryTest {
         assertNull(extractArtistPortraits(JSONObject("""{"error":{"code":4}}"""), "test", PortraitSource.Deezer))
         assertEquals(emptyList<String>(),
             extractArtistPortraits(JSONObject("""{"code":200,"result":{"artistCount":0}}"""), "test", PortraitSource.NetEase))
+    }
+
+    @Test fun mockedHttpDenialsRateLimitAndTimeoutEmitOneTypedFinalDiagnostic() = runBlocking {
+        val cases = listOf(
+            Triple(401, OnlineLookupFailure.PERMISSION, "permission"),
+            Triple(403, OnlineLookupFailure.PERMISSION, "permission"),
+            Triple(429, OnlineLookupFailure.RATE_LIMIT, "rate-limited"),
+            Triple(503, OnlineLookupFailure.TRANSIENT, "transient"),
+            Triple(null, OnlineLookupFailure.TRANSIENT, "transient"),
+        )
+        val originalSink = OnlineLookupDiagnostics.sink
+        try {
+            for ((status, expected, message) in cases) {
+                val events = mutableListOf<OnlineLookupDiagnostic>()
+                OnlineLookupDiagnostics.sink = events::add
+                var now = 10L
+                val actual = recordPortraitLookup("deezer-portrait", { now++ }) {
+                    when (status) {
+                        null -> throw SocketTimeoutException()
+                        200 -> OnlineLookupFailure.NONE
+                        else -> throw PortraitLookupException(onlineLookupFailure(status), status)
+                    }
+                }
+
+                assertEquals(message, expected, actual)
+                assertEquals(1, events.size)
+                assertEquals(status, events.single().status)
+                assertEquals(expected, events.single().failure)
+            }
+        } finally {
+            OnlineLookupDiagnostics.sink = originalSink
+        }
     }
 }

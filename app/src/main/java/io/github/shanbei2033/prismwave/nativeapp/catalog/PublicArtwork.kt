@@ -59,6 +59,11 @@ internal fun matchingPublicArtwork(hint: PublicArtworkHint, rows: List<CatalogTr
 
 internal sealed interface SupplementalArtImageResult {
     data class Found(val url: String) : SupplementalArtImageResult
+    data class Failed(
+        val status: Int,
+        val failure: OnlineLookupFailure,
+        val retryAfterMillis: Long? = null,
+    ) : SupplementalArtImageResult
     data object NoMatch : SupplementalArtImageResult
     data object Unavailable : SupplementalArtImageResult
     data object Skipped : SupplementalArtImageResult
@@ -72,13 +77,19 @@ internal fun supplementalArtImageResponse(
     body: String,
     artist: String,
     album: String?,
+    retryAfter: String? = null,
+    wallMilliseconds: Long = System.currentTimeMillis(),
 ): SupplementalArtImageResult {
-    if (status != 200) return SupplementalArtImageResult.Unavailable
+    if (status != 200) return SupplementalArtImageResult.Failed(
+        status = status,
+        failure = onlineLookupFailure(status),
+        retryAfterMillis = metadataRetryAfter(status, retryAfter, wallMilliseconds),
+    )
     return try {
         parseAudioDbImage(JSONObject(body), artist, album)?.let(SupplementalArtImageResult::Found)
             ?: SupplementalArtImageResult.NoMatch
     } catch (_: Exception) {
-        SupplementalArtImageResult.Unavailable
+        SupplementalArtImageResult.Failed(status, OnlineLookupFailure.PARSE)
     }
 }
 
@@ -86,6 +97,14 @@ internal suspend fun netEaseArtRows(title: String, artist: String?): List<Catalo
     val safe = networkTitle(title) ?: return emptyList()
     val query = URLEncoder.encode(listOfNotNull(safe,networkHint(artist)).joinToString(" ").take(100),"UTF-8")
     val reply = requestPublicSearch("https://music.163.com/api/cloudsearch/pc?s=$query&type=1&limit=8")
+    if (reply.status !in 200..299) {
+        throw MetadataHttpFailure(
+            reply.status,
+            onlineLookupFailure(reply.status),
+            if (reply.status == 429 || reply.status == 503)
+                parseRetryAfterMilliseconds(reply.retryAfter, System.currentTimeMillis()) else null,
+        )
+    }
     val result = parsePublicSearch(PublicSource.NETEASE,reply)
     if (result.failures.isNotEmpty()) throw java.io.IOException("Artwork provider unavailable")
     return result.items.map { it.track }
@@ -114,11 +133,11 @@ internal object SupplementalArt {
             else "searchalbum.php?s=" + URLEncoder.encode(a,"UTF-8") + "&a=" + URLEncoder.encode(b,"UTF-8")
         return try {
             val answer = withTimeoutOrNull(3_400L) {
-                requestPublicSearch("https://www.theaudiodb.com/api/v1/json/123/$path")
+                requestPublicSearchQuietly("https://www.theaudiodb.com/api/v1/json/123/$path")
             } ?: return SupplementalArtImageResult.Unavailable
             if (answer.status == 429) synchronized(this) { blockedUntil = android.os.SystemClock.elapsedRealtime()+60_000L }
             if (!enabled(app)) SupplementalArtImageResult.Skipped
-            else supplementalArtImageResponse(answer.status, answer.body, a, b)
+            else supplementalArtImageResponse(answer.status, answer.body, a, b, answer.retryAfter)
         } catch (cancelled: CancellationException) { throw cancelled }
           catch (_: Exception) { SupplementalArtImageResult.Unavailable }
     }

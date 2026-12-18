@@ -10,6 +10,7 @@ import android.media.AudioDeviceInfo
 import android.os.Build
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -32,6 +33,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -64,7 +66,28 @@ class MainActivity : ComponentActivity() {
     private var enrichmentVisible = emptyList<String>()
     private var enrichmentJob: Job? = null
     private val panels = PrismPanelHost()
-    private val enrichmentRetry = LinkedHashMap<String, Long>()
+    private var lastEnrichmentTrackId: String? = null
+    private val enrichmentRetry: MetadataRetryCoordinator by lazy {
+        MetadataRetryCoordinator(
+            clock = { SystemClock.elapsedRealtime() },
+            scheduler = MetadataRetryScheduler { delayMillis, task ->
+                val job = lifecycleScope.launch {
+                    delay(delayMillis)
+                    task()
+                }
+                MetadataRetryCancellable { job.cancel() }
+            },
+            onDue = { trackId ->
+                lifecycleScope.launch {
+                    enrichmentJob?.takeIf { it.isActive }?.join()
+                    if (enrichmentRetry.attempts(trackId) > 0 && enrichmentRetry.isDue(trackId) &&
+                        ui.value.onlineMaterialsEnabled && ui.value.onlineEnabled &&
+                        (trackId == playback.state.value.currentTrack?.id || trackId in enrichmentVisible))
+                        considerEnrichment()
+                }
+            },
+        )
+    }
     private val artworkCheckedAt = LinkedHashMap<String,Long>()
     private var artworkAuditJob: Job? = null
     private var pendingCoverTrack: String? = null
@@ -123,12 +146,14 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         runCatching { audioManager.registerAudioDeviceCallback(audioDevices, null) }
         refreshOutputs()
+        enrichmentRetry.resume()
         considerEnrichment()
     }
 
     override fun onStop() {
         enrichmentJob?.cancel()
         enrichmentJob = null
+        enrichmentRetry.pause()
         artworkAuditJob?.cancel()
         artworkAuditJob = null
         artworkCheckedAt.clear()
@@ -212,7 +237,7 @@ class MainActivity : ComponentActivity() {
                 if (available && !wasAvailable) {
                     resetPortraitBackoff()
                     ArtworkLookup.resetBackoff()
-                    enrichmentRetry.clear()
+                    enrichmentRetry.clearAll()
                     considerEnrichment()
                     requestOnlineLyricsForCurrent()
                     refreshHome()
@@ -220,6 +245,7 @@ class MainActivity : ComponentActivity() {
                 } else if (!available && wasAvailable) {
                     enrichmentJob?.cancel()
                     enrichmentJob = null
+                    enrichmentRetry.clearAll()
                     searchJob?.cancel()
                     homeRequest?.cancel()
                     albumRequest?.cancel()
@@ -248,6 +274,12 @@ class MainActivity : ComponentActivity() {
                 if (player.connected && radioOpen && NativeStation.state.value.position == null &&
                     !NativeStation.state.value.error && ui.value.onlineEnabled) NativeStation.controller?.refresh()
                 val track = player.currentTrack
+                if (track?.id != lastEnrichmentTrackId) {
+                    lastEnrichmentTrackId = track?.id
+                    enrichmentJob?.cancel()
+                    enrichmentJob = null
+                    enrichmentRetry.clearAll()
+                }
                 if (track?.id != lastLocalRepairId) {
                     lastLocalRepairId = track?.id
                     repairSelectedMetadata(track?.id)
@@ -300,6 +332,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        enrichmentRetry.clearAll()
         OnlineLookupDiagnostics.sink = null
         connectivity.close()
         playback.close()
@@ -740,7 +773,7 @@ class MainActivity : ComponentActivity() {
                 enrichmentJob?.cancel()
                 enrichmentJob = null
                 resetPortraitBackoff()
-                enrichmentRetry.clear()
+                enrichmentRetry.clearAll()
                 considerEnrichment()
             }
             PrismAction.ClearArtworkCache -> launchSafe("封面缓存未能完全清除。") {
@@ -854,7 +887,7 @@ class MainActivity : ComponentActivity() {
         fun due(track: CatalogTrack): Boolean {
             val candidate = projectMetadata(track)
             if (networkTitle(candidate.title) == null || !needsEnrichment(candidate)) return false
-            return (enrichmentRetry[track.id] ?: 0) <= android.os.SystemClock.elapsedRealtime()
+            return enrichmentRetry.isDue(track.id)
         }
         if (visible.none(::due)) return
         if (!titleMetadata.allowed()) return
@@ -882,8 +915,9 @@ class MainActivity : ComponentActivity() {
                             (usefulTag(known.album) ?: usefulTag(best.album))?.let(::normalizeTrackTag) ==
                                 usefulTag(it.album)?.let(::normalizeTrackTag) }
                 val hasCoverSource = safeCoverCandidates(candidates).isNotEmpty()
-                val cover = if (now != null && known.artworkUri.isNullOrBlank() && hasCoverSource)
+                val coverResult = if (now != null && known.artworkUri.isNullOrBlank() && hasCoverSource)
                     titleMetadata.cover(candidates) else null
+                val cover = coverResult?.uri
                 if (dropEnrichedArtwork(titleMetadata.takeEvictedArtwork())) {
                     persistEnrichedArtwork()
                     publishCatalog(snapshot)
@@ -896,11 +930,10 @@ class MainActivity : ComponentActivity() {
                     before.album ?: best?.album?.let(::usefulTag)?.takeIf { usefulTag(latest.album) == null },
                     cover?.takeIf { latest.artworkUri.isNullOrBlank() } ?: before.cover
                 )
-                if (enrichmentRetry.size >= 384) enrichmentRetry.remove(enrichmentRetry.keys.first())
-                val retryableFailure = response.retryableFailure || !response.providerAvailable ||
-                    (latest.artworkUri.isNullOrBlank() && hasCoverSource && cover == null)
-                enrichmentRetry[request.id] = android.os.SystemClock.elapsedRealtime() +
-                    metadataRetryDelay(retryableFailure)
+                val retryableFailure = response.retryableFailure || coverResult?.retryableFailure == true
+                val retryAfterMillis = listOfNotNull(response.retryAfterMillis, coverResult?.retryAfterMillis).maxOrNull()
+                if (retryableFailure) enrichmentRetry.scheduleRetry(request.id, retryAfterMillis)
+                else enrichmentRetry.deferWithoutRetry(request.id)
                 if (after != before) {
                     enriched = (enriched.toMutableMap().apply { remove(request.id); put(request.id,after) }).entries
                         .toList().takeLast(1024).associate { it.toPair() }
@@ -938,7 +971,7 @@ class MainActivity : ComponentActivity() {
     private fun dropEnrichedArtwork(missing: Set<String>): Boolean {
         if (missing.isEmpty() || enriched.values.none { it.cover in missing }) return false
         enriched = enriched.mapValues { (id, row) ->
-            if (row.cover in missing) { enrichmentRetry.remove(id); row.copy(cover = null) } else row
+            if (row.cover in missing) { enrichmentRetry.clear(id); row.copy(cover = null) } else row
         }
         return true
     }
@@ -968,7 +1001,7 @@ class MainActivity : ComponentActivity() {
                         // New identity: invalidate automated suggestions, never edit file tags.
                         enriched = enriched - track.id
                         titleMetadata.write(enriched)
-                        enrichmentRetry.remove(track.id)
+                        enrichmentRetry.clear(track.id)
                         publishCatalog(snapshot)
                         considerEnrichment()
                     }
@@ -996,7 +1029,7 @@ class MainActivity : ComponentActivity() {
                             }
                             enriched = enriched - track.id
                             titleMetadata.write(enriched)
-                            enrichmentRetry.remove(track.id)
+                            enrichmentRetry.clear(track.id)
                             publishCatalog(snapshot)
                             considerEnrichment()
                         }
@@ -1062,9 +1095,10 @@ class MainActivity : ComponentActivity() {
         for (hit in candidates) {
             if (shown.size >= 4) break
             if (!canQuery()) return false
-            val found = try { titleMetadata.cover(listOf(hit)) }
+            val coverResult = try { titleMetadata.cover(listOf(hit)) }
                 catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) { null } ?: continue
+            val found = coverResult.uri ?: continue
             val path = Uri.parse(found).path ?: continue
             if (path in shown) continue
             val bitmap = withContext(Dispatchers.IO) {
@@ -1276,6 +1310,7 @@ class MainActivity : ComponentActivity() {
         if (!enabled) {
             enrichmentJob?.cancel()
             enrichmentJob = null
+            enrichmentRetry.clearAll()
             onlineLyricRequest?.cancel()
             onlineLyricRequest = null
         }

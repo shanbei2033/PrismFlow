@@ -34,9 +34,19 @@ internal data class TrackMetadataLookup(
     val rows: List<TrackMetadataCandidate>,
     val providerAvailable: Boolean,
     val retryableFailure: Boolean = false,
+    val retryAfterMillis: Long? = null,
+)
+internal data class TrackMetadataCoverLookup(
+    val uri: String? = null,
+    val retryableFailure: Boolean = false,
+    val retryAfterMillis: Long? = null,
 )
 
-private class MetadataHttpFailure(val status: Int, val failure: OnlineLookupFailure) : IOException()
+internal class MetadataHttpFailure(
+    val status: Int,
+    val failure: OnlineLookupFailure,
+    val retryAfterMillis: Long? = null,
+) : IOException()
 
 internal class TitleMetadataRepository(context: Context) {
     private val app = context.applicationContext
@@ -119,10 +129,12 @@ internal class TitleMetadataRepository(context: Context) {
                                   OnlineLookupFailure.TRANSIENT -> "scheduled"
                                   else -> "none"
                               }, failure = failure.failure)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true,
+                              retryableFailure = metadataFailureRetryable(failure.failure),
+                              retryAfterMillis = failure.retryAfterMillis)
                       } catch (_: Exception) {
                           report(retry = "scheduled", failure = OnlineLookupFailure.TRANSIENT)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true, retryableFailure = true)
                       }
                 }
                 MetadataSource.TheAudioDB -> {
@@ -144,13 +156,15 @@ internal class TitleMetadataRepository(context: Context) {
                               OnlineLookupFailure.TRANSIENT -> "scheduled"
                               else -> "none"
                           }, failure = failure.failure)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true,
+                              retryableFailure = metadataFailureRetryable(failure.failure),
+                              retryAfterMillis = failure.retryAfterMillis)
                       } catch (_: JSONException) {
                           report(200, "invalid", failure = OnlineLookupFailure.PARSE)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true, retryableFailure = true)
                       } catch (_: Exception) {
                           report(retry = "scheduled", failure = OnlineLookupFailure.TRANSIENT)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true, retryableFailure = true)
                       }
                 }
                 MetadataSource.MusicBrainz, MetadataSource.Deezer -> {
@@ -177,7 +191,7 @@ internal class TitleMetadataRepository(context: Context) {
                         } else titleMetadataRows(JSONObject(fetchMetadataHttps(url, 640 * 1024, false).decodeToString()), provider)
                         if (rows == null) {
                             report(200, "invalid", failure = OnlineLookupFailure.PARSE)
-                            MetadataSourceOutcome(attempted = true)
+                            MetadataSourceOutcome(attempted = true, retryableFailure = true)
                         } else {
                             report(200, "valid", failure = if (rows.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                             MetadataSourceOutcome(rows, attempted = true, available = true)
@@ -189,13 +203,15 @@ internal class TitleMetadataRepository(context: Context) {
                               OnlineLookupFailure.TRANSIENT -> "scheduled"
                               else -> "none"
                           }, failure = failure.failure)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true,
+                              retryableFailure = metadataFailureRetryable(failure.failure),
+                              retryAfterMillis = failure.retryAfterMillis)
                       } catch (_: JSONException) {
                           report(200, "invalid", failure = OnlineLookupFailure.PARSE)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true, retryableFailure = true)
                       } catch (_: Exception) {
                           report(retry = "scheduled", failure = OnlineLookupFailure.TRANSIENT)
-                          MetadataSourceOutcome(attempted = true)
+                          MetadataSourceOutcome(attempted = true, retryableFailure = true)
                       }
                 }
             }
@@ -210,10 +226,11 @@ internal class TitleMetadataRepository(context: Context) {
             permitted,
             providerAvailable = results.any { it.attempted && it.available },
             retryableFailure = metadataHasRetryableFailure(results),
+            retryAfterMillis = results.mapNotNull(MetadataSourceOutcome::retryAfterMillis).maxOrNull(),
         )
     }
 
-    suspend fun cover(options: List<TrackMetadataCandidate>): String? = withContext(Dispatchers.IO) {
+    suspend fun cover(options: List<TrackMetadataCandidate>): TrackMetadataCoverLookup = withContext(Dispatchers.IO) {
         fun permitted(url: String) = allowed() &&
             ((publicImageUrl(url) == null && publicImageUrl(url,true) == null) || SupplementalArt.enabled(app))
         val routes = safeCoverCandidates(options).filter(::permitted).associateWith { url ->
@@ -226,15 +243,30 @@ internal class TitleMetadataRepository(context: Context) {
             currentCoroutineContext().ensureActive()
             if (permitted(url) && usableArtworkFile(file)) {
                 file.setLastModified(System.currentTimeMillis())
-                return@withContext Uri.fromFile(file).toString()
+                return@withContext TrackMetadataCoverLookup(uri = Uri.fromFile(file).toString())
             }
         }
+        var retryableFailure = false
+        var retryAfterMillis: Long? = null
         for ((url,file) in routes) {
             currentCoroutineContext().ensureActive()
             if (!permitted(url)) continue
-            val data = try { normalizedMetadataImage(fetchMetadataHttps(url, 3 * 1024 * 1024, true)) }
+            val body = try { fetchMetadataHttps(url, 3 * 1024 * 1024, true) }
                 catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { null } ?: continue
+                catch (failure: MetadataHttpFailure) {
+                    retryableFailure = retryableFailure || metadataFailureRetryable(failure.failure)
+                    retryAfterMillis = listOfNotNull(retryAfterMillis, failure.retryAfterMillis).maxOrNull()
+                    null
+                }
+                catch (_: Exception) {
+                    retryableFailure = true
+                    null
+                } ?: continue
+            val data = normalizedMetadataImage(body)
+            if (data == null) {
+                retryableFailure = true
+                continue
+            }
             currentCoroutineContext().ensureActive()
             if (!permitted(url)) continue
             try {
@@ -256,9 +288,9 @@ internal class TitleMetadataRepository(context: Context) {
                     size -= length; count--
                 }
             }
-            return@withContext Uri.fromFile(file).toString()
+            return@withContext TrackMetadataCoverLookup(uri = Uri.fromFile(file).toString())
         }
-        null
+        TrackMetadataCoverLookup(retryableFailure = retryableFailure, retryAfterMillis = retryAfterMillis)
     }
     private companion object {
         val mbGate = Mutex()
@@ -347,7 +379,10 @@ private suspend fun fetchMetadataHttps(url: String, limit: Int, image: Boolean):
                         else -> "none"
                     }, elapsedMs = SystemClock.elapsedRealtime() - startedAt, failure = failure,
                     phase = "transport"))
-                throw MetadataHttpFailure(status, failure)
+                val retryAfter = metadataRetryAfter(
+                    status, request.getHeaderField("Retry-After"), System.currentTimeMillis(),
+                )
+                throw MetadataHttpFailure(status, failure, retryAfter)
             }
             val result = request.inputStream.use { input ->
                 val bytes = ByteArrayOutputStream()

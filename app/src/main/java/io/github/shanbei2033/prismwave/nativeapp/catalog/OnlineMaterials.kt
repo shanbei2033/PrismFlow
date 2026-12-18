@@ -19,13 +19,5 @@ internal object OnlineMaterials {
     }
 }
 
-internal fun onlineMaterialsDefault(
-    debug: Boolean,
-    ownerWordLyrics: Boolean,
-    personalArtwork: Boolean,
-    personalNetEaseLyrics: Boolean,
-    personalUnisonLyrics: Boolean,
-): Boolean = debug && ownerWordLyrics && personalArtwork && personalNetEaseLyrics && personalUnisonLyrics
-
 internal fun effectiveOnlineMaterialsEnabled(stored: Boolean?, defaultEnabled: Boolean): Boolean =
     stored ?: defaultEnabled

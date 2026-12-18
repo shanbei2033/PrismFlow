@@ -4,15 +4,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import io.github.shanbei2033.prismwave.nativeapp.BuildConfig
 
 class OnlineMaterialsTest {
-    @Test fun defaultRequiresPrivateDebugBuildAndEverySourceFlag() {
-        assertTrue(onlineMaterialsDefault(true, true, true, true, true))
-        assertFalse(onlineMaterialsDefault(false, true, true, true, true))
-        assertFalse(onlineMaterialsDefault(true, false, true, true, true))
-        assertFalse(onlineMaterialsDefault(true, true, false, true, true))
-        assertFalse(onlineMaterialsDefault(true, true, true, false, true))
-        assertFalse(onlineMaterialsDefault(true, true, true, true, false))
+    @Test fun generatedBuildConfigEnablesTheUnifiedFirstRunDefault() {
+        assertTrue(BuildConfig.ONLINE_MATERIALS_DEFAULT)
     }
 
     @Test fun savedChoiceOverridesBuildDefault() {

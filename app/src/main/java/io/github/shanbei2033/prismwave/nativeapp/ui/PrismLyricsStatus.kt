@@ -98,8 +98,8 @@ internal fun PrismOnlineMaterialsSetting(state: PrismUiState, action: (PrismActi
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text(if (state.onlineMaterialsEnabled) tr("自动查找已开启", "Automatic lookup is on")
                 else tr("自动查找已关闭", "Automatic lookup is off"), fontWeight = FontWeight.SemiBold)
-            Text(tr("缺少本地资料时查询曲目信息、封面、艺人头像与计时歌词。当前歌曲或可见曲目的歌名、已有艺人／专辑等必要匹配资料可能发送给相应来源；不会上传音频、文件名、路径或整份曲库。查询会产生网络流量并受各来源条款约束。原始标签和手动修改优先，失败时保留现有资料。",
-                "When local materials are missing, lookups may check the current or visible tracks. Each source receives only the title and available artist/album details needed for matching; audio, filenames, paths, and the full library are never uploaded. Lookups use network data and follow each source’s terms. Local tags and manual edits take priority; failures keep existing data."),
+            Text(tr("缺少本地资料时会自动匹配曲目信息／封面、艺人头像和计时歌词。请求可能发送当前或可见曲目的歌名、艺人、专辑及时长，用于匹配；AMLL 还可能使用已有的来源曲目 ID（QQ MID／网易云 ID）和 ISRC。来源类别包括 MusicBrainz、Deezer、LRCLIB，以及仅在获准的个人构建中启用的网易云、AMLL、Unison 与 TheAudioDB。不会上传音频、文件名、路径或整份曲库，也不会在诊断中记录具体查询值。联网会产生流量并遵守各来源条款；本地标签和手动修改优先，失败时保留现有资料。",
+                "When local materials are missing, lookups automatically match track metadata/covers, artist portraits, and timed lyrics. Requests may send the current or visible track’s title, artist, album, and duration for matching; AMLL may also use an available provider track ID (QQ MID or NetEase ID) and ISRC. Provider categories are MusicBrainz, Deezer, and LRCLIB, plus NetEase, AMLL, Unison, and TheAudioDB only in authorized personal builds. Audio, filenames, paths, and the full library are never uploaded, and diagnostics never store query values. Lookups use network data and follow each source’s terms. Local tags and manual edits take priority; failures keep existing data."),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(checked = state.onlineMaterialsEnabled, onCheckedChange = null)

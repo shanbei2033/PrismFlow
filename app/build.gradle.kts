@@ -16,13 +16,13 @@ android {
         applicationId = "io.github.shanbei2033.prismwave.nativeapp.prismflowqa"
         minSdk = 29
         targetSdk = 36
-        versionCode = 13
-        versionName = "0.1.0-prismflow-internal.13"
+        versionCode = 14
+        versionName = "0.1.0-prismflow-internal.14"
         buildConfigField("boolean", "PERSONAL_ARTWORK", "false")
         buildConfigField("boolean", "OWNER_WORD_LYRICS_DEFAULTS", "false")
         buildConfigField("boolean", "PERSONAL_UNISON_LYRICS", "false")
         buildConfigField("boolean", "PERSONAL_NETEASE_LYRICS", "false")
-        buildConfigField("boolean", "ONLINE_MATERIALS_DEFAULT", "false")
+        buildConfigField("boolean", "ONLINE_MATERIALS_DEFAULT", "true")
     }
     // Explicit private, personal, non-commercial QA only. Normal/release builds never opt in here.
     buildTypes.getByName("debug") {
@@ -34,11 +34,6 @@ android {
             (providers.gradleProperty("prismflowPersonalNetEaseLyrics").orNull == "true").toString())
         buildConfigField("boolean", "PERSONAL_UNISON_LYRICS",
             (providers.gradleProperty("prismflowPersonalLyrics").orNull == "true").toString())
-        buildConfigField("boolean", "ONLINE_MATERIALS_DEFAULT",
-            (providers.gradleProperty("prismflowOwnerWordLyricsDefaults").orNull == "true" &&
-                providers.gradleProperty("prismflowPersonalArtwork").orNull == "true" &&
-                providers.gradleProperty("prismflowPersonalNetEaseLyrics").orNull == "true" &&
-                providers.gradleProperty("prismflowPersonalLyrics").orNull == "true").toString())
     }
     buildTypes.create("localtest") {
         initWith(buildTypes.getByName("debug"))
