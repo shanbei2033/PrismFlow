@@ -78,7 +78,9 @@ internal class MetadataRetryCoordinator(
     }
 
     @Synchronized
-    fun isDue(key: String): Boolean = entries[key]?.let { clock() >= it.dueAt } ?: true
+    fun isDue(key: String): Boolean = entries[key]?.let {
+        it.attempts <= maxAttempts && clock() >= it.dueAt
+    } ?: true
 
     @Synchronized
     fun scheduleRetry(key: String, retryAfterMillis: Long? = null): Boolean {
@@ -103,11 +105,12 @@ internal class MetadataRetryCoordinator(
     @Synchronized
     fun deferWithoutRetry(key: String, delayMillis: Long = METADATA_NO_MATCH_COOLDOWN_MS) {
         makeRoom(key)
-        entries.remove(key)?.task?.cancel()
+        val previous = entries.remove(key)
+        previous?.task?.cancel()
         val boundedDelay = delayMillis.coerceIn(0L, METADATA_RETRY_MAX_DELAY_MS)
         val currentTime = clock()
         val dueAt = if (currentTime > Long.MAX_VALUE - boundedDelay) Long.MAX_VALUE else currentTime + boundedDelay
-        entries[key] = Entry(0, dueAt)
+        entries[key] = Entry(previous?.attempts ?: 0, dueAt)
     }
 
     @Synchronized

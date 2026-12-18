@@ -12,8 +12,8 @@ class TitleMetadataPolicyTest {
         assertNull(networkTitle("file:private"))
         assertNull(networkTitle("••"))
         assertEquals("顔", OnlineLyricKey("01 - 顔", "歌手", null, 120.0).withoutTrackNumber()?.title)
-        assertEquals(45_000L, portraitBackoffMillis(false))
-        assertEquals(900_000L, portraitBackoffMillis(true))
+        assertEquals(PORTRAIT_RETRY_BASE_DELAY_MS, portraitRetryDelay(1))
+        assertEquals(15 * 60_000L, PORTRAIT_RETRY_NO_MATCH_COOLDOWN_MS)
     }
 
     private fun candidate(id: String, title: String, artist: String, duration: Long, source: MetadataSource = MetadataSource.Deezer) =

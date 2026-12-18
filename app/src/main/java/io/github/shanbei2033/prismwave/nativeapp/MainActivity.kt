@@ -235,9 +235,8 @@ class MainActivity : ComponentActivity() {
                 val wasAvailable = ui.value.onlineEnabled
                 ui.update { it.copy(onlineEnabled = available) }
                 if (available && !wasAvailable) {
-                    resetPortraitBackoff()
                     ArtworkLookup.resetBackoff()
-                    enrichmentRetry.clearAll()
+                    enrichmentRetry.resume()
                     considerEnrichment()
                     requestOnlineLyricsForCurrent()
                     refreshHome()
@@ -245,7 +244,7 @@ class MainActivity : ComponentActivity() {
                 } else if (!available && wasAvailable) {
                     enrichmentJob?.cancel()
                     enrichmentJob = null
-                    enrichmentRetry.clearAll()
+                    enrichmentRetry.pause()
                     searchJob?.cancel()
                     homeRequest?.cancel()
                     albumRequest?.cancel()
@@ -278,7 +277,6 @@ class MainActivity : ComponentActivity() {
                     lastEnrichmentTrackId = track?.id
                     enrichmentJob?.cancel()
                     enrichmentJob = null
-                    enrichmentRetry.clearAll()
                 }
                 if (track?.id != lastLocalRepairId) {
                     lastLocalRepairId = track?.id
@@ -1310,7 +1308,7 @@ class MainActivity : ComponentActivity() {
         if (!enabled) {
             enrichmentJob?.cancel()
             enrichmentJob = null
-            enrichmentRetry.clearAll()
+            enrichmentRetry.pause()
             onlineLyricRequest?.cancel()
             onlineLyricRequest = null
         }
@@ -1321,6 +1319,7 @@ class MainActivity : ComponentActivity() {
             onlineLyricsLoading = if (enabled) it.onlineLyricsLoading else false) }
         autoOnlineAttempt = null
         if (enabled) {
+            enrichmentRetry.resume()
             considerEnrichment()
             requestOnlineLyricsForCurrent()
         }

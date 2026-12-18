@@ -26,6 +26,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
+internal const val ONLINE_MATERIALS_PRIVACY_ZH =
+    "缺少本地资料时，会自动匹配曲目信息、封面、艺人头像和计时歌词。为匹配用途，相关来源可能接收当前或可见曲目的歌名、艺人、专辑及时长；网易云歌词查询还可能接收网易云曲目 ID；AMLL 查询还可能使用已有的 QQ MID、网易云 ID 或 ISRC。各字段只会发送给确实需要它的来源。来源类别：曲目元数据与封面（MusicBrainz、Deezer，以及获准私测中的网易云／TheAudioDB）；艺人头像（网易云、Deezer，以及获准私测中的 TheAudioDB）；计时歌词（LRCLIB，以及获准私测中的网易云、AMLL、Unison）。不会上传音频、文件名、路径或整份曲库，诊断也不会记录具体查询值。联网会产生流量并遵守各来源条款；本地标签和手动修改优先，失败时保留现有资料。"
+internal const val ONLINE_MATERIALS_PRIVACY_EN =
+    "When local materials are missing, lookups automatically match track metadata, covers, artist portraits, and timed lyrics. For matching, applicable providers may receive the current or visible track’s title, artist, album, and duration; NetEase lyric lookups may also receive the NetEase track ID; AMLL may additionally use an available QQ MID, NetEase ID, or ISRC. Each field is sent only to sources that need it. Provider categories: metadata and covers (MusicBrainz and Deezer, plus NetEase/TheAudioDB artwork in authorized personal builds); artist portraits (NetEase and Deezer, plus TheAudioDB in authorized personal builds); timed lyrics (LRCLIB, plus NetEase, AMLL, and Unison in authorized personal builds). Audio, filenames, paths, and the full library are never uploaded, and diagnostics never store query values. Lookups use network data and follow each source’s terms. Local tags and manual edits take priority; failures keep existing data."
+
 /** Used inside the playback-pager's empty-state surface; never reports a transient state as absence. */
 @Composable
 internal fun PrismLyricsEmpty(state: PrismUiState, action: (PrismAction) -> Unit) {
@@ -98,8 +103,7 @@ internal fun PrismOnlineMaterialsSetting(state: PrismUiState, action: (PrismActi
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text(if (state.onlineMaterialsEnabled) tr("自动查找已开启", "Automatic lookup is on")
                 else tr("自动查找已关闭", "Automatic lookup is off"), fontWeight = FontWeight.SemiBold)
-            Text(tr("缺少本地资料时会自动匹配曲目信息／封面、艺人头像和计时歌词。请求可能发送当前或可见曲目的歌名、艺人、专辑及时长，用于匹配；AMLL 还可能使用已有的来源曲目 ID（QQ MID／网易云 ID）和 ISRC。来源类别包括 MusicBrainz、Deezer、LRCLIB，以及仅在获准的个人构建中启用的网易云、AMLL、Unison 与 TheAudioDB。不会上传音频、文件名、路径或整份曲库，也不会在诊断中记录具体查询值。联网会产生流量并遵守各来源条款；本地标签和手动修改优先，失败时保留现有资料。",
-                "When local materials are missing, lookups automatically match track metadata/covers, artist portraits, and timed lyrics. Requests may send the current or visible track’s title, artist, album, and duration for matching; AMLL may also use an available provider track ID (QQ MID or NetEase ID) and ISRC. Provider categories are MusicBrainz, Deezer, and LRCLIB, plus NetEase, AMLL, Unison, and TheAudioDB only in authorized personal builds. Audio, filenames, paths, and the full library are never uploaded, and diagnostics never store query values. Lookups use network data and follow each source’s terms. Local tags and manual edits take priority; failures keep existing data."),
+            Text(tr(ONLINE_MATERIALS_PRIVACY_ZH, ONLINE_MATERIALS_PRIVACY_EN),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Switch(checked = state.onlineMaterialsEnabled, onCheckedChange = null)

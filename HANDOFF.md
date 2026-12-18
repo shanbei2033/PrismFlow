@@ -1,6 +1,6 @@
 # PrismFlow v10｜交给下一位开发者
 
-> v14 在线资料重试、脱敏诊断、合成素材与设备交接步骤见 [docs/V14-ONLINE-MATERIALS-QA.md](docs/V14-ONLINE-MATERIALS-QA.md)；v13 历史说明见 [docs/V13-ONLINE-MATERIALS-QA.md](docs/V13-ONLINE-MATERIALS-QA.md)。
+> v15 重试预算、Portrait backoff、隐私字段与 APK 指纹见 [docs/V15-ONLINE-MATERIALS-RETRY.md](docs/V15-ONLINE-MATERIALS-RETRY.md)；v14 设备交接步骤见 [docs/V14-ONLINE-MATERIALS-QA.md](docs/V14-ONLINE-MATERIALS-QA.md)，v13 历史说明见 [docs/V13-ONLINE-MATERIALS-QA.md](docs/V13-ONLINE-MATERIALS-QA.md)。
 
 **接手入口：** [shanbei2033/PrismFlow · handoff/prismflow-v10](https://github.com/shanbei2033/PrismFlow/tree/handoff/prismflow-v10)，私人内测版，2026-12-17。先核对应用源码，再复现首次冷启动和联网问题。不要从旧版 APK 或默认分支猜测当前实现。
 

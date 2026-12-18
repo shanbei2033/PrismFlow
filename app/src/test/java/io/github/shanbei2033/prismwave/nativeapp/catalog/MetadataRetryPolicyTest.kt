@@ -67,14 +67,39 @@ class MetadataRetryPolicyTest {
     @Test fun scheduledTransientRetriesStopAtTheConfiguredAttemptLimit() {
         val scheduler = FakeScheduler()
         val retries = mutableListOf<String>()
-        val coordinator = coordinator(scheduler, retries)
+        var activeTrack = "track-a"
+        var online = true
+        val coordinator = MetadataRetryCoordinator(
+            clock = { scheduler.now },
+            scheduler = scheduler,
+            onDue = { trackId -> if (online && trackId == activeTrack) retries += trackId },
+        )
+        coordinator.deferWithoutRetry("track-b")
 
         repeat(METADATA_RETRY_MAX_ATTEMPTS) { attempt ->
             assertTrue(coordinator.scheduleRetry("track-a"))
-            scheduler.advanceBy(metadataRetryDelay(attempt + 1))
+            activeTrack = "track-b"
+            online = false
+            coordinator.pause()
+            scheduler.advanceBy(10_000L)
+            assertFalse(coordinator.isDue("track-b"))
+            activeTrack = "track-a"
+            online = true
+            coordinator.resume()
+            scheduler.advanceBy(metadataRetryDelay(attempt + 1) - 10_000L)
             assertEquals(attempt + 1, retries.size)
         }
+        assertEquals(METADATA_RETRY_MAX_ATTEMPTS, coordinator.attempts("track-a"))
         assertFalse(coordinator.scheduleRetry("track-a"))
+        repeat(3) {
+            online = false
+            coordinator.pause()
+            scheduler.advanceBy(60_000L)
+            online = true
+            activeTrack = "track-b"
+            coordinator.resume()
+            activeTrack = "track-a"
+        }
         scheduler.advanceBy(METADATA_RETRY_MAX_DELAY_MS)
 
         assertEquals(METADATA_RETRY_MAX_ATTEMPTS, retries.size)
@@ -95,7 +120,64 @@ class MetadataRetryPolicyTest {
         assertEquals(listOf("track-a"), retries)
     }
 
-    @Test fun pauseAndClearCancelOldScheduledTasks() {
+    @Test fun noMatchCooldownAndRetryBudgetSurviveNoMatchAfterTransientFailure() {
+        val scheduler = FakeScheduler()
+        val retries = mutableListOf<String>()
+        val coordinator = coordinator(scheduler, retries)
+
+        assertTrue(coordinator.scheduleRetry("track-a"))
+        scheduler.advanceBy(METADATA_RETRY_BASE_DELAY_MS)
+        assertEquals(listOf("track-a"), retries)
+        assertEquals(1, coordinator.attempts("track-a"))
+
+        coordinator.deferWithoutRetry("track-a")
+        assertEquals(1, coordinator.attempts("track-a"))
+        assertFalse(coordinator.isDue("track-a"))
+        scheduler.advanceBy(METADATA_NO_MATCH_COOLDOWN_MS - 1)
+        assertFalse(coordinator.isDue("track-a"))
+        scheduler.advanceBy(1)
+        assertTrue(coordinator.isDue("track-a"))
+        assertTrue(coordinator.scheduleRetry("track-a"))
+        assertEquals(2, coordinator.attempts("track-a"))
+    }
+
+    @Test fun aToBToAAndRepeatedNetworkFlapsPreservePerTrackRetryAndNoMatchBudgets() {
+        val scheduler = FakeScheduler()
+        val retries = mutableListOf<String>()
+        val coordinator = coordinator(scheduler, retries)
+
+        coordinator.deferWithoutRetry("track-a")
+        coordinator.deferWithoutRetry("track-b")
+        var activeTrack = "track-a"
+        assertFalse(coordinator.isDue(activeTrack))
+        activeTrack = "track-b"
+        assertFalse(coordinator.isDue(activeTrack))
+        activeTrack = "track-a"
+        assertFalse(coordinator.isDue(activeTrack))
+
+        repeat(3) {
+            coordinator.pause()
+            scheduler.advanceBy(30_000L)
+            coordinator.resume()
+        }
+        assertFalse(coordinator.isDue("track-a"))
+        assertFalse(coordinator.isDue("track-b"))
+        scheduler.advanceBy(METADATA_NO_MATCH_COOLDOWN_MS - 90_000L - 1L)
+        assertFalse(coordinator.isDue("track-a"))
+        scheduler.advanceBy(1L)
+        assertTrue(coordinator.isDue("track-a"))
+
+        coordinator.deferWithoutRetry("track-b")
+        assertTrue(coordinator.scheduleRetry("track-a"))
+        assertEquals(1, coordinator.attempts("track-a"))
+        activeTrack = "track-b"
+        assertFalse(coordinator.isDue(activeTrack))
+        activeTrack = "track-a"
+        assertFalse(coordinator.isDue(activeTrack))
+        assertEquals(1, coordinator.attempts("track-a"))
+    }
+
+    @Test fun pauseResumePreservesBudgetAndFiresOverdueWorkImmediately() {
         val scheduler = FakeScheduler()
         val retries = mutableListOf<String>()
         val coordinator = coordinator(scheduler, retries)
@@ -104,14 +186,17 @@ class MetadataRetryPolicyTest {
         coordinator.pause()
         scheduler.advanceBy(45_000L)
         assertTrue(retries.isEmpty())
+        assertEquals(1, coordinator.attempts("track-a"))
         coordinator.resume()
-        scheduler.advanceBy(45_000L)
+        scheduler.advanceBy(0L)
         assertEquals(listOf("track-a"), retries)
+        assertEquals(1, coordinator.attempts("track-a"))
 
         coordinator.scheduleRetry("track-b")
         coordinator.clearAll()
         scheduler.advanceBy(METADATA_RETRY_MAX_DELAY_MS)
         assertEquals(listOf("track-a"), retries)
+        assertEquals(0, coordinator.attempts("track-b"))
     }
 
     @Test fun supplementalArtworkNoMatchIsSuccessAndLeavesOtherSourceFallbackAvailable() {

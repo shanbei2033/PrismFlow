@@ -4,6 +4,7 @@ import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import java.net.SocketTimeoutException
+import java.time.Instant
 import kotlinx.coroutines.runBlocking
 
 class ArtistPortraitRepositoryTest {
@@ -35,35 +36,118 @@ class ArtistPortraitRepositoryTest {
             extractArtistPortraits(JSONObject("""{"code":200,"result":{"artistCount":0}}"""), "test", PortraitSource.NetEase))
     }
 
-    @Test fun mockedHttpDenialsRateLimitAndTimeoutEmitOneTypedFinalDiagnostic() = runBlocking {
+    @Test fun mockedPermissionRateLimitAndTimeoutEmitOneConsistentTypedDiagnostic() = runBlocking {
+        data class Case(val status: Int?, val failure: OnlineLookupFailure, val retry: String, val retryAfter: Long? = null)
         val cases = listOf(
-            Triple(401, OnlineLookupFailure.PERMISSION, "permission"),
-            Triple(403, OnlineLookupFailure.PERMISSION, "permission"),
-            Triple(429, OnlineLookupFailure.RATE_LIMIT, "rate-limited"),
-            Triple(503, OnlineLookupFailure.TRANSIENT, "transient"),
-            Triple(null, OnlineLookupFailure.TRANSIENT, "transient"),
+            Case(401, OnlineLookupFailure.PERMISSION, "none"),
+            Case(403, OnlineLookupFailure.PERMISSION, "none"),
+            Case(429, OnlineLookupFailure.RATE_LIMIT, "rate-limited", 300_000L),
+            Case(503, OnlineLookupFailure.TRANSIENT, "scheduled", 300_000L),
+            Case(null, OnlineLookupFailure.TRANSIENT, "scheduled"),
         )
         val originalSink = OnlineLookupDiagnostics.sink
         try {
-            for ((status, expected, message) in cases) {
+            for ((status, failure, retry, retryAfter) in cases) {
                 val events = mutableListOf<OnlineLookupDiagnostic>()
                 OnlineLookupDiagnostics.sink = events::add
                 var now = 10L
-                val actual = recordPortraitLookup("deezer-portrait", { now++ }) {
+                val outcome = recordPortraitLookup("deezer-portrait", { now++ }) {
                     when (status) {
                         null -> throw SocketTimeoutException()
-                        200 -> OnlineLookupFailure.NONE
-                        else -> throw PortraitLookupException(onlineLookupFailure(status), status)
+                        else -> throw PortraitLookupException(onlineLookupFailure(status), status, retryAfter)
                     }
                 }
 
-                assertEquals(message, expected, actual)
+                assertEquals(failure, outcome.failure)
+                assertEquals(retryAfter, outcome.retryAfterMillis)
+                assertEquals(failure in setOf(OnlineLookupFailure.RATE_LIMIT, OnlineLookupFailure.TRANSIENT), outcome.retryable)
                 assertEquals(1, events.size)
                 assertEquals(status, events.single().status)
-                assertEquals(expected, events.single().failure)
+                assertEquals(failure, events.single().failure)
+                assertEquals(retry, events.single().retry)
             }
         } finally {
             OnlineLookupDiagnostics.sink = originalSink
         }
+    }
+
+    @Test fun permissionOutcomesAreNotAutomaticallyRetried() {
+        for (status in listOf(401, 403)) {
+            var now = 5_000L
+            val backoff = PortraitBackoffCoordinator({ now })
+            val state = backoff.record("artist|deezer", PortraitLookupOutcome(OnlineLookupFailure.PERMISSION, status))
+
+            assertFalse(state.retryable)
+            assertEquals(0, state.attempts)
+            assertEquals(Long.MAX_VALUE, state.cooldownDeadlineElapsedMs)
+            now += PORTRAIT_RETRY_MAX_DELAY_MS
+            assertFalse(backoff.isDue("artist|deezer"))
+            assertTrue(backoff.isDue("artist|deezer", force = true))
+        }
+    }
+
+    @Test fun rateLimitHonorsDeltaSecondsAndFutureHttpDateRetryAfter() {
+        val wallNow = Instant.parse("2025-01-01T00:00:00Z").toEpochMilli()
+        var elapsed = 7_000L
+        val backoff = PortraitBackoffCoordinator({ elapsed })
+
+        val deltaMillis = parseRetryAfterMilliseconds("300", wallNow)
+        val deltaState = backoff.record(
+            "artist|netease",
+            PortraitLookupOutcome(OnlineLookupFailure.RATE_LIMIT, 429, deltaMillis),
+        )
+        assertEquals(elapsed + 300_000L, deltaState.cooldownDeadlineElapsedMs)
+        elapsed += 45_000L
+        assertFalse(backoff.isDue("artist|netease"))
+        elapsed += 255_000L
+        assertTrue(backoff.isDue("artist|netease"))
+
+        val futureMillis = parseRetryAfterMilliseconds("Wed, 01 Jan 2025 00:05:00 GMT", wallNow)
+        assertEquals(300_000L, futureMillis)
+        val futureState = backoff.record(
+            "artist|deezer",
+            PortraitLookupOutcome(OnlineLookupFailure.TRANSIENT, 503, futureMillis),
+        )
+        assertEquals(elapsed + 300_000L, futureState.cooldownDeadlineElapsedMs)
+    }
+
+    @Test fun pastHttpDateUsesBoundedBaseDelayAndNoMatchUsesLongCooldown() {
+        val wallNow = Instant.parse("2025-01-01T00:00:00Z").toEpochMilli()
+        val pastMillis = parseRetryAfterMilliseconds("Tue, 31 Dec 2024 23:59:00 GMT", wallNow)
+        assertEquals(0L, pastMillis)
+        var now = 20L
+        val backoff = PortraitBackoffCoordinator({ now })
+        val pastState = backoff.record(
+            "artist|netease",
+            PortraitLookupOutcome(OnlineLookupFailure.RATE_LIMIT, 429, pastMillis),
+        )
+        assertEquals(now + PORTRAIT_RETRY_BASE_DELAY_MS, pastState.cooldownDeadlineElapsedMs)
+
+        val miss = backoff.record("artist|deezer", PortraitLookupOutcome(OnlineLookupFailure.NO_MATCH))
+        assertFalse(miss.retryable)
+        assertEquals(now + PORTRAIT_RETRY_NO_MATCH_COOLDOWN_MS, miss.cooldownDeadlineElapsedMs)
+        now += PORTRAIT_RETRY_NO_MATCH_COOLDOWN_MS - 1
+        assertFalse(backoff.isDue("artist|deezer"))
+        now++
+        assertTrue(backoff.isDue("artist|deezer"))
+    }
+
+    @Test fun timeoutRetriesStopAtTheFiniteAttemptLimit() {
+        var now = 1_000L
+        val backoff = PortraitBackoffCoordinator({ now })
+        val key = "artist|deezer"
+
+        repeat(PORTRAIT_RETRY_MAX_ATTEMPTS) { retryIndex ->
+            val state = backoff.record(key, PortraitLookupOutcome(OnlineLookupFailure.TRANSIENT))
+            assertEquals(retryIndex + 1, state.attempts)
+            assertTrue(state.retryable)
+            now = state.cooldownDeadlineElapsedMs
+            assertTrue(backoff.isDue(key))
+        }
+        val exhausted = backoff.record(key, PortraitLookupOutcome(OnlineLookupFailure.TRANSIENT))
+        assertFalse(exhausted.retryable)
+        assertFalse(backoff.isDue(key))
+        now += PORTRAIT_RETRY_MAX_DELAY_MS
+        assertFalse(backoff.isDue(key))
     }
 }
