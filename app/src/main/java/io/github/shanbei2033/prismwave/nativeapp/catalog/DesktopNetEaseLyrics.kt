@@ -282,6 +282,8 @@ internal class DesktopNetEaseLyrics(
             nextAt = nowMs() + spacingMs.coerceIn(0L, 2_000L)
         }
         if (response.status == 429 || response.status == 503) throttle(response)
+        if (response.status in setOf(401, 403)) throw Invalid(OnlineLyricIssue.ACCESS_DENIED)
+        if (response.status == 404) throw Invalid(OnlineLyricIssue.NOT_FOUND)
         if (response.status != 200) throw Invalid(OnlineLyricIssue.PROVIDER)
         val bytes = response.body ?: throw Invalid()
         if (bytes.size > 512 * 1024 ||

@@ -57,7 +57,13 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
         else -> PublicSearchIssue.NETWORK_OR_PROTOCOL
     }
     if (response.status !in 200..299) return failure(issue(response.status))
-    val json = JSONObject(response.body)
+    val json = try {
+        JSONObject(response.body)
+    } catch (invalid: org.json.JSONException) {
+        OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(source.name.lowercase(), response.status,
+            parse = "invalid", failure = OnlineLookupFailure.PARSE))
+        throw invalid
+    }
     if (source == PublicSource.NETEASE && json.optInt("code") != 200)
         return failure(issue(json.optInt("code")))
     if (source == PublicSource.QQ && json.optInt("code", -1) != 0)
@@ -100,6 +106,8 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
             duration, artwork, url, key, id), source,
             if (url != null) PublicEntitlement.PUBLIC_STREAM_OFFERED else PublicEntitlement.PROVIDER_AUTHORIZATION_REQUIRED)
     }
+    OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(source.name.lowercase(), response.status,
+        parse = "valid", failure = if (items.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE))
     return PublicSearchResult(items, emptyMap())
 }
 
@@ -109,6 +117,14 @@ internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse
     val opened = AtomicReference<HttpsURLConnection?>()
     val future = SearchPool.submit {
         var active: HttpsURLConnection? = null
+        val startedAt = System.nanoTime()
+        val requestUri = runCatching { URI(endpoint) }.getOrNull()
+        val provider = when (requestUri?.host?.lowercase()) {
+            "music.163.com" -> "netease"
+            "api.deezer.com" -> "deezer"
+            "www.theaudiodb.com" -> "audiodb"
+            else -> "unknown"
+        }
         try {
             if (!continuation.isActive) return@submit
             val conn = URL(endpoint).openConnection() as HttpsURLConnection
@@ -121,6 +137,14 @@ internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse
             conn.setRequestProperty("Accept", "application/json")
             if (conn.url.host == "music.163.com") conn.setRequestProperty("Referer", "https://music.163.com/")
             val status = conn.responseCode
+            val redirectHost = conn.getHeaderField("Location")?.let { location ->
+                runCatching { requestUri?.resolve(location)?.host }.getOrNull()
+            }
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
+                parse = "n/a", cache = "bypass", retry = if (status == 429) "rate-limited"
+                    else if (status in 500..599) "scheduled" else "none",
+                elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                failure = onlineLookupFailure(status)))
             if (status !in 200..299) {
                 continuation.resume(PublicSearchResponse(status, ""))
                 return@submit
@@ -139,6 +163,9 @@ internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse
             }
             if (continuation.isActive) continuation.resume(PublicSearchResponse(status, bytes.toString(Charsets.UTF_8.name())))
         } catch (error: Exception) {
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, parse = "n/a", cache = "bypass",
+                retry = "scheduled", elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                failure = OnlineLookupFailure.TRANSIENT))
             if (continuation.isActive) continuation.resumeWithException(error)
         } finally {
             active?.disconnect()

@@ -164,6 +164,7 @@ class MainActivity : ComponentActivity() {
         catalog = CatalogRepository(applicationContext)
         collections = NativeCollections(applicationContext)
         diagnostics = NativeDiagnostics(applicationContext)
+        OnlineLookupDiagnostics.sink = diagnostics::recordOnlineLookup
         connectivity = NativeConnectivity(applicationContext)
         playback = NativePlayback(applicationContext, lifecycleScope)
         pickLyricFor = savedInstanceState?.getString("lyrics-picker-track")
@@ -174,26 +175,17 @@ class MainActivity : ComponentActivity() {
         val savedPage = savedInstanceState?.getString("initial-page")?.let { value ->
             runCatching { PrismPage.valueOf(value) }.getOrNull()
         }
-        fun choice(name: String) = if (lyricsPrefs.contains(name)) lyricsPrefs.getBoolean(name, false) else null
-        val lyrics = lyricOptIns(BuildConfig.DEBUG, BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
-            BuildConfig.PERSONAL_NETEASE_LYRICS, choice("automatic-online-lrclib"),
-            choice("amll-word-lyrics"), choice("personal-netease-lyrics"))
-        // A pre-existing global opt-out must survive even if LRCLIB alone is later enabled.
-        if (BuildConfig.DEBUG && BuildConfig.OWNER_WORD_LYRICS_DEFAULTS && BuildConfig.PERSONAL_NETEASE_LYRICS &&
-            !lyrics.automatic) {
-            lyricsPrefs.edit().putBoolean("amll-word-lyrics", false)
-                .putBoolean("personal-netease-lyrics", false).apply()
-        }
+        val onlineMaterialsEnabled = OnlineMaterials.enabled(applicationContext)
         ui.update { it.copy(themeMode = theme, liquidGlass = prefs.getBoolean("liquid-glass-enabled", true),
             initialPage = savedPage, outputs = outputs(),
-            automaticOnlineLyrics = lyrics.automatic,
-            amllAvailable = BuildConfig.DEBUG,
-            amllEnabled = lyrics.amll,
+            onlineMaterialsEnabled = onlineMaterialsEnabled,
+            automaticOnlineLyrics = onlineMaterialsEnabled,
+            amllAvailable = BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
+            amllEnabled = onlineMaterialsEnabled && BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
             privateNetEaseAvailable = BuildConfig.PERSONAL_NETEASE_LYRICS,
-            privateNetEaseEnabled = lyrics.netEase,
+            privateNetEaseEnabled = onlineMaterialsEnabled && BuildConfig.PERSONAL_NETEASE_LYRICS,
             privateUnisonAvailable = BuildConfig.PERSONAL_UNISON_LYRICS,
-            privateUnisonEnabled = BuildConfig.PERSONAL_UNISON_LYRICS &&
-                lyricsPrefs.getBoolean("personal-unison-fallback", false)) }
+            privateUnisonEnabled = onlineMaterialsEnabled && BuildConfig.PERSONAL_UNISON_LYRICS) }
         updateSystemBars(theme)
         setContent {
             val state = ui.collectAsStateWithLifecycle().value
@@ -308,6 +300,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        OnlineLookupDiagnostics.sink = null
         connectivity.close()
         playback.close()
         super.onDestroy()
@@ -703,7 +696,7 @@ class MainActivity : ComponentActivity() {
             }
             is PrismAction.EditTrackMetadata -> showTrackMetadataOptions(action.track)
             is PrismAction.ChooseTrackCover -> showTrackCoverOptions(action.track)
-            PrismAction.ConfigureMetadataEnrichment -> showMetadataConsent()
+            is PrismAction.SetOnlineMaterials -> setOnlineMaterials(action.enabled)
             PrismAction.ImportFiles -> chooseFiles.launch(arrayOf("audio/*"))
             PrismAction.ImportFolder -> chooseFolder.launch(null)
             PrismAction.ManageSources -> showSources()
@@ -725,10 +718,6 @@ class MainActivity : ComponentActivity() {
                 requestOnlineLyricsForCurrent()
             }
             PrismAction.SearchLyrics -> confirmOnlineLyricLookup()
-            is PrismAction.SetAutomaticOnlineLyrics -> setAutomaticOnlineLyrics(action.enabled)
-            is PrismAction.SetAmllLyrics -> setAmllLyrics(action.enabled)
-            is PrismAction.SetPrivateNetEaseLyrics -> setPrivateNetEaseLyrics(action.enabled)
-            is PrismAction.SetPrivateUnisonLyrics -> setPrivateUnisonLyrics(action.enabled)
             PrismAction.RefreshHome -> refreshHome(explicitlyRetried = true)
             PrismAction.RefreshRecommendations -> {
                 publishRecommendations(advance = true)
@@ -856,7 +845,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun considerEnrichment() {
-        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) || !ui.value.onlineEnabled ||
+        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) ||
+            !ui.value.onlineMaterialsEnabled || !ui.value.onlineEnabled ||
             enrichmentJob?.isActive == true) return
         val currentId = playback.state.value.currentTrack?.id
         val visible = (listOfNotNull(currentId) + enrichmentVisible).distinct().mapNotNull(localTracksById::get)
@@ -867,10 +857,7 @@ class MainActivity : ComponentActivity() {
             return (enrichmentRetry[track.id] ?: 0) <= android.os.SystemClock.elapsedRealtime()
         }
         if (visible.none(::due)) return
-        if (!titleMetadata.allowed()) {
-            if (!titleMetadata.prompted()) showMetadataConsent()
-            return
-        }
+        if (!titleMetadata.allowed()) return
         enrichmentJob = lifecycleScope.launch {
             // Merge rapid viewport updates so a fling does not query every tile it passes.
             kotlinx.coroutines.delay(260)
@@ -959,27 +946,6 @@ class MainActivity : ComponentActivity() {
     private fun needsEnrichment(row: CatalogTrack) =
         usefulTag(row.artist) == null || usefulTag(row.album) == null || row.artworkUri.isNullOrBlank()
 
-    private fun showMetadataConsent(onAllowed: () -> Unit = {}) {
-        // A background scan must not replace the editor the user is interacting with.
-        if (isFinishing || isDestroyed || panels.visible) return
-        val enabled = titleMetadata.allowed()
-        titleMetadata.rememberPrompt()
-        panels.confirm(
-            lyricText("自动联网补齐歌曲资料", "Fill in missing track details"),
-            lyricText("将当前播放或显示歌曲的歌名、已有艺人或专辑发送给 MusicBrainz 和 Deezer；封面由 Cover Art Archive 或 Deezer 提供。在设置里单独开启备用图库后，还会向网易云音乐、TheAudioDB 发送歌名、艺人或专辑，且只查启用的来源。不发送文件、路径或整份曲库，不修改原文件。可随时关闭。",
-                "MusicBrainz and Deezer receive the title and known artist or album of the playing or displayed song. Cover Art Archive and Deezer provide artwork. Optional sources in Settings receive title, artist or album only when enabled: NetEase Cloud Music and TheAudioDB. No files, paths or library lists are shared. Originals stay unchanged. You can turn this off anytime."),
-            if (enabled) lyricText("停止自动查找", "Turn off") else lyricText("允许自动查找", "Allow lookup")
-        ) {
-            titleMetadata.setConsent(!enabled)
-            enrichmentRetry.clear()
-            if (enabled) { enrichmentJob?.cancel(); enrichmentJob = null }
-            else {
-                onAllowed()
-                considerEnrichment()
-            }
-        }
-    }
-
     private fun showTrackMetadataOptions(shown: PrismTrack) {
         val track = lookup(shown.id)?.takeIf { it.id in localTracksById } ?: return notice("目前仅能编辑本机曲目。")
         val projected = projectMetadata(track)
@@ -1018,10 +984,6 @@ class MainActivity : ComponentActivity() {
                     dismiss()
                     showTrackCoverOptions(shown)
                 }
-                OptionRow(Glyph.Settings, tr("自动联网补齐设置", "Online lookup settings")) {
-                    dismiss()
-                    showMetadataConsent()
-                }
                 OptionRow(Glyph.Trash, tr("清除这首歌的本机修改", "Clear local edits")) {
                     panels.confirm(lyricText("清除本机修改？", "Clear local edits?"),
                         lyricText("将重置这首歌的艺人、专辑和封面，不会删除原始音乐。",
@@ -1056,10 +1018,13 @@ class MainActivity : ComponentActivity() {
                     chooseCover.launch(arrayOf("image/*"))
                 }
                 OptionRow(Glyph.Search, tr("在线找封面", "Find artwork online"),
-                    subtitle = if (online) null else tr("联网后可用", "Connect to the internet to search"), enabled = online) {
+                    subtitle = when {
+                        !ui.value.onlineMaterialsEnabled -> tr("请先在设置的「在线资料」中启用", "Enable Online Materials in Settings first")
+                        !online -> tr("联网后可用", "Connect to the internet to search")
+                        else -> null
+                    }, enabled = online && ui.value.onlineMaterialsEnabled) {
                     dismiss()
-                    if (!titleMetadata.allowed()) showMetadataConsent { showOnlineCovers(track) }
-                    else showOnlineCovers(track)
+                    showOnlineCovers(track)
                 }
             }
         }
@@ -1290,6 +1255,8 @@ class MainActivity : ComponentActivity() {
                 requestOnlineLyricsForCurrent()
             }
         }
+        if (!ui.value.onlineMaterialsEnabled) return notice(lyricText("请先在设置的「在线资料」中统一启用查询。",
+            "Enable lookups in Settings → Online Materials first."))
         if (ui.value.automaticOnlineLyrics) fetch()
         else panels.confirm(lyricText("在 LRCLIB 搜索歌词", "Search LRCLIB for lyrics"),
             lyricText("仅把当前歌曲的歌名、歌手、专辑和时长发给 LRCLIB，不发送音乐文件。",
@@ -1303,81 +1270,25 @@ class MainActivity : ComponentActivity() {
         applyLyrics(activeLyricTrack, paneOpen = open)
     }
 
-    private fun setAutomaticOnlineLyrics(enabled: Boolean) {
-        if (ui.value.automaticOnlineLyrics == enabled) return
-        val removeAmll = !enabled && ui.value.amllEnabled
-        val removeNetEase = !enabled && ui.value.privateNetEaseEnabled
-        lyricsPrefs.edit().apply {
-            putBoolean("automatic-online-lrclib", enabled)
-            if (removeAmll) putBoolean("amll-word-lyrics", false)
-            if (removeNetEase) putBoolean("personal-netease-lyrics", false)
-        }.apply()
-        ui.update { it.copy(automaticOnlineLyrics = enabled,
-            amllEnabled = enabled && it.amllEnabled,
-            privateNetEaseEnabled = enabled && it.privateNetEaseEnabled) }
-        restartAfterSourceChange()
-        if (removeAmll) lifecycleScope.launch { AmllOnlineLyrics.shared.clear() }
-        if (removeNetEase) lifecycleScope.launch { DesktopNetEaseLyrics.shared.clear() }
-    }
-
-    private fun setAmllLyrics(enabled: Boolean) {
-        if (!BuildConfig.DEBUG || ui.value.amllEnabled == enabled) return
-        fun save() {
-            val automatic = enabled || ui.value.automaticOnlineLyrics
-            lyricsPrefs.edit().putBoolean("amll-word-lyrics", enabled)
-                .putBoolean("automatic-online-lrclib", automatic).apply()
-            ui.update { it.copy(amllEnabled = enabled, automaticOnlineLyrics = automatic) }
-            restartAfterSourceChange()
-            if (!enabled) lifecycleScope.launch { AmllOnlineLyrics.shared.clear() }
-        }
-        if (!enabled) { save(); return }
-        panels.confirm(lyricText("启用 AMLL 逐字歌词", "Enable AMLL word-synced lyrics"),
-            lyricText(
-                "当前歌曲缺少本地逐字歌词时，自动向 AMLL 社区查询歌曲编号、ISRC 或歌名和艺人。也会启用 LRCLIB，向它发送歌名、艺人、专辑和时长。不发送音乐文件、路径或整份曲库。你可以随时关闭。",
-                "When no local word sync exists, AMLL receives this song’s catalog ID, ISRC, or title and artist. This also enables LRCLIB, which receives title, artist, album and duration. No audio, paths or library lists. You can turn this off anytime."),
-            lyricText("同意启用", "Enable")) { save() }
-    }
-
-    private fun setPrivateNetEaseLyrics(enabled: Boolean) {
-        if (!BuildConfig.PERSONAL_NETEASE_LYRICS || ui.value.privateNetEaseEnabled == enabled) return
-        fun save() {
-            val automatic = enabled || ui.value.automaticOnlineLyrics
-            lyricsPrefs.edit().putBoolean("personal-netease-lyrics", enabled)
-                .putBoolean("automatic-online-lrclib", automatic).apply()
-            ui.update { it.copy(privateNetEaseEnabled = enabled, automaticOnlineLyrics = automatic) }
-            restartAfterSourceChange()
-            if (!enabled) lifecycleScope.launch { DesktopNetEaseLyrics.shared.clear() }
-        }
-        if (!enabled) { save(); return }
-        panels.confirm(lyricText("启用网易云音乐歌词", "Enable NetEase Cloud Music lyrics"),
-            lyricText(
-                "仅供个人试用。开启自动查找后，如当前歌曲没有本地逐字歌词，向网易云音乐查询歌名、艺人或歌曲编号，同时向 LRCLIB 查询歌名、艺人、专辑和时长。不会发送文件、路径或整个曲库。可在设置中关闭。",
-                "Personal testing only. Enable automatic lookup when this song has no local word timing. NetEase receives its title and artist or its NetEase song ID. LRCLIB receives title, artist, album and duration. No files, paths or library lists are sent. Disable in Settings."),
-            lyricText("同意启用", "Enable")) { save() }
-    }
-
-    private fun setPrivateUnisonLyrics(enabled: Boolean) {
-        if (!BuildConfig.PERSONAL_UNISON_LYRICS || ui.value.privateUnisonEnabled == enabled) return
-        fun save() {
-            lyricsPrefs.edit().putBoolean("personal-unison-fallback", enabled).apply()
+    private fun setOnlineMaterials(enabled: Boolean) {
+        if (ui.value.onlineMaterialsEnabled == enabled) return
+        OnlineMaterials.setEnabled(applicationContext, enabled)
+        if (!enabled) {
+            enrichmentJob?.cancel()
+            enrichmentJob = null
             onlineLyricRequest?.cancel()
             onlineLyricRequest = null
-            autoOnlineAttempt = null
-            val state = ui.value
-            val eraseUnison = !enabled && state.lyricCredit?.sourceName == "Unison"
-            if (eraseUnison) resolvedOnlineLyricKey = null
-            ui.update { previous -> previous.copy(privateUnisonEnabled = enabled, onlineLyricsLoading = false,
-                lyrics = if (eraseUnison) emptyList() else previous.lyrics,
-                plainLyrics = if (eraseUnison) emptyList() else previous.plainLyrics,
-                lyricCredit = if (eraseUnison) null else previous.lyricCredit) }
+        }
+        ui.update { it.copy(onlineMaterialsEnabled = enabled, automaticOnlineLyrics = enabled,
+            amllEnabled = enabled && BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
+            privateNetEaseEnabled = enabled && BuildConfig.PERSONAL_NETEASE_LYRICS,
+            privateUnisonEnabled = enabled && BuildConfig.PERSONAL_UNISON_LYRICS,
+            onlineLyricsLoading = if (enabled) it.onlineLyricsLoading else false) }
+        autoOnlineAttempt = null
+        if (enabled) {
+            considerEnrichment()
             requestOnlineLyricsForCurrent()
         }
-        if (!enabled) { save(); return }
-        panels.confirm(lyricText("启用 Unison 私人试用歌词", "Enable Unison for personal testing"),
-            lyricText(
-                "仅用于个人、非商业试用。自动查词时，LRCLIB 未匹配到时间轴，会向 Unison 查询本首歌。只发送歌名和已有的艺人、专辑、时长，不发送文件或播放记录。可随时关闭。",
-                "For personal, non-commercial testing only. If automatic LRCLIB lookup returns no timed match, Unison receives this song's title and available artist, album and duration. No files or listening history are sent. You can turn it off."),
-            lyricText("同意启用", "Enable")) { save() }
     }
 
     private fun currentLyricKey(id: String): OnlineLyricKey? {
@@ -1404,8 +1315,7 @@ class MainActivity : ComponentActivity() {
         val hasLyrics = previewLyricKey == null && (ui.value.lyrics.isNotEmpty() || ui.value.plainLyrics.isNotEmpty())
         val explicit = explicitOnlineAttempt == generation
         val automatic = ui.value.automaticOnlineLyrics
-        // Preserve the scope of pre-existing LRCLIB consent. Word upgrades over an
-        // automatic local match require the new explicit desktop lookup opt-in.
+        // Keep local lyrics visible unless a stronger, enabled word-synced source can improve them.
         if (!explicit && !ui.value.amllEnabled && !ui.value.privateNetEaseEnabled && localLyricFallback != null &&
             resolvedOnlineLyricKey == null && onlineLyricRequest?.isActive != true && showLocalFallback()) return
         if (hasLyrics) {
@@ -1418,7 +1328,7 @@ class MainActivity : ComponentActivity() {
                 ui.update { it.copy(lyrics = emptyList(), plainLyrics = emptyList(), lyricCredit = null) }
             }
         }
-        if (!explicit && !automatic) {
+        if (!ui.value.onlineMaterialsEnabled) {
             if (showLocalFallback()) return
             ui.update { it.copy(lyricAvailability = PrismLyricAvailability.AwaitingConsent) }
             return
@@ -1450,7 +1360,7 @@ class MainActivity : ComponentActivity() {
         ui.update { it.copy(onlineLyricsLoading = true, lyricAvailability = PrismLyricAvailability.Searching) }
         val currentTrack = lookup(id)
         val sources = OnlineLyricSources.desktop(
-            amll = if (automatic && BuildConfig.DEBUG && ui.value.amllEnabled) AmllOnlineLyrics.shared else null,
+            amll = if (automatic && BuildConfig.OWNER_WORD_LYRICS_DEFAULTS && ui.value.amllEnabled) AmllOnlineLyrics.shared else null,
             amllIds = AmllIds.from(currentTrack),
             netEase = if (automatic && BuildConfig.PERSONAL_NETEASE_LYRICS && ui.value.privateNetEaseEnabled)
                 DesktopNetEaseLyrics.shared else null,
@@ -1462,7 +1372,7 @@ class MainActivity : ComponentActivity() {
         onlineLyricRequest = lifecycleScope.launch {
             val result = lookupWithRetry(automatic = automatic && !explicit, isCurrent = {
                 lyricGeneration.get() == generation && activeLyricTrack == id && !selectedLocalLyrics &&
-                    ui.value.onlineEnabled && (ui.value.automaticOnlineLyrics || explicitOnlineAttempt == generation) &&
+                    ui.value.onlineEnabled && ui.value.onlineMaterialsEnabled &&
                     currentLyricKey(id) == key
             }) {
                 withContext(Dispatchers.Default) {
@@ -1508,6 +1418,9 @@ class MainActivity : ComponentActivity() {
                         lyricCredit = result.credit?.let { PrismLyricCredit(it.sourceUrl, it.contributor, it.contributorUrl, it.sourceName) })
                     is OnlineLyricResult.Unavailable -> previous.copy(onlineLyricsLoading = false,
                         lyricAvailability = when {
+                            result.issue == OnlineLyricIssue.ACCESS_DENIED -> PrismLyricAvailability.PermissionDenied
+                            result.issue == OnlineLyricIssue.THROTTLED -> PrismLyricAvailability.RateLimited
+                            result.issue == OnlineLyricIssue.INVALID_RESPONSE -> PrismLyricAvailability.ParseFailure
                             result.issue == OnlineLyricIssue.AMBIGUOUS || result.issue == OnlineLyricIssue.MISMATCH ->
                                 PrismLyricAvailability.Ambiguous
                             result.issue.definitive && !localLyricsUncertain -> PrismLyricAvailability.NotFound

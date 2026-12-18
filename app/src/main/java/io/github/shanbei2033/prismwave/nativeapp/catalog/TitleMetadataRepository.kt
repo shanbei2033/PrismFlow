@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -35,9 +36,10 @@ internal data class TrackMetadataLookup(
     val retryableFailure: Boolean = false,
 )
 
+private class MetadataHttpFailure(val status: Int, val failure: OnlineLookupFailure) : IOException()
+
 internal class TitleMetadataRepository(context: Context) {
     private val app = context.applicationContext
-    private val prefs = app.getSharedPreferences("metadata-enrichment-v1", Context.MODE_PRIVATE)
     private val directory = File(app.cacheDir, "album-art-enrichment-v1")
     private val dataFile = AtomicFile(File(app.filesDir, "metadata-enrichment-v1.json"))
     private val writeGate = Mutex()
@@ -51,10 +53,7 @@ internal class TitleMetadataRepository(context: Context) {
                 !usableArtworkFile(File(directory,name))
         }
     }
-    fun allowed() = prefs.getBoolean("mb_deezer_caa", false)
-    fun prompted() = prefs.getBoolean("asked", false)
-    fun setConsent(allowed: Boolean) = prefs.edit().putBoolean("mb_deezer_caa", allowed).putBoolean("asked", true).apply()
-    fun rememberPrompt() = prefs.edit().putBoolean("asked", true).apply()
+    fun allowed() = OnlineMaterials.enabled(app)
 
     suspend fun read(): Map<String, TrackMetadataPatch> = withContext(Dispatchers.IO) {
         runCatching {
@@ -85,11 +84,24 @@ internal class TitleMetadataRepository(context: Context) {
         val queryArtist = networkHint(artist)
         val queryAlbum = networkHint(album)
         val results = coroutineScope { MetadataSource.entries.map { provider -> async {
+            val startedAt = SystemClock.elapsedRealtime()
+            fun report(status: Int? = null, parse: String = "n/a", retry: String = "none",
+                failure: OnlineLookupFailure = OnlineLookupFailure.NONE) {
+                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider.name.lowercase(), status,
+                    parse = parse, cache = "bypass", retry = retry,
+                    elapsedMs = SystemClock.elapsedRealtime() - startedAt, failure = failure))
+            }
             currentCoroutineContext().ensureActive()
-            if (!allowed()) return@async MetadataSourceOutcome()
+            if (!allowed()) {
+                report(failure = OnlineLookupFailure.PERMISSION)
+                return@async MetadataSourceOutcome()
+            }
             when (provider) {
                 MetadataSource.NetEase -> {
-                    if (!SupplementalArt.enabled(app)) return@async MetadataSourceOutcome()
+                    if (!SupplementalArt.enabled(app)) {
+                        report(failure = OnlineLookupFailure.PERMISSION)
+                        return@async MetadataSourceOutcome()
+                    }
                     try {
                         val rows = netEaseArtRows(queryTitle, queryArtist)
                         if (!allowed() || !SupplementalArt.enabled(app)) return@async MetadataSourceOutcome()
@@ -97,15 +109,27 @@ internal class TitleMetadataRepository(context: Context) {
                             val art = row.artworkUri?.let { publicImageUrl(it) } ?: return@mapNotNull null
                             TrackMetadataCandidate(row.id,row.title,row.artist,row.album,row.durationMs,provider,art)
                         }
+                        report(200, "valid", failure = if (candidates.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                         MetadataSourceOutcome(candidates, attempted = true, available = true)
                     } catch (cancelled: CancellationException) { throw cancelled }
-                      catch (_: Exception) { MetadataSourceOutcome(attempted = true) }
+                      catch (failure: MetadataHttpFailure) {
+                          report(failure.status, if (failure.failure == OnlineLookupFailure.PARSE) "invalid" else "n/a",
+                              retry = when (failure.failure) {
+                                  OnlineLookupFailure.RATE_LIMIT -> "rate-limited"
+                                  OnlineLookupFailure.TRANSIENT -> "scheduled"
+                                  else -> "none"
+                              }, failure = failure.failure)
+                          MetadataSourceOutcome(attempted = true)
+                      } catch (_: Exception) {
+                          report(retry = "scheduled", failure = OnlineLookupFailure.TRANSIENT)
+                          MetadataSourceOutcome(attempted = true)
+                      }
                 }
                 MetadataSource.TheAudioDB -> {
                     // Only supplement an already identified artist + album. Never use an album
                     // match to assign a missing artist or invent a track on that album.
                     if (queryArtist == null || queryAlbum == null || !SupplementalArt.enabled(app))
-                        return@async MetadataSourceOutcome()
+                        return@async MetadataSourceOutcome().also { report(failure = OnlineLookupFailure.PERMISSION) }
                     try {
                         val image = SupplementalArt.image(app,queryArtist,queryAlbum)
                         if (!allowed() || !SupplementalArt.enabled(app)) return@async MetadataSourceOutcome()
@@ -114,7 +138,20 @@ internal class TitleMetadataRepository(context: Context) {
                         }
                         metadataArtworkOutcome(image, candidate)
                     } catch (cancelled: CancellationException) { throw cancelled }
-                      catch (_: Exception) { MetadataSourceOutcome(attempted = true) }
+                      catch (failure: MetadataHttpFailure) {
+                          report(failure.status, retry = when (failure.failure) {
+                              OnlineLookupFailure.RATE_LIMIT -> "rate-limited"
+                              OnlineLookupFailure.TRANSIENT -> "scheduled"
+                              else -> "none"
+                          }, failure = failure.failure)
+                          MetadataSourceOutcome(attempted = true)
+                      } catch (_: JSONException) {
+                          report(200, "invalid", failure = OnlineLookupFailure.PARSE)
+                          MetadataSourceOutcome(attempted = true)
+                      } catch (_: Exception) {
+                          report(retry = "scheduled", failure = OnlineLookupFailure.TRANSIENT)
+                          MetadataSourceOutcome(attempted = true)
+                      }
                 }
                 MetadataSource.MusicBrainz, MetadataSource.Deezer -> {
                     val url = when (provider) {
@@ -138,14 +175,32 @@ internal class TitleMetadataRepository(context: Context) {
                             lastMb = SystemClock.elapsedRealtime()
                             titleMetadataRows(JSONObject(fetchMetadataHttps(url, 640 * 1024, false).decodeToString()), provider)
                         } else titleMetadataRows(JSONObject(fetchMetadataHttps(url, 640 * 1024, false).decodeToString()), provider)
-                        if (rows == null) MetadataSourceOutcome(attempted = true)
-                        else MetadataSourceOutcome(rows, attempted = true, available = true)
+                        if (rows == null) {
+                            report(200, "invalid", failure = OnlineLookupFailure.PARSE)
+                            MetadataSourceOutcome(attempted = true)
+                        } else {
+                            report(200, "valid", failure = if (rows.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
+                            MetadataSourceOutcome(rows, attempted = true, available = true)
+                        }
                     } catch (cancelled: CancellationException) { throw cancelled }
-                      catch (_: Exception) { MetadataSourceOutcome(attempted = true) }
+                      catch (failure: MetadataHttpFailure) {
+                          report(failure.status, retry = when (failure.failure) {
+                              OnlineLookupFailure.RATE_LIMIT -> "rate-limited"
+                              OnlineLookupFailure.TRANSIENT -> "scheduled"
+                              else -> "none"
+                          }, failure = failure.failure)
+                          MetadataSourceOutcome(attempted = true)
+                      } catch (_: JSONException) {
+                          report(200, "invalid", failure = OnlineLookupFailure.PARSE)
+                          MetadataSourceOutcome(attempted = true)
+                      } catch (_: Exception) {
+                          report(retry = "scheduled", failure = OnlineLookupFailure.TRANSIENT)
+                          MetadataSourceOutcome(attempted = true)
+                      }
                 }
             }
         } }.awaitAll() }
-        // A slower primary may still be pending when consent for a faster source is revoked.
+        // A slower primary may still be pending when the shared lookup switch is disabled.
         if (!allowed()) return@withContext TrackMetadataLookup(emptyList(), false)
         val extraAllowed = SupplementalArt.enabled(app)
         val permitted = results.flatMap(MetadataSourceOutcome::rows).filter {
@@ -250,23 +305,51 @@ private suspend fun fetchMetadataHttps(url: String, limit: Int, image: Boolean):
     var uri = allowedMetadataUrl(url,image) ?: throw IOException("Unknown metadata host")
     repeat(4) {
         currentCoroutineContext().ensureActive()
+        val startedAt = SystemClock.elapsedRealtime()
+        val provider = when (uri.host.lowercase(Locale.ROOT)) {
+            "musicbrainz.org" -> "musicbrainz"
+            "api.deezer.com" -> "deezer"
+            "music.163.com" -> "netease"
+            "www.theaudiodb.com" -> "audiodb"
+            "coverartarchive.org" -> "coverartarchive"
+            else -> "metadata"
+        }
         val request = uri.toURL().openConnection() as HttpURLConnection
+        var status: Int? = null
+        var redirectHost: String? = null
         try {
             request.instanceFollowRedirects = false
             request.connectTimeout = 2_700
             request.readTimeout = 3_300
             request.setRequestProperty("Accept", if (image) "image/*" else "application/json")
             request.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android music player; https://github.com/shanbei2033/PrismWave)")
-            val status = request.responseCode
+            status = request.responseCode
+            redirectHost = request.getHeaderField("Location")?.let { location ->
+                runCatching { uri.resolve(location).host }.getOrNull()
+            }
             if (image && status in 300..399) {
+                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
+                    parse = "n/a", cache = "bypass", elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                    phase = "transport"))
                 val location = request.getHeaderField("Location") ?: throw IOException("No cover redirect")
                 val target = allowedMetadataUrl(uri.resolve(location).toASCIIString(),true) ?: throw IOException("Unknown cover redirect")
                 if (imageOrigin(target) != imageOrigin(uri)) throw IOException("Unexpected provider change")
                 uri = target
                 return@repeat
             }
-            if (status != 200 || request.contentLengthLong > limit) throw IOException("Metadata unavailable")
-            return request.inputStream.use { input ->
+            if (status != 200 || request.contentLengthLong > limit) {
+                val failure = if (status == 200) OnlineLookupFailure.PARSE else onlineLookupFailure(status)
+                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
+                    parse = if (failure == OnlineLookupFailure.PARSE) "invalid" else "n/a", cache = "bypass",
+                    retry = when (failure) {
+                        OnlineLookupFailure.RATE_LIMIT -> "rate-limited"
+                        OnlineLookupFailure.TRANSIENT -> "scheduled"
+                        else -> "none"
+                    }, elapsedMs = SystemClock.elapsedRealtime() - startedAt, failure = failure,
+                    phase = "transport"))
+                throw MetadataHttpFailure(status, failure)
+            }
+            val result = request.inputStream.use { input ->
                 val bytes = ByteArrayOutputStream()
                 val buffer = ByteArray(8192)
                 while (true) {
@@ -278,6 +361,20 @@ private suspend fun fetchMetadataHttps(url: String, limit: Int, image: Boolean):
                 }
                 bytes.toByteArray()
             }
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
+                parse = "n/a", cache = "bypass", elapsedMs = SystemClock.elapsedRealtime() - startedAt,
+                phase = "transport"))
+            return result
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: MetadataHttpFailure) {
+            throw failure
+        } catch (failure: Exception) {
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, status, redirectHost,
+                parse = "n/a", cache = "bypass", retry = "scheduled",
+                elapsedMs = SystemClock.elapsedRealtime() - startedAt, failure = OnlineLookupFailure.TRANSIENT,
+                phase = "transport"))
+            throw failure
         } finally { request.disconnect() }
     }
     throw IOException("Too many artwork redirects")

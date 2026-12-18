@@ -17,7 +17,7 @@ internal fun lyricOptIns(
         online && debug && personalNetEase && (netEase ?: default))
 }
 
-// The owning job is cancelled when the recording, network, consent or metadata changes.
+// The owning job is cancelled when the recording, network, global lookup switch or metadata changes.
 // Never retry a provider rate-limit, a mismatch or a definitive miss on a timer.
 internal suspend fun lookupWithRetry(
     automatic: Boolean,

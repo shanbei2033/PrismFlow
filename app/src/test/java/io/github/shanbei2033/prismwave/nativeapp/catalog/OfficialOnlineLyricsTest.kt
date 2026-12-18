@@ -32,6 +32,12 @@ class OfficialOnlineLyricsTest {
         assertEquals("/api/get", url.path)
         assertTrue(url.query.contains("Prism+%2B+Echo%3F"))
         assertTrue(url.query.contains("duration=184.25"))
+        val search = key.searchUrl()
+        assertEquals("/api/search", search.path)
+        assertTrue(search.query.contains("track_name=Prism+%2B+Echo%3F"))
+        assertTrue(search.query.contains("artist_name=Fictional+Artist"))
+        assertFalse(search.query.contains("album_name"))
+        assertFalse(search.query.contains("duration"))
         assertNull(OnlineLyricKey.from("Unknown Track", "Artist", "", 1000))
         val titleOnly = requireNotNull(OnlineLyricKey.from("Song", "未知艺术家", "", 0))
         assertNull(titleOnly.artist)
@@ -70,6 +76,25 @@ class OfficialOnlineLyricsTest {
             LyricHttpResult(200, "application/json", ByteArray(512*1024+1)))))
         assertEquals(OnlineLyricIssue.INVALID_RESPONSE, failure(interpretOfficialLyric(key,
             LyricHttpResult(200, "application/json", byteArrayOf(0xc3.toByte(), 0x28)))))
+    }
+
+    @Test fun mockedHttpOutcomesKeepSuccessMissAndFailureCategoriesDistinct() = runBlocking<Unit> {
+        assertTrue(OfficialOnlineLyrics({ response() }, { 0L }, { 0L }, { 0L }, 0).get(key) is OnlineLyricResult.Found)
+        assertEquals(OnlineLyricIssue.NOT_FOUND,
+            failure(OfficialOnlineLyrics({ response(status = 404) }, { 0L }, { 0L }, { 0L }, 0).get(key)))
+        for (status in listOf(401, 403)) {
+            assertEquals(OnlineLyricIssue.ACCESS_DENIED,
+                failure(OfficialOnlineLyrics({ response(status = status) }, { 0L }, { 0L }, { 0L }, 0).get(key)))
+        }
+        assertEquals(OnlineLyricIssue.THROTTLED,
+            failure(OfficialOnlineLyrics({ response(status = 429) }, { 0L }, { 0L }, { 0L }, 0).get(key)))
+        assertEquals(OnlineLyricIssue.PROVIDER,
+            failure(OfficialOnlineLyrics({ response(status = 500) }, { 0L }, { 0L }, { 0L }, 0).get(key)))
+        assertEquals(OnlineLyricIssue.INVALID_RESPONSE,
+            failure(OfficialOnlineLyrics({ LyricHttpResult(200, "text/html", "invalid".encodeToByteArray()) },
+                { 0L }, { 0L }, { 0L }, 0).get(key)))
+        assertEquals(OnlineLyricIssue.TIMEOUT,
+            failure(OfficialOnlineLyrics({ throw SocketTimeoutException() }, { 0L }, { 0L }, { 0L }, 0).get(key)))
     }
 
     @Test fun cachedResultsAndMissesExpireWithoutWritingFiles() = runBlocking<Unit> {
@@ -164,15 +189,19 @@ class OfficialOnlineLyricsTest {
 
     @Test fun exactSearchFallbackAndDefinitiveVsTemporaryStates() = runBlocking<Unit> {
         val calls = mutableListOf<String>()
+        val searchUrls = mutableListOf<java.net.URL>()
         val provider = OfficialOnlineLyrics({
             calls += "exact"
             response(status = 404)
         }, { 0L }, { 0L }, { 0L }, 0, {
             calls += "search"
+            searchUrls += it.searchUrl()
             search(response())
         })
         assertTrue(provider.get(key) is OnlineLyricResult.Found)
         assertEquals(listOf("exact", "search"), calls)
+        assertEquals("https://lrclib.net/api/search?track_name=Prism+%2B+Echo%3F&artist_name=Fictional+Artist",
+            searchUrls.single().toExternalForm())
         calls.clear()
         assertTrue(provider.get(key.copy(artist = null)) is OnlineLyricResult.Found)
         assertEquals(listOf("search"), calls)

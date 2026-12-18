@@ -752,19 +752,9 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
                 action(PrismAction.SetOutput(output.id))
             }
         }
-        item("settings-network-enrichment") {
-            OptionRow(Glyph.RadioRefresh, tr("自动补齐资料", "Fill missing music details"),
-                subtitle = tr("控制在线封面、艺人和专辑的查询。", "Manage online artwork, artists, and album lookups.")) {
-                action(PrismAction.ConfigureMetadataEnrichment)
-            }
-        }
+        item("settings-online-materials-title") { SectionTitle(tr("在线资料", "Online Materials")) }
+        item("settings-online-materials") { PrismOnlineMaterialsSetting(state, action) }
         item("settings-lyrics-size") { LyricSizeSetting() }
-        if (state.amllAvailable) item("settings-lyrics-amll") {
-            PrismAmllSetting(state, action)
-        }
-        if (state.privateNetEaseAvailable) item("settings-lyrics-netease") {
-            PrismPrivateNetEaseSetting(state, action)
-        }
         item("settings-cache-title") { SectionTitle(tr("在线歌曲缓存", "Online music cache")) }
         item("settings-cache-path") {
             Text(tr("保存在应用的固定缓存目录", "Stored in the app’s fixed cache directory"),

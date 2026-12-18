@@ -1,5 +1,7 @@
 # PrismFlow v10｜交给下一位开发者
 
+> v13 私测自动在线资料及合成素材验收步骤见 [docs/V13-ONLINE-MATERIALS-QA.md](docs/V13-ONLINE-MATERIALS-QA.md)。
+
 **接手入口：** [shanbei2033/PrismFlow · handoff/prismflow-v10](https://github.com/shanbei2033/PrismFlow/tree/handoff/prismflow-v10)，私人内测版，2026-12-17。先核对应用源码，再复现首次冷启动和联网问题。不要从旧版 APK 或默认分支猜测当前实现。
 
 PrismFlow 是 [PrismWave](https://github.com/shanbei2033/PrismWave) 的 Android 版。新功能先核对桌面版对应源码和版本，移植业务规则，界面用 Kotlin / Jetpack Compose 适配触屏。不要改 Windows 工程。首页、趋势和电台数据来自独立的 [prismwave-hits](https://github.com/shanbei2033/prismwave-hits)；排查时先比对数据时间、客户端缓存和回退版本，不在手机端重排榜单。

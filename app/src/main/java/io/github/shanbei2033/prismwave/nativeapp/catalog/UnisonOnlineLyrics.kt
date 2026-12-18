@@ -85,6 +85,7 @@ internal fun interpretUnison(key: OnlineLyricKey, response: LyricHttpResult): On
                 stop(OnlineLyricIssue.INVALID_RESPONSE)
             }
         }
+        401, 403 -> stop(OnlineLyricIssue.ACCESS_DENIED)
         else -> stop(OnlineLyricIssue.PROVIDER)
     }
 }

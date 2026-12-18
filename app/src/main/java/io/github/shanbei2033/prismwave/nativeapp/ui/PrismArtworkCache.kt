@@ -6,8 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import coil.imageLoader
-import io.github.shanbei2033.prismwave.nativeapp.BuildConfig
-import io.github.shanbei2033.prismwave.nativeapp.catalog.SupplementalArt
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,19 +62,8 @@ internal fun ArtworkSettings(action: (PrismAction)->Unit) {
         value = try { ArtworkCache.size(app) } catch (_: java.io.IOException) { null }
     }
     var clearing by remember { mutableStateOf(false) }
-    var optingIn by remember { mutableStateOf(false) }
-    var extra by remember { mutableStateOf(SupplementalArt.enabled(app)) }
     Column {
-        SectionTitle(tr("封面与头像","Covers and portraits"))
-        if (BuildConfig.PERSONAL_ARTWORK) OptionRow(Glyph.Album,tr("备用图库","Additional artwork sources"),
-            subtitle = if (extra) tr("已开启 · 网易云音乐、TheAudioDB","On · NetEase and TheAudioDB")
-            else tr("未开启 · 私测版可选","Off · optional for private testing")) {
-            if (extra) {
-                SupplementalArt.setEnabled(app,false)
-                extra = false
-                action(PrismAction.RetryArtwork)
-            } else optingIn = true
-        }
+        SectionTitle(tr("已下载的封面与头像","Downloaded covers and portraits"))
         OptionRow(Glyph.Trash,tr("清除封面缓存","Clear cached artwork"),
             subtitle=size?.let { Formatter.formatFileSize(app,it) }) { clearing=true }
     }
@@ -85,14 +72,5 @@ internal fun ArtworkSettings(action: (PrismAction)->Unit) {
             "Removes downloaded artwork only. Keeps your selections, edits and music."), { clearing=false }) {
         clearing=false
         action(PrismAction.ClearArtworkCache)
-    }
-    if (optingIn) ConfirmDialog(tr("允许使用备用图库？","Allow additional artwork sources?"),
-        tr("已允许自动补齐资料时，网易云音乐会收到当前或可见歌曲的歌名和艺人；TheAudioDB 会收到艺人和专辑名。已允许在线头像时，TheAudioDB 可查询可见或选中的艺人。流派封面可用公开榜单信息查图。不发送文件、路径或整份曲库。图片权利归原权利人，仅供个人私测。再次点击可关闭。",
-           "With metadata lookup allowed, NetEase receives the visible or current song’s title and artist; TheAudioDB receives artist and album. With portrait lookup allowed, TheAudioDB can receive a visible or selected artist. Public genre data can be matched too. No files, paths or library lists. Images belong to their rightsholders. Private testing only. Tap again to disable."), { optingIn=false }) {
-        SupplementalArt.setEnabled(app,true)
-        extra = SupplementalArt.enabled(app)
-        optingIn=false
-        ArtworkLookup.resetBackoff()
-        action(PrismAction.RetryArtwork)
     }
 }

@@ -102,7 +102,11 @@ class DesktopNetEaseLyricsTest {
     }
 
     @Test fun doNotTreatHttpDenialTimeoutOrMalformedResponseAsMissing() = runBlocking {
-        for (code in listOf(401, 403, 404, 500)) {
+        for (code in listOf(401, 403)) {
+            assertEquals(OnlineLyricIssue.ACCESS_DENIED, problem(provider { LyricHttpResult(code) }.get(key)))
+        }
+        assertEquals(OnlineLyricIssue.NOT_FOUND, problem(provider { LyricHttpResult(404) }.get(key)))
+        for (code in listOf(500)) {
             assertEquals(OnlineLyricIssue.PROVIDER, problem(provider { LyricHttpResult(code) }.get(key)))
         }
         assertEquals(OnlineLyricIssue.INVALID_RESPONSE,

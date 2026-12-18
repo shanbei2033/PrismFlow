@@ -81,7 +81,8 @@ internal fun canonical(value: String): String = Normalizer.normalize(value, Norm
     .replace('‘', '\'').replace('’', '\'').lowercase(Locale.ROOT).trim().replace(spacing, " ")
 
 internal enum class OnlineLyricIssue {
-    NOT_FOUND, INSTRUMENTAL, NOT_SYNCHRONIZED, MISMATCH, AMBIGUOUS, THROTTLED, TIMEOUT, NETWORK, PROVIDER, INVALID_RESPONSE;
+    NOT_FOUND, INSTRUMENTAL, NOT_SYNCHRONIZED, MISMATCH, AMBIGUOUS, THROTTLED,
+    ACCESS_DENIED, TIMEOUT, NETWORK, PROVIDER, INVALID_RESPONSE;
 
     val definitive: Boolean get() = this == NOT_FOUND || this == INSTRUMENTAL || this == NOT_SYNCHRONIZED
 }
@@ -93,12 +94,13 @@ internal sealed interface OnlineLyricResult {
 }
 
 internal data class LyricHttpResult(val status: Int, val contentType: String? = null, val body: ByteArray? = null,
-    val retryAfter: String? = null, val etag: String? = null)
+    val retryAfter: String? = null, val etag: String? = null, val redirectHost: String? = null)
 
 private fun issue(value: OnlineLyricIssue) = OnlineLyricResult.Unavailable(value)
 
 private fun httpProblem(response: LyricHttpResult): OnlineLyricIssue? = when (response.status) {
     404 -> OnlineLyricIssue.NOT_FOUND
+    401, 403 -> OnlineLyricIssue.ACCESS_DENIED
     429 -> OnlineLyricIssue.THROTTLED
     200 -> if (response.contentType?.substringBefore(';')?.trim()?.equals("application/json", true) == true &&
         response.body?.size?.let { it <= MaxResponseBytes } == true) null else OnlineLyricIssue.INVALID_RESPONSE
@@ -206,7 +208,11 @@ internal class OfficialOnlineLyrics(
     suspend fun get(key: OnlineLyricKey): OnlineLyricResult = mutex.withLock {
         val now = nowMilliseconds()
         cache[key]?.let {
-            if (now < it.expires) return@withLock it.result
+            if (now < it.expires) {
+                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic("lrclib", parse = "valid", cache = "hit",
+                    failure = resultFailure(it.result)))
+                return@withLock it.result
+            }
             cache.remove(key)
         }
         val exact = if (key.hasExactSignature) fetch(key, transport, ::interpretOfficialLyric) else null
@@ -260,6 +266,7 @@ internal class OfficialOnlineLyrics(
         val now = nowMilliseconds()
         if (backoffUntil?.let { now < it } == true) return issue(OnlineLyricIssue.THROTTLED)
         nextRequestAt?.let { if (now < it) delay(it - now) }
+        val startedAt = System.nanoTime()
         return try {
             val response = request(key)
             if (response.status == 429 || response.status == 503) {
@@ -268,12 +275,30 @@ internal class OfficialOnlineLyrics(
                 val extra = jitterMilliseconds((advised / 5L).coerceAtMost(3_000L))
                 backoffUntil = addBounded(addBounded(nowMilliseconds(), advised), extra)
             }
-            decode(key, response)
+            val result = decode(key, response)
+            val failure = onlineLookupFailure(response.status,
+                parseFailed = (result as? OnlineLyricResult.Unavailable)?.issue == OnlineLyricIssue.INVALID_RESPONSE,
+                noMatch = resultFailure(result) == OnlineLookupFailure.NO_MATCH)
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic("lrclib", response.status,
+                response.redirectHost, if (response.status == 200) {
+                    if (failure == OnlineLookupFailure.PARSE) "invalid" else "valid"
+                } else "n/a", "miss", when {
+                    response.status == 429 -> "rate-limited"
+                    response.status in 500..599 -> "scheduled"
+                    else -> "none"
+                }, (System.nanoTime() - startedAt) / 1_000_000L, failure))
+            result
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: SocketTimeoutException) {
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic("lrclib", parse = "n/a", cache = "miss",
+                retry = "scheduled", elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                failure = OnlineLookupFailure.TRANSIENT))
             issue(OnlineLyricIssue.TIMEOUT)
         } catch (_: IOException) {
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic("lrclib", parse = "n/a", cache = "miss",
+                retry = "scheduled", elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                failure = OnlineLookupFailure.TRANSIENT))
             issue(OnlineLyricIssue.NETWORK)
         } finally {
             nextRequestAt = addBounded(nowMilliseconds(), clientSpacingMs.coerceAtLeast(0L))
@@ -282,6 +307,19 @@ internal class OfficialOnlineLyrics(
 
     companion object {
         val shared by lazy { OfficialOnlineLyrics(searchTransport = { requestLrclib(it.searchUrl()) }) }
+    }
+}
+
+private fun resultFailure(result: OnlineLyricResult): OnlineLookupFailure = when (result) {
+    is OnlineLyricResult.Found -> OnlineLookupFailure.NONE
+    is OnlineLyricResult.Unavailable -> when (result.issue) {
+        OnlineLyricIssue.NOT_FOUND, OnlineLyricIssue.INSTRUMENTAL, OnlineLyricIssue.NOT_SYNCHRONIZED ->
+            OnlineLookupFailure.NO_MATCH
+        OnlineLyricIssue.THROTTLED -> OnlineLookupFailure.RATE_LIMIT
+        OnlineLyricIssue.ACCESS_DENIED -> OnlineLookupFailure.PERMISSION
+        OnlineLyricIssue.INVALID_RESPONSE -> OnlineLookupFailure.PARSE
+        OnlineLyricIssue.NETWORK, OnlineLyricIssue.TIMEOUT, OnlineLyricIssue.PROVIDER -> OnlineLookupFailure.TRANSIENT
+        else -> OnlineLookupFailure.OTHER
     }
 }
 
@@ -308,9 +346,17 @@ private suspend fun requestLrclib(url: URL): LyricHttpResult = requestLyricsHttp
 internal suspend fun requestLyricsHttps(url: URL, allowedHost: String, ifNoneMatch: String? = null): LyricHttpResult {
     require(url.protocol == "https" && url.host == allowedHost && (url.port == -1 || url.port == 443) &&
         url.userInfo == null)
+    val provider = when (allowedHost) {
+        "lrclib.net" -> "lrclib"
+        "music.163.com" -> "netease-lyrics"
+        "api.amll.dev" -> "amll"
+        "unison.betterlyrics.org" -> "unison"
+        else -> "unknown"
+    }
     return suspendCancellableCoroutine { receiver ->
         val active = AtomicReference<HttpsURLConnection?>()
         val task = lyricRequests.submit {
+            val startedAt = System.nanoTime()
             if (!receiver.isActive) return@submit
             val result = runCatching {
                 val connection = url.openConnection() as HttpsURLConnection
@@ -328,9 +374,12 @@ internal suspend fun requestLyricsHttps(url: URL, allowedHost: String, ifNoneMat
                     val mime = connection.contentType
                     val retryAfter = connection.getHeaderField("Retry-After")
                     val etag = connection.getHeaderField("ETag")
+                    val redirectHost = connection.getHeaderField("Location")?.let { location ->
+                        runCatching { URL(url, location).host }.getOrNull()
+                    }
                     if (status != 200 || mime?.substringBefore(';')?.trim()?.equals("application/json", true) != true ||
                         connection.contentLength > MaxResponseBytes) {
-                        LyricHttpResult(status, mime, retryAfter = retryAfter, etag = etag)
+                        LyricHttpResult(status, mime, retryAfter = retryAfter, etag = etag, redirectHost = redirectHost)
                     } else {
                         val body = connection.inputStream.use { input ->
                             val data = ByteArrayOutputStream()
@@ -346,10 +395,28 @@ internal suspend fun requestLyricsHttps(url: URL, allowedHost: String, ifNoneMat
                             }
                             data.toByteArray()
                         }
-                        LyricHttpResult(status, mime, body, retryAfter, etag)
+                        LyricHttpResult(status, mime, body, retryAfter, etag, redirectHost)
                     }
                 } finally {
                     if (active.compareAndSet(connection, null)) connection.disconnect()
+                }
+            }
+            if (allowedHost != "lrclib.net") {
+                val response = result.getOrNull()
+                if (response != null) {
+                    OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, response.status,
+                        response.redirectHost, parse = "n/a", cache = "bypass",
+                        retry = when {
+                            response.status == 429 -> "rate-limited"
+                            response.status in 500..599 -> "scheduled"
+                            else -> "none"
+                        }, elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                        failure = onlineLookupFailure(response.status), phase = "transport"))
+                } else if (result.exceptionOrNull() !is CancellationException) {
+                    OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider,
+                        parse = "n/a", cache = "bypass", retry = "scheduled",
+                        elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                        failure = OnlineLookupFailure.TRANSIENT, phase = "transport"))
                 }
             }
             if (receiver.isActive) receiver.resumeWith(result)

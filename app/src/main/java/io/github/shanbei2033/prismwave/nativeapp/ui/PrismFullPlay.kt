@@ -320,23 +320,10 @@ internal fun PrismFullPlay(
                 lyricTools = false
                 action(PrismAction.SearchLyrics)
             }
-            Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).toggleable(
-                value = state.automaticOnlineLyrics, role = Role.Switch,
-                onValueChange = { action(PrismAction.SetAutomaticOnlineLyrics(it)) },
-            ).padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(tr("自动在线找歌词", "Automatically find lyrics online"),
-                        style = MaterialTheme.typography.bodyMedium)
-                    Text(tr("向 LRCLIB 及下方已开启的来源查询当前歌曲。不上传音频或文件路径。",
-                        "Search LRCLIB and the enabled sources below for the current song. No audio or file paths are uploaded."),
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Switch(checked = state.automaticOnlineLyrics, onCheckedChange = null)
-            }
-            PrismAmllSetting(state, action)
-            PrismPrivateNetEaseSetting(state, action)
-            PrismPrivateUnisonSetting(state, action)
+            Text(tr("在线歌词与其他在线资料共用「设置 → 在线资料」总开关。只查询当前歌曲；不上传音频或文件路径。",
+                "Online lyrics share the Settings → Online Materials control with other lookups. Only the current track is queried; audio and file paths are never uploaded."),
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OptionRow(Glyph.Lyrics, tr("选择本地歌词文件", "Choose local lyrics file")) {
                 lyricTools = false
                 action(PrismAction.ChooseLyrics)

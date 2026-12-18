@@ -65,7 +65,6 @@ import coil.request.ImageRequest
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.shanbei2033.prismwave.nativeapp.catalog.ArtistPortraitRepository
-import io.github.shanbei2033.prismwave.nativeapp.catalog.PortraitSource
 import io.github.shanbei2033.prismwave.nativeapp.catalog.artistPortraitKey
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -98,8 +97,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
     val scope = rememberCoroutineScope()
     val lifecycleStatus by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val foreground = lifecycleStatus.isAtLeast(Lifecycle.State.STARTED)
-    var consent by remember(context) { mutableStateOf(portraitLookup.hasOptIn()) }
-    var showConsent by remember { mutableStateOf(false) }
+    val onlineMaterialsEnabled = state.onlineMaterialsEnabled
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingArtist by rememberSaveable { mutableStateOf<String?>(null) }
     var revision by remember { mutableIntStateOf(0) }
@@ -142,32 +140,17 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
     }
     fun refreshShown() {
         lift = null
-        if (!consent) showConsent = true
-        else {
+        if (onlineMaterialsEnabled) {
             refreshScope = visibleKeys.filter { it != "artist-title" && it != "artist-empty" }.take(12).toSet()
             refresh++
         }
     }
     val artist=groups.firstOrNull{it.key==chosen}
     BackHandler(enabled=artist!=null){chosen=null}
-    if (showConsent) {
-        PrismConfirmSheet(
-            tr("在线获取艺人头像", "Online artist portraits"),
-            tr("只将当前显示或选中的艺人名称发给网易云音乐或 Deezer。在设置中单独开启备用图库后，也会向 TheAudioDB 查询。不会发送歌曲、文件路径或播放记录。长按刷新按钮可以关闭。",
-                "Only an on-screen or selected artist’s name goes to NetEase Cloud Music or Deezer. TheAudioDB is used only when enabled separately in Settings. Tracks, paths and history stay private. Hold refresh to turn this off."),
-            if (consent) tr("关闭", "Turn off") else tr("允许", "Allow"),
-            dismiss = { showConsent = false; if (!consent) requesting = false }
-        ) {
-            portraitLookup.setOptIn(!consent)
-            consent = !consent
-            showConsent = false
-            if (consent && editing == null) refreshShown()
-            if (!consent) { requesting = false; options = null }
-        }
-    } else editing?.let { name ->
-        LaunchedEffect(name, requesting, state.onlineEnabled, consent, foreground) {
-            if (requesting && foreground && consent) {
-                if (!state.onlineEnabled) options = emptyList()
+    editing?.let { name ->
+        LaunchedEffect(name, requesting, state.onlineEnabled, onlineMaterialsEnabled, foreground) {
+            if (requesting && foreground) {
+                if (!state.onlineEnabled || !onlineMaterialsEnabled) options = emptyList()
                 else try {
                     options = portraitLookup.artistOptions(name, true)
                 } catch (cancelled: CancellationException) {
@@ -197,12 +180,6 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                             }).padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                             AsyncImage(item.cachedUri, tr("选择头像", "Select portrait"),
                                 Modifier.size(96.dp).clip(CircleShape), contentScale = ContentScale.Crop)
-                            Text(when (item.source) {
-                                PortraitSource.Deezer -> "Deezer"
-                                PortraitSource.TheAudioDB -> "TheAudioDB"
-                                PortraitSource.NetEase -> tr("网易云", "NetEase")
-                            }, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -213,7 +190,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                 if (!state.onlineEnabled) options = emptyList()
                 else {
                     requesting = true
-                    if (!consent) showConsent = true
+                    if (!onlineMaterialsEnabled) options = emptyList()
                 }
             }
             OptionRow(Glyph.Folder, tr("从手机选图", "Choose from phone"), enabled = !savingPortrait) {
@@ -238,7 +215,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                     item(key="artist-title",span={GridItemSpan(maxLineSpan)}) {
                         Row(Modifier.fillMaxWidth().padding(top=17.dp,bottom=4.dp), verticalAlignment=Alignment.CenterVertically) {
                             Text(tr("艺人","Artists"),Modifier.weight(1f),fontSize=31.sp,fontWeight=FontWeight.Bold)
-                            if (groups.isNotEmpty()) ArtistRefresh(onRefresh=::refreshShown,onSettings={showConsent=true})
+                            if (groups.isNotEmpty()) ArtistRefresh(onRefresh=::refreshShown)
                         }
                     }
                     if(groups.isEmpty())item(key="artist-empty",span={GridItemSpan(maxLineSpan)}) {
@@ -249,13 +226,14 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                         var resolved by remember(group.key) { mutableStateOf<String?>(null) }
                         var photoRevision by remember(group.key) { mutableIntStateOf(0) }
                         val supplied = state.artistArtwork[group.key] ?: state.artistArtwork[group.name]
-                        LaunchedEffect(group.key, shown, state.onlineEnabled, consent, supplied, revision, refresh, foreground) {
+                        LaunchedEffect(group.key, shown, state.onlineEnabled, onlineMaterialsEnabled,
+                            supplied, revision, refresh, foreground) {
                             if (shown) {
                                 val manual = portraitLookup.manualUri(group.name)
                                 val force = group.key in refreshScope && lastRefreshByKey[group.key] != refresh
                                 if (force) lastRefreshByKey[group.key] = refresh
                                 val fresh = manual ?: supplied ?: portraitLookup.resolve(group.name,
-                                    online=consent && state.onlineEnabled && foreground, refresh=force && foreground)
+                                    online=onlineMaterialsEnabled && state.onlineEnabled && foreground, refresh=force && foreground)
                                 photoRevision = portraitLookup.imageVersion(fresh)
                                 resolved = fresh
                             }
@@ -287,12 +265,11 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
 }
 
 @Composable
-private fun ArtistRefresh(onRefresh: () -> Unit,onSettings: () -> Unit) {
+private fun ArtistRefresh(onRefresh: () -> Unit) {
     val ink = MaterialTheme.colorScheme.onSurfaceVariant
     val label = tr("刷新艺人头像","Refresh artist portraits")
     Box(Modifier.size(48.dp).semantics { contentDescription=label }
-        .combinedClickable(role=Role.Button,onClick=onRefresh,
-            onLongClickLabel=tr("在线头像设置","Portrait settings"),onLongClick=onSettings),
+        .combinedClickable(role=Role.Button,onClick=onRefresh),
         contentAlignment=Alignment.Center) {
         Canvas(Modifier.size(21.dp)) {
             val w=size.width; val h = size.height; val stroke=1.85.dp.toPx()

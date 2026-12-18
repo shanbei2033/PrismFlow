@@ -3,7 +3,10 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 /** Presentation types only. These do not promise that a remote track is playable. */
 enum class PrismThemeMode { System, Dark, Light }
 enum class PrismPlaybackMode { SEQUENTIAL, SHUFFLE, REPEAT_ALL, REPEAT_ONE }
-enum class PrismLyricAvailability { Idle, CheckingLocal, AwaitingConsent, Searching, Offline, Retryable, Ambiguous, NotFound }
+enum class PrismLyricAvailability {
+    Idle, CheckingLocal, AwaitingConsent, Searching, Offline, Retryable, PermissionDenied, RateLimited,
+    ParseFailure, Ambiguous, NotFound
+}
 enum class PrismPage { Home, Search, Library, Playlists, More, Settings, Radio, Favorites, Albums, Artists }
 
 data class PrismLyricCredit(val sourceUrl: String, val contributor: String, val contributorUrl: String, val sourceName: String = "Unison")
@@ -81,6 +84,7 @@ data class PrismUiState(
     val privateUnisonEnabled: Boolean = false,
     val lyricAvailability: PrismLyricAvailability = PrismLyricAvailability.Idle,
     val automaticOnlineLyrics: Boolean = false,
+    val onlineMaterialsEnabled: Boolean = false,
     val onlineLyricsLoading: Boolean = false,
     val lyricOffsetMs: Long = 0,
     val error: String? = null,
@@ -119,13 +123,10 @@ sealed interface PrismAction {
     data class SetTheme(val mode: PrismThemeMode) : PrismAction
     data class SetLiquidGlass(val enabled: Boolean) : PrismAction
     data class SetOnline(val enabled: Boolean) : PrismAction
+    data class SetOnlineMaterials(val enabled: Boolean) : PrismAction
     data class SetCacheLimit(val gb: Double) : PrismAction
     data class SetOutput(val id: String) : PrismAction
     data class SetLyricOffset(val offsetMs: Long) : PrismAction
-    data class SetAutomaticOnlineLyrics(val enabled: Boolean) : PrismAction
-    data class SetAmllLyrics(val enabled: Boolean) : PrismAction
-    data class SetPrivateNetEaseLyrics(val enabled: Boolean) : PrismAction
-    data class SetPrivateUnisonLyrics(val enabled: Boolean) : PrismAction
     data class AddToQueue(val track: PrismTrack) : PrismAction
     data class AddToPlaylist(val playlistId: String, val track: PrismTrack) : PrismAction
     data class CreatePlaylist(val name: String) : PrismAction
@@ -143,7 +144,6 @@ sealed interface PrismAction {
     data class EnrichVisible(val trackIds: List<String>) : PrismAction
     data class EditTrackMetadata(val track: PrismTrack) : PrismAction
     data class ChooseTrackCover(val track: PrismTrack) : PrismAction
-    data object ConfigureMetadataEnrichment : PrismAction
     data object ImportFiles : PrismAction
     data object ImportFolder : PrismAction
     data object ManageSources : PrismAction

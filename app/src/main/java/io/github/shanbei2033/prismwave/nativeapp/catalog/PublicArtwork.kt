@@ -91,13 +91,9 @@ internal suspend fun netEaseArtRows(title: String, artist: String?): List<Catalo
     return result.items.map { it.track }
 }
 
-/** Supplemental services require independent permission. TheAudioDB is private debug only. */
+/** TheAudioDB remains available only to the explicit private artwork build. */
 internal object SupplementalArt {
-    private fun prefs(app: Context) = app.getSharedPreferences("extra-artwork-v1",Context.MODE_PRIVATE)
-    fun enabled(app: Context) = BuildConfig.PERSONAL_ARTWORK && prefs(app).getBoolean("artwork-opt-in",false)
-    fun setEnabled(app: Context, value: Boolean) {
-        prefs(app).edit().putBoolean("artwork-opt-in",BuildConfig.PERSONAL_ARTWORK && value).apply()
-    }
+    fun enabled(app: Context) = BuildConfig.PERSONAL_ARTWORK && OnlineMaterials.enabled(app)
     private val calls = ArrayDeque<Long>()
     private var blockedUntil = 0L
     @Synchronized private fun permit(): Boolean {

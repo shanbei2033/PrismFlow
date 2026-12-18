@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.provider.MediaStore
 import io.github.shanbei2033.prismwave.nativeapp.catalog.CatalogMetadataStats
+import io.github.shanbei2033.prismwave.nativeapp.catalog.OnlineLookupDiagnostic
+import io.github.shanbei2033.prismwave.nativeapp.catalog.toSanitizedLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -31,6 +33,13 @@ internal class NativeDiagnostics(private val context: Context) {
                 " noTagsDetected=${stats.noTagsDetected} partial=${stats.partialTags}" +
                 " cursorOrLookup=${stats.lookupIssues} reader=${stats.readerIssues}" +
                 " permission=${stats.permissionFailures} unreadable=${stats.readFailures}")
+        }
+    }
+
+    fun recordOnlineLookup(diagnostic: OnlineLookupDiagnostic) {
+        synchronized(entries) {
+            if (entries.size == 500) entries.removeFirst()
+            entries.addLast("${System.currentTimeMillis()} ${diagnostic.toSanitizedLine()}")
         }
     }
 

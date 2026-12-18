@@ -81,6 +81,7 @@ internal class AmllOnlineLyrics(
                 throw AmllFault(OnlineLyricIssue.THROTTLED)
             }
             200 -> Unit
+            401, 403 -> throw AmllFault(OnlineLyricIssue.ACCESS_DENIED)
             else -> throw AmllFault(OnlineLyricIssue.PROVIDER)
         }
         val bytes = reply.body ?: malformed()

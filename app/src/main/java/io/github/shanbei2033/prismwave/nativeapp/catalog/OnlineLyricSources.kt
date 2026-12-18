@@ -29,20 +29,48 @@ internal class OnlineLyricSources(
     private val lineFallbacks: List<LyricLookup> = emptyList(),
     private val sourceTimeoutMs: Long = 12_500L,
     private val lineGraceMs: Long = 3_800L,
+    private val providerNames: List<String> = sources.indices.map { "lyric-source-$it" },
+    private val fallbackProviderNames: List<String> = lineFallbacks.indices.map { "lyric-fallback-$it" },
 ) {
-    private suspend fun request(source: LyricLookup, key: OnlineLyricKey): OnlineLyricResult {
+    private suspend fun request(provider: String, source: LyricLookup, key: OnlineLyricKey): OnlineLyricResult {
         fun issue(problem: OnlineLyricIssue) = OnlineLyricResult.Unavailable(problem)
+        val startedAt = System.nanoTime()
+        fun report(result: OnlineLyricResult, retry: String = "none") {
+            OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, parse = when {
+                (result as? OnlineLyricResult.Unavailable)?.issue == OnlineLyricIssue.INVALID_RESPONSE -> "invalid"
+                result is OnlineLyricResult.Found -> "valid"
+                else -> "n/a"
+            }, cache = "bypass", retry = retry,
+                elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                failure = when (result) {
+                    is OnlineLyricResult.Found -> OnlineLookupFailure.NONE
+                    is OnlineLyricResult.Unavailable -> when (result.issue) {
+                        OnlineLyricIssue.NOT_FOUND, OnlineLyricIssue.INSTRUMENTAL,
+                        OnlineLyricIssue.NOT_SYNCHRONIZED -> OnlineLookupFailure.NO_MATCH
+                        OnlineLyricIssue.ACCESS_DENIED -> OnlineLookupFailure.PERMISSION
+                        OnlineLyricIssue.THROTTLED -> OnlineLookupFailure.RATE_LIMIT
+                        OnlineLyricIssue.INVALID_RESPONSE -> OnlineLookupFailure.PARSE
+                        OnlineLyricIssue.NETWORK, OnlineLyricIssue.TIMEOUT, OnlineLyricIssue.PROVIDER ->
+                            OnlineLookupFailure.TRANSIENT
+                        else -> OnlineLookupFailure.OTHER
+                    }
+                }))
+        }
         return try {
-            withTimeoutOrNull(sourceTimeoutMs) { source(key) } ?: issue(OnlineLyricIssue.TIMEOUT)
+            val result = withTimeoutOrNull(sourceTimeoutMs) { source(key) } ?: issue(OnlineLyricIssue.TIMEOUT)
+            report(result, if (result is OnlineLyricResult.Unavailable &&
+                result.issue in setOf(OnlineLyricIssue.TIMEOUT, OnlineLyricIssue.NETWORK, OnlineLyricIssue.PROVIDER))
+                "scheduled" else "none")
+            result
         } catch (cancelled: CancellationException) {
             currentCoroutineContext().ensureActive()
-            issue(OnlineLyricIssue.TIMEOUT)
+            issue(OnlineLyricIssue.TIMEOUT).also { report(it, "scheduled") }
         } catch (_: SocketTimeoutException) {
-            issue(OnlineLyricIssue.TIMEOUT)
+            issue(OnlineLyricIssue.TIMEOUT).also { report(it, "scheduled") }
         } catch (_: IOException) {
-            issue(OnlineLyricIssue.NETWORK)
+            issue(OnlineLyricIssue.NETWORK).also { report(it, "scheduled") }
         } catch (_: Exception) {
-            issue(OnlineLyricIssue.INVALID_RESPONSE)
+            issue(OnlineLyricIssue.INVALID_RESPONSE).also { report(it) }
         }
     }
 
@@ -57,7 +85,7 @@ internal class OnlineLyricSources(
         val words = coroutineScope {
             val done = Channel<Pair<Int, OnlineLyricResult>>(sources.size)
             val jobs = sources.mapIndexed { i, lookup ->
-                launch { done.trySend(i to request(lookup, key)) }
+                launch { done.trySend(i to request(providerNames.getOrElse(i) { "lyric-source-$i" }, lookup, key)) }
             }
             // One provisional line window, never a cutoff for authentic word timing.
             // The same structured scope owns preview + providers, so an early winner
@@ -111,7 +139,8 @@ internal class OnlineLyricSources(
         for (value in outcomes.filterNotNull()) collect(value)?.let { return it }
         for (lookup in lineFallbacks) {
             currentCoroutineContext().ensureActive()
-            collect(request(lookup, key))?.let { return it }
+            val index = lineFallbacks.indexOf(lookup)
+            collect(request(fallbackProviderNames.getOrElse(index) { "lyric-fallback-$index" }, lookup, key))?.let { return it }
         }
         return plain ?: uncertain ?: definitive ?: OnlineLyricResult.Unavailable(OnlineLyricIssue.PROVIDER)
     }
@@ -129,16 +158,21 @@ internal class OnlineLyricSources(
         ): OnlineLyricSources {
             val primary = mutableListOf<LyricLookup>()
             val fallback = mutableListOf<LyricLookup>()
-            if (amll != null) primary.add { key -> amll.get(key, amllIds) }
-            if (netEase != null) primary.add { key -> netEase.lookup(key, providerTrackId).result }
+            val primaryNames = mutableListOf<String>()
+            val fallbackNames = mutableListOf<String>()
+            if (amll != null) { primary.add { key -> amll.get(key, amllIds) }; primaryNames.add("amll") }
+            if (netEase != null) { primary.add { key -> netEase.lookup(key, providerTrackId).result }; primaryNames.add("netease-lyrics") }
             if (qqTransport != null) {
                 val qq = DesktopQqLyrics(qqTransport)
-                if (qqTransport.supportsWords) primary.add(qq::word)
+                if (qqTransport.supportsWords) { primary.add(qq::word); primaryNames.add("qq-lyrics") }
                 fallback.add(qq::line)
+                fallbackNames.add("qq-lyrics")
             }
             primary.add(lrclib)
-            if (unison != null) fallback.add(unison::get)
-            return OnlineLyricSources(primary, fallback)
+            primaryNames.add("lrclib")
+            if (unison != null) { fallback.add(unison::get); fallbackNames.add("unison") }
+            return OnlineLyricSources(primary, fallback, providerNames = primaryNames,
+                fallbackProviderNames = fallbackNames)
         }
     }
 }

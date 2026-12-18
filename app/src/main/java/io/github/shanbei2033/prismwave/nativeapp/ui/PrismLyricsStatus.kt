@@ -39,11 +39,8 @@ internal fun PrismLyricsEmpty(state: PrismUiState, action: (PrismAction) -> Unit
         PrismLyricAvailability.CheckingLocal -> InlineState(tr("正在读取歌词…", "Reading lyrics…"),
             tr("先检查内嵌歌词和本地 LRC。", "Checking embedded lyrics and local LRC first."), Glyph.Lyrics)
         PrismLyricAvailability.AwaitingConsent -> InlineState(tr("自动匹配歌词", "Automatic lyrics"),
-            tr("未读到本地歌词时，只将当前歌曲的歌名及可用的艺人、专辑、时长发送给 LRCLIB，不会上传文件。",
-                "If local lyrics are missing, only this song's title and available artist, album and duration go to LRCLIB. Files are never uploaded."),
-            Glyph.Lyrics, tr("启用自动查找", "Enable automatic lookup")) {
-                action(PrismAction.SetAutomaticOnlineLyrics(true))
-            }
+            tr("在线资料查询已关闭。可在设置的「在线资料」中统一启用。",
+                "Online lookup is off. Enable it in Settings → Online Materials."), Glyph.Lyrics)
         PrismLyricAvailability.Searching -> InlineState(tr("正在查找歌词…", "Searching for lyrics…"),
             tr("正在核对这首歌及其版本。", "Matching this song and recording."), Glyph.Lyrics)
         PrismLyricAvailability.Offline -> InlineState(tr("离线，暂时无法查找", "Offline, unable to look up"),
@@ -52,6 +49,15 @@ internal fun PrismLyricsEmpty(state: PrismUiState, action: (PrismAction) -> Unit
         PrismLyricAvailability.Retryable -> InlineState(tr("歌词暂时没查完", "Lyrics lookup is incomplete"),
             tr("读取或在线查询未完成，不代表这首歌没有歌词。", "A local read or online request did not finish. Lyrics may still be available."),
             Glyph.Lyrics, tr("重试", "Retry")) { action(PrismAction.SearchLyrics) }
+        PrismLyricAvailability.PermissionDenied -> InlineState(tr("来源拒绝了查询", "Provider denied the request"),
+            tr("此来源返回权限拒绝；现有本地歌词与资料保持不变。", "A source denied access. Existing local lyrics and metadata remain unchanged."), Glyph.Lyrics,
+            tr("导入本地歌词", "Import lyrics")) { action(PrismAction.ChooseLyrics) }
+        PrismLyricAvailability.RateLimited -> InlineState(tr("来源暂时限流", "Provider rate limited"),
+            tr("已尊重来源的限流等待，不会自动重试；稍后可手动查询。", "The provider’s rate limit is respected. No automatic retry is scheduled; try manually later."), Glyph.Lyrics,
+            tr("稍后重试", "Try later")) { action(PrismAction.SearchLyrics) }
+        PrismLyricAvailability.ParseFailure -> InlineState(tr("来源响应无法解析", "Provider response could not be parsed"),
+            tr("响应格式异常，不代表没有歌词；本地内容未更改。", "The response format was invalid, not a confirmed miss. Local content is unchanged."), Glyph.Lyrics,
+            tr("重试", "Retry")) { action(PrismAction.SearchLyrics) }
         PrismLyricAvailability.Ambiguous -> InlineState(tr("还没配准这首歌", "Recording not matched yet"),
             tr("缺少歌曲信息或有多个版本，可补齐歌名、艺人或导入本地歌词。",
                 "Track details are incomplete or several recordings match. Add the artist or import a lyric file."),
@@ -84,17 +90,19 @@ internal fun PrismPlainLyrics(lines: List<String>, tools: () -> Unit, credit: Pr
 }
 
 @Composable
-internal fun PrismPrivateUnisonSetting(state: PrismUiState, action: (PrismAction) -> Unit) {
-    if (!state.privateUnisonAvailable) return
-    Row(Modifier.fillMaxWidth().toggleable(value = state.privateUnisonEnabled, role = Role.Switch,
-        onValueChange = { action(PrismAction.SetPrivateUnisonLyrics(it)) }).padding(vertical = 11.dp, horizontal = 4.dp),
-        verticalAlignment = Alignment.CenterVertically) {
+internal fun PrismOnlineMaterialsSetting(state: PrismUiState, action: (PrismAction) -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp).toggleable(
+        value = state.onlineMaterialsEnabled, role = Role.Switch,
+        onValueChange = { action(PrismAction.SetOnlineMaterials(it)) }
+    ).padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(tr("Unison 备用歌词（私人试用）", "Unison fallback (personal testing)"))
-            Text(tr("需启用自动查找。仅发送当前歌曲资料，不发文件。", "Requires automatic lookup. Shares only current song metadata, never files."),
+            Text(if (state.onlineMaterialsEnabled) tr("自动查找已开启", "Automatic lookup is on")
+                else tr("自动查找已关闭", "Automatic lookup is off"), fontWeight = FontWeight.SemiBold)
+            Text(tr("缺少本地资料时查询曲目信息、封面、艺人头像与计时歌词。当前歌曲或可见曲目的歌名、已有艺人／专辑等必要匹配资料可能发送给相应来源；不会上传音频、文件名、路径或整份曲库。查询会产生网络流量并受各来源条款约束。原始标签和手动修改优先，失败时保留现有资料。",
+                "When local materials are missing, lookups may check the current or visible tracks. Each source receives only the title and available artist/album details needed for matching; audio, filenames, paths, and the full library are never uploaded. Lookups use network data and follow each source’s terms. Local tags and manual edits take priority; failures keep existing data."),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Switch(checked = state.privateUnisonEnabled, onCheckedChange = null)
+        Switch(checked = state.onlineMaterialsEnabled, onCheckedChange = null)
     }
 }
 
@@ -108,39 +116,5 @@ internal fun PrismLyricsCredit(credit: PrismLyricCredit) {
         TextButton(onClick = { runCatching { uri.openUri(credit.contributorUrl) } }) {
             Text(tr("提交者：", "Submitted by: ") + credit.contributor, color = Color.White)
         }
-    }
-}
-
-@Composable
-internal fun PrismAmllSetting(state: PrismUiState, action: (PrismAction) -> Unit) {
-    if (!state.amllAvailable) return
-    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp)
-        .toggleable(value = state.amllEnabled, role = Role.Switch,
-            onValueChange = { action(PrismAction.SetAmllLyrics(it)) })
-        .padding(vertical = 11.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(tr("AMLL 逐字歌词", "AMLL word-synced lyrics"))
-            Text(tr("缺少本地逐字歌词时，自动查找社区制作的时间轴。",
-                "Look up community timing when the current song has no local word sync."),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = state.amllEnabled, onCheckedChange = null)
-    }
-}
-
-@Composable
-internal fun PrismPrivateNetEaseSetting(state: PrismUiState, action: (PrismAction) -> Unit) {
-    if (!state.privateNetEaseAvailable) return
-    Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp)
-        .toggleable(value = state.privateNetEaseEnabled, role = Role.Switch,
-            onValueChange = { action(PrismAction.SetPrivateNetEaseLyrics(it)) })
-        .padding(vertical = 11.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(tr("网易云音乐歌词", "NetEase Cloud Music lyrics"))
-            Text(tr("优先查找当前歌曲的逐字歌词，与 LRCLIB 自动配合。",
-                "Prioritize word timing for the current song alongside LRCLIB."),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = state.privateNetEaseEnabled, onCheckedChange = null)
     }
 }
