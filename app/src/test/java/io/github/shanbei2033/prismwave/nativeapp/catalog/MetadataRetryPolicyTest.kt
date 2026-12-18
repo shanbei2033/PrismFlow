@@ -7,6 +7,77 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MetadataRetryPolicyTest {
+    @Test fun other400IsPermanentAndDoesNotImmediatelyRetryTheVisibleTrack() {
+        val scheduler = FakeScheduler()
+        val dueLookups = mutableListOf<String>()
+        val coordinator = coordinator(scheduler, dueLookups)
+        assertEquals(OnlineLookupFailure.OTHER, onlineLookupFailure(400))
+        val decision = metadataEnrichmentDecision(
+            listOf(MetadataFailureSignal(OnlineLookupFailure.OTHER, 400)),
+            hasRetryableFailure = false,
+        )
+
+        assertEquals(MetadataEnrichmentDisposition.PERMANENT, decision.disposition)
+        assertEquals(OnlineLookupFailure.OTHER, decision.failure)
+        assertEquals(400, decision.status)
+        when (decision.disposition) {
+            MetadataEnrichmentDisposition.TRANSIENT_RETRY -> coordinator.scheduleRetry(
+                "track-a", failure = decision.failure, hasRetryableFailure = true,
+            )
+            MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN -> coordinator.deferWithoutRetry("track-a")
+            MetadataEnrichmentDisposition.PERMANENT -> coordinator.deferPermanently("track-a")
+            MetadataEnrichmentDisposition.CLEAR -> coordinator.clear("track-a")
+        }
+        coordinator.resume()
+        scheduler.advanceBy(METADATA_RETRY_MAX_DELAY_MS)
+
+        assertFalse(coordinator.isDue("track-a"))
+        assertEquals(MetadataRetryState.PERMANENT, coordinator.state("track-a"))
+        assertTrue(dueLookups.isEmpty())
+    }
+
+    @Test fun permanentFailuresOutrankNoMatchRegardlessOfFallbackOrder() {
+        val notFound = MetadataFailureSignal(OnlineLookupFailure.NO_MATCH, 404)
+        val unauthorized = MetadataFailureSignal(OnlineLookupFailure.PERMISSION, 401)
+        val forbidden = MetadataFailureSignal(OnlineLookupFailure.PERMISSION, 403)
+        val other = MetadataFailureSignal(OnlineLookupFailure.OTHER, 400)
+
+        assertEquals(unauthorized, strongestMetadataFailure(listOf(notFound, unauthorized)))
+        assertEquals(forbidden, strongestMetadataFailure(listOf(notFound, forbidden)))
+        assertEquals(other, strongestMetadataFailure(listOf(notFound, other)))
+
+        val mixed = listOf(notFound, forbidden, other, unauthorized)
+        val expected = MetadataFailureSignal(OnlineLookupFailure.PERMISSION, 401)
+        assertEquals(expected, strongestMetadataFailure(mixed))
+        assertEquals(expected, strongestMetadataFailure(mixed.reversed()))
+        assertEquals(expected, strongestMetadataFailure(listOf(other, notFound, unauthorized, forbidden)))
+    }
+
+    @Test fun permanentClassificationDoesNotHideAnIndependentTransientRetry() {
+        val decision = metadataEnrichmentDecision(
+            listOf(
+                MetadataFailureSignal(OnlineLookupFailure.OTHER, 400),
+                MetadataFailureSignal(OnlineLookupFailure.TRANSIENT, 503),
+            ),
+            hasRetryableFailure = true,
+        )
+
+        assertEquals(MetadataEnrichmentDisposition.TRANSIENT_RETRY, decision.disposition)
+        assertEquals(OnlineLookupFailure.OTHER, decision.failure)
+        assertEquals(400, decision.status)
+
+        val noMatchDecision = metadataEnrichmentDecision(
+            listOf(
+                MetadataFailureSignal(OnlineLookupFailure.NO_MATCH, 404),
+                MetadataFailureSignal(OnlineLookupFailure.TRANSIENT, 503),
+            ),
+            hasRetryableFailure = true,
+        )
+        assertEquals(MetadataEnrichmentDisposition.TRANSIENT_RETRY, noMatchDecision.disposition)
+        assertEquals(OnlineLookupFailure.NO_MATCH, noMatchDecision.failure)
+        assertEquals(404, noMatchDecision.status)
+    }
+
     @Test fun transientProviderFailureIsNotHiddenByAnotherHealthyProvider() {
         val outcomes = listOf(
             MetadataSourceOutcome(attempted = true, available = true),

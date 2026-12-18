@@ -936,21 +936,20 @@ class MainActivity : ComponentActivity() {
                     before.album ?: best?.album?.let(::usefulTag)?.takeIf { usefulTag(latest.album) == null },
                     cover?.takeIf { latest.artworkUri.isNullOrBlank() } ?: before.cover
                 )
-                val failures = listOfNotNull(response.failure, coverResult?.failure)
-                val detectedFailure = failures.firstOrNull(::metadataFailureRetryable)
-                    ?: failures.firstOrNull { it == OnlineLookupFailure.PERMISSION }
-                    ?: failures.firstOrNull { it == OnlineLookupFailure.NO_MATCH }
-                    ?: OnlineLookupFailure.NONE
                 val retryableFailure = response.retryableFailure || coverResult?.retryableFailure == true
-                val finalFailure = if (retryableFailure && !metadataFailureRetryable(detectedFailure))
-                    OnlineLookupFailure.TRANSIENT else detectedFailure
+                val failures = buildList {
+                    add(MetadataFailureSignal(response.failure, response.status))
+                    coverResult?.let { add(MetadataFailureSignal(it.failure, it.status)) }
+                }
+                val decision = metadataEnrichmentDecision(failures, retryableFailure)
                 val retryAfterMillis = listOfNotNull(response.retryAfterMillis, coverResult?.retryAfterMillis).maxOrNull()
-                if (retryableFailure) {
-                    enrichmentRetry.scheduleRetry(request.id, retryAfterMillis, finalFailure)
-                } else when (finalFailure) {
-                    OnlineLookupFailure.PERMISSION, OnlineLookupFailure.OTHER -> enrichmentRetry.deferPermanently(request.id)
-                    OnlineLookupFailure.NO_MATCH -> enrichmentRetry.deferWithoutRetry(request.id)
-                    else -> enrichmentRetry.clear(request.id)
+                when (decision.disposition) {
+                    MetadataEnrichmentDisposition.TRANSIENT_RETRY -> enrichmentRetry.scheduleRetry(
+                        request.id, retryAfterMillis, decision.failure, hasRetryableFailure = true,
+                    )
+                    MetadataEnrichmentDisposition.PERMANENT -> enrichmentRetry.deferPermanently(request.id)
+                    MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN -> enrichmentRetry.deferWithoutRetry(request.id)
+                    MetadataEnrichmentDisposition.CLEAR -> enrichmentRetry.clear(request.id)
                 }
                 if (after != before) {
                     enriched = (enriched.toMutableMap().apply { remove(request.id); put(request.id,after) }).entries

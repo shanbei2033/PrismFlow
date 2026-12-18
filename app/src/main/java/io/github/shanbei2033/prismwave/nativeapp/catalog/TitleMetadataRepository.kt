@@ -36,12 +36,14 @@ internal data class TrackMetadataLookup(
     val retryableFailure: Boolean = false,
     val retryAfterMillis: Long? = null,
     val failure: OnlineLookupFailure = OnlineLookupFailure.NONE,
+    val status: Int? = null,
 )
 internal data class TrackMetadataCoverLookup(
     val uri: String? = null,
     val retryableFailure: Boolean = false,
     val retryAfterMillis: Long? = null,
     val failure: OnlineLookupFailure = OnlineLookupFailure.NONE,
+    val status: Int? = null,
 )
 
 internal class MetadataHttpFailure(
@@ -127,6 +129,7 @@ internal class TitleMetadataRepository(context: Context) {
                         MetadataSourceOutcome(
                             candidates, attempted = true, available = true,
                             failure = if (candidates.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE,
+                            status = 200,
                         )
                     } catch (cancelled: CancellationException) { throw cancelled }
                       catch (failure: MetadataHttpFailure) {
@@ -134,7 +137,8 @@ internal class TitleMetadataRepository(context: Context) {
                               failure = failure.failure)
                           MetadataSourceOutcome(attempted = true,
                               retryableFailure = metadataFailureRetryable(failure.failure),
-                              retryAfterMillis = failure.retryAfterMillis, failure = failure.failure)
+                              retryAfterMillis = failure.retryAfterMillis, failure = failure.failure,
+                              status = failure.status)
                       } catch (_: Exception) {
                           report(failure = OnlineLookupFailure.TRANSIENT)
                           MetadataSourceOutcome(attempted = true, retryableFailure = true,
@@ -158,11 +162,12 @@ internal class TitleMetadataRepository(context: Context) {
                           report(failure.status, failure = failure.failure)
                           MetadataSourceOutcome(attempted = true,
                               retryableFailure = metadataFailureRetryable(failure.failure),
-                              retryAfterMillis = failure.retryAfterMillis, failure = failure.failure)
+                              retryAfterMillis = failure.retryAfterMillis, failure = failure.failure,
+                              status = failure.status)
                       } catch (_: JSONException) {
                           report(200, "invalid", failure = OnlineLookupFailure.PARSE)
                           MetadataSourceOutcome(attempted = true, retryableFailure = true,
-                               failure = OnlineLookupFailure.PARSE)
+                               failure = OnlineLookupFailure.PARSE, status = 200)
                       } catch (_: Exception) {
                           report(failure = OnlineLookupFailure.TRANSIENT)
                           MetadataSourceOutcome(attempted = true, retryableFailure = true,
@@ -194,22 +199,24 @@ internal class TitleMetadataRepository(context: Context) {
                         if (rows == null) {
                             report(200, "invalid", failure = OnlineLookupFailure.PARSE)
                             MetadataSourceOutcome(attempted = true, retryableFailure = true,
-                                failure = OnlineLookupFailure.PARSE)
+                                failure = OnlineLookupFailure.PARSE, status = 200)
                         } else {
                             report(200, "valid", failure = if (rows.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                             MetadataSourceOutcome(rows, attempted = true, available = true,
-                                failure = if (rows.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
+                                failure = if (rows.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE,
+                                status = 200)
                         }
                     } catch (cancelled: CancellationException) { throw cancelled }
                       catch (failure: MetadataHttpFailure) {
                           report(failure.status, failure = failure.failure)
                           MetadataSourceOutcome(attempted = true,
                               retryableFailure = metadataFailureRetryable(failure.failure),
-                              retryAfterMillis = failure.retryAfterMillis, failure = failure.failure)
+                              retryAfterMillis = failure.retryAfterMillis, failure = failure.failure,
+                              status = failure.status)
                       } catch (_: JSONException) {
                           report(200, "invalid", failure = OnlineLookupFailure.PARSE)
                           MetadataSourceOutcome(attempted = true, retryableFailure = true,
-                              failure = OnlineLookupFailure.PARSE)
+                              failure = OnlineLookupFailure.PARSE, status = 200)
                       } catch (_: Exception) {
                           report(failure = OnlineLookupFailure.TRANSIENT)
                           MetadataSourceOutcome(attempted = true, retryableFailure = true,
@@ -226,18 +233,17 @@ internal class TitleMetadataRepository(context: Context) {
         val permitted = results.flatMap(MetadataSourceOutcome::rows).filter {
             extraAllowed || (it.source != MetadataSource.NetEase && it.source != MetadataSource.TheAudioDB)
         }
+        val failure = strongestMetadataFailure(results.map {
+            MetadataFailureSignal(it.failure, it.status)
+        })
         TrackMetadataLookup(
             permitted,
             providerAvailable = results.any { it.attempted && it.available },
             retryableFailure = metadataHasRetryableFailure(results),
             retryAfterMillis = results.mapNotNull(MetadataSourceOutcome::retryAfterMillis).maxOrNull(),
-            failure = results.firstOrNull { it.retryableFailure }?.failure ?: when {
-                permitted.isNotEmpty() -> OnlineLookupFailure.NONE
-                results.any { it.failure == OnlineLookupFailure.PERMISSION } -> OnlineLookupFailure.PERMISSION
-                results.any { it.failure == OnlineLookupFailure.OTHER } -> OnlineLookupFailure.OTHER
-                results.any { it.attempted && it.available } -> OnlineLookupFailure.NO_MATCH
-                else -> OnlineLookupFailure.NO_MATCH
-            },
+            failure = failure.failure.takeIf { it != OnlineLookupFailure.NONE }
+                ?: if (permitted.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE,
+            status = failure.status,
         )
     }
 
@@ -259,7 +265,7 @@ internal class TitleMetadataRepository(context: Context) {
         }
         var retryableFailure = false
         var retryAfterMillis: Long? = null
-        var aggregateFailure = OnlineLookupFailure.NONE
+        val failures = mutableListOf<MetadataFailureSignal>()
         for ((url,file) in routes) {
             currentCoroutineContext().ensureActive()
             if (!permitted(url)) continue
@@ -268,19 +274,18 @@ internal class TitleMetadataRepository(context: Context) {
                 catch (failure: MetadataHttpFailure) {
                     retryableFailure = retryableFailure || metadataFailureRetryable(failure.failure)
                     retryAfterMillis = listOfNotNull(retryAfterMillis, failure.retryAfterMillis).maxOrNull()
-                    if (metadataFailureRetryable(failure.failure) || aggregateFailure == OnlineLookupFailure.NONE)
-                        aggregateFailure = failure.failure
+                    failures += MetadataFailureSignal(failure.failure, failure.status)
                     null
                 }
                 catch (_: Exception) {
                     retryableFailure = true
-                    aggregateFailure = OnlineLookupFailure.TRANSIENT
+                    failures += MetadataFailureSignal(OnlineLookupFailure.TRANSIENT)
                     null
                 } ?: continue
             val data = normalizedMetadataImage(body)
             if (data == null) {
                 retryableFailure = true
-                aggregateFailure = OnlineLookupFailure.PARSE
+                failures += MetadataFailureSignal(OnlineLookupFailure.PARSE)
                 continue
             }
             currentCoroutineContext().ensureActive()
@@ -306,10 +311,12 @@ internal class TitleMetadataRepository(context: Context) {
             }
             return@withContext TrackMetadataCoverLookup(uri = Uri.fromFile(file).toString())
         }
+        val failure = strongestMetadataFailure(failures)
         TrackMetadataCoverLookup(
             retryableFailure = retryableFailure,
             retryAfterMillis = retryAfterMillis,
-            failure = if (aggregateFailure == OnlineLookupFailure.NONE) OnlineLookupFailure.NO_MATCH else aggregateFailure,
+            failure = failure.failure.takeIf { it != OnlineLookupFailure.NONE } ?: OnlineLookupFailure.NO_MATCH,
+            status = failure.status,
         )
     }
     private companion object {

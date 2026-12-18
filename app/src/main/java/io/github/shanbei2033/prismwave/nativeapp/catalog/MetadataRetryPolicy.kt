@@ -7,7 +7,63 @@ internal data class MetadataSourceOutcome(
     val retryableFailure: Boolean = false,
     val retryAfterMillis: Long? = null,
     val failure: OnlineLookupFailure = OnlineLookupFailure.NONE,
+    val status: Int? = null,
 )
+
+internal data class MetadataFailureSignal(
+    val failure: OnlineLookupFailure,
+    val status: Int? = null,
+)
+
+internal enum class MetadataEnrichmentDisposition { TRANSIENT_RETRY, NO_MATCH_COOLDOWN, PERMANENT, CLEAR }
+
+internal data class MetadataEnrichmentDecision(
+    val disposition: MetadataEnrichmentDisposition,
+    val failure: OnlineLookupFailure,
+    val status: Int? = null,
+)
+
+private fun metadataFailurePrecedence(failure: OnlineLookupFailure): Int = when (failure) {
+    OnlineLookupFailure.PERMISSION -> 6
+    OnlineLookupFailure.OTHER -> 5
+    OnlineLookupFailure.NO_MATCH -> 4
+    OnlineLookupFailure.RATE_LIMIT -> 3
+    OnlineLookupFailure.PARSE -> 2
+    OnlineLookupFailure.TRANSIENT -> 1
+    OnlineLookupFailure.NONE -> 0
+}
+
+internal fun strongestMetadataFailure(signals: Iterable<MetadataFailureSignal>): MetadataFailureSignal {
+    val outcomes = signals.toList()
+    val strongest = outcomes.filter { it.failure != OnlineLookupFailure.NONE }
+        .maxByOrNull { metadataFailurePrecedence(it.failure) }
+        ?: return MetadataFailureSignal(OnlineLookupFailure.NONE)
+    val statuses = outcomes.filter { it.failure == strongest.failure }.mapNotNull(MetadataFailureSignal::status)
+    val status = when {
+        strongest.failure == OnlineLookupFailure.NO_MATCH && 404 in statuses -> 404
+        statuses.isNotEmpty() -> statuses.minOrNull()
+        else -> null
+    }
+    return MetadataFailureSignal(strongest.failure, status)
+}
+
+internal fun metadataEnrichmentDecision(
+    signals: Iterable<MetadataFailureSignal>,
+    hasRetryableFailure: Boolean,
+): MetadataEnrichmentDecision {
+    val strongest = strongestMetadataFailure(signals)
+    if (hasRetryableFailure) return MetadataEnrichmentDecision(
+        MetadataEnrichmentDisposition.TRANSIENT_RETRY,
+        strongest.failure.takeIf { it != OnlineLookupFailure.NONE } ?: OnlineLookupFailure.TRANSIENT,
+        strongest.status,
+    )
+    val disposition = when (strongest.failure) {
+        OnlineLookupFailure.PERMISSION, OnlineLookupFailure.OTHER -> MetadataEnrichmentDisposition.PERMANENT
+        OnlineLookupFailure.NO_MATCH -> MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN
+        else -> MetadataEnrichmentDisposition.CLEAR
+    }
+    return MetadataEnrichmentDecision(disposition, strongest.failure, strongest.status)
+}
 
 internal fun metadataHasRetryableFailure(outcomes: List<MetadataSourceOutcome>): Boolean =
     outcomes.any { it.attempted && it.retryableFailure }
@@ -31,6 +87,7 @@ internal fun metadataArtworkOutcome(
         retryableFailure = metadataFailureRetryable(result.failure),
         retryAfterMillis = result.retryAfterMillis,
         failure = result.failure,
+        status = result.status,
     )
     SupplementalArtImageResult.NoMatch -> MetadataSourceOutcome(
         attempted = true, available = true, failure = OnlineLookupFailure.NO_MATCH,
@@ -114,8 +171,9 @@ internal class MetadataRetryCoordinator(
         key: String,
         retryAfterMillis: Long? = null,
         failure: OnlineLookupFailure = OnlineLookupFailure.TRANSIENT,
+        hasRetryableFailure: Boolean = metadataFailureRetryable(failure),
     ): Boolean {
-        if (!metadataFailureRetryable(failure)) return false
+        if (!hasRetryableFailure) return false
         makeRoom(key)
         val previous = entries[key]
         previous?.task?.cancel()
