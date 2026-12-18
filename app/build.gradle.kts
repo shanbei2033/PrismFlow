@@ -16,8 +16,8 @@ android {
         applicationId = "io.github.shanbei2033.prismwave.nativeapp.prismflowqa"
         minSdk = 29
         targetSdk = 36
-        versionCode = 15
-        versionName = "0.1.0-prismflow-internal.15"
+        versionCode = 16
+        versionName = "0.1.0-prismflow-internal.16"
         buildConfigField("boolean", "PERSONAL_ARTWORK", "false")
         buildConfigField("boolean", "OWNER_WORD_LYRICS_DEFAULTS", "false")
         buildConfigField("boolean", "PERSONAL_UNISON_LYRICS", "false")

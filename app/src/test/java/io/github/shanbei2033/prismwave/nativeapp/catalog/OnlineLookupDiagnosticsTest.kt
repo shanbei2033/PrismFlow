@@ -46,4 +46,15 @@ class OnlineLookupDiagnosticsTest {
         assertTrue(unsafe.contains("provider=unknown"))
         assertTrue(unsafe.contains("redirectHost=none"))
     }
+
+    @Test fun finalRetryDiagnosticsPreserveScheduledAndExhaustedClassifications() {
+        val scheduled = OnlineLookupDiagnostic("metadata-enrichment", retry = "scheduled",
+            failure = OnlineLookupFailure.RATE_LIMIT).toSanitizedLine()
+        val exhausted = OnlineLookupDiagnostic("metadata-enrichment", retry = "exhausted",
+            failure = OnlineLookupFailure.TRANSIENT).toSanitizedLine()
+        assertTrue(scheduled.contains("retry=scheduled"))
+        assertTrue(scheduled.contains("failure=rate_limit"))
+        assertTrue(exhausted.contains("retry=exhausted"))
+        assertTrue(exhausted.contains("failure=transient"))
+    }
 }

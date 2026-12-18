@@ -14,7 +14,7 @@ class MetadataRetryPolicyTest {
         )
 
         assertTrue(metadataHasRetryableFailure(outcomes))
-        assertEquals(45_000L, metadataRetryDelay(1))
+        assertEquals(45_000L, metadataRetryDelay(1, random = { 0.5 }))
     }
 
     @Test fun successfulNoMatchAndSkippedSourcesUseLongBoundedCooldown() {
@@ -38,6 +38,18 @@ class MetadataRetryPolicyTest {
         assertTrue(metadataFailureRetryable(OnlineLookupFailure.RATE_LIMIT))
         assertTrue(metadataFailureRetryable(OnlineLookupFailure.TRANSIENT))
         assertTrue(metadataFailureRetryable(OnlineLookupFailure.PARSE))
+
+        val scheduler = FakeScheduler()
+        val retries = mutableListOf<String>()
+        val coordinator = coordinator(scheduler, retries)
+        assertFalse(coordinator.scheduleRetry("no-match", failure = OnlineLookupFailure.NO_MATCH))
+        assertFalse(coordinator.scheduleRetry("permission", failure = OnlineLookupFailure.PERMISSION))
+        coordinator.deferPermanently("permission")
+        coordinator.pause()
+        coordinator.resume()
+        scheduler.advanceBy(METADATA_RETRY_MAX_DELAY_MS)
+        assertTrue(retries.isEmpty())
+        assertEquals(MetadataRetryState.PERMANENT, coordinator.state("permission"))
     }
 
     @Test fun retryRespectsRetryAfterLongerThanTheBaseCooldown() {
@@ -73,6 +85,7 @@ class MetadataRetryPolicyTest {
             clock = { scheduler.now },
             scheduler = scheduler,
             onDue = { trackId -> if (online && trackId == activeTrack) retries += trackId },
+            random = { 0.5 },
         )
         coordinator.deferWithoutRetry("track-b")
 
@@ -86,7 +99,7 @@ class MetadataRetryPolicyTest {
             activeTrack = "track-a"
             online = true
             coordinator.resume()
-            scheduler.advanceBy(metadataRetryDelay(attempt + 1) - 10_000L)
+            scheduler.advanceBy(metadataRetryDelay(attempt + 1, random = { 0.5 }) - 10_000L)
             assertEquals(attempt + 1, retries.size)
         }
         assertEquals(METADATA_RETRY_MAX_ATTEMPTS, coordinator.attempts("track-a"))
@@ -199,6 +212,73 @@ class MetadataRetryPolicyTest {
         assertEquals(0, coordinator.attempts("track-b"))
     }
 
+    @Test fun noMatchCooldownNeverBecomesScheduledWorkAfterPauseResume() {
+        val scheduler = FakeScheduler()
+        val retries = mutableListOf<String>()
+        val coordinator = coordinator(scheduler, retries)
+
+        assertTrue(coordinator.scheduleRetry("track-a"))
+        scheduler.advanceBy(METADATA_RETRY_BASE_DELAY_MS)
+        assertEquals(listOf("track-a"), retries)
+        coordinator.deferWithoutRetry("track-a")
+        assertEquals(MetadataRetryState.NO_MATCH_COOLDOWN, coordinator.state("track-a"))
+        assertEquals(1, coordinator.attempts("track-a"))
+
+        coordinator.pause()
+        scheduler.advanceBy(METADATA_NO_MATCH_COOLDOWN_MS)
+        coordinator.resume()
+        scheduler.advanceBy(0L)
+
+        assertEquals(listOf("track-a"), retries)
+        assertTrue(coordinator.isDue("track-a"))
+        assertEquals(MetadataRetryState.NO_MATCH_COOLDOWN, coordinator.state("track-a"))
+        assertTrue(coordinator.scheduleRetry("track-a"))
+        assertEquals(2, coordinator.attempts("track-a"))
+    }
+
+    @Test fun jitterStaysWithinBoundsAndNeverShortensRetryAfter() {
+        assertEquals(36_000L, metadataRetryDelay(1, random = { 0.0 }))
+        assertEquals(54_000L, metadataRetryDelay(1, random = { 1.0 }))
+        assertEquals(300_000L, metadataRetryDelay(1, 300_000L, random = { 0.0 }))
+        assertEquals(METADATA_RETRY_MAX_DELAY_MS,
+            metadataRetryDelay(4, METADATA_RETRY_MAX_DELAY_MS, random = { 1.0 }))
+    }
+
+    @Test fun exhaustedRetryDecisionEmitsOneFinalDiagnostic() {
+        val scheduler = FakeScheduler()
+        val diagnostics = mutableListOf<OnlineLookupDiagnostic>()
+        val coordinator = MetadataRetryCoordinator(
+            clock = { scheduler.now }, scheduler = scheduler, onDue = {}, maxAttempts = 1,
+            random = { 0.5 },
+            onDecision = { failure, scheduled -> diagnostics += OnlineLookupDiagnostic(
+                provider = "metadata-enrichment", retry = if (scheduled) "scheduled" else "exhausted",
+                failure = failure,
+            ) },
+        )
+        assertTrue(coordinator.scheduleRetry("track-a", failure = OnlineLookupFailure.PARSE))
+        assertFalse(coordinator.scheduleRetry("track-a", failure = OnlineLookupFailure.TRANSIENT))
+        assertEquals(listOf("scheduled", "exhausted"), diagnostics.map { it.retry })
+        assertEquals(OnlineLookupFailure.PARSE, diagnostics.first().failure)
+        assertEquals(OnlineLookupFailure.TRANSIENT, diagnostics.last().failure)
+        assertFalse(coordinator.isDue("track-a"))
+    }
+
+    @Test fun boundedRegistryEvictsLeastRecentlyUsedTrackBudget() {
+        val scheduler = FakeScheduler()
+        val coordinator = MetadataRetryCoordinator(
+            clock = { scheduler.now }, scheduler = scheduler, onDue = {}, random = { 0.5 },
+        )
+        coordinator.deferWithoutRetry("track-0")
+        coordinator.deferWithoutRetry("track-1")
+        assertEquals(MetadataRetryState.NO_MATCH_COOLDOWN, coordinator.state("track-0"))
+        repeat(METADATA_RETRY_MAX_TRACKS - 1) { index -> coordinator.deferWithoutRetry("track-$index") }
+        coordinator.state("track-0")
+        coordinator.deferWithoutRetry("track-${METADATA_RETRY_MAX_TRACKS}")
+        coordinator.deferWithoutRetry("track-${METADATA_RETRY_MAX_TRACKS + 1}")
+        assertNull(coordinator.state("track-1"))
+        assertEquals(MetadataRetryState.NO_MATCH_COOLDOWN, coordinator.state("track-0"))
+    }
+
     @Test fun supplementalArtworkNoMatchIsSuccessAndLeavesOtherSourceFallbackAvailable() {
         val fallbackCandidate = TrackMetadataCandidate(
             "fallback", "title", "artist", "album", 180_000L, MetadataSource.Deezer,
@@ -220,7 +300,7 @@ class MetadataRetryPolicyTest {
         assertTrue(failed.attempted)
         assertFalse(failed.available)
         assertTrue(metadataHasRetryableFailure(listOf(failed, fallback)))
-        assertEquals(45_000L, metadataRetryDelay(1))
+        assertEquals(45_000L, metadataRetryDelay(1, random = { 0.5 }))
     }
 
     @Test fun emptySuccessfulResponseIsNoMatchButBadProviderResponsesAreUnavailable() {
@@ -244,7 +324,7 @@ class MetadataRetryPolicyTest {
     }
 
     private fun coordinator(scheduler: FakeScheduler, events: MutableList<String>) =
-        MetadataRetryCoordinator({ scheduler.now }, scheduler, events::add)
+        MetadataRetryCoordinator({ scheduler.now }, scheduler, events::add, random = { 0.5 })
 
     private class FakeScheduler : MetadataRetryScheduler {
         data class Pending(val dueAt: Long, val task: () -> Unit, var canceled: Boolean = false)

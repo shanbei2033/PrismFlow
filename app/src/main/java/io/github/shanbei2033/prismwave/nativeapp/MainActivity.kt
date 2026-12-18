@@ -86,6 +86,14 @@ class MainActivity : ComponentActivity() {
                         considerEnrichment()
                 }
             },
+            onDecision = { failure, scheduled ->
+                OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(
+                    provider = "metadata-enrichment",
+                    cache = "miss",
+                    retry = if (scheduled) "scheduled" else "exhausted",
+                    failure = failure,
+                ))
+            },
         )
     }
     private val artworkCheckedAt = LinkedHashMap<String,Long>()
@@ -928,10 +936,22 @@ class MainActivity : ComponentActivity() {
                     before.album ?: best?.album?.let(::usefulTag)?.takeIf { usefulTag(latest.album) == null },
                     cover?.takeIf { latest.artworkUri.isNullOrBlank() } ?: before.cover
                 )
+                val failures = listOfNotNull(response.failure, coverResult?.failure)
+                val detectedFailure = failures.firstOrNull(::metadataFailureRetryable)
+                    ?: failures.firstOrNull { it == OnlineLookupFailure.PERMISSION }
+                    ?: failures.firstOrNull { it == OnlineLookupFailure.NO_MATCH }
+                    ?: OnlineLookupFailure.NONE
                 val retryableFailure = response.retryableFailure || coverResult?.retryableFailure == true
+                val finalFailure = if (retryableFailure && !metadataFailureRetryable(detectedFailure))
+                    OnlineLookupFailure.TRANSIENT else detectedFailure
                 val retryAfterMillis = listOfNotNull(response.retryAfterMillis, coverResult?.retryAfterMillis).maxOrNull()
-                if (retryableFailure) enrichmentRetry.scheduleRetry(request.id, retryAfterMillis)
-                else enrichmentRetry.deferWithoutRetry(request.id)
+                if (retryableFailure) {
+                    enrichmentRetry.scheduleRetry(request.id, retryAfterMillis, finalFailure)
+                } else when (finalFailure) {
+                    OnlineLookupFailure.PERMISSION, OnlineLookupFailure.OTHER -> enrichmentRetry.deferPermanently(request.id)
+                    OnlineLookupFailure.NO_MATCH -> enrichmentRetry.deferWithoutRetry(request.id)
+                    else -> enrichmentRetry.clear(request.id)
+                }
                 if (after != before) {
                     enriched = (enriched.toMutableMap().apply { remove(request.id); put(request.id,after) }).entries
                         .toList().takeLast(1024).associate { it.toPair() }

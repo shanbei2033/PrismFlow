@@ -46,33 +46,50 @@ internal data class PortraitBackoffState(
     val cooldownDeadlineElapsedMs: Long,
     val failure: OnlineLookupFailure,
     val retryable: Boolean,
+    val kind: PortraitBackoffKind,
 )
+
+internal enum class PortraitBackoffKind { TRANSIENT_PENDING, NO_MATCH_COOLDOWN, PERMANENT }
 
 internal const val PORTRAIT_RETRY_BASE_DELAY_MS = 45_000L
 internal const val PORTRAIT_RETRY_NO_MATCH_COOLDOWN_MS = 15 * 60_000L
 internal const val PORTRAIT_RETRY_MAX_DELAY_MS = 24 * 60 * 60_000L
 internal const val PORTRAIT_RETRY_MAX_ATTEMPTS = 4
+internal const val PORTRAIT_BACKOFF_MAX_ENTRIES = 256
 
-internal fun portraitRetryDelay(retryNumber: Int, retryAfterMillis: Long? = null): Long {
+internal fun portraitRetryDelay(
+    retryNumber: Int,
+    retryAfterMillis: Long? = null,
+    random: () -> Double = { Math.random() },
+): Long {
     val exponent = (retryNumber.coerceAtLeast(1) - 1).coerceAtMost(20)
     val exponential = (PORTRAIT_RETRY_BASE_DELAY_MS * (1L shl exponent))
         .coerceAtMost(PORTRAIT_RETRY_MAX_DELAY_MS)
-    return maxOf(exponential, retryAfterMillis?.coerceAtLeast(0L) ?: 0L)
+    val jittered = (exponential * (1.0 - RETRY_JITTER_FRACTION +
+        2.0 * RETRY_JITTER_FRACTION * random().coerceIn(0.0, 1.0)))
+        .toLong().coerceAtMost(PORTRAIT_RETRY_MAX_DELAY_MS)
+    return maxOf(jittered, retryAfterMillis?.coerceAtLeast(0L) ?: 0L)
         .coerceAtMost(PORTRAIT_RETRY_MAX_DELAY_MS)
 }
 
 internal class PortraitBackoffCoordinator(
     private val clock: () -> Long,
     private val maxAttempts: Int = PORTRAIT_RETRY_MAX_ATTEMPTS,
-    private val maxEntries: Int = 256,
+    private val maxEntries: Int = PORTRAIT_BACKOFF_MAX_ENTRIES,
+    private val random: () -> Double = { Math.random() },
 ) {
-    private val entries = linkedMapOf<String, PortraitBackoffState>()
+    private val entries = java.util.LinkedHashMap<String, PortraitBackoffState>(16, 0.75f, true)
 
     @Synchronized
     fun isDue(key: String, force: Boolean = false): Boolean {
         if (force) return true
         val state = entries[key] ?: return true
-        return state.attempts <= maxAttempts && clock() >= state.cooldownDeadlineElapsedMs
+        return when (state.kind) {
+            PortraitBackoffKind.TRANSIENT_PENDING -> state.attempts <= maxAttempts &&
+                clock() >= state.cooldownDeadlineElapsedMs
+            PortraitBackoffKind.NO_MATCH_COOLDOWN -> clock() >= state.cooldownDeadlineElapsedMs
+            PortraitBackoffKind.PERMANENT -> false
+        }
     }
 
     @Synchronized
@@ -80,31 +97,33 @@ internal class PortraitBackoffCoordinator(
         val now = clock()
         if (outcome.failure == OnlineLookupFailure.NONE) {
             entries.remove(key)
-            return PortraitBackoffState(0, now, outcome.failure, false)
+            return PortraitBackoffState(0, now, outcome.failure, false, PortraitBackoffKind.PERMANENT)
         }
         if (key !in entries && entries.size >= maxEntries) entries.remove(entries.keys.first())
         val previousAttempts = entries[key]?.attempts ?: 0
         val state = when {
             outcome.failure == OnlineLookupFailure.PERMISSION -> PortraitBackoffState(
-                previousAttempts, Long.MAX_VALUE, outcome.failure, false,
+                previousAttempts, Long.MAX_VALUE, outcome.failure, false, PortraitBackoffKind.PERMANENT,
             )
             outcome.failure == OnlineLookupFailure.NO_MATCH -> PortraitBackoffState(
                 previousAttempts, deadline(now, PORTRAIT_RETRY_NO_MATCH_COOLDOWN_MS), outcome.failure, false,
+                PortraitBackoffKind.NO_MATCH_COOLDOWN,
             )
             outcome.retryable && previousAttempts >= maxAttempts -> PortraitBackoffState(
-                maxAttempts + 1, Long.MAX_VALUE, outcome.failure, false,
+                maxAttempts + 1, Long.MAX_VALUE, outcome.failure, false, PortraitBackoffKind.PERMANENT,
             )
             outcome.retryable -> {
                 val attempts = previousAttempts + 1
                 PortraitBackoffState(
                     attempts,
-                    deadline(now, portraitRetryDelay(attempts, outcome.retryAfterMillis)),
+                    deadline(now, portraitRetryDelay(attempts, outcome.retryAfterMillis, random)),
                     outcome.failure,
                     true,
+                    PortraitBackoffKind.TRANSIENT_PENDING,
                 )
             }
             else -> PortraitBackoffState(
-                previousAttempts, deadline(now, PORTRAIT_RETRY_NO_MATCH_COOLDOWN_MS), outcome.failure, false,
+                previousAttempts, Long.MAX_VALUE, outcome.failure, false, PortraitBackoffKind.PERMANENT,
             )
         }
         entries[key] = state
@@ -131,6 +150,7 @@ internal class PortraitBackoffCoordinator(
 internal suspend fun recordPortraitLookup(
     provider: String,
     clock: () -> Long,
+    finalizeRetry: (PortraitLookupOutcome) -> String,
     lookup: suspend () -> OnlineLookupFailure,
 ): PortraitLookupOutcome {
     val startedAt = clock()
@@ -150,11 +170,7 @@ internal suspend fun recordPortraitLookup(
     } catch (_: Exception) {
         PortraitLookupOutcome(OnlineLookupFailure.TRANSIENT)
     }
-    val retry = when (outcome.failure) {
-        OnlineLookupFailure.RATE_LIMIT -> "rate-limited"
-        OnlineLookupFailure.PARSE, OnlineLookupFailure.TRANSIENT -> "scheduled"
-        else -> "none"
-    }
+    val retry = finalizeRetry(outcome)
     OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(
         provider = provider,
         status = outcome.status,
@@ -259,7 +275,20 @@ internal class ArtistPortraitRepository(context: Context) {
                 val backoffKey = "$key|${source.diagnosticName()}"
                 if (!portraitBackoff.isDue(backoffKey, force = refresh)) continue
                 var stored = false
-                val outcome = recordPortraitLookup(source.diagnosticName(), { android.os.SystemClock.elapsedRealtime() }) {
+                val outcome = recordPortraitLookup(
+                    source.diagnosticName(),
+                    { android.os.SystemClock.elapsedRealtime() },
+                    finalizeRetry = { result ->
+                        if (epoch == portraitBackoffEpoch.get()) {
+                            val state = portraitBackoff.record(backoffKey, result)
+                            when {
+                                state.kind == PortraitBackoffKind.TRANSIENT_PENDING -> "scheduled"
+                                result.retryable -> "exhausted"
+                                else -> "none"
+                            }
+                        } else "none"
+                    },
+                ) {
                     val results = portraits(query,key,source,false)
                         ?: throw PortraitLookupException(OnlineLookupFailure.PARSE)
                     if (results.isEmpty()) return@recordPortraitLookup OnlineLookupFailure.NO_MATCH
@@ -285,7 +314,6 @@ internal class ArtistPortraitRepository(context: Context) {
                     }
                     throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.PARSE)
                 }
-                if (epoch == portraitBackoffEpoch.get()) portraitBackoff.record(backoffKey, outcome)
                 if (stored) hit()?.let {
                     return@withPermit it
                 }

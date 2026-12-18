@@ -12,7 +12,7 @@ class TitleMetadataPolicyTest {
         assertNull(networkTitle("file:private"))
         assertNull(networkTitle("••"))
         assertEquals("顔", OnlineLyricKey("01 - 顔", "歌手", null, 120.0).withoutTrackNumber()?.title)
-        assertEquals(PORTRAIT_RETRY_BASE_DELAY_MS, portraitRetryDelay(1))
+        assertEquals(PORTRAIT_RETRY_BASE_DELAY_MS, portraitRetryDelay(1, random = { 0.5 }))
         assertEquals(15 * 60_000L, PORTRAIT_RETRY_NO_MATCH_COOLDOWN_MS)
     }
 
