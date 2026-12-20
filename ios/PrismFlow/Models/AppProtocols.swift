@@ -240,3 +240,15 @@ public extension OnlinePlaybackResolverProtocol {
     func checkAllSources(sampleTrack: CatalogTrack?) async -> [String: SourceCheckResult] { [:] }
     func prefetch(tracks: [CatalogTrack], quality: OnlineQualityPreference) async {}
 }
+
+public protocol NetEaseAccountServiceProtocol: AnyObject, Sendable {
+    var snapshot: NetEaseAccountSnapshot { get }
+    var snapshotPublisher: AnyPublisher<NetEaseAccountSnapshot, Never> { get }
+    var isVipAuthenticated: Bool { get }
+    func currentCookieHeader() -> String?
+    func createQrChallenge() async throws -> NetEaseQrChallenge
+    func pollQrChallenge(key: String) async -> NetEaseAccountSnapshot
+    func loginWithCookie(_ rawCookie: String) async -> NetEaseAccountSnapshot
+    func refreshProfile() async -> NetEaseAccountSnapshot
+    func signOut() async
+}

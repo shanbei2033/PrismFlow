@@ -173,24 +173,47 @@ public func parsePublicSearchResponse(
     return PublicSearchResult(tracks: tracks)
 }
 
+/// Prioritizes verified NetEase tracks at the top of online search results when the user has an authenticated NetEase VIP account.
+public func prioritizeSearchTracks(_ tracks: [CatalogTrack], preferNetEaseVip: Bool) -> [CatalogTrack] {
+    guard preferNetEaseVip else { return tracks }
+    var netEaseDirect: [CatalogTrack] = []
+    var others: [CatalogTrack] = []
+    netEaseDirect.reserveCapacity(tracks.count)
+    others.reserveCapacity(tracks.count)
+    for track in tracks {
+        if normalizeOnlineProvider(track.provider) == "netease" && !(track.providerTrackId ?? "").isEmpty {
+            netEaseDirect.append(track)
+        } else {
+            others.append(track)
+        }
+    }
+    return netEaseDirect + others
+}
+
 public final class PublicSearchRepository: OnlineSearchServiceProtocol, @unchecked Sendable {
     public static let shared = PublicSearchRepository()
 
     private let client: ChinaWeakNetworkClient
     private let gdStudio: GDStudioClient
+    private let directProviders: DirectChinaProviders
     private let playbackResolver: OnlinePlaybackResolverProtocol
     private let qualityProvider: @Sendable () -> OnlineQualityPreference
+    private let netEaseVipProvider: @Sendable () -> Bool
 
     public init(
         client: ChinaWeakNetworkClient = .shared,
         gdStudio: GDStudioClient = .shared,
+        directProviders: DirectChinaProviders = .shared,
         playbackResolver: OnlinePlaybackResolverProtocol = OnlinePlaybackResolver.shared,
-        qualityProvider: @escaping @Sendable () -> OnlineQualityPreference = { .high320 }
+        qualityProvider: @escaping @Sendable () -> OnlineQualityPreference = { .high320 },
+        netEaseVipProvider: @escaping @Sendable () -> Bool = { NetEaseAccountService.shared.isVipAuthenticated }
     ) {
         self.client = client
         self.gdStudio = gdStudio
+        self.directProviders = directProviders
         self.playbackResolver = playbackResolver
         self.qualityProvider = qualityProvider
+        self.netEaseVipProvider = netEaseVipProvider
     }
 
     // MARK: - OnlineSearchServiceProtocol
@@ -257,6 +280,13 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                         }
                     }
 
+                    for directProvider in ["kuwo", "migu"] {
+                        group.addTask { [directProviders] in
+                            let hits = await directProviders.search(provider: directProvider, query: trimmed, timeout: .publicSearch)
+                            return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+                        }
+                    }
+
                     for gdSrc in ["netease", "kuwo", "joox"] {
                         group.addTask { [gdStudio] in
                             let hits = await gdStudio.searchSingleSource(source: gdSrc, query: trimmed, count: 8, lane: .playback)
@@ -264,6 +294,7 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                         }
                     }
 
+                    let preferNetEaseVip = self.netEaseVipProvider()
                     var allTracks: [CatalogTrack] = []
                     var seenIds = Set<String>()
                     for await batch in group {
@@ -274,7 +305,7 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                             added = true
                         }
                         if added {
-                            continuation.yield(allTracks)
+                            continuation.yield(prioritizeSearchTracks(allTracks, preferNetEaseVip: preferNetEaseVip))
                         }
                     }
                     if allTracks.isEmpty && !Task.isCancelled {
@@ -333,6 +364,13 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                 }
             }
 
+            for directProvider in ["kuwo", "migu"] {
+                group.addTask { [directProviders] in
+                    let hits = await directProviders.search(provider: directProvider, query: trimmed, timeout: .publicSearch)
+                    return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+                }
+            }
+
             // Stream each GDStudio search source independently on the playback lane so user search never queues behind Home covers.
             for gdSrc in ["netease", "kuwo", "joox"] {
                 group.addTask { [gdStudio] in
@@ -341,6 +379,7 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                 }
             }
 
+            let preferNetEaseVip = self.netEaseVipProvider()
             var allTracks: [CatalogTrack] = []
             var seenIds = Set<String>()
             var allFailures: [PublicSource: PublicSearchIssue] = [:]
@@ -353,7 +392,10 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                     allFailures[k] = v
                 }
             }
-            return PublicSearchResult(tracks: allTracks, failures: allFailures)
+            return PublicSearchResult(
+                tracks: prioritizeSearchTracks(allTracks, preferNetEaseVip: preferNetEaseVip),
+                failures: allFailures
+            )
         }
     }
 }

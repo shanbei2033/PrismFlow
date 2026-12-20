@@ -293,10 +293,13 @@ final class CollectionsAndStorageTests: XCTestCase {
         try JSONEncoder().encode(legacyGroups).write(to: fileURL)
 
         let upgraded = MusicSourcesStore(storageDirectory: tempDir)
-        // All 5 new built-ins + 1 preserved custom group
+        // All 8 built-ins + 1 preserved custom group
         XCTAssertEqual(upgraded.groups.count, MusicSourcesStore.builtInDefaults.count + 1)
+        XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-netease-direct" })?.enabled, true)
         XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-gdstudio" })?.enabled, false)
         XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-gdstudio-intl" })?.enabled, false)
+        XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-gdstudio-migu" })?.enabled, false)
+        XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-china-direct" })?.enabled, true)
         XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-oiapi-netease" })?.enabled, false)
         XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-meting-fallback" })?.enabled, true)
         XCTAssertTrue(upgraded.groups.contains(where: { $0.id == "custom-saved-1" && $0.enabled }))

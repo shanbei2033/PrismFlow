@@ -10,6 +10,20 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
 
     public static let builtInDefaults: [SourceGroup] = [
         SourceGroup(
+            id: "builtin-netease-direct",
+            name: "网易云 · 原厂直连 (会员优先)",
+            sources: [
+                MusicSource(
+                    name: "NetEase Direct",
+                    provider: "netease",
+                    url: "https://music.163.com/api/song/enhance/player/url?id={id}&ids=[{id}]&br=320000",
+                    urlPath: "data.0.url"
+                )
+            ],
+            enabled: true,
+            builtIn: true
+        ),
+        SourceGroup(
             id: "builtin-gdstudio",
             name: "GDStudio · 网易云 & 酷我",
             sources: [
@@ -26,6 +40,44 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
                 MusicSource(name: "GDStudio JOOX", provider: "joox", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=joox&id={id}&br=320", urlPath: "url"),
                 MusicSource(name: "GDStudio QQ", provider: "qq", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=qq&id={id}&br=320", urlPath: "url"),
                 MusicSource(name: "GDStudio Kugou", provider: "kugou", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=kugou&id={id}&br=320", urlPath: "url")
+            ],
+            enabled: true,
+            builtIn: true
+        ),
+        SourceGroup(
+            id: "builtin-gdstudio-migu",
+            name: "GDStudio · 咪咕 & 全网聚合",
+            sources: [
+                MusicSource(name: "GDStudio Migu", provider: "migu", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=migu&id={id}&br=320", urlPath: "url"),
+                MusicSource(name: "GDStudio Kuwo Aggregate", provider: "kuwo", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=kuwo&id={id}&br=320", urlPath: "url"),
+                MusicSource(name: "GDStudio NetEase Aggregate", provider: "netease", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={id}&br=320", urlPath: "url"),
+                MusicSource(name: "GDStudio Kugou Aggregate", provider: "kugou", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=kugou&id={id}&br=320", urlPath: "url")
+            ],
+            enabled: true,
+            builtIn: true
+        ),
+        SourceGroup(
+            id: "builtin-china-direct",
+            name: "酷我 & 咪咕 · 原厂直连",
+            sources: [
+                MusicSource(
+                    name: "Kuwo Direct",
+                    provider: "kuwo",
+                    url: "https://www.kuwo.cn/api/v1/www/music/playUrl?mid={id}&type=music",
+                    urlPath: "data.url"
+                ),
+                MusicSource(
+                    name: "Migu Direct",
+                    provider: "migu",
+                    url: "https://m.music.migu.cn/migu/remoting/cms_audio_play?copyrightId={id}",
+                    urlPath: "data.playUrl"
+                ),
+                MusicSource(
+                    name: "Kugou Direct",
+                    provider: "kugou",
+                    url: "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={id}",
+                    urlPath: "url"
+                )
             ],
             enabled: true,
             builtIn: true
@@ -265,7 +317,7 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
             var copy = def
             if let matched = saved.first(where: { $0.builtIn && ($0.id == def.id || $0.name == def.name) }) {
                 copy.enabled = matched.enabled
-            } else if def.id == "builtin-gdstudio-intl",
+            } else if (def.id == "builtin-gdstudio-intl" || def.id == "builtin-gdstudio-migu"),
                       let legacyGd = saved.first(where: { $0.builtIn && $0.id == "builtin-gdstudio" }) {
                 copy.enabled = legacyGd.enabled
             }

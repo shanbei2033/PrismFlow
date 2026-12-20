@@ -422,7 +422,7 @@ public struct FullPlayView: View {
                             Color.clear.preference(
                                 key: PrismFullPlayCoverFrameKey.self,
                                 value: (!isPulling && abs(pullOffset) < 0.5)
-                                    ? geo.frame(in: .named("PrismRootSpace"))
+                                    ? geo.frame(in: .global)
                                     : .zero
                             )
                         }
@@ -495,12 +495,6 @@ public struct FullPlayView: View {
                     }
                     .buttonStyle(PrismPressScaleButtonStyle())
                     .accessibilityLabel(PrismL10n.tr("歌词", "Lyrics"))
-                }
-
-                if appState.playbackState.isBuffering {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(0.85)
                 }
 
                 if let error = appState.playbackState.error, !error.isEmpty {

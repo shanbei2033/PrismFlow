@@ -79,7 +79,8 @@ public extension PrismAppState {
             portraitService: ArtistPortraitRepository.shared,
             lyricsService: LyricCoordinator.shared,
             radioService: HitsScheduleRepository.shared,
-            playbackResolver: playbackResolver
+            playbackResolver: playbackResolver,
+            netEaseAccountService: NetEaseAccountService.shared
         )
         state.bindLocalLibraryMirror { tracks in
             localTracksBox.update(tracks)
@@ -316,24 +317,24 @@ public struct PrismRootShellView: View {
                 }
 
                 // Floating Functional Layer: Liquid Glass Dock + Draggable Sliding 5-Tab Bar
-                PrismGlassContainer(spacing: PrismMetrics.chromeGap) {
-                    VStack(spacing: PrismMetrics.chromeGap) {
-                        LiquidGlassDock(
-                            track: appState.playbackState.currentTrack,
-                            isPlaying: appState.playbackState.isPlaying,
-                            isLiveRadio: appState.radioState.active,
-                            canSkipNext: appState.playbackState.canSkipNext,
-                            artworkRevision: appState.artworkRevision,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            hideArtwork: flightPhase != .closed,
-                            onOpenFullPlay: { openFullPlay(in: rootProxy) },
-                            onTogglePlay: { appState.togglePlayPause() },
-                            onNext: { appState.nextTrack() }
-                        )
+                // Kept outside a shared outer GlassEffectContainer so PrismFloatingTabBar's crisp foreground
+                // tab buttons render strictly ABOVE iOS 26's Liquid Glass compositing layer (zero white fog!).
+                VStack(spacing: PrismMetrics.chromeGap) {
+                    LiquidGlassDock(
+                        track: appState.playbackState.currentTrack,
+                        isPlaying: appState.playbackState.isPlaying,
+                        isLiveRadio: appState.radioState.active,
+                        canSkipNext: appState.playbackState.canSkipNext,
+                        artworkRevision: appState.artworkRevision,
+                        onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                        hideArtwork: flightPhase != .closed,
+                        onOpenFullPlay: { openFullPlay(in: rootProxy) },
+                        onTogglePlay: { appState.togglePlayPause() },
+                        onNext: { appState.nextTrack() }
+                    )
 
-                        PrismFloatingTabBar(selectedPage: activeTab) { page in
-                            selectTopTab(page)
-                        }
+                    PrismFloatingTabBar(selectedPage: activeTab) { page in
+                        selectTopTab(page)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -356,7 +357,7 @@ public struct PrismRootShellView: View {
                 // Deterministic Root-Level Floating Hero Cover Flight (Dock 44x44 <-> FullPlay ~340x340)
                 if isHeroCoverFlying, let track = appState.playbackState.currentTrack {
                     Group {
-                        if let fullImage = appState.fullPlayArtworkImage {
+                        if appState.fullPlayArtworkTrackId == track.id, let fullImage = appState.fullPlayArtworkImage {
                             Color.clear
                                 .overlay {
                                     Image(uiImage: fullImage)
@@ -390,59 +391,107 @@ public struct PrismRootShellView: View {
                 }
             }
             .coordinateSpace(name: "PrismRootSpace")
-            .onPreferenceChange(PrismDockCoverFrameKey.self) { frame in
-                if frame.width > 10 && frame.height > 10 {
-                    dockCoverFrame = frame
+            .onPreferenceChange(PrismDockCoverFrameKey.self) { globalFrame in
+                if globalFrame.width > 10 && globalFrame.height > 10 {
+                    let rootOrigin = rootProxy.frame(in: .global).origin
+                    dockCoverFrame = globalFrame.offsetBy(dx: -rootOrigin.x, dy: -rootOrigin.y)
                 }
             }
-            .onPreferenceChange(PrismFullPlayCoverFrameKey.self) { frame in
-                guard frame.width > 80 && frame.height > 80 else { return }
-                let changed = abs(frame.origin.x - fullPlayCoverFrame.origin.x) > 0.5
-                    || abs(frame.origin.y - fullPlayCoverFrame.origin.y) > 0.5
-                    || abs(frame.width - fullPlayCoverFrame.width) > 0.5
-                    || abs(frame.height - fullPlayCoverFrame.height) > 0.5
+            .onPreferenceChange(PrismFullPlayCoverFrameKey.self) { globalFrame in
+                guard globalFrame.width > 80 && globalFrame.height > 80 else { return }
+                let rootOrigin = rootProxy.frame(in: .global).origin
+                let localFrame = globalFrame.offsetBy(dx: -rootOrigin.x, dy: -rootOrigin.y)
+                let changed = abs(localFrame.origin.x - fullPlayCoverFrame.origin.x) > 0.5
+                    || abs(localFrame.origin.y - fullPlayCoverFrame.origin.y) > 0.5
+                    || abs(localFrame.width - fullPlayCoverFrame.width) > 0.5
+                    || abs(localFrame.height - fullPlayCoverFrame.height) > 0.5
                 if changed {
-                    fullPlayCoverFrame = frame
+                    fullPlayCoverFrame = localFrame
                 }
                 if flightPhase == .opening && !hasStartedHeroFlight {
                     // Defer by 1 main-queue tick so Frame 0 (heroCoverRect = dockCoverFrame) commits
-                    // before the spring launches to the exact measured resting frame!
+                    // before the spring launches to the exact measured resting frame (0.00pt error)!
                     let token = flightToken
                     DispatchQueue.main.async {
-                        launchOpenHeroSpring(to: frame, token: token)
+                        launchOpenHeroSpring(to: localFrame, token: token)
+                    }
+                } else if flightPhase == .opening && hasStartedHeroFlight {
+                    let differs = abs(localFrame.origin.x - heroCoverRect.origin.x) > 1.0
+                        || abs(localFrame.origin.y - heroCoverRect.origin.y) > 1.0
+                        || abs(localFrame.width - heroCoverRect.width) > 1.0
+                        || abs(localFrame.height - heroCoverRect.height) > 1.0
+                    if differs {
+                        if animate {
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
+                                heroCoverRect = localFrame
+                            }
+                        } else {
+                            heroCoverRect = localFrame
+                        }
                     }
                 }
             }
             .overlay(alignment: .top) {
-                if let notice = appState.notice, !notice.isEmpty {
-                    HStack(spacing: 10) {
-                        Text(notice)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(colors.onSurface)
-                            .lineLimit(2)
-                        Spacer(minLength: 4)
-                        Button {
-                            appState.dismissNotice()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 12, weight: .bold))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                                .frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(PrismL10n.tr("关闭提示", "Dismiss"))
+                VStack(spacing: 8) {
+                    // Scheme B: Luxury In-App Immersive Dynamic Island Pill
+                    if let event = appState.islandBannerEvent,
+                       !isFullPlayMounted,
+                       appState.settings.inAppIslandBannerEnabled {
+                        ImmersiveDynamicIslandPill(
+                            event: event,
+                            artworkImage: appState.fullPlayArtworkTrackId == event.trackId ? appState.fullPlayArtworkImage : nil,
+                            artworkRevision: appState.artworkRevision,
+                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            onTap: {
+                                appState.dismissIslandBanner()
+                                openFullPlay(in: rootProxy)
+                            },
+                            onDismiss: {
+                                appState.dismissIslandBanner()
+                            }
+                        )
+                        .padding(.horizontal, 18)
+                        .padding(.top, 4)
+                        .transition(.move(edge: .top).combined(with: .scale(scale: 0.76, anchor: .top)).combined(with: .opacity))
                     }
-                    .padding(.leading, 14)
-                    .padding(.trailing, 8)
-                    .padding(.vertical, 8)
-                    .prismLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), kind: .control)
-                    .padding(.horizontal, 18)
-                    .padding(.top, isFullPlayMounted ? 62 : 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .zIndex(20)
+
+                    if let notice = appState.notice, !notice.isEmpty {
+                        HStack(spacing: 10) {
+                            Text(notice)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(colors.onSurface)
+                                .lineLimit(2)
+                            Spacer(minLength: 4)
+                            Button {
+                                appState.dismissNotice()
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(PrismL10n.tr("关闭提示", "Dismiss"))
+                        }
+                        .padding(.leading, 14)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 8)
+                        .prismLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), kind: .control)
+                        .padding(.horizontal, 18)
+                        .padding(.top, isFullPlayMounted ? 62 : 6)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .zIndex(20)
+            }
+            .animation(animate ? .spring(response: 0.38, dampingFraction: 0.80) : nil, value: appState.islandBannerEvent?.id)
+            .animation(animate ? .easeInOut(duration: 0.22) : nil, value: appState.notice)
+            .onOpenURL { url in
+                if url.scheme?.lowercased() == "prismflow" && url.host?.lowercased() == "nowplaying" {
+                    appState.dismissIslandBanner()
+                    openFullPlay(in: rootProxy)
                 }
             }
-            .animation(animate ? .easeInOut(duration: 0.22) : nil, value: appState.notice)
         }
         .sheet(item: $appState.activeSheet) { sheet in
             PrismSheetRouterView(sheet: sheet)
@@ -707,6 +756,7 @@ public struct PrismRootShellView: View {
         flightToken &+= 1
         let token = flightToken
         appState.activeSheet = nil
+        appState.dismissIslandBanner()
 
         if !animate || dockCoverFrame.width <= 10 {
             hasStartedHeroFlight = false

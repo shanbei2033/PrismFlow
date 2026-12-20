@@ -113,6 +113,7 @@ public final class PrismAppState: ObservableObject {
     public let lyricsService: OnlineLyricsServiceProtocol
     public let radioService: HitsRadioServiceProtocol
     public let playbackResolver: OnlinePlaybackResolverProtocol
+    public let netEaseAccountService: NetEaseAccountServiceProtocol
 
     // MARK: Navigation & UI Presentation
 
@@ -120,6 +121,8 @@ public final class PrismAppState: ObservableObject {
     @Published public var isFullPlayPresented: Bool = false
     @Published public var activeSheet: PrismActiveSheet?
     @Published public var notice: String?
+    @Published public var islandBannerEvent: PrismIslandBannerEvent?
+    @Published public var netEaseAccount: NetEaseAccountSnapshot = .disconnected
 
     // MARK: Settings & Sources
 
@@ -172,6 +175,7 @@ public final class PrismAppState: ObservableObject {
     @Published public var playbackState: PlaybackState = PlaybackState()
     @Published public var availableOutputs: [AudioOutputRoute] = []
     @Published public var fullPlayArtworkImage: UIImage?
+    @Published public private(set) var fullPlayArtworkTrackId: String?
     @Published public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
 
     @Published public var lyrics: [TimedLyric] = []
@@ -200,7 +204,9 @@ public final class PrismAppState: ObservableObject {
     private var coverFallbackInFlight = Set<String>()
     private var lastLyricsTrackId: String?
     private var lastArtworkKey: String?
+    private var lastLiveActivityLyricLine: String?
     private var noticeDismissTask: Task<Void, Never>?
+    private var islandDismissTask: Task<Void, Never>?
     private var didBootstrap = false
 
     public func bindLocalLibraryMirror(_ mirror: @escaping @Sendable ([CatalogTrack]) -> Void) {
@@ -227,7 +233,8 @@ public final class PrismAppState: ObservableObject {
         portraitService: ArtistPortraitServiceProtocol,
         lyricsService: OnlineLyricsServiceProtocol,
         radioService: HitsRadioServiceProtocol,
-        playbackResolver: OnlinePlaybackResolverProtocol
+        playbackResolver: OnlinePlaybackResolverProtocol,
+        netEaseAccountService: NetEaseAccountServiceProtocol = NetEaseAccountService.shared
     ) {
         self.catalogRepository = catalogRepository
         self.overridesStore = overridesStore
@@ -244,8 +251,10 @@ public final class PrismAppState: ObservableObject {
         self.lyricsService = lyricsService
         self.radioService = radioService
         self.playbackResolver = playbackResolver
+        self.netEaseAccountService = netEaseAccountService
 
         self.settings = settingsStore.settings
+        self.netEaseAccount = netEaseAccountService.snapshot
         OnlineMaterialsPolicy.setEnabled(settingsStore.settings.onlineMaterialsEnabled)
         self.progressState = PlaybackProgressState(engine: playbackEngine)
         self.enrichmentQueue = MetadataEnrichmentQueue(
@@ -296,9 +305,21 @@ public final class PrismAppState: ObservableObject {
                 guard let self else { return }
                 let onlineChanged = self.settings.onlineMaterialsEnabled != updated.onlineMaterialsEnabled
                 let cacheLimitChanged = self.settings.audioCacheLimitGB != updated.audioCacheLimitGB
+                let liveActivityChanged = self.settings.liveActivityEnabled != updated.liveActivityEnabled
+                let islandBannerChanged = self.settings.inAppIslandBannerEnabled != updated.inAppIslandBannerEnabled
                 self.settings = updated
                 if onlineChanged {
                     OnlineMaterialsPolicy.setEnabled(updated.onlineMaterialsEnabled)
+                }
+                if liveActivityChanged {
+                    if updated.liveActivityEnabled {
+                        self.syncLiveActivity(forceImmediate: true)
+                    } else {
+                        PrismLiveActivityManager.shared.endAll()
+                    }
+                }
+                if islandBannerChanged && !updated.inAppIslandBannerEnabled {
+                    self.dismissIslandBanner()
                 }
                 if cacheLimitChanged {
                     let bytes = Int64(updated.audioCacheLimitGB * 1024 * 1024 * 1024)
@@ -329,12 +350,34 @@ public final class PrismAppState: ObservableObject {
             }
             .store(in: &cancellables)
 
+        netEaseAccountService.snapshotPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] updated in
+                self?.netEaseAccount = updated
+            }
+            .store(in: &cancellables)
+
+        progressState.$positionMs
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self,
+                      self.settings.liveActivityEnabled,
+                      self.playbackState.currentTrack != nil,
+                      !self.lyrics.isEmpty else { return }
+                let nextLyric = self.currentActiveLyricLine()
+                guard nextLyric != self.lastLiveActivityLyricLine else { return }
+                self.lastLiveActivityLyricLine = nextLyric
+                self.syncLiveActivity(forceImmediate: false)
+            }
+            .store(in: &cancellables)
+
         playbackEngine.statePublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] updated in
                 guard let self else { return }
                 let previousTrackId = self.playbackState.currentTrack?.id
                 let previousArtUri = self.playbackState.currentTrack?.artworkUri
+                let previousPlaying = self.playbackState.isPlaying
                 self.playbackState = updated
                 self.availableOutputs = self.playbackEngine.availableOutputs
 
@@ -347,6 +390,11 @@ public final class PrismAppState: ObservableObject {
                         self.collectionsStore.recordRecent(current.toCatalogTrack())
                         self.recentTracks = self.collectionsStore.recentTracks
                         self.enrichmentQueue.prioritize(currentId: current.id, visibleIds: self.visibleLibraryIds)
+                        if updated.isPlaying && !self.isFullPlayPresented && self.settings.inAppIslandBannerEnabled {
+                            self.presentIslandBanner(track: current)
+                        }
+                    } else {
+                        self.dismissIslandBanner()
                     }
                     self.loadLyricsForCurrentTrack(forceOnline: false)
                     let nextIndex = updated.currentIndex + 1
@@ -359,6 +407,9 @@ public final class PrismAppState: ObservableObject {
                 }
                 if let current, updated.durationMs > 0 {
                     self.enrichmentQueue.notifyDurationDiscovered(trackId: current.id, durationMs: updated.durationMs)
+                }
+                if current?.id != previousTrackId || previousPlaying != updated.isPlaying {
+                    self.syncLiveActivity(forceImmediate: true)
                 }
             }
             .store(in: &cancellables)
@@ -402,6 +453,11 @@ public final class PrismAppState: ObservableObject {
             }.value
             if let cachedFeed {
                 applyHomeFeed(cachedFeed)
+            }
+            if netEaseAccount.isAuthenticated {
+                Task { [weak self] in
+                    await self?.refreshNetEaseProfile(silent: true)
+                }
             }
             await refreshHome(explicitRetry: false)
         } else {
@@ -756,6 +812,9 @@ public final class PrismAppState: ObservableObject {
 
     public func seek(to ms: Int64) {
         playbackEngine.seek(to: ms)
+        if settings.liveActivityEnabled && playbackState.currentTrack != nil {
+            syncLiveActivity(forceImmediate: true, positionOverrideMs: ms)
+        }
     }
 
     public func cyclePlaybackMode() {
@@ -817,7 +876,20 @@ public final class PrismAppState: ObservableObject {
             }
         }
         syncCollectionsState()
-        showNotice(nowFav ? PrismL10n.tr("已添加到我最爱的", "Added to Favorites") : PrismL10n.tr("已取消收藏", "Removed from Favorites"))
+        if nowFav && !isFullPlayPresented && settings.inAppIslandBannerEnabled {
+            let accent = PrismLiveActivityManager.dominantAccentHex(from: fullPlayMesh)
+            presentIslandBanner(
+                trackId: track.id,
+                title: track.title.isEmpty ? PrismL10n.tr("已收藏", "Favorited") : track.title,
+                subtitle: PrismL10n.tr("已添加到我最爱的", "Added to Favorites"),
+                artworkUri: resolvedOnlineCover(for: track) ?? track.artworkUri,
+                accentHex: accent,
+                symbolName: "heart.fill",
+                isPlaying: playbackState.isPlaying
+            )
+        } else {
+            showNotice(nowFav ? PrismL10n.tr("已添加到我最爱的", "Added to Favorites") : PrismL10n.tr("已取消收藏", "Removed from Favorites"))
+        }
     }
 
     public func createPlaylist(name: String) {
@@ -967,6 +1039,21 @@ public final class PrismAppState: ObservableObject {
     private func applyHomeFeed(_ feed: PublicHomeFeed) {
         homeFeed = feed
         rebuildRecommendations(from: feed, shuffle: false, warmCovers: false)
+        // Pre-warm persisted RemoteCovers for Trends & Rails immediately so Home renders with zero flash
+        var cachedCoverUris: [String] = []
+        if let lead = feed.trending?.tracks.prefix(4) {
+            cachedCoverUris.append(contentsOf: lead.compactMap { resolvedOnlineCover(for: $0) })
+        }
+        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+        let rails = feed.distinctRails(language: lang)
+        for s in rails.channels + rails.explore {
+            if let art = s.tracks.first.flatMap({ resolvedOnlineCover(for: $0) }) {
+                cachedCoverUris.append(art)
+            }
+        }
+        if !cachedCoverUris.isEmpty {
+            PrismArtworkLoader.shared.preloadLocalFilesIntoMemory(uris: cachedCoverUris, targetPixelSize: 640, revision: 0)
+        }
         if let trendingTracks = feed.trending?.tracks {
             prefetchOnlineTracks(Array(trendingTracks.prefix(4)))
         }
@@ -1488,6 +1575,7 @@ public final class PrismAppState: ObservableObject {
         guard let track else {
             fullPlayArtTask?.cancel()
             fullPlayArtworkImage = nil
+            fullPlayArtworkTrackId = nil
             fullPlayMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
             lastArtworkKey = nil
             return
@@ -1495,6 +1583,16 @@ public final class PrismAppState: ObservableObject {
         let key = "\(track.id)|\(track.artworkUri ?? "")|\(artworkRevision)"
         guard key != lastArtworkKey else { return }
         lastArtworkKey = key
+
+        // Synchronously seed from O(1) NSCache (or clear stale previous-track image immediately!)
+        // so track skips NEVER stamp Song A's cover onto Song B's Live Activity or In-App Island Pill!
+        let memHit = PrismArtworkLoader.shared.cachedImageInMemory(
+            uri: track.artworkUri,
+            targetPixelSize: 512,
+            revision: artworkRevision
+        )
+        fullPlayArtworkImage = memHit
+        fullPlayArtworkTrackId = memHit != nil ? track.id : nil
 
         fullPlayArtTask?.cancel()
         let fallbackSeed = track.id
@@ -1512,13 +1610,164 @@ public final class PrismAppState: ObservableObject {
             }
             guard !Task.isCancelled else { return }
             self.fullPlayArtworkImage = loadedImage
+            self.fullPlayArtworkTrackId = loadedImage != nil ? track.id : nil
             let mesh = await PrismArtworkLoader.shared.extractMesh(
                 for: loadedImage,
                 cacheIdentity: "\(fallbackSeed)|\(track.artworkUri ?? "")|\(self.artworkRevision)"
             )
             guard !Task.isCancelled else { return }
             self.fullPlayMesh = mesh
+            let updatedAccent = PrismLiveActivityManager.dominantAccentHex(from: mesh)
+            if let existing = self.islandBannerEvent, existing.trackId == track.id, existing.accentHex != updatedAccent {
+                // Update accent color in-place preserving `id` (zero bounce / no timer reset!)
+                self.islandBannerEvent = PrismIslandBannerEvent(
+                    id: existing.id,
+                    trackId: existing.trackId,
+                    title: existing.title,
+                    subtitle: existing.subtitle,
+                    artworkUri: existing.artworkUri,
+                    accentHex: updatedAccent,
+                    symbolName: existing.symbolName,
+                    isPlaying: existing.isPlaying
+                )
+            }
+            self.syncLiveActivity(forceImmediate: true)
         }
+    }
+
+    // MARK: - NetEase Cloud Music Account (QR Code + Cookie + VIP Priority)
+
+    public func createNetEaseQrChallenge() async throws -> NetEaseQrChallenge {
+        try await netEaseAccountService.createQrChallenge()
+    }
+
+    public func pollNetEaseQrChallenge(key: String) async -> NetEaseAccountSnapshot {
+        let snap = await netEaseAccountService.pollQrChallenge(key: key)
+        netEaseAccount = snap
+        if snap.isAuthenticated {
+            let name = snap.profile?.nickname ?? ""
+            let msg = snap.isVipAuthenticated
+                ? PrismL10n.tr("已登录黑胶 VIP：\(name)（优先官方直连）", "Signed in VIP: \(name)")
+                : PrismL10n.tr("已登录网易云账号：\(name)", "Signed in: \(name)")
+            showNotice(msg)
+        }
+        return snap
+    }
+
+    public func loginNetEaseWithCookie(_ rawCookie: String) async -> NetEaseAccountSnapshot {
+        let snap = await netEaseAccountService.loginWithCookie(rawCookie)
+        netEaseAccount = snap
+        if snap.isAuthenticated {
+            let name = snap.profile?.nickname ?? ""
+            let msg = snap.isVipAuthenticated
+                ? PrismL10n.tr("已绑定黑胶 VIP：\(name)（优先官方直连）", "Connected VIP: \(name)")
+                : PrismL10n.tr("已绑定网易云账号：\(name)", "Connected: \(name)")
+            showNotice(msg)
+        }
+        return snap
+    }
+
+    public func refreshNetEaseProfile(silent: Bool = false) async {
+        let snap = await netEaseAccountService.refreshProfile()
+        netEaseAccount = snap
+        if !silent {
+            if snap.isAuthenticated {
+                showNotice(PrismL10n.tr("网易云账号状态已刷新", "NetEase account refreshed"))
+            } else {
+                showNotice(PrismL10n.tr("网易云登录已过期，请重新登录", "NetEase session expired — please sign in again"))
+            }
+        }
+    }
+
+    public func signOutNetEaseAccount() async {
+        await netEaseAccountService.signOut()
+        netEaseAccount = .disconnected
+        showNotice(PrismL10n.tr("已退出网易云音乐账号", "Signed out of NetEase Cloud Music"))
+    }
+
+    // MARK: - Scheme B In-App Island Pill & Scheme A System Live Activity
+
+    public func presentIslandBanner(track: PlaybackTrack) {
+        let accent = PrismLiveActivityManager.dominantAccentHex(from: fullPlayMesh)
+        let sub = track.artist.isEmpty ? PrismL10n.tr("正在播放", "Now Playing") : track.artist
+        presentIslandBanner(
+            trackId: track.id,
+            title: track.title.isEmpty ? PrismL10n.tr("未知曲目", "Unknown track") : track.title,
+            subtitle: sub,
+            artworkUri: track.artworkUri,
+            accentHex: accent,
+            symbolName: nil,
+            isPlaying: playbackState.isPlaying
+        )
+    }
+
+    public func presentIslandBanner(
+        trackId: String,
+        title: String,
+        subtitle: String,
+        artworkUri: String?,
+        accentHex: UInt32,
+        symbolName: String?,
+        isPlaying: Bool
+    ) {
+        guard settings.inAppIslandBannerEnabled, !isFullPlayPresented else { return }
+        islandDismissTask?.cancel()
+        islandBannerEvent = PrismIslandBannerEvent(
+            trackId: trackId,
+            title: title,
+            subtitle: subtitle,
+            artworkUri: artworkUri,
+            accentHex: accentHex,
+            symbolName: symbolName,
+            isPlaying: isPlaying
+        )
+        islandDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_400_000_000)
+            guard !Task.isCancelled else { return }
+            self?.islandBannerEvent = nil
+        }
+    }
+
+    public func dismissIslandBanner() {
+        islandDismissTask?.cancel()
+        islandDismissTask = nil
+        islandBannerEvent = nil
+    }
+
+    private func currentActiveLyricLine() -> String? {
+        guard !lyrics.isEmpty else { return nil }
+        let adjustedMs = progressState.positionMs - settings.lyricOffsetMs
+        var best: String?
+        var bestStart: Int64 = .min
+        for line in lyrics where line.startMs <= adjustedMs && line.startMs >= bestStart {
+            let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                best = text
+                bestStart = line.startMs
+            }
+        }
+        return best
+    }
+
+    private func syncLiveActivity(forceImmediate: Bool, positionOverrideMs: Int64? = nil) {
+        let track = playbackState.currentTrack
+        let durationMs = progressState.durationMs > 0 ? progressState.durationMs : (track?.durationMs ?? 0)
+        let lyric = currentActiveLyricLine()
+        lastLiveActivityLyricLine = lyric
+        let matchedImage = (track != nil && fullPlayArtworkTrackId == track?.id) ? fullPlayArtworkImage : nil
+        let artKey = track.map { "\($0.id)|\($0.artworkUri ?? "")|\(artworkRevision)" } ?? ""
+        PrismLiveActivityManager.shared.sync(
+            enabled: settings.liveActivityEnabled,
+            track: track,
+            isPlaying: playbackState.isPlaying,
+            artworkImage: matchedImage,
+            artworkKey: artKey,
+            accentHex: PrismLiveActivityManager.dominantAccentHex(from: fullPlayMesh),
+            lyricLine: lyric,
+            positionMs: positionOverrideMs ?? progressState.positionMs,
+            durationMs: durationMs,
+            forceImmediate: forceImmediate
+        )
     }
 
     // MARK: - Lyrics Loading & Manual Picking

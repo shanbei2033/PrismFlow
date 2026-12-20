@@ -183,6 +183,8 @@ public final class ArtworkCacheManager: @unchecked Sendable {
     public static let minImageBytes = 10
     public static let albumCacheMaxBytes: Int64 = 96 * 1024 * 1024
     public static let albumCacheMaxFiles = 500
+    public static let remoteCoversCacheMaxBytes: Int64 = 96 * 1024 * 1024
+    public static let remoteCoversCacheMaxFiles = 600
     public static let portraitCacheMaxBytes: Int64 = 24 * 1024 * 1024
     public static let portraitCacheMaxFiles = 256
 
@@ -190,6 +192,7 @@ public final class ArtworkCacheManager: @unchecked Sendable {
     public let manualAlbumDirectory: URL
     public let autoPortraitDirectory: URL
     public let manualPortraitDirectory: URL
+    public let remoteCoversDirectory: URL
 
     private let lock = NSLock()
     private var versions: [String: Int] = [:]
@@ -197,26 +200,31 @@ public final class ArtworkCacheManager: @unchecked Sendable {
     private var evictedAlbumURIs: Set<String> = []
     private var manualPortraitIndex: [String: URL] = [:]
     private var autoPortraitIndex: [String: URL] = [:]
+    private var remoteCoverIndex: [String: URL] = [:]
 
     public init(cachesBase: URL? = nil, supportBase: URL? = nil) {
         let fm = FileManager.default
         let support = supportBase ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        let root = support.appendingPathComponent("PrismFlow", isDirectory: true)
-            .appendingPathComponent("ArtworkCache", isDirectory: true)
+        let appRoot = support.appendingPathComponent("PrismFlow", isDirectory: true)
+        let root = appRoot.appendingPathComponent("ArtworkCache", isDirectory: true)
 
         // Persist BOTH auto and manual artwork under Application Support/PrismFlow/ArtworkCache/
+        // and remote Home/Trends/Channel/Genre covers under Application Support/PrismFlow/RemoteCovers/
         // so iOS never purges enriched covers/portraits on low-storage sweeps.
         if let cachesBase {
             self.autoAlbumDirectory = cachesBase.appendingPathComponent("album-art-enrichment-v1", isDirectory: true)
             self.autoPortraitDirectory = cachesBase.appendingPathComponent("artist-portraits-v1", isDirectory: true)
+            self.remoteCoversDirectory = cachesBase.appendingPathComponent("RemoteCovers", isDirectory: true)
         } else {
             self.autoAlbumDirectory = root.appendingPathComponent("album-art-auto", isDirectory: true)
             self.autoPortraitDirectory = root.appendingPathComponent("artist-portraits-auto", isDirectory: true)
+            self.remoteCoversDirectory = appRoot.appendingPathComponent("RemoteCovers", isDirectory: true)
         }
         self.manualAlbumDirectory = root.appendingPathComponent("album-art-manual", isDirectory: true)
         self.manualPortraitDirectory = root.appendingPathComponent("artist-portraits-manual", isDirectory: true)
         migrateLegacyManualArtworkIfNeeded(supportBase: support)
         rebuildPortraitDiskIndex()
+        rebuildRemoteCoverDiskIndex()
     }
 
     private func migrateLegacyManualArtworkIfNeeded(supportBase: URL) {
@@ -294,6 +302,85 @@ public final class ArtworkCacheManager: @unchecked Sendable {
             }
         }
         return map
+    }
+
+    /// Populates the synchronous in-memory disk index for cached remote Home/Trends/Channel/Genre covers.
+    public func rebuildRemoteCoverDiskIndex() {
+        let map = Self.scanPortraitDirectory(remoteCoversDirectory)
+        lock.lock()
+        remoteCoverIndex = map
+        lock.unlock()
+    }
+
+    private static func remoteCoverKey(_ urlString: String) -> String {
+        var trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("//") {
+            trimmed = "https:" + trimmed
+        } else if trimmed.lowercased().hasPrefix("http://") {
+            trimmed = "https://" + trimmed.dropFirst(7)
+        }
+        return trimmed
+    }
+
+    /// O(1) synchronous lookup of a persisted remote cover file URL for zero-flash Frame-0 rendering on cold start.
+    public func cachedRemoteCoverURLSync(for urlString: String) -> URL? {
+        let key = Self.remoteCoverKey(urlString)
+        guard !key.isEmpty else { return nil }
+        let hash = sha256Hex(key)
+        lock.lock()
+        defer { lock.unlock() }
+        return remoteCoverIndex[hash]
+    }
+
+    /// Persists downloaded remote cover bytes into `Application Support/PrismFlow/RemoteCovers/<sha256>.jpg`
+    /// and updates the O(1) in-memory index so subsequent cold restarts hit disk instantaneously.
+    @discardableResult
+    public func storeRemoteCover(_ data: Data, for urlString: String) -> URL? {
+        let key = Self.remoteCoverKey(urlString)
+        guard !key.isEmpty else { return nil }
+        guard let normalized = Self.normalizeJPEG(from: data, maxEdge: 1024, maxPixels: 24_000_000, quality: 0.89) else {
+            return nil
+        }
+        let hash = sha256Hex(key)
+        let file = remoteCoversDirectory.appendingPathComponent("\(hash).jpg")
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            try FileManager.default.createDirectory(at: remoteCoversDirectory, withIntermediateDirectories: true)
+            try normalized.write(to: file, options: .atomic)
+        } catch {
+            return nil
+        }
+        remoteCoverIndex[hash] = file
+        let uri = file.absoluteString
+        generation += 1
+        versions[uri] = generation
+        let evicted = pruneDirectoryLocked(
+            remoteCoversDirectory,
+            keeping: file,
+            maxBytes: Self.remoteCoversCacheMaxBytes,
+            maxFiles: Self.remoteCoversCacheMaxFiles
+        )
+        for dropped in evicted {
+            versions.removeValue(forKey: dropped)
+            if let droppedURL = URL(string: dropped) {
+                remoteCoverIndex.removeValue(forKey: droppedURL.deletingPathExtension().lastPathComponent.lowercased())
+            }
+        }
+        return file
+    }
+
+    public func clearRemoteCoversCache() {
+        lock.lock()
+        defer { lock.unlock() }
+        remoteCoverIndex.removeAll()
+        if let files = try? FileManager.default.contentsOfDirectory(at: remoteCoversDirectory, includingPropertiesForKeys: nil) {
+            for f in files {
+                versions.removeValue(forKey: f.absoluteString)
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
     }
 
     /// O(1) synchronous lookup of a cached manual or auto portrait URL for Frame 0 rendering (zero disk I/O).
@@ -573,6 +660,7 @@ public final class ArtworkCacheManager: @unchecked Sendable {
     public func clearAllAutoCachesKeepingManual() {
         clearAutoAlbumCache()
         clearAutoPortraitCache()
+        clearRemoteCoversCache()
     }
 
     // MARK: - Helpers

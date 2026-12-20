@@ -341,7 +341,7 @@ public actor GDStudioClient {
             types: "search",
             source: source,
             queryItems: [("name", query), ("count", String(min(max(count, 1), 20))), ("pages", "1")],
-            timeout: lane == .playback ? .directChinaAPI : .publicSearch,
+            timeout: .publicSearch,
             lane: lane
         ) else {
             return []

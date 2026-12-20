@@ -12,6 +12,8 @@ public struct OnlineSourcesView: View {
     @State private var subscriptionUrl = ""
     @State private var isSubscribing = false
     @State private var showScriptPicker = false
+    @State private var showNetEaseLogin = false
+    @State private var showNetEaseAccountActions = false
 
     public init(onBack: (() -> Void)? = nil) {
         self.onBack = onBack
@@ -25,6 +27,66 @@ public struct OnlineSourcesView: View {
                     subtitle: PrismL10n.tr("内置多平台音源与落雪 (LX Music) 脚本管理", "Built-in sources & LX Music scripts"),
                     onBack: onBack
                 )
+
+                // NetEase VIP Priority Status Banner
+                Button {
+                    if appState.netEaseAccount.isAuthenticated {
+                        showNetEaseAccountActions = true
+                    } else {
+                        showNetEaseLogin = true
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            Circle()
+                                .fill(Color(prismHex: 0xE62E2D).opacity(0.16))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: appState.netEaseAccount.isVipAuthenticated ? "crown.fill" : "music.note.house.fill")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(appState.netEaseAccount.isVipAuthenticated ? Color(prismHex: 0xF5B642) : Color(prismHex: 0xE62E2D))
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(
+                                    appState.netEaseAccount.isAuthenticated
+                                        ? (appState.netEaseAccount.profile?.nickname ?? PrismL10n.tr("网易云音乐已连接", "NetEase Connected"))
+                                        : PrismL10n.tr("登录网易云音乐账号", "Sign in to NetEase Cloud Music")
+                                )
+                                .font(.system(size: 14.5, weight: .semibold))
+                                .foregroundStyle(colors.onSurface)
+                                .lineLimit(1)
+
+                                if appState.netEaseAccount.isVipAuthenticated {
+                                    Text(PrismL10n.tr("黑胶 VIP · 优先直连", "VIP · Priority"))
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(Color(prismHex: 0x3D2600))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 2.5)
+                                        .background(Capsule().fill(Color(prismHex: 0xF6C967)))
+                                }
+                            }
+                            Text(
+                                appState.netEaseAccount.isVipAuthenticated
+                                    ? PrismL10n.tr("搜索与播放优先使用你的网易云黑胶 VIP 无损官方直连", "Search & streaming prioritize your official NetEase VIP stream")
+                                    : PrismL10n.tr("支持扫码或 Cookie 绑定，VIP 账号自动开启官方无损优先直连", "Scan QR or import Cookie to unlock official NetEase VIP priority")
+                            )
+                            .font(.system(size: 12))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .lineLimit(2)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    .padding(14)
+                    .background(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .fill(colors.surfaceVariant.opacity(0.78))
+                    )
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, PrismMetrics.horizontalPadding)
 
                 // Content-Layer Quality Selector (never Liquid Glass inside scrolling content)
                 PrismSectionHeader(title: PrismL10n.tr("在线播放音质", "Streaming quality"))
@@ -163,6 +225,25 @@ public struct OnlineSourcesView: View {
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
         .background(colors.background)
+        .sheet(isPresented: $showNetEaseLogin) {
+            NetEaseLoginSheet()
+        }
+        .confirmationDialog(
+            appState.netEaseAccount.profile?.nickname ?? PrismL10n.tr("网易云音乐账号", "NetEase Cloud Music"),
+            isPresented: $showNetEaseAccountActions,
+            titleVisibility: .visible
+        ) {
+            Button(PrismL10n.tr("刷新账号状态", "Refresh account status")) {
+                Task { await appState.refreshNetEaseProfile() }
+            }
+            Button(PrismL10n.tr("切换 / 重新登录", "Switch / Sign in again")) {
+                showNetEaseLogin = true
+            }
+            Button(PrismL10n.tr("退出登录", "Sign Out"), role: .destructive) {
+                Task { await appState.signOutNetEaseAccount() }
+            }
+            Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) {}
+        }
         .sheet(isPresented: $showScriptPicker) {
             DocumentPickerView(
                 contentTypes: [.json, .javaScript, .plainText, UTType(filenameExtension: "js")].compactMap { $0 },

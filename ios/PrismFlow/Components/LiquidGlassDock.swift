@@ -87,7 +87,7 @@ public struct LiquidGlassDock: View {
                                 Color.clear.preference(
                                     key: PrismDockCoverFrameKey.self,
                                     value: abs(swipeUpOffset) < 0.5
-                                        ? geo.frame(in: .named("PrismRootSpace"))
+                                        ? geo.frame(in: .global)
                                         : .zero
                                 )
                             }

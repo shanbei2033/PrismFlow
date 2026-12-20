@@ -144,8 +144,8 @@ final class OnlineAndLxSourceTests: XCTestCase {
         clock.advance(by: 10_000)
         XCTAssertEqual(ranker.rank("broken"), -1) // Eligible for trial after backoff
 
-        // Verify multi-song defaultCheckSamples across all 5 expanded built-in groups & no VIP-locked 186016 on NetEase.
-        XCTAssertGreaterThanOrEqual(MusicSourcesStore.builtInDefaults.count, 5)
+        // Verify multi-song defaultCheckSamples across all 8 expanded built-in groups & no VIP-locked 186016 on NetEase.
+        XCTAssertEqual(MusicSourcesStore.builtInDefaults.count, 8)
         for builtIn in MusicSourcesStore.builtInDefaults {
             let samples = OnlinePlaybackResolver.defaultCheckSamples(for: builtIn)
             XCTAssertFalse(samples.isEmpty)
@@ -157,7 +157,9 @@ final class OnlineAndLxSourceTests: XCTestCase {
             }
         }
         let gdGroups = MusicSourcesStore.builtInDefaults.filter { OnlinePlaybackResolver.isGDStudioGroup($0) }
-        XCTAssertGreaterThanOrEqual(gdGroups.count, 2)
+        XCTAssertGreaterThanOrEqual(gdGroups.count, 3)
+        let directGroups = MusicSourcesStore.builtInDefaults.filter { OnlinePlaybackResolver.isDirectNativeGroup($0) }
+        XCTAssertEqual(directGroups.count, 2)
 
         // Verify JSON array fallback path parsing (e.g. Meting array responses).
         let metingArray = try JSONSerialization.jsonObject(
@@ -523,6 +525,118 @@ final class OnlineAndLxSourceTests: XCTestCase {
             }
         )
         XCTAssertEqual(microURL, "https://cdn.example.com/micro.mp3")
+    }
+
+    func testNetEaseQrLoginCookieExtractionVipPriorityAndStrictTrialRejection() throws {
+        // 1. QR key & all 4 poll states (800 expired, 801 waiting, 802 scanned, 803 authenticated + cookie parsing).
+        let unikeyJSON = #"{"code":200,"unikey":"abc-qr-key-123"}"#.data(using: .utf8)!
+        XCTAssertEqual(parseNetEaseQrKeyResponse(data: unikeyJSON), "abc-qr-key-123")
+
+        XCTAssertEqual(parseNetEaseQrPollResponse(data: #"{"code":800}"#.data(using: .utf8)!).state, .expired)
+        XCTAssertEqual(parseNetEaseQrPollResponse(data: #"{"code":801}"#.data(using: .utf8)!).state, .waitingForScan)
+        XCTAssertEqual(parseNetEaseQrPollResponse(data: #"{"code":802}"#.data(using: .utf8)!).state, .scanned)
+
+        let poll803Data = #"{"code":803,"cookie":"MUSIC_U=token_vip_0123456789abcdef; Path=/; __csrf=csrf999; HttpOnly"}"#.data(using: .utf8)!
+        let poll803 = parseNetEaseQrPollResponse(data: poll803Data, setCookieHeaders: ["NMTID=nm123; Path=/"])
+        XCTAssertEqual(poll803.state, .authenticated)
+        XCTAssertEqual(poll803.cookieHeader, "MUSIC_U=token_vip_0123456789abcdef; __csrf=csrf999; NMTID=nm123")
+
+        // Bare MUSIC_U token paste is automatically wrapped cleanly.
+        XCTAssertEqual(
+            extractNetEaseCookies(from: ["0123456789abcdef0123456789abcdef"]),
+            "MUSIC_U=0123456789abcdef0123456789abcdef"
+        )
+
+        // Token refresh merge puts refreshed MUSIC_U LAST (overwriting expired cookie) and returns nil when no refreshed MUSIC_U arrived.
+        XCTAssertEqual(
+            mergeRefreshedNetEaseCookies(
+                existing: "MUSIC_U=old_expired_token; __csrf=oldcsrf",
+                setCookies: ["MUSIC_U=fresh_vip_token; Path=/; HttpOnly"]
+            ),
+            "MUSIC_U=fresh_vip_token; __csrf=oldcsrf"
+        )
+        XCTAssertNil(
+            mergeRefreshedNetEaseCookies(
+                existing: "MUSIC_U=old_expired_token; __csrf=oldcsrf",
+                setCookies: []
+            )
+        )
+
+        // 2. Account profile VIP detection (vipType > 0 -> isVip == true).
+        let vipAccountData = """
+        {"code":200,"account":{"id":987654,"vipType":11},"profile":{"userId":987654,"nickname":"PrismVIP","avatarUrl":"http://p1.music.126.net/avatar.jpg","vipType":11}}
+        """.data(using: .utf8)!
+        let vipProfile = parseNetEaseAccountProfile(data: vipAccountData)
+        XCTAssertEqual(vipProfile?.userId, "987654")
+        XCTAssertEqual(vipProfile?.nickname, "PrismVIP")
+        XCTAssertEqual(vipProfile?.avatarUrl, "https://p1.music.126.net/avatar.jpg")
+        XCTAssertTrue(vipProfile?.isVip == true)
+
+        let freeAccountData = """
+        {"code":200,"account":{"id":112233,"vipType":0},"profile":{"userId":112233,"nickname":"FreeUser","vipType":0}}
+        """.data(using: .utf8)!
+        XCTAssertFalse(parseNetEaseAccountProfile(data: freeAccountData)?.isVip == true)
+
+        // 3. VIP search priority ordering & 600ms preference window.
+        let kuwoTrack = CatalogTrack(id: "kuwo:1", title: "十年", artist: "陈奕迅", provider: "kuwo", providerTrackId: "1")
+        let netEaseTrack = CatalogTrack(id: "netease:65528", title: "十年", artist: "陈奕迅", provider: "netease", providerTrackId: "65528")
+        XCTAssertEqual(prioritizeSearchTracks([kuwoTrack, netEaseTrack], preferNetEaseVip: true).first?.id, "netease:65528")
+        XCTAssertEqual(prioritizeSearchTracks([kuwoTrack, netEaseTrack], preferNetEaseVip: false).first?.id, "kuwo:1")
+        XCTAssertEqual(OnlinePlaybackResolver.vipPreferenceDelayMs, 600)
+
+        // 4. Strict 30s trial clip rejection: time <= 45_000 on >= 90_000ms song, time <= 35_000 on unknown duration (0),
+        // AND < 520KB probe check on both >= 90s and durationMs == 0 while allowing explicit 40s interludes.
+        let shortTrialNoFlag = """
+        {"code":200,"data":[{"id":186016,"code":200,"time":30000,"url":"https://m701.music.126.net/30s.mp3","freeTrialInfo":null}]}
+        """.data(using: .utf8)!
+        XCTAssertNil(
+            parseNetEaseDirectStreamURL(data: shortTrialNoFlag, expectedDurationMs: 240_000),
+            "30s trial clip (time=30000 on 240s track) must be rejected even when freeTrialInfo is null"
+        )
+        XCTAssertNil(
+            parseNetEaseDirectStreamURL(data: shortTrialNoFlag, expectedDurationMs: 0),
+            "30s trial clip (time=30000 on unknown-duration track) must also be rejected"
+        )
+        XCTAssertTrue(isNetEaseTrialClipResponse(data: shortTrialNoFlag, expectedDurationMs: 0))
+        XCTAssertFalse(
+            OnlinePlaybackResolver.isValidProbedAudioSize(
+                status: 206,
+                contentRangeHeader: "bytes 0-127/480000",
+                contentLengthHeader: "128",
+                durationMs: 100_000
+            ),
+            "Classic ~480KB (< 520KB) 30s trial clip on a >= 90s track must be rejected"
+        )
+        XCTAssertFalse(
+            OnlinePlaybackResolver.isValidProbedAudioSize(
+                status: 206,
+                contentRangeHeader: "bytes 0-127/480000",
+                contentLengthHeader: "128",
+                durationMs: 0
+            ),
+            "Classic ~480KB (< 520KB) 30s trial clip on unknown-duration GDStudio/QQ track must be rejected"
+        )
+        XCTAssertTrue(
+            OnlinePlaybackResolver.isValidProbedAudioSize(
+                status: 206,
+                contentRangeHeader: "bytes 0-127/320000",
+                contentLengthHeader: "128",
+                durationMs: 40_000
+            ),
+            "Explicit 40s interlude (320KB >= 40*4000B) must still be allowed"
+        )
+        XCTAssertTrue(
+            OnlinePlaybackResolver.isValidProbedAudioSize(
+                status: 206,
+                contentRangeHeader: "bytes 0-127/3800000",
+                contentLengthHeader: "128",
+                durationMs: 240_000
+            )
+        )
+
+        // 5. Fast search timeouts (China <= 2.0s, Audius <= 1.4s).
+        XCTAssertLessThanOrEqual(NetworkTimeoutBudget.publicSearch.totalMillis, 2_000)
+        XCTAssertLessThanOrEqual(NetworkTimeoutBudget.audiusSearch.totalMillis, 1_400)
     }
 }
 

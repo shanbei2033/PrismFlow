@@ -69,8 +69,8 @@ public struct HomeView: View {
                     && trending == nil && channels.isEmpty && explore.isEmpty && dailyAlbumSection == nil {
                     offlineBlock
                 } else {
-                    // Trends Banner
-                    PrismSectionHeader(title: PrismL10n.tr("趋势", "Trending"))
+                    // Home / Trends Banner
+                    PrismSectionHeader(title: PrismL10n.tr("首页", "Home"))
 
                     if let trending {
                         let trendingCandidates = trending.tracks.compactMap { appState.resolvedOnlineCover(for: $0) }
@@ -83,6 +83,7 @@ public struct HomeView: View {
                             candidateArts: trendingCandidates,
                             variant: 1,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            allowSyncDiskLookup: true,
                             onOpen: { onOpenSection(trending) },
                             onPlay: trending.tracks.isEmpty ? nil : { appState.playAll(trending.tracks) },
                             onCoverExhausted: {
@@ -197,6 +198,7 @@ public struct HomeView: View {
                             candidateArts: dailyCandidates,
                             variant: 2,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            allowSyncDiskLookup: true,
                             onOpen: { onOpenSection(daily) },
                             onPlay: daily.tracks.isEmpty ? nil : { appState.playAll(daily.tracks) },
                             onCoverExhausted: {
@@ -330,6 +332,7 @@ public struct EditorialCardView: View {
     public let candidateArts: [String]
     public let variant: Int
     public let onlineAllowed: Bool
+    public let allowSyncDiskLookup: Bool
     public let onOpen: () -> Void
     public let onPlay: (() -> Void)?
     public let onCoverExhausted: (() -> Void)?
@@ -343,6 +346,7 @@ public struct EditorialCardView: View {
         candidateArts: [String],
         variant: Int,
         onlineAllowed: Bool,
+        allowSyncDiskLookup: Bool = false,
         onOpen: @escaping () -> Void,
         onPlay: (() -> Void)?,
         onCoverExhausted: (() -> Void)? = nil
@@ -355,6 +359,7 @@ public struct EditorialCardView: View {
         self.candidateArts = candidateArts
         self.variant = variant
         self.onlineAllowed = onlineAllowed
+        self.allowSyncDiskLookup = allowSyncDiskLookup
         self.onOpen = onOpen
         self.onPlay = onPlay
         self.onCoverExhausted = onCoverExhausted
@@ -372,6 +377,7 @@ public struct EditorialCardView: View {
                         candidates: orderedCandidates,
                         variant: variant,
                         onlineAllowed: onlineAllowed,
+                        allowSyncDiskLookup: allowSyncDiskLookup,
                         onExhausted: onCoverExhausted
                     )
 

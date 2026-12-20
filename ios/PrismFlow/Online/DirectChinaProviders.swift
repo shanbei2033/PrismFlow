@@ -33,7 +33,16 @@ public struct DirectChinaTrack: Equatable, Hashable, Sendable {
     }
 
     public func toCatalogTrack() -> CatalogTrack {
-        CatalogTrack(
+        let label: String
+        switch normalizeOnlineProvider(provider) {
+        case "netease": label = "网易云音乐"
+        case "qq": label = "QQ 音乐"
+        case "kuwo": label = "酷我音乐"
+        case "migu": label = "咪咕音乐"
+        case "kugou": label = "酷狗音乐"
+        default: label = provider.uppercased()
+        }
+        return CatalogTrack(
             id: "\(provider):\(id)",
             title: title,
             artist: artist,
@@ -44,16 +53,17 @@ public struct DirectChinaTrack: Equatable, Hashable, Sendable {
             provider: provider,
             providerTrackId: id,
             isLocal: false,
-            sourceLabel: provider.uppercased()
+            sourceLabel: label
         )
     }
 }
 
 // MARK: - NetEase Direct Parsers (With Strict 30s VIP Trial Rejection)
 
-/// Parses `https://music.163.com/api/song/enhance/player/url?id=...&ids=[...]&br=320000`.
-/// Explicitly rejects 30s VIP preview clips (`freeTrialInfo != null`) so playback immediately falls back to full-track providers.
-public func parseNetEaseDirectStreamURL(data: Data) -> String? {
+/// Parses NetEase `enhance/player/url/v1` or `enhance/player/url`.
+/// Strictly rejects 30s VIP preview clips (`freeTrialInfo != null`, or `time <= 45_000` when `expectedDurationMs >= 90_000`)
+/// so playback immediately falls back to full-track providers.
+public func parseNetEaseDirectStreamURL(data: Data, expectedDurationMs: Int64 = 0) -> String? {
     guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let items = root["data"] as? [[String: Any]],
           let first = items.first else {
@@ -62,7 +72,7 @@ public func parseNetEaseDirectStreamURL(data: Data) -> String? {
     if let code = first["code"], jsonInt(code, default: 200) != 200 {
         return nil
     }
-    // Reject 30-second VIP preview snippets (freeTrialInfo is a non-null JSON object when truncated).
+    // Reject 30-second VIP preview snippets (freeTrialInfo is a non-null JSON object with start/end when truncated).
     if let trial = first["freeTrialInfo"], !(trial is NSNull) {
         if let dict = trial as? [String: Any], !dict.isEmpty {
             return nil
@@ -74,14 +84,45 @@ public func parseNetEaseDirectStreamURL(data: Data) -> String? {
             return nil
         }
     }
-    // Reject trial privilege markers if flag indicates a short audition snippet.
-    if let timeMs = first["time"], jsonInt64(timeMs) > 0 && jsonInt64(timeMs) <= 35_000 {
-        let fee = jsonInt(first["fee"])
-        if fee == 1 || fee == 4 {
+    // Reject short audition clips:
+    // - time <= 45s on a known full-length track (>= 90s)
+    // - time <= 35s when duration is unknown (expectedDurationMs == 0, e.g. GDStudio/QQ/editorial tracks) or VIP-gated
+    let returnedTimeMs = jsonInt64(first["time"])
+    if returnedTimeMs > 0 {
+        if expectedDurationMs >= 90_000 && returnedTimeMs <= 45_000 {
             return nil
+        }
+        if expectedDurationMs == 0 && returnedTimeMs <= 35_000 {
+            return nil
+        }
+        if returnedTimeMs <= 35_000 {
+            let fee = jsonInt(first["fee"])
+            if fee == 1 || fee == 4 {
+                return nil
+            }
         }
     }
     return normalizeAudioStreamURL(jsonString(first["url"]))
+}
+
+/// Returns `true` if a NetEase `enhance/player/url` response explicitly returned a VIP trial clip (`freeTrialInfo` present or truncated short `time`).
+public func isNetEaseTrialClipResponse(data: Data, expectedDurationMs: Int64 = 0) -> Bool {
+    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let items = root["data"] as? [[String: Any]],
+          let first = items.first else {
+        return false
+    }
+    if let trial = first["freeTrialInfo"], !(trial is NSNull) {
+        if let dict = trial as? [String: Any], !dict.isEmpty { return true }
+        if let str = trial as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, str.lowercased() != "null" { return true }
+        if !(trial is [String: Any]) && !(trial is String) { return true }
+    }
+    let returnedTimeMs = jsonInt64(first["time"])
+    if returnedTimeMs > 0 {
+        if expectedDurationMs >= 90_000 && returnedTimeMs <= 45_000 { return true }
+        if expectedDurationMs == 0 && returnedTimeMs <= 35_000 { return true }
+    }
+    return false
 }
 
 public func parseNetEaseDirectSearchTracks(data: Data) -> [DirectChinaTrack] {
@@ -508,13 +549,21 @@ public actor DirectChinaProviders {
         provider rawProvider: String,
         trackId: String,
         coverUrl: String? = nil,
-        durationMs: Int64 = 0
+        durationMs: Int64 = 0,
+        quality: OnlineQualityPreference = .high320,
+        netEaseCookieHeader: String? = nil
     ) async -> OnlinePlaybackResolution? {
         guard OnlineMaterialsPolicy.isEnabled(), !trackId.isEmpty else { return nil }
         let provider = normalizeOnlineProvider(rawProvider)
         switch provider {
         case "netease":
-            return await resolveNetEaseDirect(trackId: trackId, coverUrl: coverUrl, durationMs: durationMs)
+            return await resolveNetEaseDirect(
+                trackId: trackId,
+                coverUrl: coverUrl,
+                durationMs: durationMs,
+                quality: quality,
+                cookieHeader: netEaseCookieHeader
+            )
         case "kuwo":
             return await resolveKuwoDirect(trackId: trackId, coverUrl: coverUrl, durationMs: durationMs)
         case "migu":
@@ -528,17 +577,56 @@ public actor DirectChinaProviders {
         }
     }
 
+    public static func netEaseLevel(for quality: OnlineQualityPreference) -> (level: String, bitrate: Int) {
+        switch quality {
+        case .losslessFlac: return ("lossless", 999_000)
+        case .high320: return ("exhigh", 320_000)
+        case .standard128: return ("standard", 128_000)
+        }
+    }
+
     public func resolveNetEaseDirect(
         trackId: String,
         coverUrl: String? = nil,
-        durationMs: Int64 = 0
+        durationMs: Int64 = 0,
+        quality: OnlineQualityPreference = .high320,
+        cookieHeader: String? = nil
     ) async -> OnlinePlaybackResolution? {
         let encoded = urlEncodeQueryComponent(trackId)
-        guard let url = URL(string: "https://music.163.com/api/song/enhance/player/url?id=\(encoded)&ids=%5B\(encoded)%5D&br=320000") else {
+        var headers = Self.netEaseHeaders
+        let hasAuthCookie = cookieHeader?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if let cookie = cookieHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !cookie.isEmpty {
+            headers["Cookie"] = "\(cookie); os=pc; appver=8.9.70"
+        }
+
+        let (level, bitrate) = Self.netEaseLevel(for: quality)
+
+        // When user has authenticated NetEase cookies, prefer interface3 v1 endpoint for lossless/exhigh VIP streams.
+        if hasAuthCookie,
+           let v1URL = URL(string: "https://interface3.music.163.com/api/song/enhance/player/url/v1?ids=%5B\(encoded)%5D&level=\(level)&encodeType=flac"),
+           let data = await fetchJSON(url: v1URL, headers: headers) {
+            if let streamURL = parseNetEaseDirectStreamURL(data: data, expectedDurationMs: durationMs) {
+                return OnlinePlaybackResolution(
+                    playbackUrl: streamURL,
+                    provider: "netease",
+                    headers: playbackHeaders(for: "netease"),
+                    coverUrl: coverUrl,
+                    durationMs: durationMs > 0 ? durationMs : nil,
+                    candidateKey: "direct:netease-vip:\(trackId)",
+                    backupSourceName: "网易云 · 会员直连"
+                )
+            }
+            // If v1 explicitly returned a 30s VIP trial clip, fail over immediately instead of wasting a 2nd serial NetEase round-trip.
+            if isNetEaseTrialClipResponse(data: data, expectedDurationMs: durationMs) {
+                return nil
+            }
+        }
+
+        guard let url = URL(string: "https://music.163.com/api/song/enhance/player/url?id=\(encoded)&ids=%5B\(encoded)%5D&br=\(bitrate)") else {
             return nil
         }
-        guard let data = await fetchJSON(url: url, headers: Self.netEaseHeaders),
-              let streamURL = parseNetEaseDirectStreamURL(data: data) else {
+        guard let data = await fetchJSON(url: url, headers: headers),
+              let streamURL = parseNetEaseDirectStreamURL(data: data, expectedDurationMs: durationMs) else {
             return nil
         }
         return OnlinePlaybackResolution(
@@ -547,8 +635,8 @@ public actor DirectChinaProviders {
             headers: playbackHeaders(for: "netease"),
             coverUrl: coverUrl,
             durationMs: durationMs > 0 ? durationMs : nil,
-            candidateKey: "direct:netease:\(trackId)",
-            backupSourceName: "网易云直连"
+            candidateKey: hasAuthCookie ? "direct:netease-vip:\(trackId)" : "direct:netease:\(trackId)",
+            backupSourceName: hasAuthCookie ? "网易云 · 会员直连" : "网易云直连"
         )
     }
 
@@ -668,7 +756,11 @@ public actor DirectChinaProviders {
 
     // MARK: - Direct Native Platform Search
 
-    public func search(provider rawProvider: String, query: String) async -> [DirectChinaTrack] {
+    public func search(
+        provider rawProvider: String,
+        query: String,
+        timeout: NetworkTimeoutBudget = .directChinaAPI
+    ) async -> [DirectChinaTrack] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard OnlineMaterialsPolicy.isEnabled(), !trimmed.isEmpty else { return [] }
         let provider = normalizeOnlineProvider(rawProvider)
@@ -681,15 +773,15 @@ public actor DirectChinaProviders {
         let results: [DirectChinaTrack]
         switch provider {
         case "netease":
-            results = await searchNetEase(query: trimmed)
+            results = await searchNetEase(query: trimmed, timeout: timeout)
         case "kuwo":
-            results = await searchKuwo(query: trimmed)
+            results = await searchKuwo(query: trimmed, timeout: timeout)
         case "migu":
-            results = await searchMigu(query: trimmed)
+            results = await searchMigu(query: trimmed, timeout: timeout)
         case "kugou":
-            results = await searchKugou(query: trimmed)
+            results = await searchKugou(query: trimmed, timeout: timeout)
         case "qq":
-            results = await searchQQ(query: trimmed)
+            results = await searchQQ(query: trimmed, timeout: timeout)
         default:
             results = []
         }
@@ -703,69 +795,71 @@ public actor DirectChinaProviders {
         return results
     }
 
-    private func searchNetEase(query: String) async -> [DirectChinaTrack] {
+    private func searchNetEase(query: String, timeout: NetworkTimeoutBudget) async -> [DirectChinaTrack] {
         guard let url = URL(string: "https://music.163.com/api/cloudsearch/pc?s=\(urlEncodeQueryComponent(query))&type=1&limit=10"),
-              let data = await fetchJSON(url: url, headers: Self.netEaseHeaders) else {
+              let data = await fetchJSON(url: url, headers: Self.netEaseHeaders, timeout: timeout) else {
             return []
         }
         return parseNetEaseDirectSearchTracks(data: data)
     }
 
-    private func searchKuwo(query: String) async -> [DirectChinaTrack] {
-        let token = await getKuwoToken() ?? ""
+    private func searchKuwo(query: String, timeout: NetworkTimeoutBudget) async -> [DirectChinaTrack] {
+        let tokenTimeoutSec: TimeInterval = timeout.totalMillis <= 2_000 ? 0.9 : 3.0
+        let token = await getKuwoToken(timeoutSeconds: tokenTimeoutSec) ?? ""
         var headers = Self.kuwoHeaders
         if !token.isEmpty {
             headers["csrf"] = token
             headers["Cookie"] = "kw_token=\(token)"
         }
         guard let url = URL(string: "https://www.kuwo.cn/api/www/search/searchMusicBykeyWord?key=\(urlEncodeQueryComponent(query))&pn=1&rn=15"),
-              let data = await fetchJSON(url: url, headers: headers) else {
+              let data = await fetchJSON(url: url, headers: headers, timeout: timeout) else {
             return []
         }
         return parseKuwoDirectSearchTracks(data: data)
     }
 
-    private func searchMigu(query: String) async -> [DirectChinaTrack] {
+    private func searchMigu(query: String, timeout: NetworkTimeoutBudget) async -> [DirectChinaTrack] {
         let encoded = urlEncodeQueryComponent(query)
         if let pcURL = URL(string: "https://app.u.nf.migu.cn/pc/resource/song/item/search/v1.0?text=\(encoded)&pageNo=1&pageSize=15"),
-           let data = await fetchJSON(url: pcURL, headers: Self.miguHeaders) {
+           let data = await fetchJSON(url: pcURL, headers: Self.miguHeaders, timeout: timeout) {
             let parsed = parseMiguDirectSearchTracks(data: data)
             if !parsed.isEmpty { return parsed }
         }
-        if Task.isCancelled { return [] }
+        // Under tight 2.0s interactive search budget, skip Migu's serial 2nd fallback so total search never exceeds 2.0s.
+        if Task.isCancelled || timeout.totalMillis <= 2_000 { return [] }
         if let legacyURL = URL(string: "https://m.music.migu.cn/migu/remoting/scr_search_tag?keyword=\(encoded)&type=2&pgc=1&rows=15"),
-           let data = await fetchJSON(url: legacyURL, headers: Self.miguHeaders) {
+           let data = await fetchJSON(url: legacyURL, headers: Self.miguHeaders, timeout: timeout) {
             return parseMiguDirectSearchTracks(data: data)
         }
         return []
     }
 
-    private func searchKugou(query: String) async -> [DirectChinaTrack] {
+    private func searchKugou(query: String, timeout: NetworkTimeoutBudget) async -> [DirectChinaTrack] {
         let encoded = urlEncodeQueryComponent(query)
         if let v2URL = URL(string: "https://songsearch.kugou.com/song_search_v2?keyword=\(encoded)&page=1&pagesize=15&platform=WebFilter"),
-           let data = await fetchJSON(url: v2URL, headers: Self.kugouHeaders) {
+           let data = await fetchJSON(url: v2URL, headers: Self.kugouHeaders, timeout: timeout) {
             let parsed = parseKugouDirectSearchTracks(data: data)
             if !parsed.isEmpty { return parsed }
         }
-        if Task.isCancelled { return [] }
+        if Task.isCancelled || timeout.totalMillis <= 2_000 { return [] }
         if let legacyURL = URL(string: "https://m.kugou.com/api/v3/search/song?keyword=\(encoded)&page=1&pagesize=15"),
-           let data = await fetchJSON(url: legacyURL, headers: Self.kugouHeaders) {
+           let data = await fetchJSON(url: legacyURL, headers: Self.kugouHeaders, timeout: timeout) {
             return parseKugouDirectSearchTracks(data: data)
         }
         return []
     }
 
-    private func searchQQ(query: String) async -> [DirectChinaTrack] {
+    private func searchQQ(query: String, timeout: NetworkTimeoutBudget) async -> [DirectChinaTrack] {
         let encoded = urlEncodeQueryComponent(query)
         if let smartURL = URL(string: "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(encoded)&format=json"),
-           let data = await fetchJSON(url: smartURL, headers: Self.qqHeaders) {
+           let data = await fetchJSON(url: smartURL, headers: Self.qqHeaders, timeout: timeout) {
             let parsed = parseQQDirectSearchTracks(data: data)
             if !parsed.isEmpty { return parsed }
         }
-        if Task.isCancelled { return [] }
+        if Task.isCancelled || timeout.totalMillis <= 2_000 { return [] }
         let legacyString = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298&new_json=1&remoteplace=txt.yqq.song&searchid=1&t=0&aggr=1&cr=1&catZhida=1&lossless=0&flag_qc=0&p=1&n=10&w=\(encoded)&format=json"
         if let legacyURL = URL(string: legacyString),
-           let data = await fetchJSON(url: legacyURL, headers: Self.qqHeaders) {
+           let data = await fetchJSON(url: legacyURL, headers: Self.qqHeaders, timeout: timeout) {
             return parseQQDirectSearchTracks(data: data)
         }
         return []
@@ -787,7 +881,7 @@ public actor DirectChinaProviders {
         }
     }
 
-    private func getKuwoToken() async -> String? {
+    private func getKuwoToken(timeoutSeconds: TimeInterval = 3.0) async -> String? {
         let now = monotonicMillis()
         if let existing = kuwoToken, !existing.isEmpty, now - kuwoTokenFetchedAtMs < 12 * 60_000 {
             return existing
@@ -795,7 +889,7 @@ public actor DirectChinaProviders {
         guard let url = URL(string: "https://www.kuwo.cn/") else { return kuwoToken }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
-        request.timeoutInterval = 3.0
+        request.timeoutInterval = max(0.5, timeoutSeconds)
         request.setValue("https://www.kuwo.cn/", forHTTPHeaderField: "Referer")
         request.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -808,13 +902,13 @@ public actor DirectChinaProviders {
         return kuwoToken
     }
 
-    private func fetchJSON(url: URL, headers: [String: String]) async -> Data? {
+    private func fetchJSON(url: URL, headers: [String: String], timeout: NetworkTimeoutBudget = .directChinaAPI) async -> Data? {
         if Task.isCancelled { return nil }
         do {
             let response = try await client.get(
                 url: url,
                 headers: headers,
-                timeout: .directChinaAPI,
+                timeout: timeout,
                 maxBytes: 1_048_576,
                 maxRetries: 0
             )

@@ -1,5 +1,8 @@
 import XCTest
 import Combine
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 @testable import PrismFlow
 
 final class TitleMetadataPolicyTests: XCTestCase {
@@ -278,6 +281,38 @@ final class TitleMetadataPolicyTests: XCTestCase {
         XCTAssertEqual(ArtworkCacheManager.imageExtension(from: pngHeader), "png")
         XCTAssertEqual(ArtworkCacheManager.imageExtension(from: jpgHeader), "jpg")
         XCTAssertEqual(ArtworkCacheManager.imageExtension(from: webpHeader), "webp")
+
+        // Verify RemoteCovers persistent disk cache survives cold restart via O(1) index & clears on clearAllAutoCachesKeepingManual.
+        let samplePNG = Self.makeTinyTestJPEG()
+        let remoteURL = "http://p1.music.126.net/trends-hero-cover.jpg"
+        let stored = cache.storeRemoteCover(samplePNG, for: remoteURL)
+        XCTAssertNotNil(stored)
+        XCTAssertTrue(stored?.path.contains("PrismFlow/RemoteCovers/") == true)
+        XCTAssertEqual(cache.cachedRemoteCoverURLSync(for: "https://p1.music.126.net/trends-hero-cover.jpg"), stored)
+        XCTAssertEqual(cache.cachedRemoteCoverURLSync(for: "//p1.music.126.net/trends-hero-cover.jpg"), stored)
+
+        // Cold-start instance must hit the persisted cover synchronously on Frame 0.
+        let coldStartCache = ArtworkCacheManager(cachesBase: nil, supportBase: tempSupport)
+        XCTAssertEqual(coldStartCache.cachedRemoteCoverURLSync(for: remoteURL), stored)
+
+        coldStartCache.clearAllAutoCachesKeepingManual()
+        XCTAssertNil(coldStartCache.cachedRemoteCoverURLSync(for: remoteURL))
+    }
+
+    private static func makeTinyTestJPEG() -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ctx = CGContext(
+            data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 64 * 4,
+            space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.setFillColor(red: 0.2, green: 0.4, blue: 0.9, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        let cgImage = ctx.makeImage()!
+        let output = NSMutableData()
+        let dest = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        CGImageDestinationFinalize(dest)
+        return output as Data
     }
 
     func testFiveWorkerEnrichmentQueueProcessesEntireLibraryWithoutCancellingInFlightWorkers() async {

@@ -58,6 +58,7 @@ public struct SettingsView: View {
     @State private var showFilesPicker = false
     @State private var showClearAudioCacheConfirm = false
     @State private var showClearArtworkCacheConfirm = false
+    @State private var showNetEaseLogin = false
     @State private var exportedLogURL: URL?
 
     public init(
@@ -144,6 +145,55 @@ public struct SettingsView: View {
                 }
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
                 .padding(.horizontal, PrismMetrics.horizontalPadding)
+
+                // MARK: Dynamic Island & Live Activities
+                PrismSectionHeader(title: PrismL10n.tr("灵动岛与实时活动", "Dynamic Island & Live Activities"))
+
+                VStack(spacing: 0) {
+                    Toggle(isOn: Binding(
+                        get: { appState.settings.liveActivityEnabled },
+                        set: { value in appState.updateSettings { $0.liveActivityEnabled = value } }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(PrismL10n.tr("系统灵动岛与锁屏实时活动", "System Dynamic Island & Live Activity"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(colors.onSurface)
+                            Text(PrismL10n.tr("在灵动岛和锁屏显示封面羽化、实时歌词与进度", "Show feathered artwork, live lyrics & progress on Dynamic Island"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                    }
+                    .tint(colors.primary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+
+                    Divider().overlay(colors.outlineVariant.opacity(0.45))
+
+                    Toggle(isOn: Binding(
+                        get: { appState.settings.inAppIslandBannerEnabled },
+                        set: { value in appState.updateSettings { $0.inAppIslandBannerEnabled = value } }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(PrismL10n.tr("应用内沉浸灵动岛胶囊", "In-app immersive island pill"))
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(colors.onSurface)
+                            Text(PrismL10n.tr("切歌或收藏时从顶部灵动岛优雅滑出黑曜石播报胶囊", "Obsidian artwork banner emerging from the top island on track changes"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                    }
+                    .tint(colors.primary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                }
+                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
+                .padding(.horizontal, PrismMetrics.horizontalPadding)
+
+                // MARK: NetEase Cloud Music Account (VIP Priority)
+                PrismSectionHeader(title: PrismL10n.tr("网易云音乐账号", "NetEase Cloud Music Account"))
+
+                netEaseAccountCard
+                    .padding(.horizontal, PrismMetrics.horizontalPadding)
 
                 // MARK: Online Materials, Sources & Auto Enrichment
                 PrismSectionHeader(title: PrismL10n.tr("在线资料与音源", "Online Materials & Sources"))
@@ -466,6 +516,9 @@ public struct SettingsView: View {
                 Task { await appState.importURLs(urls) }
             }
         }
+        .sheet(isPresented: $showNetEaseLogin) {
+            NetEaseLoginSheet()
+        }
         .sheet(isPresented: Binding(
             get: { exportedLogURL != nil },
             set: { if !$0 { exportedLogURL = nil } }
@@ -488,6 +541,120 @@ public struct SettingsView: View {
         } message: {
             Text(PrismL10n.tr("手动挑选的歌曲封面和艺人头像将被完整保留。", "Manual cover and artist portrait picks will be preserved."))
         }
+    }
+
+    private var netEaseAccountCard: some View {
+        let account = appState.netEaseAccount
+        return VStack(spacing: 0) {
+            if account.isAuthenticated, let profile = account.profile {
+                HStack(spacing: 12) {
+                    ArtworkImageView(
+                        uri: profile.avatarUrl,
+                        cornerRadius: 22,
+                        variantSeed: profile.userId,
+                        targetPixelSize: 128,
+                        onlineAllowed: appState.settings.onlineMaterialsEnabled
+                    )
+                    .frame(width: 44, height: 44)
+                    .clipShape(Circle())
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(profile.nickname.isEmpty ? PrismL10n.tr("网易云用户", "NetEase User") : profile.nickname)
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(colors.onSurface)
+                                .lineLimit(1)
+
+                            if profile.isVip {
+                                Text(PrismL10n.tr("黑胶 VIP · 优先直连", "VIP · Priority"))
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(Color(prismHex: 0x3D2600))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(Color(prismHex: 0xF6C967)))
+                            } else {
+                                Text(PrismL10n.tr("已连接", "Connected"))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(colors.onPrimaryContainer)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 2.5)
+                                    .background(Capsule().fill(colors.primaryContainer))
+                            }
+                        }
+                        Text(
+                            profile.isVip
+                                ? PrismL10n.tr("已启用网易云黑胶 VIP 官方完整音源优先直连", "Official NetEase VIP lossless & high-bitrate streaming active")
+                                : PrismL10n.tr("已登录普通网易云账号，付费曲目将自动切往多平台完整音源", "Connected — VIP tracks automatically fall back to full multi-platform streams")
+                        )
+                        .font(.system(size: 12))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+                Divider().overlay(colors.outlineVariant.opacity(0.45))
+
+                HStack(spacing: 10) {
+                    Button {
+                        Task { await appState.refreshNetEaseProfile() }
+                    } label: {
+                        Label(PrismL10n.tr("刷新状态", "Refresh"), systemImage: "arrow.clockwise")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(colors.onSurface)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(colors.surface))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(role: .destructive) {
+                        Task { await appState.signOutNetEaseAccount() }
+                    } label: {
+                        Label(PrismL10n.tr("退出登录", "Sign Out"), systemImage: "rectangle.portrait.and.arrow.right")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(colors.error)
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(colors.error.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            } else {
+                Button {
+                    showNetEaseLogin = true
+                } label: {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(Color(prismHex: 0xE62E2D).opacity(0.15))
+                                .frame(width: 40, height: 40)
+                            Image(systemName: "qrcode.viewfinder")
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(Color(prismHex: 0xE62E2D))
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(PrismL10n.tr("登录网易云音乐账号", "Sign in to NetEase Cloud Music"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(colors.onSurface)
+                            Text(PrismL10n.tr("支持扫码 / Cookie 绑定，黑胶 VIP 优先直连官方完整无损音源", "QR code or Cookie sign-in — unlocks official VIP priority streaming"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
     }
 
     private func themeChip(_ mode: PrismThemeMode, title: String) -> some View {

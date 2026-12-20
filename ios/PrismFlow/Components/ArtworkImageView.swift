@@ -109,20 +109,56 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         return nil
     }
 
-    /// Background utility warmer for local file:// portraits/covers so Artists renders with zero flash AND zero main-thread I/O.
+    /// Pure O(1) in-memory NSCache lookup with optional synchronous local `RemoteCovers` disk fallback
+    /// (ONLY used for above-the-fold cold-start Trends/Home hero cards, NEVER scrolling list rows!).
+    public func cachedImageInMemoryOrSyncDisk(
+        uri: String?,
+        targetPixelSize: Int = 640,
+        revision: Int = 0
+    ) -> UIImage? {
+        if let mem = cachedImageInMemory(uri: uri, targetPixelSize: targetPixelSize, revision: revision) {
+            return mem
+        }
+        guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let localURL: URL?
+        if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
+            localURL = ArtworkCacheManager.shared.cachedRemoteCoverURLSync(for: raw)
+        } else {
+            localURL = Self.resolveLocalFileURL(raw)
+        }
+        guard let localURL, let decoded = downsampleLocalFile(at: localURL, maxPixelSize: Self.bucketedPixelSize(targetPixelSize)) else {
+            return nil
+        }
+        let bucket = Self.bucketedPixelSize(targetPixelSize)
+        let key = Self.memoryKey(raw: raw, targetPixelSize: bucket, revision: revision)
+        let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+        memoryCache.setObject(decoded, forKey: key, cost: max(cost, 1))
+        return decoded
+    }
+
+    /// Background utility warmer for local file:// portraits/covers AND persisted RemoteCovers so cold starts
+    /// render with zero flash AND zero main-thread I/O.
     public func preloadLocalFilesIntoMemory(
         uris: [String],
         targetPixelSize: Int = 280,
         revision: Int = 0
     ) {
-        let unique = Array(Set(uris.filter { !$0.isEmpty && !$0.lowercased().hasPrefix("http") }))
+        let unique = Array(Set(uris.filter { !$0.isEmpty }))
         guard !unique.isEmpty else { return }
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             for raw in unique {
                 let key = Self.memoryKey(raw: raw, targetPixelSize: targetPixelSize, revision: revision)
                 if self.memoryCache.object(forKey: key) != nil { continue }
-                guard let fileURL = Self.resolveLocalFileURL(raw),
+                let fileURL: URL?
+                if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
+                    fileURL = ArtworkCacheManager.shared.cachedRemoteCoverURLSync(for: raw)
+                } else {
+                    fileURL = Self.resolveLocalFileURL(raw)
+                }
+                guard let fileURL,
                       let decoded = self.downsampleLocalFile(at: fileURL, maxPixelSize: Self.bucketedPixelSize(targetPixelSize)) else {
                     continue
                 }
@@ -152,9 +188,21 @@ public final class PrismArtworkLoader: @unchecked Sendable {
 
         let decoded: UIImage?
         if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
+            // Check persistent RemoteCovers disk cache FIRST (survives app restarts — instant 0ms network!).
+            if let diskURL = ArtworkCacheManager.shared.cachedRemoteCoverURLSync(for: raw) {
+                let diskDecoded = await Task.detached(priority: .userInitiated) { [self] in
+                    self.downsampleLocalFile(at: diskURL, maxPixelSize: bucket)
+                }.value
+                if let diskDecoded {
+                    let prepared = await diskDecoded.byPreparingForDisplay() ?? diskDecoded
+                    let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
+                    memoryCache.setObject(prepared, forKey: cacheKey, cost: max(cost, 1))
+                    return prepared
+                }
+            }
             let sized = sizedArtworkURL(raw, targetPixels: bucket)
             guard onlineAllowed, let url = URL(string: sized) ?? URL(string: raw) else { return nil }
-            decoded = await fetchRemoteImage(url: url, maxPixelSize: bucket, timeoutSeconds: timeoutSeconds)
+            decoded = await fetchRemoteImage(url: url, cacheKeyURL: raw, maxPixelSize: bucket, timeoutSeconds: timeoutSeconds)
         } else {
             guard let fileURL = Self.resolveLocalFileURL(raw) else { return nil }
             decoded = await Task.detached(priority: .userInitiated) { [self] in
@@ -184,7 +232,7 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         return mesh
     }
 
-    private func fetchRemoteImage(url: URL, maxPixelSize: Int, timeoutSeconds: TimeInterval = 4.0) async -> UIImage? {
+    private func fetchRemoteImage(url: URL, cacheKeyURL: String, maxPixelSize: Int, timeoutSeconds: TimeInterval = 4.0) async -> UIImage? {
         var request = URLRequest(url: url)
         request.cachePolicy = .returnCacheDataElseLoad
         request.timeoutInterval = max(1.0, min(timeoutSeconds, 8.0))
@@ -207,9 +255,13 @@ public final class PrismArtworkLoader: @unchecked Sendable {
                 return nil
             }
             guard !data.isEmpty, data.count <= 12 * 1024 * 1024 else { return nil }
-            return await Task.detached(priority: .userInitiated) {
-                Self.downsampleData(data, maxPixelSize: maxPixelSize)
+            // Persist downloaded remote cover off-main-thread for zero-flash cold starts!
+            let rawKey = cacheKeyURL
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                _ = ArtworkCacheManager.shared.storeRemoteCover(data, for: rawKey)
+                return Self.downsampleData(data, maxPixelSize: maxPixelSize)
             }.value
+            return decoded
         } catch {
             return nil
         }
@@ -502,6 +554,7 @@ public struct EditorialArtworkView: View {
     public let candidates: [String]
     public let variant: Int
     public let onlineAllowed: Bool
+    public let allowSyncDiskLookup: Bool
     public let onExhausted: (() -> Void)?
 
     @State private var image: UIImage?
@@ -516,16 +569,21 @@ public struct EditorialArtworkView: View {
         candidates: [String],
         variant: Int = 0,
         onlineAllowed: Bool = true,
+        allowSyncDiskLookup: Bool = false,
         onExhausted: (() -> Void)? = nil
     ) {
         self.id = id
         self.candidates = candidates
         self.variant = variant
         self.onlineAllowed = onlineAllowed
+        self.allowSyncDiskLookup = allowSyncDiskLookup
         self.onExhausted = onExhausted
         let initialKey = "\(id)|\(candidates.joined(separator: ","))"
-        let memHit = candidates.lazy.compactMap {
-            PrismArtworkLoader.shared.cachedImageInMemory(uri: $0, targetPixelSize: 640, revision: 0)
+        let memHit = candidates.lazy.compactMap { uri -> UIImage? in
+            if allowSyncDiskLookup {
+                return PrismArtworkLoader.shared.cachedImageInMemoryOrSyncDisk(uri: uri, targetPixelSize: 640, revision: 0)
+            }
+            return PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
         }.first
         _image = State(initialValue: memHit)
         _loadedKey = State(initialValue: memHit != nil ? initialKey : "")
@@ -533,8 +591,11 @@ public struct EditorialArtworkView: View {
 
     public var body: some View {
         let key = currentKey
-        let displayedImage = (loadedKey == key ? image : nil) ?? candidates.lazy.compactMap {
-            PrismArtworkLoader.shared.cachedImageInMemory(uri: $0, targetPixelSize: 640, revision: 0)
+        let displayedImage = (loadedKey == key ? image : nil) ?? candidates.lazy.compactMap { uri -> UIImage? in
+            if allowSyncDiskLookup {
+                return PrismArtworkLoader.shared.cachedImageInMemoryOrSyncDisk(uri: uri, targetPixelSize: 640, revision: 0)
+            }
+            return PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
         }.first
 
         Color.clear

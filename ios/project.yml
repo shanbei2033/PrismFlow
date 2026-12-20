@@ -31,6 +31,9 @@ targets:
         excludes:
           - "Resources/Info.plist"
           - "**/.DS_Store"
+    dependencies:
+      - target: PrismFlowLiveActivity
+        embed: true
     settings:
       base:
         PRODUCT_NAME: PrismFlow
@@ -47,6 +50,34 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
+
+  PrismFlowLiveActivity:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: PrismFlowLiveActivity
+        excludes:
+          - "Info.plist"
+          - "**/.DS_Store"
+      - path: PrismFlow/Models/LiveActivityModels.swift
+    settings:
+      base:
+        PRODUCT_NAME: PrismFlowLiveActivity
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.shanbei2033.prismflow.app.LiveActivity
+        GENERATE_INFOPLIST_FILE: "NO"
+        INFOPLIST_FILE: PrismFlowLiveActivity/Info.plist
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""
+        SWIFT_VERSION: "5.9"
+        SKIP_INSTALL: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
 
   PrismFlowTests:
     type: bundle.unit-test
@@ -76,6 +107,7 @@ schemes:
     build:
       targets:
         PrismFlow: all
+        PrismFlowLiveActivity: all
         PrismFlowTests: [test]
     run:
       config: Debug
