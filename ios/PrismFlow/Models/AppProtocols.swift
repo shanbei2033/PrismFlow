@@ -79,6 +79,7 @@ public protocol PlaybackEngineProtocol: AnyObject {
     func toggleShuffle()
     func cycleRepeatMode()
     func updateTrackMetadata(_ track: PlaybackTrack)
+    func applyEqualizer(enabled: Bool, gains: [Int])
     func saveSnapshot()
     func restoreSnapshot() -> Bool
 }
@@ -106,6 +107,8 @@ public extension PlaybackEngineProtocol {
         }
         playStream(track: enriched, offsetMs: offsetMs)
     }
+
+    func applyEqualizer(enabled: Bool, gains: [Int]) {}
 }
 
 public protocol AudioCacheManagerProtocol: AnyObject, Sendable {
@@ -169,6 +172,18 @@ public protocol AppSettingsStoreProtocol: AnyObject {
     var settingsPublisher: AnyPublisher<AppSettings, Never> { get }
     func update(_ transform: (inout AppSettings) -> Void)
     func resetToDefaults()
+}
+
+public protocol EqualizerStoreProtocol: AnyObject {
+    var state: EqualizerState { get }
+    var statePublisher: AnyPublisher<EqualizerState, Never> { get }
+    func apply(enabled: Bool, gains: [Int])
+    func setEnabled(_ enabled: Bool)
+    func setBand(index: Int, gain: Int)
+    func resetToFlat()
+    func savePreset(_ preset: EqualizerPreset) throws
+    @discardableResult func deletePreset(named name: String) -> Bool
+    func importShareCode(_ code: String) throws -> EqualizerPreset
 }
 
 public protocol DiagnosticsStoreProtocol: AnyObject, Sendable {

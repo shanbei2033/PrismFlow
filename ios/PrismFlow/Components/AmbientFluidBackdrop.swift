@@ -665,6 +665,8 @@ public struct AmbientFluidBackdrop: View {
         movingAllowed && animationsEnabled && !reduceMotion && scenePhase == .active
     }
 
+    private static let meshTransitionDuration: Double = 0.65
+
     public var body: some View {
         ZStack {
             mesh.restingSurfaceColor
@@ -674,13 +676,14 @@ public struct AmbientFluidBackdrop: View {
                 if isMoving {
                     TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { timeline in
                         let elapsed = Float(max(0, timeline.date.timeIntervalSince(startDate)))
-                        let blendProgress = min(max(Float(timeline.date.timeIntervalSince(transitionStartDate) / 0.68), 0), 1)
+                        let blendProgress = min(max(Float(timeline.date.timeIntervalSince(transitionStartDate) / Self.meshTransitionDuration), 0), 1)
                         let eased = blendProgress * blendProgress * (3 - 2 * blendProgress)
                         let activeMesh = previousMesh.blend(with: mesh, t: eased)
                         gpuFluidMesh(mesh: activeMesh, seconds: elapsed)
                     }
                 } else {
                     gpuFluidMesh(mesh: mesh, seconds: 0)
+                        .animation(animationsEnabled && !reduceMotion ? .easeInOut(duration: Self.meshTransitionDuration) : nil, value: mesh)
                 }
             } else {
                 // iOS 17 fallback: rasterized strictly OFF the main thread via background Task.detached.

@@ -31,6 +31,7 @@ public extension PrismAppState {
         }
 
         let settingsStore = AppSettingsStore()
+        let equalizerStore = EqualizerStore()
         let overridesStore = MetadataOverridesStore()
         let catalogRepo = LocalCatalogRepository(
             overridesStore: overridesStore,
@@ -71,6 +72,7 @@ public extension PrismAppState {
             audioCache: audioCache,
             collectionsStore: collectionsStore,
             settingsStore: settingsStore,
+            equalizerStore: equalizerStore,
             diagnosticsStore: diagnostics,
             musicSourcesStore: musicSourcesStore,
             homeService: PublicHomeRepository.shared,
@@ -114,11 +116,12 @@ private enum PrismHomeRoute: Hashable {
     case radio
     case settings
     case onlineSources
+    case equalizer
 
     static func == (lhs: PrismHomeRoute, rhs: PrismHomeRoute) -> Bool {
         switch (lhs, rhs) {
         case (.section(let a), .section(let b)): return a.id == b.id
-        case (.search, .search), (.radio, .radio), (.settings, .settings), (.onlineSources, .onlineSources): return true
+        case (.search, .search), (.radio, .radio), (.settings, .settings), (.onlineSources, .onlineSources), (.equalizer, .equalizer): return true
         default: return false
         }
     }
@@ -132,6 +135,7 @@ private enum PrismHomeRoute: Hashable {
         case .radio: hasher.combine(2)
         case .settings: hasher.combine(3)
         case .onlineSources: hasher.combine(4)
+        case .equalizer: hasher.combine(5)
         }
     }
 }
@@ -139,6 +143,7 @@ private enum PrismHomeRoute: Hashable {
 private enum PrismLibraryRoute: Hashable {
     case settings
     case onlineSources
+    case equalizer
 }
 
 private enum PrismPlaylistRoute: Hashable {
@@ -153,6 +158,7 @@ private enum PrismMoreRoute: Hashable {
     case search
     case settings
     case onlineSources
+    case equalizer
 }
 
 private enum FullPlayFlightPhase: Equatable {
@@ -166,6 +172,7 @@ private enum FullPlayFlightPhase: Equatable {
 
 private struct PrismThemeHostView: View {
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var appState: PrismAppState
 
     /// Captures the true system color scheme when FullPlay is NOT overriding `.preferredColorScheme(.dark)`
@@ -184,6 +191,10 @@ private struct PrismThemeHostView: View {
     private var effectiveAppScheme: ColorScheme {
         if let preferredScheme { return preferredScheme }
         return didCaptureBaseScheme ? baseSystemScheme : systemColorScheme
+    }
+
+    private var animateThemeSwitch: Bool {
+        !reduceMotion && !appState.settings.reduceAnimations
     }
 
     var body: some View {
@@ -206,6 +217,22 @@ private struct PrismThemeHostView: View {
                     baseSystemScheme = newScheme
                     didCaptureBaseScheme = true
                 }
+            }
+            .onChange(of: effectiveAppScheme) { oldScheme, newScheme in
+                guard oldScheme != newScheme, animateThemeSwitch, !appState.isFullPlayPresented else { return }
+                #if canImport(UIKit)
+                let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+                let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+                if let keyWindow = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first {
+                    UIView.transition(
+                        with: keyWindow,
+                        duration: 0.38,
+                        options: [.transitionCrossDissolve, .allowAnimatedContent, .allowUserInteraction],
+                        animations: nil,
+                        completion: nil
+                    )
+                }
+                #endif
             }
     }
 }
@@ -343,11 +370,13 @@ public struct PrismRootShellView: View {
                 .allowsHitTesting(flightPhase == .closed)
 
                 // Full Play Overlay: shares exact PrismRootSpace safe-area origin (only backdrop ignores safe area)
+                // Defers TabView/Queue/Lyrics mounting during `.opening` zoom flight for zero-lag 120Hz entry!
                 if isFullPlayMounted {
                     FullPlayView(
                         hideArtwork: isHeroCoverFlying,
                         chromeOpacity: fullPlayChromeOpacity,
-                        controlsOpacity: fullPlayControlsOpacity
+                        controlsOpacity: fullPlayControlsOpacity,
+                        deferSecondaryPages: flightPhase == .opening
                     ) { pullOffsetY, activePage in
                         dismissFullPlay(pullOffsetY: pullOffsetY, activePage: activePage, in: rootProxy)
                     }
@@ -432,66 +461,35 @@ public struct PrismRootShellView: View {
                 }
             }
             .overlay(alignment: .top) {
-                VStack(spacing: 8) {
-                    // Scheme B: Luxury In-App Immersive Dynamic Island Pill
-                    if let event = appState.islandBannerEvent,
-                       !isFullPlayMounted,
-                       appState.settings.inAppIslandBannerEnabled {
-                        ImmersiveDynamicIslandPill(
-                            event: event,
-                            artworkImage: appState.fullPlayArtworkTrackId == event.trackId ? appState.fullPlayArtworkImage : nil,
-                            artworkRevision: appState.artworkRevision,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            onTap: {
-                                appState.dismissIslandBanner()
-                                openFullPlay(in: rootProxy)
-                            },
-                            onDismiss: {
-                                appState.dismissIslandBanner()
-                            }
-                        )
-                        .padding(.horizontal, 18)
-                        .padding(.top, 4)
-                        .transition(.move(edge: .top).combined(with: .scale(scale: 0.76, anchor: .top)).combined(with: .opacity))
-                    }
-
-                    if let notice = appState.notice, !notice.isEmpty {
-                        HStack(spacing: 10) {
-                            Text(notice)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(colors.onSurface)
-                                .lineLimit(2)
-                            Spacer(minLength: 4)
-                            Button {
-                                appState.dismissNotice()
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundStyle(colors.onSurfaceVariant)
-                                    .frame(width: 28, height: 28)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(PrismL10n.tr("关闭提示", "Dismiss"))
+                if let notice = appState.notice, !notice.isEmpty {
+                    HStack(spacing: 10) {
+                        Text(notice)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(colors.onSurface)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        Button {
+                            appState.dismissNotice()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .frame(width: 28, height: 28)
                         }
-                        .padding(.leading, 14)
-                        .padding(.trailing, 8)
-                        .padding(.vertical, 8)
-                        .prismLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), kind: .control)
-                        .padding(.horizontal, 18)
-                        .padding(.top, isFullPlayMounted ? 62 : 6)
-                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(PrismL10n.tr("关闭提示", "Dismiss"))
                     }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 8)
+                    .padding(.vertical, 8)
+                    .prismLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), kind: .control)
+                    .padding(.horizontal, 18)
+                    .padding(.top, isFullPlayMounted ? 62 : 10)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(20)
                 }
-                .zIndex(20)
             }
-            .animation(animate ? .spring(response: 0.38, dampingFraction: 0.80) : nil, value: appState.islandBannerEvent?.id)
             .animation(animate ? .easeInOut(duration: 0.22) : nil, value: appState.notice)
-            .onOpenURL { url in
-                if url.scheme?.lowercased() == "prismflow" && url.host?.lowercased() == "nowplaying" {
-                    appState.dismissIslandBanner()
-                    openFullPlay(in: rootProxy)
-                }
-            }
         }
         .sheet(item: $appState.activeSheet) { sheet in
             PrismSheetRouterView(sheet: sheet)
@@ -546,7 +544,8 @@ public struct PrismRootShellView: View {
                 case .settings:
                     SettingsView(
                         onBack: { if !homePath.isEmpty { homePath.removeLast() } },
-                        onOpenOnlineSources: { homePath.append(.onlineSources) }
+                        onOpenOnlineSources: { homePath.append(.onlineSources) },
+                        onOpenEqualizer: { homePath.append(.equalizer) }
                     )
                     .prismPushedScreen()
                 case .onlineSources:
@@ -554,6 +553,9 @@ public struct PrismRootShellView: View {
                         if !homePath.isEmpty { homePath.removeLast() }
                     }
                     .prismPushedScreen()
+                case .equalizer:
+                    EqualizerView(onBack: { if !homePath.isEmpty { homePath.removeLast() } })
+                        .prismPushedScreen()
                 }
             }
         }
@@ -592,7 +594,8 @@ public struct PrismRootShellView: View {
                 case .settings:
                     SettingsView(
                         onBack: { if !libraryPath.isEmpty { libraryPath.removeLast() } },
-                        onOpenOnlineSources: { libraryPath.append(.onlineSources) }
+                        onOpenOnlineSources: { libraryPath.append(.onlineSources) },
+                        onOpenEqualizer: { libraryPath.append(.equalizer) }
                     )
                     .prismPushedScreen()
                 case .onlineSources:
@@ -600,6 +603,9 @@ public struct PrismRootShellView: View {
                         if !libraryPath.isEmpty { libraryPath.removeLast() }
                     }
                     .prismPushedScreen()
+                case .equalizer:
+                    EqualizerView(onBack: { if !libraryPath.isEmpty { libraryPath.removeLast() } })
+                        .prismPushedScreen()
                 }
             }
         }
@@ -681,7 +687,8 @@ public struct PrismRootShellView: View {
                 case .settings:
                     SettingsView(
                         onBack: { if !morePath.isEmpty { morePath.removeLast() } },
-                        onOpenOnlineSources: { morePath.append(.onlineSources) }
+                        onOpenOnlineSources: { morePath.append(.onlineSources) },
+                        onOpenEqualizer: { morePath.append(.equalizer) }
                     )
                     .prismPushedScreen()
                 case .onlineSources:
@@ -689,6 +696,9 @@ public struct PrismRootShellView: View {
                         if !morePath.isEmpty { morePath.removeLast() }
                     }
                     .prismPushedScreen()
+                case .equalizer:
+                    EqualizerView(onBack: { if !morePath.isEmpty { morePath.removeLast() } })
+                        .prismPushedScreen()
                 }
             }
         }
@@ -756,7 +766,6 @@ public struct PrismRootShellView: View {
         flightToken &+= 1
         let token = flightToken
         appState.activeSheet = nil
-        appState.dismissIslandBanner()
 
         if !animate || dockCoverFrame.width <= 10 {
             hasStartedHeroFlight = false

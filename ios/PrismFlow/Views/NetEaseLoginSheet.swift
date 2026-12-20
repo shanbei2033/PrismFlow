@@ -194,10 +194,19 @@ public struct NetEaseLoginSheet: View {
                 Text(qrStatusText)
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(colors.onSurface)
+                    .multilineTextAlignment(.center)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
             .background(Capsule().fill(colors.surfaceVariant))
+
+            if let activeError = activeQrErrorMessage {
+                Text(activeError)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(colors.error)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 10)
+            }
 
             Text(PrismL10n.tr("打开网易云音乐 App 扫一扫上方二维码，或点击下方「保存 / 分享二维码」后在网易云音乐内相册识别登录。", "Scan with the NetEase Cloud Music app, or save/share the QR image to scan from Photos on this iPhone."))
                 .font(.system(size: 12.5))
@@ -238,6 +247,16 @@ public struct NetEaseLoginSheet: View {
         )
     }
 
+    private var activeQrErrorMessage: String? {
+        if let qrError, !qrError.isEmpty {
+            return qrError
+        }
+        if case .failed(let msg) = appState.netEaseAccount.state, !msg.isEmpty {
+            return msg
+        }
+        return nil
+    }
+
     private var qrStatusText: String {
         switch appState.netEaseAccount.state {
         case .waitingForScan:
@@ -248,8 +267,8 @@ public struct NetEaseLoginSheet: View {
             return PrismL10n.tr("登录成功", "Signed in")
         case .expired:
             return PrismL10n.tr("二维码已过期，请点击刷新", "QR code expired — tap Refresh")
-        case .failed(let msg):
-            return msg.isEmpty ? PrismL10n.tr("连接失败，请重试", "Connection failed — retry") : msg
+        case .failed:
+            return PrismL10n.tr("登录未完成，请重试或切换 Cookie 导入", "Sign-in failed — retry or use Cookie")
         case .disconnected:
             return qrLoading ? PrismL10n.tr("正在生成二维码…", "Generating QR code…") : PrismL10n.tr("等待扫码…", "Waiting for scan…")
         }

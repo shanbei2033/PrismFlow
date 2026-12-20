@@ -1,8 +1,5 @@
 import Foundation
 import XCTest
-#if canImport(ActivityKit)
-import ActivityKit
-#endif
 @testable import PrismFlow
 
 final class Round6CoreTests: XCTestCase {
@@ -154,161 +151,6 @@ final class Round6CoreTests: XCTestCase {
         XCTAssertEqual(challenge.expiresAt, expires)
     }
 
-    // MARK: - PrismLiveActivityAttributes
-
-    #if canImport(ActivityKit)
-    func testLiveActivityContentStateSerializationArtworkCapAnd4KBActivityKitBudget() throws {
-        let attributes = PrismLiveActivityAttributes(trackId: "netease:65528")
-        XCTAssertEqual(attributes.trackId, "netease:65528")
-        XCTAssertEqual(PrismLiveActivityAttributes.ContentState.maxCoverJPEGBytes, 2_400)
-
-        let baseTime = Date(timeIntervalSince1970: 1_750_000_000)
-        let maxValidBytes = Data(repeating: 0xFF, count: PrismLiveActivityAttributes.ContentState.maxCoverJPEGBytes)
-        let state = PrismLiveActivityAttributes.ContentState(
-            trackTitle: "十年",
-            artist: "陈奕迅",
-            isPlaying: true,
-            coverJPEGData: maxValidBytes,
-            accentHex: 0x38BDF8,
-            lyricLine: "如果那两个字没有颤抖",
-            elapsedSeconds: 45,
-            durationSeconds: 200,
-            updatedAt: baseTime
-        )
-        XCTAssertEqual(state.coverJPEGData?.count, PrismLiveActivityAttributes.ContentState.maxCoverJPEGBytes)
-        XCTAssertEqual(state.lyricLine, "如果那两个字没有颤抖")
-
-        // Codable round-trip (Base64URL eliminates `\/` JSON escaping even for 100% 0xFF bytes)
-        let encoded = try JSONEncoder().encode(state)
-        XCTAssertLessThanOrEqual(encoded.count, 4_096)
-        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("\\/"))
-        let decoded = try JSONDecoder().decode(PrismLiveActivityAttributes.ContentState.self, from: encoded)
-        XCTAssertEqual(decoded, state)
-
-        // Base64URL padding round-trip for non-multiple-of-3 byte lengths (remainder 1 and 2)
-        for length in [2_398, 2_399] {
-            let oddBytes = Data((0..<length).map { UInt8(($0 * 37) & 0xFF) })
-            let oddState = PrismLiveActivityAttributes.ContentState(
-                trackTitle: "Odd \(length)",
-                artist: "Artist",
-                isPlaying: true,
-                coverJPEGData: oddBytes,
-                updatedAt: baseTime
-            )
-            let oddEncoded = try JSONEncoder().encode(oddState)
-            XCTAssertLessThanOrEqual(oddEncoded.count, 4_096)
-            let oddDecoded = try JSONDecoder().decode(PrismLiveActivityAttributes.ContentState.self, from: oddEncoded)
-            XCTAssertEqual(oddDecoded.coverJPEGData, oddBytes)
-        }
-
-        // Worst-case CJK title/artist/lyric + max 2,400B JPEG MUST encode strictly <= 4,096 bytes (ActivityKit ceiling)
-        let worstCaseCJK = PrismLiveActivityAttributes.ContentState(
-            trackTitle: String(repeating: "繁", count: 120),
-            artist: String(repeating: "星", count: 100),
-            isPlaying: true,
-            coverJPEGData: maxValidBytes,
-            accentHex: 0xFFFFFF,
-            lyricLine: String(repeating: "韵", count: 160),
-            elapsedSeconds: 1234.56,
-            durationSeconds: 5678.91,
-            updatedAt: baseTime
-        )
-        XCTAssertEqual(worstCaseCJK.trackTitle.count, PrismLiveActivityAttributes.ContentState.maxTitleCharacters)
-        XCTAssertEqual(worstCaseCJK.artist.count, PrismLiveActivityAttributes.ContentState.maxArtistCharacters)
-        XCTAssertEqual(worstCaseCJK.lyricLine?.count, PrismLiveActivityAttributes.ContentState.maxLyricCharacters)
-        let encodedWorstCaseCJK = try JSONEncoder().encode(worstCaseCJK)
-        XCTAssertLessThanOrEqual(encodedWorstCaseCJK.count, 4_096)
-
-        // Worst-case 4-byte emoji strings + max 2,400B JPEG MUST also stay <= 4,096 bytes
-        let worstCaseEmoji = PrismLiveActivityAttributes.ContentState(
-            trackTitle: String(repeating: "🎵", count: 120),
-            artist: String(repeating: "🌟", count: 100),
-            isPlaying: true,
-            coverJPEGData: maxValidBytes,
-            accentHex: 0xFFFFFF,
-            lyricLine: String(repeating: "✨", count: 160),
-            elapsedSeconds: .nan,
-            durationSeconds: .infinity,
-            updatedAt: baseTime
-        )
-        XCTAssertEqual(worstCaseEmoji.elapsedSeconds, 0)
-        XCTAssertEqual(worstCaseEmoji.durationSeconds, 0)
-        let encodedWorstCaseEmoji = try JSONEncoder().encode(worstCaseEmoji)
-        XCTAssertLessThanOrEqual(encodedWorstCaseEmoji.count, 4_096)
-
-        // Oversized cover (> 2,400 bytes) must be dropped in init(...)
-        let oversizedBytes = Data(repeating: 0xD8, count: PrismLiveActivityAttributes.ContentState.maxCoverJPEGBytes + 1)
-        let oversizedState = PrismLiveActivityAttributes.ContentState(
-            trackTitle: "Big Art",
-            artist: "Artist",
-            isPlaying: false,
-            coverJPEGData: oversizedBytes,
-            lyricLine: "   ",
-            elapsedSeconds: -5,
-            durationSeconds: -10
-        )
-        XCTAssertNil(oversizedState.coverJPEGData)
-        XCTAssertNil(oversizedState.lyricLine)
-        XCTAssertEqual(oversizedState.elapsedSeconds, 0)
-        XCTAssertEqual(oversizedState.durationSeconds, 0)
-        XCTAssertEqual(oversizedState.progressFraction(at: baseTime), 0)
-
-        // Empty cover bytes also normalized to nil
-        let emptyArtState = PrismLiveActivityAttributes.ContentState(
-            trackTitle: "Empty Art",
-            artist: "Artist",
-            isPlaying: false,
-            coverJPEGData: Data()
-        )
-        XCTAssertNil(emptyArtState.coverJPEGData)
-
-        // Oversized cover & overlong CJK fields injected via raw JSON must also be clamped/dropped by init(from decoder:)
-        let oversizedBase64 = oversizedBytes.base64EncodedString()
-        let longTitle = String(repeating: "歌", count: 90)
-        let longArtist = String(repeating: "唱", count: 90)
-        let rawJSON = """
-        {
-          "trackTitle": "\(longTitle)",
-          "artist": "\(longArtist)",
-          "isPlaying": true,
-          "coverJPEGData": "\(oversizedBase64)",
-          "lyricLine": "  \\n  "
-        }
-        """
-        let decodedOversized = try JSONDecoder().decode(
-            PrismLiveActivityAttributes.ContentState.self,
-            from: Data(rawJSON.utf8)
-        )
-        XCTAssertEqual(decodedOversized.trackTitle.count, PrismLiveActivityAttributes.ContentState.maxTitleCharacters)
-        XCTAssertEqual(decodedOversized.artist.count, PrismLiveActivityAttributes.ContentState.maxArtistCharacters)
-        XCTAssertNil(decodedOversized.coverJPEGData)
-        XCTAssertNil(decodedOversized.lyricLine)
-
-        // Minimal legacy JSON decodeIfPresent
-        let minimalState = try JSONDecoder().decode(
-            PrismLiveActivityAttributes.ContentState.self,
-            from: Data("{}".utf8)
-        )
-        XCTAssertEqual(minimalState.trackTitle, "")
-        XCTAssertEqual(minimalState.accentHex, 0x7C6FF6)
-        XCTAssertFalse(minimalState.isPlaying)
-
-        // Deterministic progressFraction when playing vs paused
-        XCTAssertEqual(state.progressFraction(at: baseTime.addingTimeInterval(55)), 0.5, accuracy: 0.0001)
-        XCTAssertEqual(state.progressFraction(at: baseTime.addingTimeInterval(500)), 1.0, accuracy: 0.0001)
-
-        let pausedState = PrismLiveActivityAttributes.ContentState(
-            trackTitle: "Paused",
-            artist: "Artist",
-            isPlaying: false,
-            elapsedSeconds: 50,
-            durationSeconds: 200,
-            updatedAt: baseTime
-        )
-        XCTAssertEqual(pausedState.progressFraction(at: baseTime.addingTimeInterval(100)), 0.25, accuracy: 0.0001)
-    }
-    #endif
-
     // MARK: - 8-Group Mainland China MusicSourcesStore
 
     func testMusicSourcesEightBuiltInMainlandChinaGroupsAndMigration() throws {
@@ -373,28 +215,20 @@ final class Round6CoreTests: XCTestCase {
         XCTAssertTrue(migrated.groups.contains(where: { $0.id == "custom-user-1" && !$0.builtIn && $0.enabled }))
     }
 
-    // MARK: - AppSettings Round 6 Dynamic Island & Live Activity Toggles
+    // MARK: - AppSettings Backwards Compatibility with Removed Legacy Keys
 
-    func testAppSettingsLiveActivityAndInAppIslandDefaultsAndPersistence() throws {
-        let suiteName = "PrismFlowRound6Settings-\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
-        XCTAssertTrue(legacy.liveActivityEnabled)
-        XCTAssertTrue(legacy.inAppIslandBannerEnabled)
-
-        let store = AppSettingsStore(userDefaults: defaults)
-        XCTAssertTrue(store.settings.liveActivityEnabled)
-        XCTAssertTrue(store.settings.inAppIslandBannerEnabled)
-
-        store.update {
-            $0.liveActivityEnabled = false
-            $0.inAppIslandBannerEnabled = false
+    func testAppSettingsIgnoresRemovedLegacyLiveActivityKeysCleanly() throws {
+        let legacyJSON = """
+        {
+          "themeMode": "light",
+          "lyricFontSizePt": 34,
+          "liveActivityEnabled": true,
+          "inAppIslandBannerEnabled": false
         }
-
-        let reloaded = AppSettingsStore(userDefaults: defaults)
-        XCTAssertFalse(reloaded.settings.liveActivityEnabled)
-        XCTAssertFalse(reloaded.settings.inAppIslandBannerEnabled)
+        """
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decoded.themeMode, .light)
+        XCTAssertEqual(decoded.lyricFontSizePt, 34)
+        XCTAssertTrue(decoded.liquidGlassEnabled)
     }
 }

@@ -41,6 +41,9 @@ public struct FullPlayView: View {
     public let hideArtwork: Bool
     public let chromeOpacity: Double
     public let controlsOpacity: Double
+    /// Defers mounting heavy secondary pages (`TabView(.page)` / `QueuePage` / `WordLyricView`)
+    /// during the 360ms `.opening` zoom flight so entering FullPlay stays locked at 120Hz with zero hitch!
+    public let deferSecondaryPages: Bool
     public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
 
     /// 0 = Queue, 1 = Cover, 2 = Lyrics
@@ -49,18 +52,36 @@ public struct FullPlayView: View {
     @State private var isPulling: Bool = false
     @State private var wideSplitOptIn: Bool = false
     @State private var showMoreMenu: Bool = false
+    @State private var showEqualizerSheet: Bool = false
     @State private var queueActionIndex: Int?
     @State private var hasTriggeredDismiss: Bool = false
+
+    // Explicit outgoing snapshot stage so rapid Next -> Prev reversals ALWAYS glide in strictly opposite
+    // directions with outgoing track artwork intact (zero same-side collision, zero blank purple flash!)
+    @State private var lastShownTrackId: String?
+    @State private var lastShownImage: UIImage?
+    @State private var lastShownTitle: String = ""
+    @State private var lastShownArtist: String = ""
+    @State private var outgoingImage: UIImage?
+    @State private var outgoingSeed: String?
+    @State private var outgoingTitle: String = ""
+    @State private var outgoingArtist: String = ""
+    @State private var activeSlideSign: CGFloat = 0
+    @State private var coverProgress: CGFloat = 1.0
+    @State private var titleProgress: CGFloat = 1.0
+    @State private var trackAnimToken: Int = 0
 
     public init(
         hideArtwork: Bool = false,
         chromeOpacity: Double = 1.0,
         controlsOpacity: Double = 1.0,
+        deferSecondaryPages: Bool = false,
         onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
     ) {
         self.hideArtwork = hideArtwork
         self.chromeOpacity = chromeOpacity
         self.controlsOpacity = controlsOpacity
+        self.deferSecondaryPages = deferSecondaryPages
         self.onDismiss = onDismiss
     }
 
@@ -141,12 +162,24 @@ public struct FullPlayView: View {
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        WordLyricView(isActivePage: true) {
-                            openLyricTools()
+                        if !deferSecondaryPages {
+                            WordLyricView(isActivePage: true) {
+                                openLyricTools()
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.bottom, bottomInset)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.bottom, bottomInset)
                     }
+                } else if deferSecondaryPages {
+                    // Ultra-lightweight Frame-0 Cover layout during `.opening` zoom flight:
+                    // exact same frame & geometry as TabView page 1, ZERO UIPageViewController / Queue / Lyrics hitch!
+                    coverPage(
+                        compact: false,
+                        containerSize: CGSize(width: max(size.width - horizontalInset * 2, 240), height: pageHeight),
+                        bottomInset: bottomInset,
+                        dismissThreshold: dismissThreshold
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     TabView(selection: $currentPage) {
                         queuePage(bottomInset: bottomInset)
@@ -176,7 +209,7 @@ public struct FullPlayView: View {
                 // so the Dynamic Island & home indicator are bathed in fluid color while topHeader stays below status bar!
                 AmbientFluidBackdrop(
                     mesh: appState.fullPlayMesh,
-                    movingAllowed: !isPulling && chromeOpacity > 0.9,
+                    movingAllowed: !isPulling && !deferSecondaryPages && chromeOpacity > 0.9,
                     scrimAlpha: backdropScrimAlpha(isSplit: isSplit),
                     landscape: isWide
                 )
@@ -211,14 +244,29 @@ public struct FullPlayView: View {
                 Button(PrismL10n.tr("手动挑选歌词", "Pick online lyrics")) {
                     appState.activeSheet = .pickLyrics(track: track)
                 }
+                Button(PrismL10n.tr("10 段均衡器", "10-Band Equalizer")) {
+                    showEqualizerSheet = true
+                }
                 Button(PrismL10n.tr("添加到歌单", "Add to playlist")) {
                     appState.activeSheet = .addToPlaylist(track: track)
                 }
                 Button(appState.isFavorite(track.id) ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite")) {
                     appState.toggleFavorite(track)
                 }
+            } else {
+                Button(PrismL10n.tr("10 段均衡器", "10-Band Equalizer")) {
+                    showEqualizerSheet = true
+                }
             }
             Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) {}
+        }
+        .sheet(isPresented: $showEqualizerSheet) {
+            EqualizerView(isSheet: true)
+                .environmentObject(appState)
+                .environment(\.prismColors, PrismPaletteColors.dark)
+                .environment(\.colorScheme, .dark)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
         }
         .confirmationDialog(
             queueActionTrackTitle,
@@ -409,12 +457,44 @@ public struct FullPlayView: View {
                     }
                 )
 
+                let trackIdentity = track?.id ?? "PrismFlow"
+                let currentImage: UIImage? = (appState.fullPlayArtworkTrackId == track?.id) ? appState.fullPlayArtworkImage : nil
+                let currentTitle = track?.title.isEmpty == false
+                    ? (track?.title ?? "")
+                    : PrismL10n.tr("未知曲目", "Unknown track")
+                let currentArtist = track?.artist ?? ""
+                let isSwitching = outgoingSeed != nil && (coverProgress < 0.999 || titleProgress < 0.999)
+                let coverOffsetIn: CGFloat = isSwitching ? (activeSlideSign * 44.0 * (1.0 - coverProgress)) : 0
+                let coverOffsetOut: CGFloat = -activeSlideSign * 44.0 * coverProgress
+                let coverScaleIn: CGFloat = isSwitching ? (0.90 + 0.10 * coverProgress) : 1.0
+                let coverScaleOut: CGFloat = 1.0 - 0.10 * coverProgress
+                let titleOffsetIn: CGFloat = isSwitching ? (activeSlideSign * 18.0 * (1.0 - titleProgress)) : 0
+                let titleOffsetOut: CGFloat = -activeSlideSign * 18.0 * titleProgress
+
                 VStack(spacing: compact ? 10 : 20) {
-                    FullPlayArtworkView(
-                        image: appState.fullPlayArtworkImage,
-                        seed: track?.id ?? "PrismFlow",
-                        cornerRadius: 18
-                    )
+                    // Stationary outer frame emits PrismFullPlayCoverFrameKey cleanly while outgoing & incoming
+                    // layers glide strictly in opposite directions even on rapid Next -> Prev reversals!
+                    ZStack {
+                        if let outSeed = outgoingSeed, coverProgress < 0.999 {
+                            FullPlayArtworkView(
+                                image: outgoingImage,
+                                seed: outSeed,
+                                cornerRadius: 18
+                            )
+                            .offset(x: animate ? coverOffsetOut : 0)
+                            .scaleEffect(animate ? coverScaleOut : 1.0)
+                            .opacity(Double(max(0, 1.0 - coverProgress)))
+                        }
+
+                        FullPlayArtworkView(
+                            image: currentImage,
+                            seed: trackIdentity,
+                            cornerRadius: 18
+                        )
+                        .offset(x: animate ? coverOffsetIn : 0)
+                        .scaleEffect(animate ? coverScaleIn : 1.0)
+                        .opacity(isSwitching ? Double(min(max(coverProgress, 0), 1)) : 1.0)
+                    }
                     .frame(width: artSize, height: artSize)
                     .opacity(hideArtwork ? 0 : 1)
                     .background(
@@ -429,27 +509,117 @@ public struct FullPlayView: View {
                     )
                     .allowsHitTesting(false)
 
-                    VStack(spacing: 4) {
-                        Text(
-                            track?.title.isEmpty == false
-                                ? (track?.title ?? "")
-                                : PrismL10n.tr("未知曲目", "Unknown track")
-                        )
-                        .font(.system(size: compact ? 21 : 26, weight: .bold))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
+                    ZStack {
+                        if outgoingSeed != nil, titleProgress < 0.999 {
+                            VStack(spacing: 4) {
+                                Text(outgoingTitle)
+                                    .font(.system(size: compact ? 21 : 26, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2)
 
-                        if let artist = track?.artist, !artist.isEmpty {
-                            Text(artist)
-                                .font(.system(size: compact ? 13 : 16, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.84))
-                                .lineLimit(1)
+                                if !outgoingArtist.isEmpty {
+                                    Text(outgoingArtist)
+                                        .font(.system(size: compact ? 13 : 16, weight: .medium))
+                                        .foregroundStyle(Color.white.opacity(0.84))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .offset(x: animate ? titleOffsetOut : 0)
+                            .opacity(Double(max(0, 1.0 - titleProgress)))
                         }
+
+                        VStack(spacing: 4) {
+                            Text(currentTitle)
+                                .font(.system(size: compact ? 21 : 26, weight: .bold))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+
+                            if !currentArtist.isEmpty {
+                                Text(currentArtist)
+                                    .font(.system(size: compact ? 13 : 16, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.84))
+                                    .lineLimit(1)
+                            }
+                        }
+                        .offset(x: animate ? titleOffsetIn : 0)
+                        .opacity(isSwitching ? Double(min(max(titleProgress, 0), 1)) : 1.0)
                     }
                     .padding(.horizontal, 12)
                     .opacity(controlsOpacity)
                     .allowsHitTesting(false)
+                }
+                .onAppear {
+                    lastShownTrackId = track?.id
+                    lastShownImage = currentImage
+                    lastShownTitle = currentTitle
+                    lastShownArtist = currentArtist
+                }
+                .onChange(of: appState.fullPlayArtworkImage) { _, newImg in
+                    if appState.fullPlayArtworkTrackId == track?.id {
+                        lastShownImage = newImg
+                    }
+                }
+                .onChange(of: track?.id) { oldId, newId in
+                    guard let newId, newId != oldId, let prevId = lastShownTrackId, prevId != newId else {
+                        lastShownTrackId = newId
+                        lastShownImage = currentImage
+                        lastShownTitle = currentTitle
+                        lastShownArtist = currentArtist
+                        return
+                    }
+                    let sign: CGFloat = {
+                        switch appState.lastTrackTransitionDirection {
+                        case .forward: return 1.0
+                        case .backward: return -1.0
+                        case .neutral: return 0.0
+                        }
+                    }()
+                    trackAnimToken &+= 1
+                    let token = trackAnimToken
+
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        outgoingSeed = prevId
+                        outgoingImage = lastShownImage
+                        outgoingTitle = lastShownTitle
+                        outgoingArtist = lastShownArtist
+                        activeSlideSign = sign
+                        coverProgress = 0.0
+                        titleProgress = 0.0
+                    }
+
+                    lastShownTrackId = newId
+                    lastShownImage = currentImage
+                    lastShownTitle = currentTitle
+                    lastShownArtist = currentArtist
+
+                    DispatchQueue.main.async {
+                        guard trackAnimToken == token else { return }
+                        if animate {
+                            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                                coverProgress = 1.0
+                            } completion: {
+                                guard trackAnimToken == token else { return }
+                                outgoingSeed = nil
+                                outgoingImage = nil
+                            }
+                            withAnimation(.spring(response: 0.40, dampingFraction: 0.86).delay(0.035)) {
+                                titleProgress = 1.0
+                            }
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                coverProgress = 1.0
+                                titleProgress = 1.0
+                            } completion: {
+                                guard trackAnimToken == token else { return }
+                                outgoingSeed = nil
+                                outgoingImage = nil
+                            }
+                        }
+                    }
                 }
             }
 
@@ -480,8 +650,16 @@ public struct FullPlayView: View {
                     .buttonStyle(PrismPressScaleButtonStyle())
                     .accessibilityLabel(PrismL10n.tr("播放队列", "Up Next"))
 
-                    AirPlayRoutePickerView(tintColor: .white)
-                        .frame(width: 44, height: 44)
+                    if deferSecondaryPages {
+                        // Avoid synchronous AVRoutePickerView CoreMedia query (~10ms) on Frame 0 of .opening!
+                        Image(systemName: "airplayaudio")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.82))
+                            .frame(width: 44, height: 44)
+                    } else {
+                        AirPlayRoutePickerView(tintColor: .white)
+                            .frame(width: 44, height: 44)
+                    }
 
                     Button {
                         withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
@@ -639,7 +817,7 @@ public struct FullPlayView: View {
                             let isCurrent = index == appState.playbackState.currentIndex
                             HStack(spacing: 12) {
                                 Button {
-                                    appState.playbackEngine.playQueueIndex(index)
+                                    appState.playQueueIndex(index)
                                 } label: {
                                     HStack(spacing: 12) {
                                         ArtworkImageView(

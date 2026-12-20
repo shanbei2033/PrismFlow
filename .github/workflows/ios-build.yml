@@ -89,43 +89,20 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM=""
 
-      - name: Package Dual IPAs (LiveIsland + Standard)
+      - name: Package PrismFlow-iOS.ipa
         run: |
           APP_PATH="ios/build/DerivedDataDevice/Build/Products/Release-iphoneos/PrismFlow.app"
-          APPEX_PATH="$APP_PATH/PlugIns/PrismFlowLiveActivity.appex"
           if [ ! -d "$APP_PATH" ]; then
             echo "Error: Built app not found at $APP_PATH"
             find ios/build/DerivedDataDevice -maxdepth 5
             exit 1
           fi
-          if [ ! -d "$APPEX_PATH" ]; then
-            echo "Error: Embedded Live Activity extension not found at $APPEX_PATH"
-            find "$APP_PATH" -maxdepth 3
-            exit 1
-          fi
-
-          # 1. PrismFlow-iOS-LiveIsland.ipa (with System Dynamic Island Widget Extension)
-          rm -rf ios/build/LiveIslandStage ios/build/PrismFlow-iOS-LiveIsland.ipa
-          mkdir -p ios/build/LiveIslandStage/Payload
-          cp -R "$APP_PATH" ios/build/LiveIslandStage/Payload/PrismFlow.app
-          (cd ios/build/LiveIslandStage && zip -qr ../PrismFlow-iOS-LiveIsland.ipa Payload)
-
-          # 2. PrismFlow-iOS.ipa (single-bundle without PlugIns/ for 1-App-ID free Apple ID sideloading)
-          rm -rf ios/build/StandardStage ios/build/PrismFlow-iOS.ipa
-          mkdir -p ios/build/StandardStage/Payload
-          cp -R "$APP_PATH" ios/build/StandardStage/Payload/PrismFlow.app
-          rm -rf ios/build/StandardStage/Payload/PrismFlow.app/PlugIns
-          (cd ios/build/StandardStage && zip -qr ../PrismFlow-iOS.ipa Payload)
-
-          ls -lh ios/build/PrismFlow-iOS-LiveIsland.ipa ios/build/PrismFlow-iOS.ipa
-          shasum -a 256 ios/build/PrismFlow-iOS-LiveIsland.ipa ios/build/PrismFlow-iOS.ipa
-
-      - name: Upload PrismFlow-iOS-LiveIsland.ipa workflow artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: PrismFlow-iOS-LiveIsland-ipa
-          path: ios/build/PrismFlow-iOS-LiveIsland.ipa
-          retention-days: 30
+          rm -rf ios/build/Payload ios/build/PrismFlow-iOS.ipa
+          mkdir -p ios/build/Payload
+          cp -R "$APP_PATH" ios/build/Payload/PrismFlow.app
+          (cd ios/build && zip -qr PrismFlow-iOS.ipa Payload)
+          ls -lh ios/build/PrismFlow-iOS.ipa
+          shasum -a 256 ios/build/PrismFlow-iOS.ipa
 
       - name: Upload PrismFlow-iOS.ipa workflow artifact
         uses: actions/upload-artifact@v4
@@ -134,20 +111,19 @@ jobs:
           path: ios/build/PrismFlow-iOS.ipa
           retention-days: 30
 
-      - name: Publish ios-latest GitHub prerelease (Dual IPA)
+      - name: Publish ios-latest GitHub prerelease
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="ios-latest"
           TITLE="PrismFlow iOS (Latest)"
           SHORT_SHA="${GITHUB_SHA::7}"
-          NOTES="Automated iOS unsigned IPA builds from commit \`${SHORT_SHA}\` on \`${GITHUB_REF_NAME}\` ($(xcodebuild -version | head -n 1)).\n\n- **With System Dynamic Island & Lock Screen Live Activity**: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS-LiveIsland.ipa\n- **Standard Single-Bundle (1 App ID for free Apple ID sideloading)**: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS.ipa"
+          NOTES="Automated iOS unsigned IPA build from commit \`${SHORT_SHA}\` on \`${GITHUB_REF_NAME}\` ($(xcodebuild -version | head -n 1)).\n\nDirect download: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS.ipa"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" ios/build/PrismFlow-iOS-LiveIsland.ipa ios/build/PrismFlow-iOS.ipa --clobber
+            gh release upload "$TAG" ios/build/PrismFlow-iOS.ipa --clobber
             gh release edit "$TAG" --target "${GITHUB_SHA}" --title "$TITLE" --notes "$(printf '%b' "$NOTES")" --prerelease
           else
-            gh release create "$TAG" ios/build/PrismFlow-iOS-LiveIsland.ipa ios/build/PrismFlow-iOS.ipa --target "${GITHUB_SHA}" --title "$TITLE" --notes "$(printf '%b' "$NOTES")" --prerelease
+            gh release create "$TAG" ios/build/PrismFlow-iOS.ipa --target "${GITHUB_SHA}" --title "$TITLE" --notes "$(printf '%b' "$NOTES")" --prerelease
           fi
           echo "Release URL: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
-          echo "Direct LiveIsland IPA URL: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS-LiveIsland.ipa"
-          echo "Direct Standard IPA URL: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS.ipa"
+          echo "Direct IPA URL: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS.ipa"

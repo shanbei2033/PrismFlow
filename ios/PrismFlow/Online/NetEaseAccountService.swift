@@ -25,24 +25,27 @@ public struct NetEaseQrPollOutcome: Equatable, Sendable {
 public enum NetEaseAccountError: Error, LocalizedError, Sendable {
     case networkUnavailable
     case invalidChallengeResponse
+    case httpFailure(Int)
     case invalidCookie
 
     public var errorDescription: String? {
         switch self {
         case .networkUnavailable: return "网络不可用，无法连接网易云音乐"
         case .invalidChallengeResponse: return "未能获取网易云登录二维码，请稍后重试"
+        case .httpFailure(let code): return "网易云登录服务返回异常（HTTP \(code)），请稍后重试"
         case .invalidCookie: return "未检测到有效的 MUSIC_U 登录凭证"
         }
     }
 }
 
-private let netEaseAllowedCookieKeys: Set<String> = ["music_u", "__csrf", "nmtid"]
-private let netEaseCookieAttrKeys: Set<String> = [
-    "path", "domain", "expires", "max-age", "samesite", "httponly", "secure", "priority", "partitioned"
-]
+private let netEaseAllowedCookieKeys: Set<String> = ["music_u", "music_a", "__csrf", "nmtid"]
+private let netEaseCookiePairRegex = try! NSRegularExpression(
+    pattern: #"(?:^|[,;\s])(MUSIC_U|MUSIC_A|__csrf|NMTID)=([^;,\r\n]+)"#,
+    options: .caseInsensitive
+)
 
-/// Extracts and canonicalizes NetEase authentication cookies (`MUSIC_U`, `__csrf`, `NMTID`) from:
-/// - HTTP `Set-Cookie` headers
+/// Extracts and canonicalizes NetEase authentication cookies (`MUSIC_U`, `MUSIC_A`, `__csrf`, `NMTID`) from:
+/// - HTTP `Set-Cookie` headers (handling multi-cookie comma-joins & `Expires=Wed, ...` commas safely)
 /// - JSON `cookie` string returned by NetEase QR poll `803`
 /// - User-pasted full cookie header (`MUSIC_U=...; __csrf=...`)
 /// - Bare `MUSIC_U` token value pasted directly without key prefix
@@ -61,44 +64,40 @@ public func extractNetEaseCookies(from rawSources: [String]) -> String? {
             continue
         }
 
-        // Split on ';' and newlines (and strip attribute clauses safely even if Expires contains commas).
-        let segments = sanitized
-            .replacingOccurrences(of: "\n", with: ";")
-            .split(separator: ";")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let range = NSRange(sanitized.startIndex..<sanitized.endIndex, in: sanitized)
+        for match in netEaseCookiePairRegex.matches(in: sanitized, range: range) {
+            guard let keyRange = Range(match.range(at: 1), in: sanitized),
+                  let valRange = Range(match.range(at: 2), in: sanitized) else { continue }
+            let rawKey = String(sanitized[keyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawVal = String(sanitized[valRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerKey = rawKey.lowercased()
+            let lowerVal = rawVal.lowercased()
+            guard netEaseAllowedCookieKeys.contains(lowerKey),
+                  !rawVal.isEmpty,
+                  lowerVal != "deleted",
+                  lowerVal != "null" else { continue }
 
-        for segment in segments where !segment.isEmpty {
-            // Handle comma-joined Set-Cookie headers where another cookie starts after a comma (e.g. "..., MUSIC_U=...").
-            let subParts: [String]
-            if segment.contains(",") && segment.contains("=") {
-                subParts = segment.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            } else {
-                subParts = [segment]
+            let canonicalName: String
+            switch lowerKey {
+            case "music_u": canonicalName = "MUSIC_U"
+            case "music_a": canonicalName = "MUSIC_A"
+            case "__csrf": canonicalName = "__csrf"
+            case "nmtid": canonicalName = "NMTID"
+            default: canonicalName = rawKey
             }
-            for part in subParts {
-                guard let eqIdx = part.firstIndex(of: "=") else { continue }
-                let rawKey = String(part[..<eqIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let rawVal = String(part[part.index(after: eqIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                let lowerKey = rawKey.lowercased()
-                if netEaseCookieAttrKeys.contains(lowerKey) || rawVal.isEmpty { continue }
-                guard netEaseAllowedCookieKeys.contains(lowerKey) else { continue }
-                let canonicalName: String
-                switch lowerKey {
-                case "music_u": canonicalName = "MUSIC_U"
-                case "__csrf": canonicalName = "__csrf"
-                case "nmtid": canonicalName = "NMTID"
-                default: canonicalName = rawKey
-                }
-                collected[lowerKey] = (canonicalName, rawVal)
-            }
+            collected[lowerKey] = (canonicalName, rawVal)
         }
     }
 
+    // Require MUSIC_U for an authenticated user session (MUSIC_A alone is an anonymous visitor token).
     guard let musicU = collected["music_u"], !musicU.value.isEmpty else {
         return nil
     }
 
     var ordered: [String] = ["\(musicU.name)=\(musicU.value)"]
+    if let musicA = collected["music_a"] {
+        ordered.append("\(musicA.name)=\(musicA.value)")
+    }
     if let csrf = collected["__csrf"] {
         ordered.append("\(csrf.name)=\(csrf.value)")
     }
@@ -136,7 +135,9 @@ public func parseNetEaseQrPollResponse(data: Data, setCookieHeaders: [String] = 
     let container = (root["data"] as? [String: Any]) ?? root
     let profileObj = container["profile"] as? [String: Any]
     let nickname = usefulTag(jsonString(profileObj?["nickname"]))
+        ?? usefulTag(jsonString(container["nickname"]))
     let avatarUrl = normalizeOnlineMediaURL(jsonString(profileObj?["avatarUrl"]))
+        ?? normalizeOnlineMediaURL(jsonString(container["avatarUrl"]))
 
     switch code {
     case 800:
@@ -201,10 +202,15 @@ public func parseNetEaseAccountProfile(data: Data) -> NetEaseAccountProfile? {
 public final class NetEaseAccountService: NetEaseAccountServiceProtocol, @unchecked Sendable {
     public static let shared = NetEaseAccountService()
 
-    private static let qrUnikeyEndpoint = "https://interface.music.163.com/api/login/qrcode/unikey"
-    private static let qrPollEndpoint = "https://interface.music.163.com/api/login/qrcode/client/login"
+    public static let qrUnikeyEndpoint = "https://interface.music.163.com/api/login/qrcode/unikey"
+    public static let qrPollEndpoint = "https://interface.music.163.com/api/login/qrcode/client/login"
+    public static let qrChallengeFormBody = "type=3"
     private static let accountGetEndpoint = "https://interface.music.163.com/api/nuser/account/get"
     private static let tokenRefreshEndpoint = "https://interface.music.163.com/api/login/token/refresh"
+
+    public static func qrPollFormBody(key: String) -> String {
+        "key=\(urlEncodeQueryComponent(key))&type=3"
+    }
 
     private enum AccountProfileFetchOutcome: Sendable {
         case valid(NetEaseAccountProfile)
@@ -272,15 +278,21 @@ public final class NetEaseAccountService: NetEaseAccountServiceProtocol, @unchec
         guard let url = URL(string: Self.qrUnikeyEndpoint) else {
             throw NetEaseAccountError.invalidChallengeResponse
         }
-        // Match Desktop OnlineAccountService.cs: form parameters strictly in POST body (never duplicated in URL query string).
+        // Match Desktop OnlineAccountService.cs: type=3 form parameter strictly in POST body (never duplicated in URL query string).
         var request = Self.baseRequest(url: url, method: "POST")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data("type=3".utf8)
+        request.httpBody = Data(Self.qrChallengeFormBody.utf8)
 
         let (data, http) = try await send(request)
-        guard (200...299).contains(http.statusCode),
-              let key = parseNetEaseQrKeyResponse(data: data) else {
-            throw NetEaseAccountError.invalidChallengeResponse
+        guard (200...299).contains(http.statusCode) else {
+            let err = NetEaseAccountError.httpFailure(http.statusCode)
+            publish(NetEaseAccountSnapshot(state: .failed(err.localizedDescription), profile: snapshot.profile, lastVerifiedAtMs: snapshot.lastVerifiedAtMs))
+            throw err
+        }
+        guard let key = parseNetEaseQrKeyResponse(data: data) else {
+            let err = NetEaseAccountError.invalidChallengeResponse
+            publish(NetEaseAccountSnapshot(state: .failed(err.localizedDescription), profile: snapshot.profile, lastVerifiedAtMs: snapshot.lastVerifiedAtMs))
+            throw err
         }
 
         let qrURL = "https://music.163.com/login?codekey=\(urlEncodeQueryComponent(key))"
@@ -297,17 +309,17 @@ public final class NetEaseAccountService: NetEaseAccountServiceProtocol, @unchec
         let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty,
               let url = URL(string: Self.qrPollEndpoint) else {
-            return publish(NetEaseAccountSnapshot(state: .failed("二维码参数无效")))
+            return publish(NetEaseAccountSnapshot(state: .failed("二维码参数无效，请点击刷新")))
         }
 
         var request = Self.baseRequest(url: url, method: "POST")
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data("key=\(urlEncodeQueryComponent(trimmedKey))&type=3".utf8)
+        request.httpBody = Data(Self.qrPollFormBody(key: trimmedKey).utf8)
 
         do {
             let (data, http) = try await send(request)
             guard (200...299).contains(http.statusCode) else {
-                return publish(NetEaseAccountSnapshot(state: .failed("登录服务返回 HTTP \(http.statusCode)")))
+                return publish(NetEaseAccountSnapshot(state: .failed("登录服务返回 HTTP \(http.statusCode)，请稍后重试")))
             }
             let cookieHeaders = Self.extractSetCookieStrings(from: http, url: url)
             let outcome = parseNetEaseQrPollResponse(data: data, setCookieHeaders: cookieHeaders)
@@ -315,13 +327,21 @@ public final class NetEaseAccountService: NetEaseAccountServiceProtocol, @unchec
             switch outcome.state {
             case .authenticated:
                 guard let cookieHeader = outcome.cookieHeader else {
-                    return publish(NetEaseAccountSnapshot(state: .failed("未获取到有效登录凭证")))
+                    return publish(NetEaseAccountSnapshot(state: .failed("未获取到有效登录凭证，请重新扫码")))
                 }
                 credentialStore.saveCookie(cookieHeader)
-                let fetchedProfile: NetEaseAccountProfile?
-                if case let .valid(p) = await fetchAccountProfile(cookieHeader: cookieHeader) {
+                var fetchedProfile: NetEaseAccountProfile?
+                let firstProfileFetch = await fetchAccountProfile(cookieHeader: cookieHeader)
+                switch firstProfileFetch {
+                case .valid(let p):
                     fetchedProfile = p
-                } else {
+                case .networkError:
+                    // Retry profile fetch once after 350ms so a newly signed-in VIP user doesn't land with vipType: 0 on a brief blip.
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    if case let .valid(p) = await fetchAccountProfile(cookieHeader: cookieHeader) {
+                        fetchedProfile = p
+                    }
+                case .invalidSession:
                     fetchedProfile = nil
                 }
                 let effectiveProfile = fetchedProfile ?? NetEaseAccountProfile(
@@ -332,6 +352,9 @@ public final class NetEaseAccountService: NetEaseAccountServiceProtocol, @unchec
                 )
                 credentialStore.saveProfile(effectiveProfile)
                 OnlinePlaybackResolver.shared.invalidateCache()
+                OnlineLookupDiagnostics.shared.record(OnlineLookupDiagnostic(
+                    provider: "netease-auth", status: 200, parse: "valid", failure: .none
+                ))
                 return publish(NetEaseAccountSnapshot(
                     state: .authenticated,
                     profile: effectiveProfile,
@@ -355,8 +378,15 @@ public final class NetEaseAccountService: NetEaseAccountServiceProtocol, @unchec
             }
         } catch is CancellationError {
             return snapshot
+        } catch let urlError as URLError where urlError.code == .cancelled || urlError.code == .networkConnectionLost || urlError.code == .timedOut {
+            // Switching to NetEase App on the same iPhone briefly suspends background sockets; keep waiting/scanned state cleanly.
+            let current = snapshot
+            if current.state == .waitingForScan || current.state == .scanned {
+                return current
+            }
+            return publish(NetEaseAccountSnapshot(state: .failed("网络连接中断，请返回重试")))
         } catch {
-            return publish(NetEaseAccountSnapshot(state: .failed("网络请求失败，请重试")))
+            return publish(NetEaseAccountSnapshot(state: .failed("网络请求失败，请检查网络后重试")))
         }
     }
 
@@ -520,10 +550,17 @@ public final class NetEaseAccountService: NetEaseAccountServiceProtocol, @unchec
         var out: [String] = []
         if let stringHeaders = http.allHeaderFields as? [String: String] {
             let parsed = HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url)
-            for cookie in parsed {
-                out.append("\(cookie.name)=\(cookie.value)")
+            if !parsed.isEmpty {
+                let now = Date()
+                for cookie in parsed {
+                    if let expires = cookie.expiresDate, expires <= now { continue }
+                    if cookie.value.isEmpty || cookie.value.lowercased() == "deleted" { continue }
+                    out.append("\(cookie.name)=\(cookie.value)")
+                }
+                return out
             }
         }
+        // Only fall back to raw Set-Cookie header when HTTPCookie parsing yielded no entries.
         if let raw = http.value(forHTTPHeaderField: "Set-Cookie"), !raw.isEmpty {
             out.append(raw)
         }

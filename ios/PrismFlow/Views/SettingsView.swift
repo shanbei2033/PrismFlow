@@ -52,6 +52,7 @@ public struct SettingsView: View {
 
     public let onBack: (() -> Void)?
     public let onOpenOnlineSources: () -> Void
+    public let onOpenEqualizer: () -> Void
 
     @State private var cacheLimitText = ""
     @State private var showFolderPicker = false
@@ -63,10 +64,12 @@ public struct SettingsView: View {
 
     public init(
         onBack: (() -> Void)? = nil,
-        onOpenOnlineSources: @escaping () -> Void = {}
+        onOpenOnlineSources: @escaping () -> Void = {},
+        onOpenEqualizer: @escaping () -> Void = {}
     ) {
         self.onBack = onBack
         self.onOpenOnlineSources = onOpenOnlineSources
+        self.onOpenEqualizer = onOpenEqualizer
     }
 
     private var parsedCacheLimit: Double? {
@@ -146,46 +149,53 @@ public struct SettingsView: View {
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
                 .padding(.horizontal, PrismMetrics.horizontalPadding)
 
-                // MARK: Dynamic Island & Live Activities
-                PrismSectionHeader(title: PrismL10n.tr("灵动岛与实时活动", "Dynamic Island & Live Activities"))
+                // MARK: Audio & Equalizer
+                PrismSectionHeader(title: PrismL10n.tr("音效与均衡器", "Audio & Equalizer"))
 
-                VStack(spacing: 0) {
-                    Toggle(isOn: Binding(
-                        get: { appState.settings.liveActivityEnabled },
-                        set: { value in appState.updateSettings { $0.liveActivityEnabled = value } }
-                    )) {
+                Button(action: onOpenEqualizer) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(colors.primaryContainer)
+                                .frame(width: 40, height: 40)
+                            Image(systemName: "slider.vertical.3")
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(colors.onPrimaryContainer)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(PrismL10n.tr("系统灵动岛与锁屏实时活动", "System Dynamic Island & Live Activity"))
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(colors.onSurface)
-                            Text(PrismL10n.tr("在灵动岛和锁屏显示封面羽化、实时歌词与进度", "Show feathered artwork, live lyrics & progress on Dynamic Island"))
+                            HStack(spacing: 6) {
+                                Text(PrismL10n.tr("10 段均衡器", "10-Band Equalizer"))
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(colors.onSurface)
+                                Text(
+                                    appState.equalizerState.enabled
+                                        ? PrismL10n.tr("已开启", "ON")
+                                        : PrismL10n.tr("已关闭", "OFF")
+                                )
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(appState.equalizerState.enabled ? colors.onPrimaryContainer : colors.onSurfaceVariant)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    Capsule().fill(
+                                        appState.equalizerState.enabled ? colors.primaryContainer : colors.surface
+                                    )
+                                )
+                            }
+                            Text(PrismL10n.tr("31Hz–16kHz 实时调音、预设与桌面端 PW-EQ1 分享码", "31Hz–16kHz real-time EQ, presets & desktop PW-EQ1 share codes"))
                                 .font(.system(size: 12))
                                 .foregroundStyle(colors.onSurfaceVariant)
                         }
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant)
                     }
-                    .tint(colors.primary)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-
-                    Divider().overlay(colors.outlineVariant.opacity(0.45))
-
-                    Toggle(isOn: Binding(
-                        get: { appState.settings.inAppIslandBannerEnabled },
-                        set: { value in appState.updateSettings { $0.inAppIslandBannerEnabled = value } }
-                    )) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(PrismL10n.tr("应用内沉浸灵动岛胶囊", "In-app immersive island pill"))
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(colors.onSurface)
-                            Text(PrismL10n.tr("切歌或收藏时从顶部灵动岛优雅滑出黑曜石播报胶囊", "Obsidian artwork banner emerging from the top island on track changes"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                        }
-                    }
-                    .tint(colors.primary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
+                    .padding(.vertical, 12)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
                 .padding(.horizontal, PrismMetrics.horizontalPadding)
 

@@ -42,6 +42,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         var routeChangeObserver: NSObjectProtocol?
         var remoteCommandTargets: [(command: MPRemoteCommand, target: Any)] = []
         var artworkLoadTask: Task<Void, Never>?
+        var equalizerTapTask: Task<Void, Never>?
         var activeScopedURLs: [URL] = []
         var fallbackAudioPlayer: AVAudioPlayer?
         var fallbackTimer: DispatchSourceTimer?
@@ -61,6 +62,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             if stopFallback {
                 stopFallbackPlayer()
             }
+            setEqualizerTapTask(nil)
             lock.lock()
             let sObs = itemStatusObservation; itemStatusObservation = nil
             let bObs = itemBufferEmptyObservation; itemBufferEmptyObservation = nil
@@ -103,6 +105,14 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             previous?.cancel()
         }
 
+        func setEqualizerTapTask(_ task: Task<Void, Never>?) {
+            lock.lock()
+            let previous = equalizerTapTask
+            equalizerTapTask = task
+            lock.unlock()
+            previous?.cancel()
+        }
+
         func teardownAll() {
             cleanupItemObservers(stopFallback: true)
             setArtworkTask(nil)
@@ -137,6 +147,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     private let resolvedAccessProvider: ((URL) -> (url: URL, scopedRoots: [URL]))?
     private let stateSubject: CurrentValueSubject<PlaybackState, Never>
     private let progressSubject: CurrentValueSubject<PlaybackProgressSnapshot, Never>
+    private let equalizerProcessor = EqualizerAudioProcessor()
     private let teardown = TeardownState()
 
     private var nowPlayingArtwork: MPMediaItemArtwork?
@@ -147,6 +158,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     private var lastStartedEventTrackId: String?
     private var lastStartedEventUptime: TimeInterval = 0
     private var currentLoadToken = UUID()
+    private var pendingEqualizerTapLoadToken: UUID?
 
     public var state: PlaybackState {
         stateSubject.value
@@ -320,6 +332,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         isUserPlayingIntent = false
         shouldResumeAfterInterruption = false
         pendingSeekMs = nil
+        pendingEqualizerTapLoadToken = nil
         currentLoadToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -471,6 +484,13 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
     }
 
+    public func applyEqualizer(enabled: Bool, gains: [Int]) {
+        equalizerProcessor.update(enabled: enabled, gains: gains)
+        if enabled, let currentItem = player.currentItem, currentItem.audioMix == nil {
+            attachEqualizerTap(to: currentItem, loadToken: currentLoadToken)
+        }
+    }
+
     public func saveSnapshot() {
         queueManager.saveSnapshot(positionMs: progress.positionMs)
     }
@@ -494,6 +514,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
         let loadToken = UUID()
         currentLoadToken = loadToken
+        pendingEqualizerTapLoadToken = nil
         isUserPlayingIntent = autoPlay
         pendingSeekMs = seekToMs > 0 ? seekToMs : nil
 
@@ -600,6 +621,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             localPlaybackURL: playbackURL.isFileURL ? playbackURL : nil
         )
         player.replaceCurrentItem(with: item)
+        if !isRemote && equalizerProcessor.isEnabled {
+            attachEqualizerTap(to: item, loadToken: loadToken)
+        }
 
         if seekToMs > 0 {
             let target = CMTime(value: seekToMs, timescale: 1000)
@@ -651,6 +675,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 guard let self, self.currentLoadToken == loadToken else { return }
                 switch item.status {
                 case .readyToPlay:
+                    if item.audioMix == nil && self.equalizerProcessor.isEnabled {
+                        self.attachEqualizerTap(to: item, loadToken: loadToken)
+                    }
                     let seconds = CMTimeGetSeconds(item.duration)
                     let resolvedDuration: Int64 = (seconds.isFinite && seconds > 0)
                         ? Int64(seconds * 1000.0)
@@ -776,6 +803,53 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         teardown.itemEndObserver = endObs
         teardown.itemFailObserver = failObs
         teardown.lock.unlock()
+    }
+
+    private func attachEqualizerTap(to item: AVPlayerItem, loadToken: UUID) {
+        guard item.audioMix == nil else { return }
+        if let urlAsset = item.asset as? AVURLAsset {
+            let ext = urlAsset.url.pathExtension.lowercased()
+            let lowerURL = urlAsset.url.absoluteString.lowercased()
+            if ext == "m3u8" || ext == "m3u" || lowerURL.contains(".m3u8") {
+                return
+            }
+        }
+
+        // Synchronous fast-path: reuse already-loaded AVPlayerItemTrack without an extra async probe.
+        if let readyAudioTrack = item.tracks.compactMap(\.assetTrack).first(where: { $0.mediaType == .audio }),
+           let mix = equalizerProcessor.makeAudioMix(for: readyAudioTrack) {
+            pendingEqualizerTapLoadToken = nil
+            item.audioMix = mix
+            return
+        }
+
+        // Deduplicate in-flight async track loading for the same loadToken (prevents cancellation thrash).
+        guard pendingEqualizerTapLoadToken != loadToken else { return }
+        pendingEqualizerTapLoadToken = loadToken
+
+        let processor = equalizerProcessor
+        let task = Task { [weak self, weak item] in
+            defer {
+                if let self, self.pendingEqualizerTapLoadToken == loadToken {
+                    self.pendingEqualizerTapLoadToken = nil
+                }
+            }
+            guard let item else { return }
+            guard let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+                  let audioTrack = tracks.first else {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.currentLoadToken == loadToken,
+                  self.player.currentItem === item,
+                  item.audioMix == nil,
+                  let mix = processor.makeAudioMix(for: audioTrack) else {
+                return
+            }
+            item.audioMix = mix
+        }
+        teardown.setEqualizerTapTask(task)
     }
 
     private func handleTrackEnded() {

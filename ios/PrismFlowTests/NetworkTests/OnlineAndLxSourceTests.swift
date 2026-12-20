@@ -528,18 +528,43 @@ final class OnlineAndLxSourceTests: XCTestCase {
     }
 
     func testNetEaseQrLoginCookieExtractionVipPriorityAndStrictTrialRejection() throws {
-        // 1. QR key & all 4 poll states (800 expired, 801 waiting, 802 scanned, 803 authenticated + cookie parsing).
+        // 1. Desktop-parity type=3 POST body (never type=1, no query duplication), QR key & all 4 poll states (800/801/802/803).
+        XCTAssertEqual(NetEaseAccountService.qrChallengeFormBody, "type=3")
+        XCTAssertEqual(NetEaseAccountService.qrPollFormBody(key: "abc-key"), "key=abc-key&type=3")
+        XCTAssertFalse(NetEaseAccountService.qrUnikeyEndpoint.contains("?"))
+        XCTAssertFalse(NetEaseAccountService.qrPollEndpoint.contains("?"))
+
         let unikeyJSON = #"{"code":200,"unikey":"abc-qr-key-123"}"#.data(using: .utf8)!
         XCTAssertEqual(parseNetEaseQrKeyResponse(data: unikeyJSON), "abc-qr-key-123")
 
         XCTAssertEqual(parseNetEaseQrPollResponse(data: #"{"code":800}"#.data(using: .utf8)!).state, .expired)
         XCTAssertEqual(parseNetEaseQrPollResponse(data: #"{"code":801}"#.data(using: .utf8)!).state, .waitingForScan)
-        XCTAssertEqual(parseNetEaseQrPollResponse(data: #"{"code":802}"#.data(using: .utf8)!).state, .scanned)
+        let poll802 = parseNetEaseQrPollResponse(
+            data: #"{"code":802,"nickname":"PrismScanner","avatarUrl":"http://p1.music.126.net/scan.jpg"}"#.data(using: .utf8)!
+        )
+        XCTAssertEqual(poll802.state, .scanned)
+        XCTAssertEqual(poll802.nickname, "PrismScanner")
+        XCTAssertEqual(poll802.avatarUrl, "https://p1.music.126.net/scan.jpg")
 
-        let poll803Data = #"{"code":803,"cookie":"MUSIC_U=token_vip_0123456789abcdef; Path=/; __csrf=csrf999; HttpOnly"}"#.data(using: .utf8)!
-        let poll803 = parseNetEaseQrPollResponse(data: poll803Data, setCookieHeaders: ["NMTID=nm123; Path=/"])
+        // Anonymous visitor MUSIC_A alone (without MUSIC_U) must NOT authenticate a user session.
+        XCTAssertNil(extractNetEaseCookies(from: ["MUSIC_A=guest_visitor_only; __csrf=abc"]))
+
+        // Extracts MUSIC_U & __csrf cleanly from BOTH JSON cookie field AND multi-cookie Set-Cookie headers with Expires commas.
+        let poll803Data = #"{"code":803,"cookie":"MUSIC_U=token_vip_0123456789abcdef; Max-Age=2592000; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; __csrf=csrf999; HttpOnly"}"#.data(using: .utf8)!
+        let poll803 = parseNetEaseQrPollResponse(
+            data: poll803Data,
+            setCookieHeaders: ["NMTID=nm123; Expires=Thu, 01 Jan 2030 00:00:00 GMT; Path=/, MUSIC_A=anon_abc; Path=/"]
+        )
         XCTAssertEqual(poll803.state, .authenticated)
-        XCTAssertEqual(poll803.cookieHeader, "MUSIC_U=token_vip_0123456789abcdef; __csrf=csrf999; NMTID=nm123")
+        XCTAssertEqual(poll803.cookieHeader, "MUSIC_U=token_vip_0123456789abcdef; MUSIC_A=anon_abc; __csrf=csrf999; NMTID=nm123")
+
+        // Set-Cookie-only 803 (when JSON body omits "cookie") also succeeds.
+        let poll803HeaderOnly = parseNetEaseQrPollResponse(
+            data: #"{"code":803}"#.data(using: .utf8)!,
+            setCookieHeaders: ["MUSIC_U=header_only_token; Path=/; HttpOnly", "__csrf=hdr_csrf; Path=/"]
+        )
+        XCTAssertEqual(poll803HeaderOnly.state, .authenticated)
+        XCTAssertEqual(poll803HeaderOnly.cookieHeader, "MUSIC_U=header_only_token; __csrf=hdr_csrf")
 
         // Bare MUSIC_U token paste is automatically wrapped cleanly.
         XCTAssertEqual(
