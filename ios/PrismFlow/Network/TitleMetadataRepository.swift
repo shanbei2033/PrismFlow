@@ -630,7 +630,9 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
 
         for urlString in urls {
             if Task.isCancelled { break }
-            guard permitted(urlString), let url = allowedMetadataUrl(urlString, image: true) else { continue }
+            let sizedUrlString = sizedArtworkURL(urlString, targetPixels: 800)
+            let fetchCandidate = allowedMetadataUrl(sizedUrlString, image: true) != nil ? sizedUrlString : urlString
+            guard permitted(urlString), let url = allowedMetadataUrl(fetchCandidate, image: true) else { continue }
             let host = url.host?.lowercased() ?? ""
             if !host.isEmpty && failedHosts.contains(host) { continue }
             if remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil { break }
@@ -888,6 +890,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
                 }
             } catch is CancellationError {
                 return MetadataSourceOutcome()
+            } catch _ where Task.isCancelled {
+                return MetadataSourceOutcome()
             } catch {
                 recordProviderTransientFailure(.netEase, now: monotonicMillis())
                 lastError = (0, .transient, nil)
@@ -997,6 +1001,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
                 }
             } catch is CancellationError {
                 return MetadataSourceOutcome()
+            } catch _ where Task.isCancelled {
+                return MetadataSourceOutcome()
             } catch {
                 recordProviderTransientFailure(.itunes, now: monotonicMillis())
                 if !found.isEmpty { break }
@@ -1023,7 +1029,10 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         tightTimeout: Bool,
         report: (Int?, String, OnlineLookupFailure) -> Void
     ) async -> MetadataSourceOutcome {
-        let budgetMs = tightTimeout ? Self.degradedProviderTimeoutMs : Int64(NetworkTimeoutBudget.metadataJSON.totalMillis)
+        if await client.circuitBreaker.isDegraded(host: "musicbrainz.org") {
+            return MetadataSourceOutcome()
+        }
+        let budgetMs = tightTimeout ? Self.degradedProviderTimeoutMs : Int64(NetworkTimeoutBudget.overseasMetadata.totalMillis)
         let dashPair = queryArtist == nil ? splitDashArtistTitle(queryTitle) : nil
         let mbTitle: String = {
             if let right = dashPair?.1 {
@@ -1052,7 +1061,7 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             let response = try await client.get(
                 url: url,
                 headers: ["Accept": "application/json"],
-                timeout: .metadataJSON,
+                timeout: .overseasMetadata,
                 maxBytes: 640 * 1024,
                 maxRetries: 0,
                 deadlineElapsedMs: deadline
@@ -1080,6 +1089,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             return MetadataSourceOutcome(rows: rows, attempted: true, available: true, failure: failure, status: 200)
         } catch is CancellationError {
             return MetadataSourceOutcome()
+        } catch _ where Task.isCancelled {
+            return MetadataSourceOutcome()
         } catch {
             recordProviderTransientFailure(.musicBrainz, now: monotonicMillis())
             report(nil, "n/a", .transient)
@@ -1094,11 +1105,14 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         tightTimeout: Bool,
         report: (Int?, String, OnlineLookupFailure) -> Void
     ) async -> MetadataSourceOutcome {
-        let budgetMs = tightTimeout ? Self.degradedProviderTimeoutMs : Int64(NetworkTimeoutBudget.metadataJSON.totalMillis)
+        if await client.circuitBreaker.isDegraded(host: "api.deezer.com") {
+            return MetadataSourceOutcome()
+        }
+        let budgetMs = tightTimeout ? Self.degradedProviderTimeoutMs : Int64(NetworkTimeoutBudget.overseasMetadata.totalMillis)
         let deadline = monotonicMillis() + budgetMs
         let urls = metadataSearchTerms(title: queryTitle, artist: queryArtist, album: queryAlbum)
             .compactMap { URL(string: "https://api.deezer.com/search?q=\(urlEncodeQueryComponent($0))&limit=18") }
-        let maxUrls = tightTimeout ? 1 : min(urls.count, 3)
+        let maxUrls = tightTimeout ? 1 : min(urls.count, 2)
 
         var found: [TrackMetadataCandidate] = []
         var seenIds: Set<String> = []
@@ -1106,14 +1120,14 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
 
         for url in urls.prefix(maxUrls) {
             if Task.isCancelled { return MetadataSourceOutcome() }
-            if remainingTimeoutBudget(base: .metadataJSON, deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil {
+            if remainingTimeoutBudget(base: .overseasMetadata, deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil {
                 break
             }
             do {
                 let response = try await client.get(
                     url: url,
                     headers: ["Accept": "application/json"],
-                    timeout: .metadataJSON,
+                    timeout: .overseasMetadata,
                     maxBytes: 640 * 1024,
                     maxRetries: 0,
                     deadlineElapsedMs: deadline
@@ -1146,6 +1160,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
                 }
             } catch is CancellationError {
                 return MetadataSourceOutcome()
+            } catch _ where Task.isCancelled {
+                return MetadataSourceOutcome()
             } catch {
                 recordProviderTransientFailure(.deezer, now: monotonicMillis())
                 if !found.isEmpty { break }
@@ -1174,6 +1190,9 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         guard let queryArtist, let queryAlbum, OnlineMaterialsPolicy.isSupplementalArtEnabled() else {
             return MetadataSourceOutcome()
         }
+        if await client.circuitBreaker.isDegraded(host: "www.theaudiodb.com") {
+            return MetadataSourceOutcome()
+        }
         guard await TheAudioDBRateGate.shared.permit() else {
             report(nil, "n/a", .transient)
             return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .transient)
@@ -1182,12 +1201,12 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         guard let url = URL(string: "https://www.theaudiodb.com/api/v1/json/123/searchalbum.php?s=\(urlEncodeQueryComponent(artist))&a=\(urlEncodeQueryComponent(queryAlbum))") else {
             return MetadataSourceOutcome()
         }
-        let deadline = monotonicMillis() + 3_400
+        let deadline = monotonicMillis() + Int64(NetworkTimeoutBudget.overseasMetadata.totalMillis)
         do {
             let response = try await client.get(
                 url: url,
                 headers: ["Accept": "application/json"],
-                timeout: NetworkTimeoutBudget(connectMillis: 2_000, readMillis: 2_500, totalMillis: 3_400),
+                timeout: .overseasMetadata,
                 maxBytes: 512 * 1024,
                 maxRetries: 0,
                 deadlineElapsedMs: deadline
@@ -1227,6 +1246,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             report(200, "valid", .noMatch)
             return MetadataSourceOutcome(rows: [], attempted: true, available: true, failure: .noMatch, status: 200)
         } catch is CancellationError {
+            return MetadataSourceOutcome()
+        } catch _ where Task.isCancelled {
             return MetadataSourceOutcome()
         } catch {
             recordProviderTransientFailure(.theAudioDB, now: monotonicMillis())

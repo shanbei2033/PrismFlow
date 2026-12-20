@@ -673,7 +673,7 @@ public struct AmbientFluidBackdrop: View {
             mesh.restingSurfaceColor
 
             if isMoving {
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: false)) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: false)) { timeline in
                     let elapsed = Float(max(0, timeline.date.timeIntervalSince(startDate)))
                     let blendProgress = min(max(Float(timeline.date.timeIntervalSince(transitionStartDate) / 0.68), 0), 1)
                     let eased = blendProgress * blendProgress * (3 - 2 * blendProgress)
@@ -686,12 +686,17 @@ public struct AmbientFluidBackdrop: View {
                             )
                         }
                     }
+                    .drawingGroup(opaque: true)
                 }
             } else if let staticImage {
-                Image(decorative: staticImage, scale: 1.0, orientation: .up)
-                    .resizable()
-                    .interpolation(.medium)
-                    .scaledToFill()
+                Color.clear
+                    .overlay {
+                        Image(decorative: staticImage, scale: 1.0, orientation: .up)
+                            .resizable()
+                            .interpolation(.medium)
+                            .scaledToFill()
+                    }
+                    .clipped()
             }
 
             // Control contrast guard scrim (keeps white controls and text legible on bright covers).

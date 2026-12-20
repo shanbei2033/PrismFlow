@@ -3,26 +3,27 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Full Play View (1:1 Parity with PrismFullPlay.kt + Liquid Glass Media Controls)
+// MARK: - Full Play View (Unobstructed TabView Pager + Strictly Vertical UIPanGestureRecognizer + Edge-to-Edge + MatchedGeometry Zoom)
 
 public struct FullPlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
     @EnvironmentObject private var appState: PrismAppState
 
+    public let coverNamespace: Namespace.ID
     public let onDismiss: () -> Void
 
     /// 0 = Queue, 1 = Cover, 2 = Lyrics
     @State private var currentPage: Int = 1
-    @State private var requestedPageJump: Int?
-    @State private var continuousPagePosition: CGFloat = 1.0
     @State private var pullOffset: CGFloat = 0
     @State private var isPulling: Bool = false
     @State private var wideSplitOptIn: Bool = false
     @State private var showMoreMenu: Bool = false
     @State private var queueActionIndex: Int?
+    @State private var hasTriggeredDismiss: Bool = false
 
-    public init(onDismiss: @escaping () -> Void) {
+    public init(coverNamespace: Namespace.ID, onDismiss: @escaping () -> Void) {
+        self.coverNamespace = coverNamespace
         self.onDismiss = onDismiss
     }
 
@@ -34,57 +35,88 @@ public struct FullPlayView: View {
         if isSplit {
             return PrismFullPlayContrast.lyricsScrimAlpha * 0.72
         }
-        let clamped = min(max(Double(continuousPagePosition), 0.0), 2.0)
-        let lyricsProgress = min(max(clamped - 1.0, 0.0), 1.0)
-        let queueProgress = min(max(1.0 - clamped, 0.0), 1.0)
-        return max(
-            lyricsProgress * PrismFullPlayContrast.lyricsScrimAlpha,
-            queueProgress * PrismFullPlayContrast.queueScrimAlpha
-        )
+        switch currentPage {
+        case 0: return PrismFullPlayContrast.queueScrimAlpha
+        case 2: return PrismFullPlayContrast.lyricsScrimAlpha
+        default: return 0.0
+        }
     }
 
     public var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
+            let topInset = proxy.safeAreaInsets.top
+            let bottomInset = proxy.safeAreaInsets.bottom
             let isWide = size.width >= 560 && size.width > size.height
             let isSplit = isWide && wideSplitOptIn
-            let dismissThreshold = min(116, size.height * 0.32)
+            let dismissThreshold = min(116, size.height * 0.28)
+            let pullProgress = min(max(pullOffset / max(size.height, 1), 0), 1)
 
             ZStack {
+                // Full edge-to-edge Metal-accelerated fluid backdrop (ZERO bottom gap!)
                 AmbientFluidBackdrop(
                     mesh: appState.fullPlayMesh,
                     movingAllowed: !isPulling,
                     scrimAlpha: backdropScrimAlpha(isSplit: isSplit),
                     landscape: isWide
                 )
+                .animation(animate ? .easeInOut(duration: 0.28) : nil, value: currentPage)
 
                 VStack(spacing: 0) {
-                    // Header bar (supports interactive pull-down dismiss)
-                    topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold, containerHeight: size.height)
+                    // Header bar with vertical-only pull-down recognizer
+                    topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold)
+                        .padding(.top, topInset)
 
                     if isSplit {
                         HStack(spacing: 0) {
-                            coverPage(compact: true, containerSize: CGSize(width: size.width * 0.49, height: size.height - 64), dismissThreshold: dismissThreshold)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            coverPage(
+                                compact: true,
+                                containerSize: CGSize(width: size.width * 0.49, height: max(size.height - topInset - bottomInset - 54, 260)),
+                                bottomInset: bottomInset,
+                                dismissThreshold: dismissThreshold
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
                             WordLyricView {
                                 openLyricTools()
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .padding(.bottom, bottomInset)
                         }
                     } else {
-                        horizontalPager(size: size, dismissThreshold: dismissThreshold)
+                        // Native unobstructed UIPageViewController-backed horizontal pager:
+                        // Queue (0) <-> Cover (1) <-> Lyrics (2)
+                        TabView(selection: $currentPage) {
+                            queuePage(bottomInset: bottomInset)
+                                .tag(0)
+
+                            coverPage(
+                                compact: false,
+                                containerSize: CGSize(width: size.width, height: max(size.height - topInset - bottomInset - 54, 300)),
+                                bottomInset: bottomInset,
+                                dismissThreshold: dismissThreshold
+                            )
+                            .tag(1)
+
+                            WordLyricView {
+                                openLyricTools()
+                            }
+                            .padding(.bottom, bottomInset)
+                            .tag(2)
+                        }
+                        .tabViewStyle(.page(indexDisplayMode: .never))
                     }
                 }
-                .padding(.top, proxy.safeAreaInsets.top)
-                .padding(.bottom, proxy.safeAreaInsets.bottom)
             }
-            .ignoresSafeArea()
+            .frame(width: size.width, height: size.height)
+            .clipShape(RoundedRectangle(cornerRadius: pullOffset > 2 ? 32 : 0, style: .continuous))
             .offset(y: pullOffset)
-            .clipShape(RoundedRectangle(cornerRadius: pullOffset > 2 ? 28 : 0, style: .continuous))
+            .opacity(1.0 - Double(pullProgress) * 0.16)
             .onChange(of: isWide) { _, wide in
                 if !wide { wideSplitOptIn = false }
             }
         }
+        .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .confirmationDialog(
             PrismL10n.tr("播放选项", "Playback options"),
@@ -162,15 +194,36 @@ public struct FullPlayView: View {
         appState.activeSheet = .lyricTools(track: track)
     }
 
-    // MARK: - Top Header with Dynamic 3-Dot Indicator & Pull-Down Gesture
+    private func triggerAtomicDismiss() {
+        guard !hasTriggeredDismiss else { return }
+        hasTriggeredDismiss = true
+        onDismiss()
+    }
 
-    private func topHeader(
-        isSplit: Bool,
-        isWide: Bool,
-        dismissThreshold: CGFloat,
-        containerHeight: CGFloat
-    ) -> some View {
+    // MARK: - Top Header Bar
+
+    private func topHeader(isSplit: Bool, isWide: Bool, dismissThreshold: CGFloat) -> some View {
         ZStack {
+            // Vertical-only pull-down gesture strictly behind buttons so buttons & horizontal swipes stay unobstructed
+            VerticalPullDownGestureView(
+                onChanged: { translationY in
+                    isPulling = true
+                    pullOffset = max(0, translationY)
+                },
+                onEnded: { translationY, velocityY in
+                    isPulling = false
+                    let shouldDismiss = translationY >= dismissThreshold
+                        || (translationY >= dismissThreshold * 0.35 && velocityY >= 820)
+                    if shouldDismiss {
+                        triggerAtomicDismiss()
+                    } else {
+                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+                            pullOffset = 0
+                        }
+                    }
+                }
+            )
+
             HStack {
                 PrismGlassIconButton(
                     systemName: currentPage == 1 || isSplit ? "chevron.down" : "chevron.left",
@@ -180,9 +233,11 @@ public struct FullPlayView: View {
                     glassKind: .mediaOverlay
                 ) {
                     if !isSplit && currentPage != 1 {
-                        requestedPageJump = 1
+                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
+                            currentPage = 1
+                        }
                     } else {
-                        dismissAnimated(height: containerHeight)
+                        triggerAtomicDismiss()
                     }
                 }
                 Spacer()
@@ -213,111 +268,78 @@ public struct FullPlayView: View {
             }
 
             if !isSplit {
-                if continuousPagePosition < 0.5 {
+                if currentPage == 0 {
                     Text(PrismL10n.tr("播放队列", "Up Next"))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
-                        .opacity(Double(max(0, min(1, 1 - continuousPagePosition * 2))))
+                        .allowsHitTesting(false)
                 } else {
                     HStack(spacing: 6) {
                         ForEach(0..<3, id: \.self) { dot in
-                            let closeness = max(0, min(1, 1 - abs(continuousPagePosition - CGFloat(dot))))
+                            let active = dot == currentPage
                             Capsule()
-                                .fill(Color.white.opacity(0.28 + 0.64 * Double(closeness)))
-                                .frame(width: 5 + 13 * closeness, height: 4)
+                                .fill(Color.white.opacity(active ? 0.92 : 0.30))
+                                .frame(width: active ? 18 : 5, height: 4)
                         }
                     }
-                    .opacity(Double(max(0, min(1, (continuousPagePosition - 0.5) * 2))))
+                    .animation(animate ? .spring(response: 0.28, dampingFraction: 0.82) : nil, value: currentPage)
+                    .allowsHitTesting(false)
                 }
             }
         }
         .padding(.horizontal, 16)
         .frame(height: 54)
-        .contentShape(Rectangle())
-        .gesture(pullDownGesture(dismissThreshold: dismissThreshold, containerHeight: containerHeight))
-    }
-
-    // MARK: - 3-Page Horizontal Pager (Queue <-> Cover <-> Lyrics) with Continuous Offset Tracking
-
-    private func horizontalPager(size: CGSize, dismissThreshold: CGFloat) -> some View {
-        let pageWidth = max(size.width, 1)
-        return ScrollViewReader { scrollProxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
-                    queuePage
-                        .frame(width: pageWidth)
-                        .id(0)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: FullPlayPagerOffsetKey.self,
-                                    value: -geo.frame(in: .named("FullPlayPager")).minX / pageWidth
-                                )
-                            }
-                        )
-
-                    coverPage(
-                        compact: false,
-                        containerSize: CGSize(width: pageWidth, height: max(size.height - 64, 300)),
-                        dismissThreshold: dismissThreshold
-                    )
-                    .frame(width: pageWidth)
-                    .id(1)
-
-                    WordLyricView {
-                        openLyricTools()
-                    }
-                    .frame(width: pageWidth)
-                    .id(2)
-                }
-                .scrollTargetLayout()
-            }
-            .coordinateSpace(name: "FullPlayPager")
-            .scrollTargetBehavior(.paging)
-            .onPreferenceChange(FullPlayPagerOffsetKey.self) { offset in
-                let clamped = min(max(offset, 0), 2)
-                continuousPagePosition = clamped
-                let nearest = Int(clamped.rounded())
-                if nearest != currentPage {
-                    currentPage = nearest
-                }
-            }
-            .onAppear {
-                scrollProxy.scrollTo(1, anchor: .center)
-            }
-            .onChange(of: requestedPageJump) { _, target in
-                guard let target else { return }
-                requestedPageJump = nil
-                if animate {
-                    withAnimation(.easeInOut(duration: 0.28)) {
-                        scrollProxy.scrollTo(target, anchor: .center)
-                    }
-                } else {
-                    scrollProxy.scrollTo(target, anchor: .center)
-                }
-            }
-        }
     }
 
     // MARK: - Cover Page
 
-    private func coverPage(compact: Bool, containerSize: CGSize, dismissThreshold: CGFloat) -> some View {
+    private func coverPage(
+        compact: Bool,
+        containerSize: CGSize,
+        bottomInset: CGFloat,
+        dismissThreshold: CGFloat
+    ) -> some View {
         let track = appState.playbackState.currentTrack
-        let reserved: CGFloat = compact ? 185 : 280
+        let reserved: CGFloat = compact ? 185 : 270
         let artSize = min(
-            max(min(containerSize.height - reserved, containerSize.width - 48), 140),
-            380
+            max(min(containerSize.height - reserved, containerSize.width - 48), 160),
+            368
         )
 
-        return ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: compact ? 10 : 18) {
+        return VStack(spacing: compact ? 10 : 18) {
+            Spacer(minLength: 4)
+
+            // Artwork + Title region wrapped with vertical-only pull-down recognizer
+            // (strictly yields horizontal swipes to TabView(.page)!)
+            ZStack {
+                VerticalPullDownGestureView(
+                    onChanged: { translationY in
+                        isPulling = true
+                        pullOffset = max(0, translationY)
+                    },
+                    onEnded: { translationY, velocityY in
+                        isPulling = false
+                        let shouldDismiss = translationY >= dismissThreshold
+                            || (translationY >= dismissThreshold * 0.35 && velocityY >= 820)
+                        if shouldDismiss {
+                            triggerAtomicDismiss()
+                        } else {
+                            withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+                                pullOffset = 0
+                            }
+                        }
+                    }
+                )
+
                 VStack(spacing: compact ? 10 : 20) {
                     FullPlayArtworkView(
                         image: appState.fullPlayArtworkImage,
                         seed: track?.id ?? "PrismFlow",
                         cornerRadius: 18
                     )
+                    .matchedGeometryEffect(id: "active-cover-art", in: coverNamespace, isSource: true)
                     .frame(width: artSize, height: artSize)
+                    .allowsHitTesting(false)
 
                     VStack(spacing: 4) {
                         Text(
@@ -325,7 +347,7 @@ public struct FullPlayView: View {
                                 ? (track?.title ?? "")
                                 : PrismL10n.tr("未知曲目", "Unknown track")
                         )
-                        .font(.system(size: compact ? 21 : 27, weight: .bold))
+                        .font(.system(size: compact ? 21 : 26, weight: .bold))
                         .foregroundStyle(.white)
                         .multilineTextAlignment(.center)
                         .lineLimit(2)
@@ -338,79 +360,80 @@ public struct FullPlayView: View {
                         }
                     }
                     .padding(.horizontal, 12)
-                }
-                .contentShape(Rectangle())
-                .gesture(pullDownGesture(dismissThreshold: dismissThreshold, containerHeight: containerSize.height))
-
-                FullPlaySeekBarView(
-                    positionMs: appState.playbackState.positionMs,
-                    durationMs: appState.playbackState.durationMs > 0
-                        ? appState.playbackState.durationMs
-                        : (track?.durationMs ?? 0),
-                    canSeek: appState.playbackState.canSeek && !appState.radioState.active,
-                    isLive: appState.radioState.active,
-                    surfaceLuminance: appState.fullPlayMesh.surfaceLuminance
-                ) { targetMs in
-                    appState.seek(to: targetMs)
-                }
-
-                transportRow(compact: compact)
-
-                // Subtle bottom utility bar: Queue shortcut, AirPlay, Lyrics shortcut
-                HStack(spacing: 28) {
-                    Button {
-                        requestedPageJump = 0
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.80))
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(PrismPressScaleButtonStyle())
-                    .accessibilityLabel(PrismL10n.tr("播放队列", "Up Next"))
-
-                    AirPlayRoutePickerView(tintColor: .white)
-                        .frame(width: 44, height: 44)
-
-                    Button {
-                        requestedPageJump = 2
-                    } label: {
-                        Image(systemName: "quote.bubble")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.80))
-                            .frame(width: 44, height: 44)
-                    }
-                    .buttonStyle(PrismPressScaleButtonStyle())
-                    .accessibilityLabel(PrismL10n.tr("歌词", "Lyrics"))
-                }
-
-                if appState.playbackState.isBuffering {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(0.85)
-                }
-
-                if let error = appState.playbackState.error, !error.isEmpty {
-                    VStack(spacing: 6) {
-                        Text(error)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color(prismHex: 0xFFDFD9))
-                            .multilineTextAlignment(.center)
-                        Button(PrismL10n.tr("重试", "Retry")) {
-                            appState.retryCurrentPlayback()
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                    }
+                    .allowsHitTesting(false)
                 }
             }
-            .padding(.horizontal, 24)
-            .padding(.top, compact ? 4 : 14)
-            .padding(.bottom, 20)
+
+            FullPlayProgressScrubberContainer(
+                fallbackDurationMs: track?.durationMs ?? 0,
+                canSeek: appState.playbackState.canSeek && !appState.radioState.active,
+                isLive: appState.radioState.active,
+                surfaceLuminance: appState.fullPlayMesh.surfaceLuminance
+            ) { targetMs in
+                appState.seek(to: targetMs)
+            }
+
+            transportRow(compact: compact)
+
+            // Bottom utility bar: Queue shortcut, AirPlay, Lyrics shortcut
+            HStack(spacing: 32) {
+                Button {
+                    withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
+                        currentPage = 0
+                    }
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(PrismPressScaleButtonStyle())
+                .accessibilityLabel(PrismL10n.tr("播放队列", "Up Next"))
+
+                AirPlayRoutePickerView(tintColor: .white)
+                    .frame(width: 44, height: 44)
+
+                Button {
+                    withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
+                        currentPage = 2
+                    }
+                } label: {
+                    Image(systemName: "quote.bubble")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.82))
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(PrismPressScaleButtonStyle())
+                .accessibilityLabel(PrismL10n.tr("歌词", "Lyrics"))
+            }
+
+            if appState.playbackState.isBuffering {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(0.85)
+            }
+
+            if let error = appState.playbackState.error, !error.isEmpty {
+                VStack(spacing: 4) {
+                    Text(error)
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(prismHex: 0xFFDFD9))
+                        .multilineTextAlignment(.center)
+                    Button(PrismL10n.tr("重试", "Retry")) {
+                        appState.retryCurrentPlayback()
+                    }
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                }
+            }
+
+            Spacer(minLength: 4)
         }
+        .padding(.horizontal, 24)
+        .padding(.bottom, max(bottomInset, 12))
     }
 
-    // MARK: - Transport Row (Liquid Glass Media Controls)
+    // MARK: - Transport Row
 
     private func transportRow(compact: Bool) -> some View {
         let mode = appState.playbackState.mode
@@ -507,7 +530,7 @@ public struct FullPlayView: View {
 
     // MARK: - Queue Page
 
-    private var queuePage: some View {
+    private func queuePage(bottomInset: CGFloat) -> some View {
         VStack(spacing: 0) {
             if appState.playbackState.queue.isEmpty {
                 Spacer()
@@ -579,7 +602,6 @@ public struct FullPlayView: View {
                 }
             }
 
-            // Mini player footer inside Queue page (1:1 parity with Android MiniPlayerFooter)
             if let current = appState.playbackState.currentTrack {
                 HStack(spacing: 10) {
                     ArtworkImageView(
@@ -624,58 +646,101 @@ public struct FullPlayView: View {
                     }
                 }
                 .padding(.horizontal, 18)
-                .padding(.vertical, 8)
+                .padding(.top, 8)
+                .padding(.bottom, max(bottomInset, 10))
                 .background(Color.black.opacity(0.24))
             }
         }
     }
+}
 
-    // MARK: - Interactive Pull-Down Dismiss Gesture (1:1 Parity with PrismPlayerMotion.kt)
+// MARK: - Strictly Vertical-Only UIPanGestureRecognizer (Never Steals Horizontal TabView Swipes!)
 
-    private func pullDownGesture(dismissThreshold: CGFloat, containerHeight: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 10)
-            .onChanged { value in
-                guard value.translation.height > 0,
-                      abs(value.translation.height) > abs(value.translation.width) * 1.15 else { return }
-                isPulling = true
-                pullOffset = min(max(value.translation.height, 0), containerHeight)
-            }
-            .onEnded { value in
-                guard isPulling else { return }
-                isPulling = false
-                let distance = max(0, value.translation.height)
-                let predictedExtra = max(0, value.predictedEndTranslation.height - value.translation.height)
-                let shouldDismiss = distance >= dismissThreshold
-                    || (distance >= dismissThreshold * 0.32 && predictedExtra >= 120)
-                if shouldDismiss {
-                    dismissAnimated(height: containerHeight)
-                } else {
-                    withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
-                        pullOffset = 0
-                    }
-                }
-            }
+private struct VerticalPullDownGestureView: UIViewRepresentable {
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onChanged: onChanged, onEnded: onEnded)
     }
 
-    private func dismissAnimated(height: CGFloat) {
-        if animate {
-            withAnimation(.easeInOut(duration: 0.24)) {
-                pullOffset = height
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.delegate = context.coordinator
+        pan.cancelsTouchesInView = false
+        view.addGestureRecognizer(pan)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onChanged = onChanged
+        context.coordinator.onEnded = onEnded
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onChanged: (CGFloat) -> Void
+        var onEnded: (CGFloat, CGFloat) -> Void
+
+        init(onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping (CGFloat, CGFloat) -> Void) {
+            self.onChanged = onChanged
+            self.onEnded = onEnded
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
+                return false
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                onDismiss()
-                pullOffset = 0
+            let velocity = pan.velocity(in: view)
+            let translation = pan.translation(in: view)
+            // Strictly downward vertical motion only — horizontal swipes always pass straight to TabView(.page)!
+            return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.5 && translation.y >= 0
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+
+        @objc func handlePan(_ pan: UIPanGestureRecognizer) {
+            guard let view = pan.view else { return }
+            let translation = pan.translation(in: view)
+            let velocity = pan.velocity(in: view)
+            switch pan.state {
+            case .began, .changed:
+                onChanged(max(0, translation.y))
+            case .ended, .cancelled, .failed:
+                onEnded(max(0, translation.y), velocity.y)
+            default:
+                break
             }
-        } else {
-            onDismiss()
         }
     }
 }
 
-private struct FullPlayPagerOffsetKey: PreferenceKey {
-    static var defaultValue: CGFloat = 1.0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
+// MARK: - Isolated 200ms Progress Scrubber Container
+
+private struct FullPlayProgressScrubberContainer: View {
+    @EnvironmentObject private var progressState: PlaybackProgressState
+
+    let fallbackDurationMs: Int64
+    let canSeek: Bool
+    let isLive: Bool
+    let surfaceLuminance: Double
+    let onSeek: (Int64) -> Void
+
+    var body: some View {
+        FullPlaySeekBarView(
+            positionMs: progressState.positionMs,
+            durationMs: progressState.durationMs > 0 ? progressState.durationMs : fallbackDurationMs,
+            canSeek: canSeek,
+            isLive: isLive,
+            surfaceLuminance: surfaceLuminance,
+            onSeek: onSeek
+        )
     }
 }
 

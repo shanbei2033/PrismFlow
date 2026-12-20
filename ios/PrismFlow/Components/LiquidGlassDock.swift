@@ -1,20 +1,20 @@
 import SwiftUI
 
-/// Floating Liquid Glass bottom playback bar (Dock) with 1:1 Android layout parity:
-/// cover art, title & artist, Liquid Glass Play/Pause & Next controls, slim bottom progress bar,
-/// plus tap and swipe-up gesture to expand into Full Play.
+/// Floating Liquid Glass bottom playback bar (Dock):
+/// cover art (matchedGeometryEffect source for Dock -> FullPlay zoom), title & artist,
+/// Play/Pause & Next buttons, isolated 200ms progress bar, and tap/swipe-up to open Full Play.
 public struct LiquidGlassDock: View {
     @Environment(\.prismColors) private var colors
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let track: PlaybackTrack?
     public let isPlaying: Bool
-    public let positionMs: Int64
-    public let durationMs: Int64
     public let isLiveRadio: Bool
     public let canSkipNext: Bool
     public let artworkRevision: Int
     public let onlineAllowed: Bool
+    public let isFullPlayPresented: Bool
+    public let coverNamespace: Namespace.ID
     public let onOpenFullPlay: () -> Void
     public let onTogglePlay: () -> Void
     public let onNext: () -> Void
@@ -24,34 +24,27 @@ public struct LiquidGlassDock: View {
     public init(
         track: PlaybackTrack?,
         isPlaying: Bool,
-        positionMs: Int64,
-        durationMs: Int64,
         isLiveRadio: Bool = false,
         canSkipNext: Bool,
         artworkRevision: Int = 0,
         onlineAllowed: Bool = true,
+        isFullPlayPresented: Bool = false,
+        coverNamespace: Namespace.ID,
         onOpenFullPlay: @escaping () -> Void,
         onTogglePlay: @escaping () -> Void,
         onNext: @escaping () -> Void
     ) {
         self.track = track
         self.isPlaying = isPlaying
-        self.positionMs = positionMs
-        self.durationMs = durationMs
         self.isLiveRadio = isLiveRadio
         self.canSkipNext = canSkipNext
         self.artworkRevision = artworkRevision
         self.onlineAllowed = onlineAllowed
+        self.isFullPlayPresented = isFullPlayPresented
+        self.coverNamespace = coverNamespace
         self.onOpenFullPlay = onOpenFullPlay
         self.onTogglePlay = onTogglePlay
         self.onNext = onNext
-    }
-
-    private var progressFraction: CGFloat {
-        guard !isLiveRadio else { return 1.0 }
-        let total = durationMs > 0 ? durationMs : (track?.durationMs ?? 0)
-        guard total > 0 else { return 0 }
-        return CGFloat(min(max(Double(positionMs) / Double(total), 0), 1))
     }
 
     public var body: some View {
@@ -61,14 +54,19 @@ public struct LiquidGlassDock: View {
             HStack(spacing: 10) {
                 Button(action: onOpenFullPlay) {
                     HStack(spacing: 10) {
-                        ArtworkImageView(
-                            uri: track?.artworkUri,
-                            cornerRadius: 10,
-                            variantSeed: track?.title ?? "PrismFlow",
-                            revision: artworkRevision,
-                            targetPixelSize: 160,
-                            onlineAllowed: onlineAllowed
-                        )
+                        ZStack {
+                            if !isFullPlayPresented {
+                                ArtworkImageView(
+                                    uri: track?.artworkUri,
+                                    cornerRadius: 10,
+                                    variantSeed: track?.title ?? "PrismFlow",
+                                    revision: artworkRevision,
+                                    targetPixelSize: 160,
+                                    onlineAllowed: onlineAllowed
+                                )
+                                .matchedGeometryEffect(id: "active-cover-art", in: coverNamespace, isSource: true)
+                            }
+                        }
                         .frame(width: 44, height: 44)
 
                         VStack(alignment: .leading, spacing: 2) {
@@ -129,23 +127,12 @@ public struct LiquidGlassDock: View {
             .padding(.leading, 10)
             .padding(.trailing, 6)
 
-            // Slim bottom progress bar inside the floating Dock.
-            if track != nil {
-                GeometryReader { proxy in
-                    let width = max(0, proxy.size.width - 36)
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(colors.onSurface.opacity(0.12))
-                            .frame(width: width, height: 2.5)
-                        Capsule()
-                            .fill(colors.primary)
-                            .frame(width: width * progressFraction, height: 2.5)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                }
-                .frame(height: 3)
-                .padding(.bottom, 3)
-                .allowsHitTesting(false)
+            // Isolated progress view subscribing ONLY to PlaybackProgressState (zero whole-app invalidation).
+            if let track {
+                DockProgressBarView(
+                    fallbackDurationMs: track.durationMs,
+                    isLiveRadio: isLiveRadio
+                )
             }
         }
         .frame(height: PrismMetrics.dockHeight)
@@ -154,7 +141,8 @@ public struct LiquidGlassDock: View {
         .gesture(
             DragGesture(minimumDistance: 12)
                 .onChanged { value in
-                    guard value.translation.height < 0 else { return }
+                    guard value.translation.height < 0,
+                          abs(value.translation.height) > abs(value.translation.width) else { return }
                     swipeUpOffset = max(value.translation.height * 0.25, -14)
                 }
                 .onEnded { value in
@@ -167,5 +155,38 @@ public struct LiquidGlassDock: View {
                     }
                 }
         )
+    }
+}
+
+private struct DockProgressBarView: View {
+    @Environment(\.prismColors) private var colors
+    @EnvironmentObject private var progressState: PlaybackProgressState
+
+    let fallbackDurationMs: Int64
+    let isLiveRadio: Bool
+
+    private var fraction: CGFloat {
+        guard !isLiveRadio else { return 1.0 }
+        let total = progressState.durationMs > 0 ? progressState.durationMs : fallbackDurationMs
+        guard total > 0 else { return 0 }
+        return CGFloat(min(max(Double(progressState.positionMs) / Double(total), 0), 1))
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = max(0, proxy.size.width - 36)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(colors.onSurface.opacity(0.12))
+                    .frame(width: width, height: 2.5)
+                Capsule()
+                    .fill(colors.primary)
+                    .frame(width: width * fraction, height: 2.5)
+            }
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .frame(height: 3)
+        .padding(.bottom, 3)
+        .allowsHitTesting(false)
     }
 }

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import PrismFlow
 
@@ -150,5 +151,62 @@ final class PlaybackQueueTests: XCTestCase {
             repeatMode: .off
         )
         XCTAssertEqual(snap.tracks.first?.headers, [:])
+    }
+
+    func testLocalSingleFileM4AImportMirrorsIntoSandboxAndFolderResolvesChineseChild() async throws {
+        let storageDir = tempDir.appendingPathComponent("catalog-storage", isDirectory: true)
+        let cacheDir = tempDir.appendingPathComponent("catalog-cache", isDirectory: true)
+        let externalDir = tempDir.appendingPathComponent("external-picker", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+
+        // Create a dummy .m4a file with Chinese filename outside the sandbox
+        let externalM4A = externalDir.appendingPathComponent("周杰伦 - 晴天.m4a")
+        try Data("ftypM4A ".utf8).write(to: externalM4A)
+
+        let repo = LocalCatalogRepository(storageDirectory: storageDir, cacheDirectory: cacheDir)
+        let result = await repo.importURLs([externalM4A])
+        XCTAssertEqual(result.imported, 1)
+        let importedTrack = try XCTUnwrap(result.snapshot.tracks.first)
+        let playbackURL = try XCTUnwrap(importedTrack.playbackUri.flatMap(URL.init(string:)))
+        XCTAssertEqual(playbackURL.pathExtension.lowercased(), "m4a")
+        XCTAssertTrue(playbackURL.path.contains("ImportedAudio"))
+
+        // Even if iOS deletes the temporary picker inbox file, the sandbox mirror remains playable!
+        try FileManager.default.removeItem(at: externalM4A)
+        let resolved = repo.resolveAccessibleURL(for: playbackURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: resolved.url.path))
+    }
+
+    @MainActor
+    func testPlaybackEngineProgressPublisherDecoupledAndDiagnosticsOnMissingFile() {
+        let diag = DiagnosticsStore()
+        var resolvedCalls = 0
+        let engine = PlaybackEngine(
+            queueManager: PlaybackQueueManager(storageDirectory: tempDir),
+            diagnostics: diag,
+            resolvedAccessProvider: { url in
+                resolvedCalls += 1
+                return (url, [])
+            }
+        )
+
+        var progressUpdates: [PlaybackProgressSnapshot] = []
+        let cancellable = engine.progressPublisher.sink { progressUpdates.append($0) }
+        defer { cancellable.cancel() }
+
+        let missing = PlaybackTrack(
+            id: "missing-m4a",
+            title: "Missing Track",
+            artist: "Test",
+            album: "Album",
+            uri: tempDir.appendingPathComponent("does-not-exist.m4a").absoluteString,
+            durationMs: 120_000,
+            isLocal: true
+        )
+        engine.play(track: missing)
+        XCTAssertEqual(resolvedCalls, 1)
+        XCTAssertNotNil(engine.state.error)
+        XCTAssertTrue(diag.exportLogText().contains("Local file missing"))
+        XCTAssertFalse(progressUpdates.isEmpty)
     }
 }

@@ -377,69 +377,73 @@ public struct EditorialCardView: View {
             .filter { !$0.lowercased().hasPrefix("http") && !$0.isEmpty }
         let orderedCandidates = localFirst + prismVariedArtworkCandidates(primary: primaryArt, candidates: candidateArts)
 
-        ZStack(alignment: .bottomLeading) {
-            EditorialArtworkView(
-                id: id,
-                candidates: orderedCandidates,
-                variant: variant,
-                onlineAllowed: onlineAllowed,
-                onExhausted: onCoverExhausted
-            )
+        Color.clear
+            .overlay {
+                ZStack(alignment: .bottomLeading) {
+                    EditorialArtworkView(
+                        id: id,
+                        candidates: orderedCandidates,
+                        variant: variant,
+                        onlineAllowed: onlineAllowed,
+                        onExhausted: onCoverExhausted
+                    )
 
-            LinearGradient(
-                stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: .clear, location: 0.35),
-                    .init(color: Color(prismHex: 0x080B13, alpha: 0.74), location: 0.72),
-                    .init(color: Color(prismHex: 0x060810, alpha: 0.96), location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0.0),
+                            .init(color: .clear, location: 0.35),
+                            .init(color: Color(prismHex: 0x080B13, alpha: 0.74), location: 0.72),
+                            .init(color: Color(prismHex: 0x060810, alpha: 0.96), location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
 
-            HStack(alignment: .bottom, spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    if let badgeLabel, !badgeLabel.isEmpty, badgeLabel != title {
-                        Text(badgeLabel)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color(prismHex: 0xE8E1F4))
-                            .lineLimit(1)
-                    }
-                    Text(title.isEmpty ? PrismL10n.tr("精选", "Featured") : title)
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundStyle(.white)
-                        .lineLimit(2)
-                    if !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 12))
-                            .foregroundStyle(Color(prismHex: 0xDBD8E8))
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 4)
-                if let onPlay {
-                    Button(action: onPlay) {
-                        ZStack {
-                            Circle()
-                                .fill(Color(prismHex: 0xF6F0FA, alpha: 0.88))
-                                .frame(width: 42, height: 42)
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(Color(prismHex: 0x1C1626))
-                                .offset(x: 1)
+                    HStack(alignment: .bottom, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            if let badgeLabel, !badgeLabel.isEmpty, badgeLabel != title {
+                                Text(badgeLabel)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color(prismHex: 0xE8E1F4))
+                                    .lineLimit(1)
+                            }
+                            Text(title.isEmpty ? PrismL10n.tr("精选", "Featured") : title)
+                                .font(.system(size: 22, weight: .bold))
+                                .foregroundStyle(.white)
+                                .lineLimit(2)
+                            if !subtitle.isEmpty {
+                                Text(subtitle)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(Color(prismHex: 0xDBD8E8))
+                                    .lineLimit(1)
+                            }
                         }
-                        .frame(width: 44, height: 44)
+                        Spacer(minLength: 4)
+                        if let onPlay {
+                            Button(action: onPlay) {
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(prismHex: 0xF6F0FA, alpha: 0.88))
+                                        .frame(width: 42, height: 42)
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundStyle(Color(prismHex: 0x1C1626))
+                                        .offset(x: 1)
+                                }
+                                .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(PrismPressScaleButtonStyle())
+                            .accessibilityLabel(PrismL10n.tr("播放全部", "Play all"))
+                        }
                     }
-                    .buttonStyle(PrismPressScaleButtonStyle())
-                    .accessibilityLabel(PrismL10n.tr("播放全部", "Play all"))
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-        }
-        .clipShape(shape)
-        .contentShape(shape)
-        .onTapGesture(perform: onOpen)
+            .clipped()
+            .clipShape(shape)
+            .contentShape(shape)
+            .onTapGesture(perform: onOpen)
     }
 }
 

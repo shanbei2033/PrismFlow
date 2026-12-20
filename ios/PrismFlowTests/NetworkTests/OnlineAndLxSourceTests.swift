@@ -290,6 +290,32 @@ final class OnlineAndLxSourceTests: XCTestCase {
         XCTAssertTrue(restored)
         XCTAssertFalse(session.isActive)
     }
+
+    func testChinaJsDelivrMirrorsAndProgressiveSearchContracts() async {
+        // Home & HITS must race fast China jsDelivr mirrors at 0ms alongside GitHub raw/API.
+        let homeMirrors = PublicHomeRepository.homeMirrorEndpoints
+        XCTAssertGreaterThanOrEqual(homeMirrors.count, 4)
+        XCTAssertTrue(homeMirrors[0].url.hasPrefix("https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/"))
+        XCTAssertEqual(homeMirrors[0].staggerMs, 0)
+        XCTAssertTrue(homeMirrors[1].url.hasPrefix("https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/"))
+        XCTAssertEqual(homeMirrors[1].staggerMs, 0)
+
+        let hitsMirrors = HitsScheduleRepository.hitsMirrorEndpoints(for: "latest.json")
+        XCTAssertGreaterThanOrEqual(hitsMirrors.count, 4)
+        XCTAssertTrue(hitsMirrors[0].url.contains("cdn.jsdelivr.net"))
+        XCTAssertEqual(hitsMirrors[0].staggerMs, 0)
+
+        // Audius search budget strictly capped <= 1.8s so overseas stalls never hold up China Search.
+        XCTAssertLessThanOrEqual(NetworkTimeoutBudget.audiusSearch.totalMillis, 1_800)
+
+        // Progressive searchStreaming handles empty query cleanly without hanging.
+        var emitted: [[CatalogTrack]] = []
+        for await batch in PublicSearchRepository.shared.searchStreaming(query: "   ", debounceMs: 0) {
+            emitted.append(batch)
+        }
+        XCTAssertEqual(emitted.count, 1)
+        XCTAssertTrue(emitted[0].isEmpty)
+    }
 }
 
 private final class OnlineTestClock: @unchecked Sendable {

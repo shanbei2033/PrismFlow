@@ -735,9 +735,14 @@ public func publicImageUrl(_ value: String, audioDb: Bool = false) -> String? {
           components.user == nil,
           components.password == nil,
           components.fragment == nil,
-          components.query == nil,
           let host = components.host?.lowercased() else {
         return nil
+    }
+    if let query = components.percentEncodedQuery {
+        guard !audioDb,
+              query.range(of: #"^param=\d{2,4}y\d{2,4}$"#, options: .regularExpression) != nil else {
+            return nil
+        }
     }
     let path = components.percentEncodedPath
     let allowed: Bool

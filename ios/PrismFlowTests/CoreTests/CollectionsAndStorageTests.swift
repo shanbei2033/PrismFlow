@@ -86,6 +86,57 @@ final class CollectionsAndStorageTests: XCTestCase {
         XCTAssertEqual(store.recentTracks.map(\.id), ["t1", "t2"])
     }
 
+    func testOnlineFavoritesAndPlaylistsPersistPlayableSnapshotsAcrossRestart() throws {
+        let store = CollectionsStore(storageDirectory: tempDir)
+        let localTrack = CatalogTrack(
+            id: "local-1",
+            title: "Local Song",
+            artist: "Local Artist",
+            album: "Local Album",
+            durationMs: 200_000,
+            playbackUri: "file:///music/local.m4a",
+            isLocal: true
+        )
+        let onlineTrack = CatalogTrack(
+            id: "netease:65528",
+            title: "十年",
+            artist: "陈奕迅",
+            album: "黑白灰",
+            durationMs: 205_000,
+            artworkUri: "https://p1.music.126.net/abc/123.jpg",
+            playbackUri: "https://m8.music.126.net/expiring-signed-token.mp3",
+            provider: "netease",
+            providerTrackId: "65528",
+            isLocal: false
+        )
+
+        XCTAssertTrue(store.toggleFavorite(track: localTrack))
+        XCTAssertTrue(store.toggleFavorite(track: onlineTrack))
+
+        let playlist = try XCTUnwrap(store.createPlaylist(name: "Online Mix"))
+        XCTAssertTrue(store.append(track: onlineTrack, to: playlist.id))
+
+        // Reload fresh CollectionsStore simulating cold app restart (online search list empty!)
+        let reloaded = CollectionsStore(storageDirectory: tempDir)
+        let favorites = reloaded.resolvedFavoriteTracks(library: [localTrack], online: [])
+        XCTAssertEqual(favorites.map(\.id), ["netease:65528", "local-1"])
+        let favOnline = try XCTUnwrap(favorites.first(where: { $0.id == "netease:65528" }))
+        XCTAssertEqual(favOnline.title, "十年")
+        XCTAssertEqual(favOnline.artist, "陈奕迅")
+        XCTAssertEqual(favOnline.artworkUri, "https://p1.music.126.net/abc/123.jpg")
+        // Expiring signed CDN URL normalized to stable online:// URI for fresh resolution
+        XCTAssertEqual(favOnline.playbackUri, "online://netease/65528")
+        XCTAssertTrue(favOnline.isPlayable)
+
+        // Playlist online entry also restores cover art & playable online:// URI after restart
+        let savedPlaylist = try XCTUnwrap(reloaded.playlists.first { $0.id == playlist.id })
+        let resolvedEntries = reloaded.resolveEntries(for: savedPlaylist, local: [localTrack], online: [])
+        XCTAssertEqual(resolvedEntries.count, 1)
+        XCTAssertEqual(resolvedEntries[0].track.artworkUri, "https://p1.music.126.net/abc/123.jpg")
+        XCTAssertEqual(resolvedEntries[0].track.playbackUri, "online://netease/65528")
+        XCTAssertTrue(resolvedEntries[0].isInCurrentCatalog)
+    }
+
     // MARK: - AppSettingsStore
 
     func testAppSettingsClampsBoundsAndPublishesChanges() {

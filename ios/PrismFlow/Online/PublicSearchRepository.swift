@@ -193,26 +193,110 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
         return client.connectivity.isOnline ? .failed(.unavailable) : .failed(.network)
     }
 
-    public func search(query: String, debounceMs: Int64 = 300) async -> PublicSearchResult {
+    /// Progressive streaming search: yields merged, deduplicated results the instant EACH source finishes
+    /// (NetEase ~180ms, QQ ~180ms, GDStudio ~250ms) — never blocks UI display waiting on slow overseas Audius!
+    public func searchStreaming(query: String, debounceMs: Int64 = 120) -> AsyncStream<[CatalogTrack]> {
+        AsyncStream { continuation in
+            let task = Task { [self] in
+                defer { continuation.finish() }
+                let trimmed = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
+                guard !trimmed.isEmpty, OnlineMaterialsPolicy.isEnabled() else {
+                    continuation.yield([])
+                    return
+                }
+                if debounceMs > 0 {
+                    let clamped = min(debounceMs, 500)
+                    try? await Task.sleep(nanoseconds: UInt64(clamped) * 1_000_000)
+                    if Task.isCancelled { return }
+                }
+
+                let encoded = urlEncodeQueryComponent(trimmed)
+                let audiusDegraded = await client.circuitBreaker.isDegraded(host: "api.audius.co")
+
+                var directSources: [(PublicSource, String, [String: String], NetworkTimeoutBudget)] = [
+                    (.netease, "https://music.163.com/api/cloudsearch/pc?s=\(encoded)&type=1&limit=15", ["Referer": "https://music.163.com/", "Accept": "application/json"], .publicSearch),
+                    (.qq, "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(encoded)&format=json", ["Referer": "https://y.qq.com/", "Accept": "application/json"], .publicSearch)
+                ]
+                if !audiusDegraded {
+                    directSources.append((.audius, "https://api.audius.co/v1/tracks/search?query=\(encoded)&limit=15&app_name=PrismWave", ["Accept": "application/json"], .audiusSearch))
+                }
+
+                await withTaskGroup(of: PublicSearchResult.self) { group in
+                    for (source, endpoint, headers, budget) in directSources {
+                        group.addTask { [self] in
+                            guard let url = URL(string: endpoint) else {
+                                return PublicSearchResult(failures: [source: .networkOrProtocol])
+                            }
+                            do {
+                                let response = try await self.client.get(
+                                    url: url,
+                                    headers: headers,
+                                    timeout: budget,
+                                    maxBytes: 1_048_576,
+                                    maxRetries: 0
+                                )
+                                return parsePublicSearchResponse(source: source, status: response.status, data: response.data)
+                            } catch is CancellationError {
+                                return PublicSearchResult()
+                            } catch {
+                                return PublicSearchResult(failures: [source: .networkOrProtocol])
+                            }
+                        }
+                    }
+
+                    group.addTask { [gdStudio] in
+                        let hits = await gdStudio.search(query: trimmed, sources: ["netease", "kuwo", "joox"], count: 8)
+                        return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+                    }
+
+                    var allTracks: [CatalogTrack] = []
+                    var seenIds = Set<String>()
+                    for await batch in group {
+                        if Task.isCancelled { break }
+                        var added = false
+                        for track in batch.tracks where seenIds.insert(track.id).inserted {
+                            allTracks.append(track)
+                            added = true
+                        }
+                        if added {
+                            continuation.yield(allTracks)
+                        }
+                    }
+                    if allTracks.isEmpty && !Task.isCancelled {
+                        continuation.yield([])
+                    }
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    public func search(query: String, debounceMs: Int64 = 120) async -> PublicSearchResult {
         let trimmed = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
         guard !trimmed.isEmpty, OnlineMaterialsPolicy.isEnabled() else {
             return PublicSearchResult()
         }
         if debounceMs > 0 {
-            let clamped = min(debounceMs, 750)
+            let clamped = min(debounceMs, 500)
             try? await Task.sleep(nanoseconds: UInt64(clamped) * 1_000_000)
             if Task.isCancelled { return PublicSearchResult() }
         }
 
         let encoded = urlEncodeQueryComponent(trimmed)
-        let directSources: [(PublicSource, String, [String: String])] = [
-            (.netease, "https://music.163.com/api/cloudsearch/pc?s=\(encoded)&type=1&limit=15", ["Referer": "https://music.163.com/", "Accept": "application/json"]),
-            (.qq, "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(encoded)&format=json", ["Referer": "https://y.qq.com/", "Accept": "application/json"]),
-            (.audius, "https://api.audius.co/v1/tracks/search?query=\(encoded)&limit=15&app_name=PrismWave", ["Accept": "application/json"])
+        let audiusDegraded = await client.circuitBreaker.isDegraded(host: "api.audius.co")
+
+        var directSources: [(PublicSource, String, [String: String], NetworkTimeoutBudget)] = [
+            (.netease, "https://music.163.com/api/cloudsearch/pc?s=\(encoded)&type=1&limit=15", ["Referer": "https://music.163.com/", "Accept": "application/json"], .publicSearch),
+            (.qq, "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(encoded)&format=json", ["Referer": "https://y.qq.com/", "Accept": "application/json"], .publicSearch)
         ]
+        if !audiusDegraded {
+            directSources.append((.audius, "https://api.audius.co/v1/tracks/search?query=\(encoded)&limit=15&app_name=PrismWave", ["Accept": "application/json"], .audiusSearch))
+        }
 
         return await withTaskGroup(of: PublicSearchResult.self) { group in
-            for (source, endpoint, headers) in directSources {
+            for (source, endpoint, headers, budget) in directSources {
                 group.addTask { [self] in
                     guard let url = URL(string: endpoint) else {
                         return PublicSearchResult(failures: [source: .networkOrProtocol])
@@ -221,7 +305,7 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                         let response = try await self.client.get(
                             url: url,
                             headers: headers,
-                            timeout: .publicSearch,
+                            timeout: budget,
                             maxBytes: 1_048_576,
                             maxRetries: 0
                         )

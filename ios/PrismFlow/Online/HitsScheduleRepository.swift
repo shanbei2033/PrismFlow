@@ -8,6 +8,8 @@ public enum HitsScheduleError: Error, Sendable {
     case fetchFailed
 }
 
+private let hitsJsDelivrCdnRoot = "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/"
+private let hitsJsDelivrFastlyRoot = "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/"
 private let hitsRawRoot = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/"
 private let hitsApiRoot = "https://api.github.com/repos/shanbei2033/prismwave-hits/contents/"
 private let hitsMaxBytes = 4 * 1024 * 1024
@@ -117,6 +119,19 @@ public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked 
         self.cacheFileURL = base.appendingPathComponent("hits-schedule-cache-v1.json")
     }
 
+    public static func hitsMirrorEndpoints(for path: String) -> [(url: String, accept: String, staggerMs: UInt64)] {
+        [
+            (hitsJsDelivrCdnRoot + path, "application/json", 0),
+            (hitsJsDelivrFastlyRoot + path, "application/json", 0),
+            (hitsRawRoot + path, "application/json", 250),
+            (hitsApiRoot + path + "?ref=main", "application/vnd.github.raw+json", 900)
+        ]
+    }
+
+    public func cachedScheduleSync() -> HitsSchedule? {
+        readCachedSchedule()
+    }
+
     // MARK: - HitsRadioServiceProtocol
 
     public func fetchSchedule(forceRefresh: Bool = false) async -> HitsSchedule? {
@@ -179,23 +194,20 @@ public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked 
             throw HitsScheduleError.invalidSchedule
         }
 
-        let endpoints: [(String, String)] = [
-            (hitsRawRoot + path, "application/json"),
-            (hitsApiRoot + path + "?ref=main", "application/vnd.github.raw+json")
-        ]
+        let endpoints = Self.hitsMirrorEndpoints(for: path)
 
         return try await withThrowingTaskGroup(of: Result<String, Error>.self) { group in
-            for (index, entry) in endpoints.enumerated() {
+            for entry in endpoints {
                 group.addTask { [self] in
-                    if index > 0 {
-                        try? await Task.sleep(nanoseconds: 1_250_000_000)
+                    if entry.staggerMs > 0 {
+                        try? await Task.sleep(nanoseconds: entry.staggerMs * 1_000_000)
                     }
                     if Task.isCancelled { return .failure(CancellationError()) }
-                    guard let url = URL(string: entry.0) else { return .failure(HitsScheduleError.fetchFailed) }
+                    guard let url = URL(string: entry.url) else { return .failure(HitsScheduleError.fetchFailed) }
                     do {
                         let response = try await self.client.get(
                             url: url,
-                            headers: ["Accept": entry.1],
+                            headers: ["Accept": entry.accept],
                             timeout: .hitsSchedule,
                             maxBytes: hitsMaxBytes,
                             maxRetries: 0

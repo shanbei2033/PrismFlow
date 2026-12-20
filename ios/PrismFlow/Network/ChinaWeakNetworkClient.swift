@@ -83,7 +83,21 @@ public struct NetworkTimeoutBudget: Sendable, Equatable {
     public static let publicHome = NetworkTimeoutBudget(connectMillis: 9_000, readMillis: 12_000, totalMillis: 20_000)
     public static let hitsSchedule = NetworkTimeoutBudget(connectMillis: 8_500, readMillis: 11_000, totalMillis: 18_000)
     public static let publicSearch = NetworkTimeoutBudget(connectMillis: 3_500, readMillis: 4_500, totalMillis: 7_500)
+    public static let audiusSearch = NetworkTimeoutBudget(connectMillis: 900, readMillis: 1_200, totalMillis: 1_800)
+    public static let overseasPortrait = NetworkTimeoutBudget(connectMillis: 1_200, readMillis: 1_500, totalMillis: 2_200)
+    public static let overseasMetadata = NetworkTimeoutBudget(connectMillis: 1_200, readMillis: 1_800, totalMillis: 2_500)
     public static let onlineResolve = NetworkTimeoutBudget(connectMillis: 3_500, readMillis: 5_500, totalMillis: 9_000)
+}
+
+public func isSlowOverseasHost(_ host: String) -> Bool {
+    let lower = host.lowercased()
+    return lower == "api.deezer.com" ||
+        lower == "api.audius.co" ||
+        lower == "musicbrainz.org" ||
+        lower == "www.theaudiodb.com" ||
+        lower == "theaudiodb.com" ||
+        lower == "coverartarchive.org" ||
+        lower.hasSuffix(".dzcdn.net")
 }
 
 public let artistPortraitLookupTimeoutMs: Int64 = 24_000
@@ -341,12 +355,15 @@ public actor HostCircuitBreaker {
         let now = clock()
         var state = hosts[key] ?? State()
         state.consecutiveFailures += 1
+        // Slow/geo-blocked overseas hosts trip into cooldown on the very first timeout/failure so they never stall China UX.
+        let effectiveThreshold = isSlowOverseasHost(key) ? 1 : failureThreshold
         if let retryAfterMs, retryAfterMs > 0 {
             let clamped = min(retryAfterMs, maxCooldownMs)
             state.openUntilMs = max(state.openUntilMs, now + clamped)
-        } else if state.consecutiveFailures >= failureThreshold {
-            let exponent = min(state.consecutiveFailures - failureThreshold, 4)
-            let cooldown = min(baseCooldownMs << exponent, maxCooldownMs)
+        } else if state.consecutiveFailures >= effectiveThreshold {
+            let exponent = min(state.consecutiveFailures - effectiveThreshold, 4)
+            let base = isSlowOverseasHost(key) ? max(baseCooldownMs, 120_000) : baseCooldownMs
+            let cooldown = min(base << exponent, maxCooldownMs)
             state.openUntilMs = max(state.openUntilMs, now + cooldown)
         }
         hosts[key] = state
@@ -936,6 +953,10 @@ public final class ChinaWeakNetworkClient: @unchecked Sendable {
                     fromStaleCache: false
                 )
             } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlError as URLError where urlError.code == .cancelled {
+                throw CancellationError()
+            } catch _ where Task.isCancelled {
                 throw CancellationError()
             } catch let urlError as URLError {
                 await circuitBreaker.recordTransientFailure(host: host)

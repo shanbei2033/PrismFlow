@@ -13,6 +13,7 @@ public struct PrismFlowApp: App {
         WindowGroup {
             PrismThemeHostView()
                 .environmentObject(appState)
+                .environmentObject(appState.progressState)
                 .task {
                     await appState.bootstrapIfNeeded()
                 }
@@ -43,8 +44,8 @@ public extension PrismAppState {
         let playbackEngine = PlaybackEngine(
             audioCache: audioCache,
             diagnostics: diagnostics,
-            scopedAccessResolver: { url in
-                catalogRepo.acquireScopedAccess(for: url)
+            resolvedAccessProvider: { url in
+                catalogRepo.resolveAccessibleURL(for: url)
             }
         )
 
@@ -134,8 +135,12 @@ public struct PrismRootShellView: View {
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
     @EnvironmentObject private var appState: PrismAppState
 
+    @Namespace private var coverNamespace
     @State private var activeSubPage: PrismMoreDestination?
     @State private var subPageOrigin: PrismPage = .more
+    @State private var previousTabIndex: Int = 0
+    @State private var tabSlideDirection: Edge = .trailing
+    @State private var isTransitioningFullPlay: Bool = false
 
     public init() {}
 
@@ -155,59 +160,75 @@ public struct PrismRootShellView: View {
         return appState.selectedPage
     }
 
+    private func tabIndex(for page: PrismPage) -> Int {
+        switch page {
+        case .home, .search: return 0
+        case .artists: return 1
+        case .library: return 2
+        case .playlists, .favorites: return 3
+        case .more, .albums, .radio, .settings: return 4
+        }
+    }
+
+    private var currentRouteId: String {
+        if let sub = activeSubPage { return "sub:\(sub)" }
+        return "tab:\(appState.selectedPage.rawValue)"
+    }
+
     public var body: some View {
         ZStack(alignment: .bottom) {
-            // Content Layer (No Liquid Glass per Apple HIG)
-            activePageContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(colors.background.ignoresSafeArea())
+            // Content Layer with smooth directional page switch transitions
+            ZStack {
+                activePageContent
+                    .id(currentRouteId)
+                    .transition(
+                        animate
+                            ? .asymmetric(
+                                insertion: .move(edge: tabSlideDirection).combined(with: .opacity),
+                                removal: .opacity
+                            )
+                            : .identity
+                    )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(colors.background.ignoresSafeArea())
 
-            // Floating Functional Layer: Liquid Glass Dock + Floating 5-Tab Bar grouped in GlassEffectContainer
+            // Floating Functional Layer: Liquid Glass Dock + Draggable Sliding 5-Tab Bar
             if !appState.isFullPlayPresented {
                 PrismGlassContainer(spacing: PrismMetrics.chromeGap) {
                     VStack(spacing: PrismMetrics.chromeGap) {
                         LiquidGlassDock(
                             track: appState.playbackState.currentTrack,
                             isPlaying: appState.playbackState.isPlaying,
-                            positionMs: appState.playbackState.positionMs,
-                            durationMs: appState.playbackState.durationMs,
                             isLiveRadio: appState.radioState.active,
                             canSkipNext: appState.playbackState.canSkipNext,
                             artworkRevision: appState.artworkRevision,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            onOpenFullPlay: {
-                                if appState.playbackState.currentTrack != nil {
-                                    appState.activeSheet = nil
-                                    withAnimation(animate ? .spring(response: 0.36, dampingFraction: 0.86) : nil) {
-                                        appState.isFullPlayPresented = true
-                                    }
-                                } else {
-                                    activeSubPage = nil
-                                    appState.selectedPage = .library
-                                }
-                            },
+                            isFullPlayPresented: appState.isFullPlayPresented,
+                            coverNamespace: coverNamespace,
+                            onOpenFullPlay: { openFullPlay() },
                             onTogglePlay: { appState.togglePlayPause() },
                             onNext: { appState.nextTrack() }
                         )
 
                         PrismFloatingTabBar(selectedPage: effectiveSelectedTab) { page in
-                            activeSubPage = nil
-                            appState.selectedPage = page
+                            selectTopTab(page)
                         }
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, PrismMetrics.chromeBottomMargin)
+                .transition(.opacity)
             }
 
-            // Full Play Overlay with interactive pull-down dismiss
+            // Full Play Overlay: 100% edge-to-edge (.ignoresSafeArea()), matchedGeometryEffect cover zoom,
+            // atomic single-fire dismiss with ZERO flicker or double-reappear!
             if appState.isFullPlayPresented && appState.playbackState.currentTrack != nil {
-                FullPlayView {
-                    withAnimation(animate ? .easeInOut(duration: 0.24) : nil) {
-                        appState.isFullPlayPresented = false
-                    }
+                FullPlayView(coverNamespace: coverNamespace) {
+                    dismissFullPlay()
                 }
-                .transition(.move(edge: .bottom))
+                .ignoresSafeArea()
+                .transition(.opacity)
                 .zIndex(10)
             }
         }
@@ -244,6 +265,7 @@ public struct PrismRootShellView: View {
         .sheet(item: $appState.activeSheet) { sheet in
             PrismSheetRouterView(sheet: sheet)
                 .environmentObject(appState)
+                .environmentObject(appState.progressState)
                 .environment(\.prismColors, colors)
                 .environment(\.prismLiquidGlassEnabled, appState.settings.liquidGlassEnabled)
                 .environment(\.prismAnimationsEnabled, !appState.settings.reduceAnimations)
@@ -251,7 +273,47 @@ public struct PrismRootShellView: View {
         .onChange(of: appState.playbackState.currentTrack == nil) { _, isNil in
             if isNil && appState.isFullPlayPresented {
                 appState.isFullPlayPresented = false
+                isTransitioningFullPlay = false
             }
+        }
+    }
+
+    // MARK: - Atomic Full Play Open / Dismiss (Zero Flicker, Zero Double-Fire)
+
+    private func openFullPlay() {
+        guard !isTransitioningFullPlay, !appState.isFullPlayPresented else { return }
+        if appState.playbackState.currentTrack != nil {
+            isTransitioningFullPlay = true
+            appState.activeSheet = nil
+            withAnimation(animate ? .spring(response: 0.42, dampingFraction: 0.86) : nil) {
+                appState.isFullPlayPresented = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                isTransitioningFullPlay = false
+            }
+        } else {
+            selectTopTab(.library)
+        }
+    }
+
+    private func dismissFullPlay() {
+        guard !isTransitioningFullPlay, appState.isFullPlayPresented else { return }
+        isTransitioningFullPlay = true
+        withAnimation(animate ? .spring(response: 0.38, dampingFraction: 0.88) : nil) {
+            appState.isFullPlayPresented = false
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            isTransitioningFullPlay = false
+        }
+    }
+
+    private func selectTopTab(_ page: PrismPage) {
+        let nextIdx = tabIndex(for: page)
+        tabSlideDirection = nextIdx >= previousTabIndex ? .trailing : .leading
+        previousTabIndex = nextIdx
+        withAnimation(animate ? .spring(response: 0.28, dampingFraction: 0.88) : nil) {
+            activeSubPage = nil
+            appState.selectedPage = page
         }
     }
 
@@ -268,7 +330,10 @@ public struct PrismRootShellView: View {
             case .onlineSources:
                 OnlineSourcesView {
                     if subPageOrigin == .settings {
-                        activeSubPage = .settings
+                        tabSlideDirection = .leading
+                        withAnimation(animate ? .spring(response: 0.28, dampingFraction: 0.88) : nil) {
+                            activeSubPage = .settings
+                        }
                     } else {
                         closeSubPage()
                     }
@@ -277,8 +342,11 @@ public struct PrismRootShellView: View {
                 SettingsView(
                     onBack: { closeSubPage() },
                     onOpenOnlineSources: {
+                        tabSlideDirection = .trailing
                         subPageOrigin = .settings
-                        activeSubPage = .onlineSources
+                        withAnimation(animate ? .spring(response: 0.28, dampingFraction: 0.88) : nil) {
+                            activeSubPage = .onlineSources
+                        }
                     }
                 )
             }
@@ -289,7 +357,7 @@ public struct PrismRootShellView: View {
                     onOpenSearch: { openSubPage(.search, from: .home) },
                     onOpenSettings: { openSubPage(.settings, from: .home) },
                     onOpenRadio: { openSubPage(.radio, from: .home) },
-                    onOpenLibrary: { appState.selectedPage = .library }
+                    onOpenLibrary: { selectTopTab(.library) }
                 )
             case .artists:
                 ArtistsView()
@@ -302,17 +370,20 @@ public struct PrismRootShellView: View {
                     openSubPage(destination, from: .more)
                 }
             case .search:
-                SearchView { appState.selectedPage = .home }
+                SearchView { selectTopTab(.home) }
             case .albums:
-                AlbumsView { appState.selectedPage = .more }
+                AlbumsView { selectTopTab(.more) }
             case .radio:
-                RadioView { appState.selectedPage = .more }
+                RadioView { selectTopTab(.more) }
             case .settings:
                 SettingsView(
-                    onBack: { appState.selectedPage = .more },
+                    onBack: { selectTopTab(.more) },
                     onOpenOnlineSources: {
+                        tabSlideDirection = .trailing
                         subPageOrigin = .settings
-                        activeSubPage = .onlineSources
+                        withAnimation(animate ? .spring(response: 0.28, dampingFraction: 0.88) : nil) {
+                            activeSubPage = .onlineSources
+                        }
                     }
                 )
             }
@@ -320,14 +391,16 @@ public struct PrismRootShellView: View {
     }
 
     private func openSubPage(_ destination: PrismMoreDestination, from origin: PrismPage) {
+        tabSlideDirection = .trailing
         subPageOrigin = origin
-        withAnimation(animate ? .easeInOut(duration: 0.2) : nil) {
+        withAnimation(animate ? .spring(response: 0.28, dampingFraction: 0.88) : nil) {
             activeSubPage = destination
         }
     }
 
     private func closeSubPage() {
-        withAnimation(animate ? .easeInOut(duration: 0.2) : nil) {
+        tabSlideDirection = .leading
+        withAnimation(animate ? .spring(response: 0.28, dampingFraction: 0.88) : nil) {
             activeSubPage = nil
         }
     }

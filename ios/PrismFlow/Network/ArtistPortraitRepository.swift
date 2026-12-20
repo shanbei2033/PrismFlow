@@ -688,6 +688,12 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
                 if Task.isCancelled || !OnlineMaterialsPolicy.isEnabled() { break }
                 if remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil { break }
 
+                // Immediately skip circuit-broken slow overseas hosts (e.g. api.deezer.com after 1 timeout in China).
+                if let host = Self.searchHost(for: source), isSlowOverseasHost(host),
+                   await client.circuitBreaker.isDegraded(host: host) {
+                    continue
+                }
+
                 let backoffKey = "\(key)|\(source.rawValue)"
                 if !backoff.isDue(backoffKey, force: forceRefresh) { continue }
 
@@ -698,6 +704,7 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
                     key: key,
                     deadlineElapsedMs: deadline
                 )
+                if Task.isCancelled { break }
                 var retryTag = "none"
                 if epoch == currentEpoch() {
                     let state = backoff.record(key: backoffKey, outcome: outcome)
@@ -850,6 +857,24 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
         }
     }
 
+    public static func portraitTimeoutBudget(for source: PortraitSource) -> NetworkTimeoutBudget {
+        switch source {
+        case .deezer, .theAudioDB:
+            return .overseasPortrait // 2.2s cap — never stall 8s on blocked/slow Deezer in Mainland China.
+        case .netEase, .qqMusic:
+            return .artistPortrait
+        }
+    }
+
+    private static func searchHost(for source: PortraitSource) -> String? {
+        switch source {
+        case .netEase: return "music.163.com"
+        case .qqMusic: return "c.y.qq.com"
+        case .deezer: return "api.deezer.com"
+        case .theAudioDB: return "www.theaudiodb.com"
+        }
+    }
+
     private func queryPortraitURLs(
         queries: [String],
         key: String,
@@ -860,10 +885,12 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
         var collected: [String] = []
         var sawSuccess = false
         var lastError: Error?
+        let sourceTimeout = Self.portraitTimeoutBudget(for: source)
+        let sourceDeadline = min(deadlineElapsedMs, monotonicMillis() + Int64(sourceTimeout.totalMillis))
 
         for query in queries {
             try Task.checkCancellation()
-            if remainingOperationTimeout(deadlineElapsedMs: deadlineElapsedMs, nowElapsedMs: monotonicMillis()) == nil {
+            if remainingOperationTimeout(deadlineElapsedMs: sourceDeadline, nowElapsedMs: monotonicMillis()) == nil {
                 break
             }
             let encoded = urlEncodeQueryComponent(query)
@@ -890,10 +917,10 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
                 let response = try await client.get(
                     url: url,
                     headers: headers,
-                    timeout: .artistPortrait,
+                    timeout: sourceTimeout,
                     maxBytes: Self.jsonLimit,
                     maxRetries: 0,
-                    deadlineElapsedMs: deadlineElapsedMs
+                    deadlineElapsedMs: sourceDeadline
                 )
                 if response.status != 200 {
                     let failure = onlineLookupFailure(status: response.status)

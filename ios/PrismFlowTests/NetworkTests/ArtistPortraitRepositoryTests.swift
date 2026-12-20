@@ -169,6 +169,50 @@ final class ArtistPortraitRepositoryTests: XCTestCase {
         XCTAssertEqual(coldRepo.cachedPortraitURLSync(for: "Coldplay")?.absoluteString, manualURI)
     }
 
+    func testSizedArtworkURLAndOverseasDeezerShortTimeout() async {
+        // NetEase thumbnail vs Full Play sizing
+        XCTAssertEqual(
+            sizedArtworkURL("https://p1.music.126.net/abc/123.jpg", targetPixels: 200),
+            "https://p1.music.126.net/abc/123.jpg?param=300y300"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://p1.music.126.net/abc/123.jpg?param=480y480", targetPixels: 1024),
+            "https://p1.music.126.net/abc/123.jpg?param=800y800"
+        )
+        XCTAssertNotNil(allowedMetadataUrl("https://p1.music.126.net/abc/123.jpg?param=800y800", image: true))
+
+        // QQ Music album & portrait sizing
+        XCTAssertEqual(
+            sizedArtworkURL("https://y.gtimg.cn/music/photo_new/T002R500x500M000abc.jpg", targetPixels: 240),
+            "https://y.gtimg.cn/music/photo_new/T002R300x300M000abc.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://y.gtimg.cn/music/photo_new/T001R500x500M000abc.jpg", targetPixels: 800),
+            "https://y.gtimg.cn/music/photo_new/T001R800x800M000abc.jpg"
+        )
+
+        // Apple mzstatic sizing
+        XCTAssertEqual(
+            sizedArtworkURL("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1200x1200bb.jpg", targetPixels: 180),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/300x300bb.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb.jpg", targetPixels: 900),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/800x800bb.jpg"
+        )
+
+        // Deezer portrait timeout capped <= 2.5s (never stalls 8s) and trips circuit breaker after 1 failure
+        XCTAssertLessThanOrEqual(ArtistPortraitRepository.portraitTimeoutBudget(for: .deezer).totalMillis, 2_500)
+        let breaker = HostCircuitBreaker()
+        await breaker.recordTransientFailure(host: "api.deezer.com")
+        let deezerDegraded = await breaker.isDegraded(host: "api.deezer.com")
+        XCTAssertTrue(deezerDegraded)
+        // China-fast NetEase requires >= 2 consecutive failures before tripping
+        await breaker.recordTransientFailure(host: "music.163.com")
+        let neDegraded = await breaker.isDegraded(host: "music.163.com")
+        XCTAssertFalse(neDegraded)
+    }
+
     private func makeTestJPEG(width: Int, height: Int) -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = CGContext(

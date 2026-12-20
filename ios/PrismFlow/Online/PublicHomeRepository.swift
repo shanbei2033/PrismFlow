@@ -169,9 +169,19 @@ public func parsePublicHome(raw: String, language: String = "zh-Hans") throws ->
 public final class PublicHomeRepository: PublicHomeServiceProtocol, @unchecked Sendable {
     public static let shared = PublicHomeRepository()
 
+    public static let jsDelivrCdnFeedURL = "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/home/latest_home.json"
+    public static let jsDelivrFastlyFeedURL = "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/home/latest_home.json"
     public static let rawFeedURL = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/home/latest_home.json"
     public static let apiFeedURL = "https://api.github.com/repos/shanbei2033/prismwave-hits/contents/home/latest_home.json?ref=main"
     public static let maxBytes = 2 * 1024 * 1024
+
+    /// Ordered Mainland-China-first mirror race: fast jsDelivr edges start at 0ms alongside staggered GitHub raw/API.
+    public static let homeMirrorEndpoints: [(url: String, accept: String, staggerMs: UInt64)] = [
+        (jsDelivrCdnFeedURL, "application/json, text/plain;q=0.8", 0),
+        (jsDelivrFastlyFeedURL, "application/json, text/plain;q=0.8", 0),
+        (rawFeedURL, "application/json, text/plain;q=0.8", 250),
+        (apiFeedURL, "application/vnd.github.raw+json", 900)
+    ]
 
     private let client: ChinaWeakNetworkClient
     private let dailyAlbumRepo: DailyAlbumRepository
@@ -191,6 +201,11 @@ public final class PublicHomeRepository: PublicHomeServiceProtocol, @unchecked S
         self.cacheFileURL = base.appendingPathComponent("public-home-v1.json")
     }
 
+    /// Synchronous stale-while-revalidate disk cache lookup for instant cold-start Home rendering.
+    public func cachedHomeFeedSync(language: String = "zh-Hans") -> PublicHomeFeed? {
+        readCache(language: language)
+    }
+
     public func loadHomeFeed(language: String = "zh-Hans", explicitlyRetried: Bool = false) async -> PublicHomeResult {
         if !client.connectivity.isOnline {
             if let cached = readCache(language: language) {
@@ -199,8 +214,13 @@ public final class PublicHomeRepository: PublicHomeServiceProtocol, @unchecked S
             return .offline
         }
 
+        let hasCache = readCache(language: language) != nil
+        let budget = hasCache && !explicitlyRetried
+            ? NetworkTimeoutBudget(connectMillis: 3_500, readMillis: 4_500, totalMillis: 7_500)
+            : NetworkTimeoutBudget.publicHome
+
         do {
-            let (freshBytes, parsed) = try await fetchFirstOfficialFeed(language: language)
+            let (freshBytes, parsed) = try await fetchFirstOfficialFeed(language: language, timeout: budget)
             if parsed.trending == nil && parsed.channels.isEmpty && parsed.explore.isEmpty {
                 if let cached = readCache(language: language), cached.trending != nil {
                     return .loaded(data: cached, fromCache: true, issue: nil)
@@ -234,27 +254,24 @@ public final class PublicHomeRepository: PublicHomeServiceProtocol, @unchecked S
         await dailyAlbumRepo.load(candidates: candidates, online: online)
     }
 
-    private func fetchFirstOfficialFeed(language: String) async throws -> (Data, PublicHomeFeed) {
-        let urls: [(String, String)] = [
-            (Self.rawFeedURL, "application/json, text/plain;q=0.8"),
-            (Self.apiFeedURL, "application/vnd.github.raw+json")
-        ]
+    private func fetchFirstOfficialFeed(language: String, timeout: NetworkTimeoutBudget) async throws -> (Data, PublicHomeFeed) {
+        let endpoints = Self.homeMirrorEndpoints
 
         return try await withThrowingTaskGroup(of: Result<(Data, PublicHomeFeed), Error>.self) { group in
-            for (index, entry) in urls.enumerated() {
+            for entry in endpoints {
                 group.addTask { [self] in
-                    if index > 0 {
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if entry.staggerMs > 0 {
+                        try? await Task.sleep(nanoseconds: entry.staggerMs * 1_000_000)
                     }
                     if Task.isCancelled { return .failure(CancellationError()) }
-                    guard let url = URL(string: entry.0) else {
+                    guard let url = URL(string: entry.url) else {
                         return .failure(PublicHomeFeedError.issue(.network))
                     }
                     do {
                         let response = try await self.client.get(
                             url: url,
-                            headers: ["Accept": entry.1],
-                            timeout: .publicHome,
+                            headers: ["Accept": entry.accept],
+                            timeout: timeout,
                             maxBytes: Self.maxBytes,
                             maxRetries: 0
                         )
@@ -279,7 +296,7 @@ public final class PublicHomeRepository: PublicHomeServiceProtocol, @unchecked S
                     group.cancelAll()
                     return pair
                 case .failure(let err):
-                    if firstError == nil { firstError = err }
+                    if !(err is CancellationError) && firstError == nil { firstError = err }
                 }
             }
             throw firstError ?? PublicHomeFeedError.issue(.timeout)

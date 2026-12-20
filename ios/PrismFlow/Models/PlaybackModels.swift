@@ -152,6 +152,20 @@ public enum PlaybackMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
+// MARK: - High-Frequency Playback Progress (Decoupled for 120Hz ProMotion)
+
+public struct PlaybackProgressSnapshot: Equatable, Sendable {
+    public let positionMs: Int64
+    public let durationMs: Int64
+    public let isPlaying: Bool
+
+    public init(positionMs: Int64 = 0, durationMs: Int64 = 0, isPlaying: Bool = false) {
+        self.positionMs = max(0, positionMs)
+        self.durationMs = max(0, durationMs)
+        self.isPlaying = isPlaying
+    }
+}
+
 // MARK: - Playback State & Snapshots
 
 public struct PlaybackState: Equatable, Sendable {

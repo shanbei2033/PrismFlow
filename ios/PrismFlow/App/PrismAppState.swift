@@ -43,10 +43,41 @@ public enum PrismMoreDestination: Hashable {
     case settings
 }
 
+// MARK: - Decoupled 200ms Playback Progress Container (120Hz ProMotion Safe)
+
+/// Receives 200ms elapsed-time ticks exclusively so Home, Library, Artists, Search,
+/// and the draggable Tab Bar experience ZERO SwiftUI invalidations while music plays.
+@MainActor
+public final class PlaybackProgressState: ObservableObject {
+    @Published public var positionMs: Int64 = 0
+    @Published public var durationMs: Int64 = 0
+    @Published public var isPlaying: Bool = false
+
+    private var cancellable: AnyCancellable?
+
+    public init(engine: PlaybackEngineProtocol) {
+        let initial = engine.progress
+        self.positionMs = initial.positionMs
+        self.durationMs = initial.durationMs
+        self.isPlaying = initial.isPlaying
+
+        self.cancellable = engine.progressPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] snap in
+                guard let self else { return }
+                if self.positionMs != snap.positionMs { self.positionMs = snap.positionMs }
+                if self.durationMs != snap.durationMs { self.durationMs = snap.durationMs }
+                if self.isPlaying != snap.isPlaying { self.isPlaying = snap.isPlaying }
+            }
+    }
+}
+
 // MARK: - Reactive MainActor App State Container
 
 @MainActor
 public final class PrismAppState: ObservableObject {
+
+    public let progressState: PlaybackProgressState
 
     // MARK: Dependencies
 
@@ -89,6 +120,7 @@ public final class PrismAppState: ObservableObject {
     @Published public var snapshot: CatalogSnapshot = CatalogSnapshot()
     @Published public var sources: [CatalogSource] = []
     @Published public var playlists: [SavedPlaylist] = []
+    @Published public var favoriteIdsVersion: Int = 0
     @Published public var recentTracks: [CatalogTrack] = []
     @Published public var isImporting: Bool = false
     @Published public var enrichmentStatus: EnrichmentStatus = .idle
@@ -134,6 +166,7 @@ public final class PrismAppState: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var lyricsTask: Task<Void, Never>?
+    private var onlineSearchTask: Task<Void, Never>?
     private var fullPlayArtTask: Task<Void, Never>?
     private var enrichmentTask: Task<Void, Never>?
     private var radioTickerTask: Task<Void, Never>?
@@ -189,6 +222,7 @@ public final class PrismAppState: ObservableObject {
 
         self.settings = settingsStore.settings
         OnlineMaterialsPolicy.setEnabled(settingsStore.settings.onlineMaterialsEnabled)
+        self.progressState = PlaybackProgressState(engine: playbackEngine)
         self.sourceGroups = musicSourcesStore.groups
         self.playlists = collectionsStore.playlists
         self.recentTracks = collectionsStore.recentTracks
@@ -281,6 +315,11 @@ public final class PrismAppState: ObservableObject {
 
         if settings.onlineMaterialsEnabled {
             selectedPage = .home
+            let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+            if let cachedFeed = PublicHomeRepository.shared.cachedHomeFeedSync(language: lang) {
+                homeFeed = cachedFeed
+                rebuildRecommendations(from: cachedFeed)
+            }
             await refreshHome(explicitRetry: false)
         } else {
             selectedPage = .library
@@ -290,12 +329,13 @@ public final class PrismAppState: ObservableObject {
     // MARK: - Computed Collections (1:1 Parity with Android)
 
     public var favoriteTracks: [CatalogTrack] {
-        let favIds = collectionsStore.favoriteIds
-        return snapshot.tracks.filter { favIds.contains($0.id) }
+        _ = favoriteIdsVersion
+        return collectionsStore.resolvedFavoriteTracks(library: snapshot.tracks, online: onlineTracksPool)
     }
 
     public func isFavorite(_ trackId: String) -> Bool {
-        collectionsStore.isFavorite(trackId)
+        _ = favoriteIdsVersion
+        return collectionsStore.isFavorite(trackId)
     }
 
     public var artistGroups: [ArtistGroup] {
@@ -527,7 +567,6 @@ public final class PrismAppState: ObservableObject {
             }
             stopRadioIfActive()
             playbackEngine.playQueue(queueTracks, startIndex: startIdx, autoPlay: true)
-            diagnosticsStore.record(.playbackStarted)
             return
         }
 
@@ -543,7 +582,6 @@ public final class PrismAppState: ObservableObject {
         if !directPlayable.isEmpty && Self.isDirectlyPlayableURI(first.playbackUri) {
             stopRadioIfActive()
             playbackEngine.playQueue(directPlayable, startIndex: 0, autoPlay: true)
-            diagnosticsStore.record(.playbackStarted)
         } else {
             playTrack(first, inContext: tracks)
         }
@@ -585,7 +623,6 @@ public final class PrismAppState: ObservableObject {
                 } else {
                     playbackEngine.play(track: playable)
                 }
-                diagnosticsStore.record(.playbackStarted)
                 return
             }
         }
@@ -599,7 +636,6 @@ public final class PrismAppState: ObservableObject {
                 playable.headers = headers
                 stopRadioIfActive()
                 playbackEngine.play(track: playable)
-                diagnosticsStore.record(.playbackStarted)
                 return
             }
         case .failed:
@@ -692,10 +728,13 @@ public final class PrismAppState: ObservableObject {
     // MARK: - Favorites & Playlists
 
     public func toggleFavorite(_ track: CatalogTrack) {
-        let nowFav = collectionsStore.toggleFavorite(track.id)
-        Task {
-            let updated = await catalogRepository.toggleFavorite(trackId: track.id)
-            snapshot = applyOverrides(to: updated)
+        let nowFav = collectionsStore.toggleFavorite(track: track)
+        favoriteIdsVersion += 1
+        if track.isLocal {
+            Task {
+                let updated = await catalogRepository.toggleFavorite(trackId: track.id)
+                snapshot = applyOverrides(to: updated)
+            }
         }
         syncCollectionsState()
         showNotice(nowFav ? PrismL10n.tr("已添加到我最爱的", "Added to Favorites") : PrismL10n.tr("已取消收藏", "Removed from Favorites"))
@@ -847,17 +886,44 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func searchOnline(query: String) async {
+        onlineSearchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, settings.onlineMaterialsEnabled else {
             onlineSearchResults = []
+            isSearchingOnline = false
             return
         }
         isSearchingOnline = true
-        defer { isSearchingOnline = false }
-        let results = await searchService.searchTracks(query: trimmed)
-        onlineSearchResults = results
-        if !results.isEmpty {
-            prefetchOnlineTracks(Array(results.prefix(4)))
+        onlineSearchResults = []
+
+        if let repo = searchService as? PublicSearchRepository {
+            let task = Task { [weak self] in
+                guard let self else { return }
+                var didPrefetch = false
+                for await batch in repo.searchStreaming(query: trimmed, debounceMs: 0) {
+                    if Task.isCancelled { break }
+                    self.onlineSearchResults = batch
+                    if !batch.isEmpty {
+                        self.isSearchingOnline = false
+                        if !didPrefetch {
+                            didPrefetch = true
+                            self.prefetchOnlineTracks(Array(batch.prefix(4)))
+                        }
+                    }
+                }
+                if !Task.isCancelled {
+                    self.isSearchingOnline = false
+                }
+            }
+            onlineSearchTask = task
+            await task.value
+        } else {
+            defer { isSearchingOnline = false }
+            let results = await searchService.searchTracks(query: trimmed)
+            onlineSearchResults = results
+            if !results.isEmpty {
+                prefetchOnlineTracks(Array(results.prefix(4)))
+            }
         }
     }
 
@@ -898,9 +964,19 @@ public final class PrismAppState: ObservableObject {
         let names = artistGroups.map(\.name)
         guard !names.isEmpty else { return }
         let preloaded = ArtistPortraitRepository.shared.preloadCachedPortraits(for: names)
+        var uris: [String] = []
+        uris.reserveCapacity(preloaded.count)
         for (artistName, url) in preloaded {
-            artistPortraits[Self.artistKey(artistName)] = url.absoluteString
+            let uriString = url.absoluteString
+            artistPortraits[Self.artistKey(artistName)] = uriString
+            uris.append(uriString)
         }
+        // Pre-warm NSCache on a background utility thread so Artists renders with zero flash AND zero main-thread I/O.
+        PrismArtworkLoader.shared.preloadLocalFilesIntoMemory(
+            uris: uris,
+            targetPixelSize: 280,
+            revision: portraitRevision
+        )
     }
 
     // MARK: - Metadata Enrichment & Manual Overrides

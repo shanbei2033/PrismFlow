@@ -1,15 +1,35 @@
 import Foundation
 
-/// Persistent store for favorites, user playlists (with 4-track 2x2 mosaic cover policy & custom covers),
-/// and recently played tracks.
+/// Persistent store for favorites (including full online track snapshots!), user playlists
+/// (with 4-track 2x2 mosaic cover policy, custom covers, and online artwork hints), and recently played tracks.
 public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendable {
     public static let maxRecentTracks: Int = 100
 
     private struct PersistedState: Codable {
-        var version: Int = 2
+        var version: Int = 3
         var favoriteIds: Set<String> = []
+        var favoriteOrder: [String] = []
+        var favoriteSnapshots: [String: CatalogTrack] = [:]
         var playlists: [SavedPlaylist] = []
+        var entryArtworkHints: [String: String] = [:]
         var recents: [CatalogTrack] = []
+
+        enum CodingKeys: String, CodingKey {
+            case version, favoriteIds, favoriteOrder, favoriteSnapshots, playlists, entryArtworkHints, recents
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 2
+            self.favoriteIds = try c.decodeIfPresent(Set<String>.self, forKey: .favoriteIds) ?? []
+            self.favoriteOrder = try c.decodeIfPresent([String].self, forKey: .favoriteOrder) ?? []
+            self.favoriteSnapshots = try c.decodeIfPresent([String: CatalogTrack].self, forKey: .favoriteSnapshots) ?? [:]
+            self.playlists = try c.decodeIfPresent([SavedPlaylist].self, forKey: .playlists) ?? []
+            self.entryArtworkHints = try c.decodeIfPresent([String: String].self, forKey: .entryArtworkHints) ?? [:]
+            self.recents = try c.decodeIfPresent([CatalogTrack].self, forKey: .recents) ?? []
+        }
     }
 
     private let fileURL: URL
@@ -41,7 +61,7 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         self.state = Self.loadFromDisk(url: self.fileURL) ?? PersistedState()
     }
 
-    // MARK: - Favorites
+    // MARK: - Favorites (Local + Persistent Online Snapshots)
 
     public func isFavorite(_ trackId: String) -> Bool {
         lock.lock()
@@ -58,9 +78,36 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         let nowFav: Bool
         if state.favoriteIds.contains(clean) {
             state.favoriteIds.remove(clean)
+            state.favoriteOrder.removeAll { $0 == clean }
+            state.favoriteSnapshots.removeValue(forKey: clean)
             nowFav = false
         } else {
             state.favoriteIds.insert(clean)
+            state.favoriteOrder.removeAll { $0 == clean }
+            state.favoriteOrder.insert(clean, at: 0)
+            nowFav = true
+        }
+        saveLocked()
+        return nowFav
+    }
+
+    @discardableResult
+    public func toggleFavorite(track: CatalogTrack) -> Bool {
+        let clean = track.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        let nowFav: Bool
+        if state.favoriteIds.contains(clean) {
+            state.favoriteIds.remove(clean)
+            state.favoriteOrder.removeAll { $0 == clean }
+            state.favoriteSnapshots.removeValue(forKey: clean)
+            nowFav = false
+        } else {
+            state.favoriteIds.insert(clean)
+            state.favoriteOrder.removeAll { $0 == clean }
+            state.favoriteOrder.insert(clean, at: 0)
+            state.favoriteSnapshots[clean] = Self.sanitizedSnapshot(from: track)
             nowFav = true
         }
         saveLocked()
@@ -74,10 +121,75 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         defer { lock.unlock() }
         if enabled {
             state.favoriteIds.insert(clean)
+            if !state.favoriteOrder.contains(clean) {
+                state.favoriteOrder.insert(clean, at: 0)
+            }
         } else {
             state.favoriteIds.remove(clean)
+            state.favoriteOrder.removeAll { $0 == clean }
+            state.favoriteSnapshots.removeValue(forKey: clean)
         }
         saveLocked()
+    }
+
+    public func favoriteTrackSnapshot(for trackId: String) -> CatalogTrack? {
+        lock.lock()
+        defer { lock.unlock() }
+        return state.favoriteSnapshots[trackId]
+    }
+
+    /// Resolves all favorited tracks (local library tracks + persisted online favorite snapshots),
+    /// ordered most-recently-favorited first. Online tracks remain playable via `online://provider/id`.
+    public func resolvedFavoriteTracks(
+        library: [CatalogTrack],
+        online: [CatalogTrack] = []
+    ) -> [CatalogTrack] {
+        lock.lock()
+        let ids = state.favoriteIds
+        let order = state.favoriteOrder
+        let snapshots = state.favoriteSnapshots
+        lock.unlock()
+
+        guard !ids.isEmpty else { return [] }
+
+        let localById = Dictionary(library.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let onlineById = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var onlineByProvider: [PlaylistProviderIdentity: CatalogTrack] = [:]
+        for track in online {
+            if let identity = PlaylistProviderIdentity.safe(provider: track.provider, trackId: track.providerTrackId) {
+                onlineByProvider[identity] = track
+            }
+        }
+
+        // Preserve explicit favorite order first, then any legacy favoriteIds without an order entry
+        var orderedIds: [String] = []
+        var seenIds = Set<String>()
+        for id in order where ids.contains(id) && seenIds.insert(id).inserted {
+            orderedIds.append(id)
+        }
+        for track in library + online where ids.contains(track.id) && seenIds.insert(track.id).inserted {
+            orderedIds.append(track.id)
+        }
+        for id in ids where seenIds.insert(id).inserted {
+            orderedIds.append(id)
+        }
+
+        return orderedIds.compactMap { id -> CatalogTrack? in
+            if let local = localById[id] {
+                return local
+            }
+            if let freshOnline = onlineById[id] {
+                return freshOnline
+            }
+            if let snap = snapshots[id] {
+                if let identity = PlaylistProviderIdentity.safe(provider: snap.provider, trackId: snap.providerTrackId),
+                   let fresh = onlineByProvider[identity] {
+                    return fresh
+                }
+                return snap
+            }
+            return nil
+        }
     }
 
     // MARK: - Playlists
@@ -117,9 +229,16 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
     @discardableResult
     public func append(track: CatalogTrack, to playlistId: String) -> Bool {
         guard let entry = Self.makeEntry(from: track) else { return false }
-        return updatePlaylist(id: playlistId) { playlist in
-            Self.adding(entry, to: playlist)
+        let safeArtwork = Self.safeArtworkHint(track.artworkUri)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let index = state.playlists.firstIndex(where: { $0.id == playlistId }) else { return false }
+        state.playlists[index] = Self.adding(entry, to: state.playlists[index])
+        if let safeArtwork {
+            state.entryArtworkHints[track.id] = safeArtwork
         }
+        saveLocked()
+        return true
     }
 
     @discardableResult
@@ -160,7 +279,6 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
                 copy.collageEntryIds = []
                 return copy
             }
-            // Must be exactly 4 unique entry IDs belonging to this playlist
             guard entryIds.count == 4, Set(entryIds).count == 4 else { return nil }
             let validIds = Set(playlist.entries.map(\.entryId))
             guard entryIds.allSatisfy({ validIds.contains($0) }) else { return nil }
@@ -187,6 +305,11 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         local: [CatalogTrack],
         online: [CatalogTrack] = []
     ) -> [ResolvedPlaylistEntry] {
+        lock.lock()
+        let artworkHints = state.entryArtworkHints
+        let favoriteSnaps = state.favoriteSnapshots
+        lock.unlock()
+
         let localById = Dictionary(local.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let onlineById = Dictionary(online.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var onlineByProvider: [PlaylistProviderIdentity: CatalogTrack] = [:]
@@ -203,17 +326,26 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
             } else {
                 fresh = localById[entry.trackId] ?? onlineById[entry.trackId]
             }
+            if let fresh {
+                return ResolvedPlaylistEntry(entry: entry, track: fresh, isInCurrentCatalog: true)
+            }
+            // Reconstruct playable online descriptor + artwork hint so online playlist entries survive restarts
+            var fallback = entry.metadataOnly()
+            if let remoteId = entry.identity {
+                fallback.playbackUri = "online://\(remoteId.provider)/\(remoteId.trackId)"
+            }
+            if let art = artworkHints[entry.trackId] ?? favoriteSnaps[entry.trackId]?.artworkUri {
+                fallback.artworkUri = art
+            }
             return ResolvedPlaylistEntry(
                 entry: entry,
-                track: fresh ?? entry.metadataOnly(),
-                isInCurrentCatalog: fresh != nil
+                track: fallback,
+                isInCurrentCatalog: fallback.isPlayable
             )
         }
     }
 
     /// Returns up to 4 positional artwork URIs for the 2x2 playlist mosaic cover.
-    /// If the user explicitly selected 4 collage entries, uses those in order (nil for missing artwork);
-    /// otherwise picks up to 4 distinct artwork URIs from resolved playlist tracks.
     public func resolveCollageArtwork(
         for playlist: SavedPlaylist,
         local: [CatalogTrack],
@@ -243,8 +375,9 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
     public func recordRecent(_ track: CatalogTrack) {
         lock.lock()
         defer { lock.unlock() }
-        state.recents.removeAll { $0.id == track.id }
-        state.recents.insert(track, at: 0)
+        let safe = Self.sanitizedSnapshot(from: track)
+        state.recents.removeAll { $0.id == safe.id }
+        state.recents.insert(safe, at: 0)
         if state.recents.count > Self.maxRecentTracks {
             state.recents = Array(state.recents.prefix(Self.maxRecentTracks))
         }
@@ -261,6 +394,27 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         state.playlists[index] = updated
         saveLocked()
         return true
+    }
+
+    private static func sanitizedSnapshot(from track: CatalogTrack) -> CatalogTrack {
+        var copy = track
+        // Never persist ephemeral signed CDN playback URLs for provider-backed online tracks;
+        // store stable `online://provider/id` so OnlinePlaybackResolver fetches a fresh stream on play.
+        if !copy.isLocal,
+           let identity = PlaylistProviderIdentity.safe(provider: copy.provider, trackId: copy.providerTrackId) {
+            copy.playbackUri = "online://\(identity.provider)/\(identity.trackId)"
+        }
+        return copy
+    }
+
+    private static func safeArtworkHint(_ uri: String?) -> String? {
+        guard let trimmed = uri?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 1024,
+              (trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://")) else {
+            return nil
+        }
+        return trimmed
     }
 
     private static func cleanPlaylistName(_ raw: String) -> String? {

@@ -6,6 +6,7 @@ public struct WordLyricView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
     @EnvironmentObject private var appState: PrismAppState
+    @EnvironmentObject private var progressState: PlaybackProgressState
 
     public let onOpenTools: () -> Void
 
@@ -46,7 +47,7 @@ public struct WordLyricView: View {
     private func currentClockMs(at date: Date) -> Int64 {
         let offset = appState.settings.lyricOffsetMs
         guard isClockRunning else {
-            return appState.playbackState.positionMs - offset
+            return progressState.positionMs - offset
         }
         let elapsed = Int64(min(max(date.timeIntervalSince(anchorDate) * 1000.0, 0), 500))
         return anchorPositionMs + elapsed - offset
@@ -179,7 +180,7 @@ public struct WordLyricView: View {
         .onAppear {
             syncClockAnchor()
         }
-        .onChange(of: appState.playbackState.positionMs) { _, _ in
+        .onChange(of: progressState.positionMs) { _, _ in
             syncClockAnchor()
         }
         .onChange(of: appState.playbackState.currentTrack?.id) { _, newId in
@@ -194,7 +195,7 @@ public struct WordLyricView: View {
     }
 
     private func syncClockAnchor() {
-        anchorPositionMs = appState.playbackState.positionMs
+        anchorPositionMs = progressState.positionMs
         anchorDate = Date()
     }
 

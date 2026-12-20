@@ -34,11 +34,17 @@ public protocol LocalCatalogRepositoryProtocol: AnyObject {
     func extractEmbeddedArtwork(for track: CatalogTrack) async -> Data?
     func clearAutoCachedArtworkKeepingManual() async
     func acquireScopedAccess(for url: URL) -> [URL]
+    func resolveAccessibleURL(for url: URL) -> (url: URL, scopedRoots: [URL])
 }
 
 public extension LocalCatalogRepositoryProtocol {
     func acquireScopedAccess(for url: URL) -> [URL] {
         url.startAccessingSecurityScopedResource() ? [url] : []
+    }
+
+    func resolveAccessibleURL(for url: URL) -> (url: URL, scopedRoots: [URL]) {
+        let roots = acquireScopedAccess(for: url)
+        return (url, roots)
     }
 }
 
@@ -48,6 +54,8 @@ public extension LocalCatalogRepositoryProtocol {
 public protocol PlaybackEngineProtocol: AnyObject {
     var state: PlaybackState { get }
     var statePublisher: AnyPublisher<PlaybackState, Never> { get }
+    var progress: PlaybackProgressSnapshot { get }
+    var progressPublisher: AnyPublisher<PlaybackProgressSnapshot, Never> { get }
     var availableOutputs: [AudioOutputRoute] { get }
 
     func play(track: PlaybackTrack)
@@ -76,6 +84,21 @@ public protocol PlaybackEngineProtocol: AnyObject {
 }
 
 public extension PlaybackEngineProtocol {
+    var progress: PlaybackProgressSnapshot {
+        PlaybackProgressSnapshot(
+            positionMs: state.positionMs,
+            durationMs: state.durationMs,
+            isPlaying: state.isPlaying
+        )
+    }
+
+    var progressPublisher: AnyPublisher<PlaybackProgressSnapshot, Never> {
+        statePublisher
+            .map { PlaybackProgressSnapshot(positionMs: $0.positionMs, durationMs: $0.durationMs, isPlaying: $0.isPlaying) }
+            .removeDuplicates()
+            .eraseToAnyPublisher()
+    }
+
     func playStream(track: PlaybackTrack, offsetMs: Int64, headers: [String: String]) {
         var enriched = track
         if !headers.isEmpty {
@@ -104,6 +127,8 @@ public protocol CollectionsStoreProtocol: AnyObject {
 
     func isFavorite(_ trackId: String) -> Bool
     @discardableResult func toggleFavorite(_ trackId: String) -> Bool
+    @discardableResult func toggleFavorite(track: CatalogTrack) -> Bool
+    func resolvedFavoriteTracks(library: [CatalogTrack], online: [CatalogTrack]) -> [CatalogTrack]
     @discardableResult func createPlaylist(name: String) -> SavedPlaylist?
     @discardableResult func renamePlaylist(id: String, name: String) -> Bool
     @discardableResult func deletePlaylist(id: String) -> Bool
@@ -116,6 +141,27 @@ public protocol CollectionsStoreProtocol: AnyObject {
     func resolveEntries(for playlist: SavedPlaylist, local: [CatalogTrack], online: [CatalogTrack]) -> [ResolvedPlaylistEntry]
     func resolveCollageArtwork(for playlist: SavedPlaylist, local: [CatalogTrack], online: [CatalogTrack]) -> [String?]
     func recordRecent(_ track: CatalogTrack)
+}
+
+public extension CollectionsStoreProtocol {
+    @discardableResult
+    func toggleFavorite(track: CatalogTrack) -> Bool {
+        toggleFavorite(track.id)
+    }
+
+    func resolvedFavoriteTracks(library: [CatalogTrack], online: [CatalogTrack]) -> [CatalogTrack] {
+        let ids = favoriteIds
+        var seen = Set<String>()
+        var results: [CatalogTrack] = []
+        for track in library + online where ids.contains(track.id) && seen.insert(track.id).inserted {
+            results.append(track)
+        }
+        return results
+    }
+
+    func resolvedFavoriteTracks(library: [CatalogTrack]) -> [CatalogTrack] {
+        resolvedFavoriteTracks(library: library, online: [])
+    }
 }
 
 public protocol AppSettingsStoreProtocol: AnyObject {
