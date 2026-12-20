@@ -1,5 +1,7 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
+import org.json.JSONObject
+
 /** Presentation types only. These do not promise that a remote track is playable. */
 enum class PrismThemeMode { System, Dark, Light }
 enum class PrismPlaybackMode { SEQUENTIAL, SHUFFLE, REPEAT_ALL, REPEAT_ONE }
@@ -7,7 +9,128 @@ enum class PrismLyricAvailability {
     Idle, CheckingLocal, Searching, Offline, Retryable, PermissionDenied, RateLimited,
     ParseFailure, Ambiguous, NotFound
 }
-enum class PrismPage { Home, Search, Library, Playlists, More, Settings, OnlineSources, Radio, Favorites, Albums, Artists }
+enum class PrismPage { Home, Search, Library, Playlists, More, Settings, OnlineSources, Equalizer, Radio, Favorites, Albums, Artists }
+
+data class EqualizerPresetUi(
+    val name: String,
+    val gains: List<Int>,
+    val builtIn: Boolean = false,
+)
+
+object EqualizerDefaults {
+    const val BAND_COUNT = 10
+    const val MIN_GAIN_DB = -12
+    const val MAX_GAIN_DB = 12
+    const val MAX_NAME_LENGTH = 24
+    const val MAX_SHARE_CODE_LENGTH = 512
+    const val SHARE_PREFIX = "PW-EQ1:"
+
+    val FREQUENCIES_HZ: List<Int> = listOf(31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+    val FLAT_GAINS: List<Int> = List(BAND_COUNT) { 0 }
+    val BUILT_IN_PRESETS: List<EqualizerPresetUi> = listOf(
+        EqualizerPresetUi("平直", listOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0), builtIn = true),
+        EqualizerPresetUi("低音增强", listOf(6, 5, 3, 1, 0, 0, 0, 0, 0, 0), builtIn = true),
+        EqualizerPresetUi("清晰人声", listOf(-3, -2, -1, 0, 2, 3, 4, 2, 0, -1), builtIn = true),
+        EqualizerPresetUi("流行", listOf(-1, 1, 2, 2, 1, 0, 2, 3, 2, 1), builtIn = true),
+        EqualizerPresetUi("摇滚", listOf(4, 3, 2, 0, -2, -1, 1, 3, 4, 3), builtIn = true),
+        EqualizerPresetUi("古典", listOf(3, 2, 1, 0, -1, -1, 0, 1, 2, 3), builtIn = true),
+    )
+
+    fun isValidGains(gains: List<Int>): Boolean =
+        gains.size == BAND_COUNT && gains.all { it in MIN_GAIN_DB..MAX_GAIN_DB }
+
+    fun normalizedGains(gains: List<Int>): List<Int> =
+        List(BAND_COUNT) { index -> (gains.getOrNull(index) ?: 0).coerceIn(MIN_GAIN_DB, MAX_GAIN_DB) }
+
+    fun isValidPresetName(name: String): Boolean =
+        name.length in 1..MAX_NAME_LENGTH && name.trim() == name && name.none { it.isISOControl() }
+
+    /** Outputs exact Desktop PrismWave format: `PW-EQ1:{"Name":"...","Gains":[...]}`. */
+    fun encodeShareCode(name: String, gains: List<Int>): String {
+        val safeName = name.trim().filterNot { it.isISOControl() }.take(MAX_NAME_LENGTH).ifEmpty { "自定义" }
+        val safeGains = normalizedGains(gains)
+        val escapedName = buildString(safeName.length + 4) {
+            for (ch in safeName) {
+                when (ch) {
+                    '"' -> append("\\\"")
+                    '\\' -> append("\\\\")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> append(ch)
+                }
+            }
+        }
+        return "$SHARE_PREFIX{\"Name\":\"$escapedName\",\"Gains\":[${safeGains.joinToString(",")}]}"
+    }
+
+    /** Parses Desktop PrismWave `PW-EQ1:` share codes safely (accepts PascalCase and camelCase keys). */
+    fun parseShareCode(code: String?): EqualizerPresetUi? {
+        if (code == null || code.length > MAX_SHARE_CODE_LENGTH) return null
+        val trimmed = code.trim()
+        if (!trimmed.startsWith(SHARE_PREFIX)) return null
+        val payload = trimmed.substring(SHARE_PREFIX.length)
+        return try {
+            val obj = JSONObject(payload)
+            val rawName = when {
+                obj.has("Name") && !obj.isNull("Name") -> obj.opt("Name") as? String
+                obj.has("name") && !obj.isNull("name") -> obj.opt("name") as? String
+                else -> null
+            } ?: return null
+            if (!isValidPresetName(rawName)) return null
+            val rawGains = obj.optJSONArray("Gains") ?: obj.optJSONArray("gains") ?: return null
+            if (rawGains.length() != BAND_COUNT) return null
+            val parsedGains = ArrayList<Int>(BAND_COUNT)
+            for (i in 0 until BAND_COUNT) {
+                val item = rawGains.opt(i)
+                val gain = when (item) {
+                    is Int -> item
+                    is Long -> if (item in MIN_GAIN_DB..MAX_GAIN_DB) item.toInt() else return null
+                    is Double -> if (item.isFinite() && item == kotlin.math.truncate(item)) item.toInt() else return null
+                    else -> return null
+                }
+                if (gain !in MIN_GAIN_DB..MAX_GAIN_DB) return null
+                parsedGains.add(gain)
+            }
+            EqualizerPresetUi(name = rawName, gains = parsedGains, builtIn = false)
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+data class EqualizerState(
+    val enabled: Boolean = false,
+    val gains: List<Int> = EqualizerDefaults.FLAT_GAINS,
+    val builtInPresets: List<EqualizerPresetUi> = EqualizerDefaults.BUILT_IN_PRESETS,
+    val customPresets: List<EqualizerPresetUi> = emptyList(),
+)
+
+enum class NetEaseAccountStatus {
+    SignedOut,
+    QrLoading,
+    WaitingForScan,
+    Scanned,
+    Expired,
+    Authenticated,
+    Error,
+}
+
+data class NetEaseAccountUiState(
+    val status: NetEaseAccountStatus = NetEaseAccountStatus.SignedOut,
+    val nickname: String = "",
+    val avatarUrl: String? = null,
+    val isVip: Boolean = false,
+    val qrUrl: String? = null,
+    val qrStatusText: String? = null,
+    val errorMessage: String? = null,
+    val refreshing: Boolean = false,
+    val submittingCookie: Boolean = false,
+) {
+    val isAuthenticated: Boolean get() = status == NetEaseAccountStatus.Authenticated
+}
 
 data class PrismLyricCredit(val sourceUrl: String, val contributor: String, val contributorUrl: String, val sourceName: String = "Unison")
 data class PrismLyricWord(val startMs: Long, val endMs: Long, val text: String)
@@ -112,6 +235,8 @@ data class PrismUiState(
     val testingAllSources: Boolean = false,
     val resolvingPlayback: Boolean = false,
     val resolvingTrackId: String? = null,
+    val equalizer: EqualizerState = EqualizerState(),
+    val netEaseAccount: NetEaseAccountUiState = NetEaseAccountUiState(),
 )
 
 sealed interface PrismAction {
@@ -178,4 +303,18 @@ sealed interface PrismAction {
     data object TestAllMusicSources : PrismAction
     data object ImportMusicSource : PrismAction
     data class SubscribeMusicSource(val url: String) : PrismAction
+
+    // 10-Band Equalizer (Windows PrismWave parity)
+    data class SetEqualizerEnabled(val enabled: Boolean) : PrismAction
+    data class SetEqualizerGains(val gains: List<Int>) : PrismAction
+    data class SaveEqualizerPreset(val name: String, val gains: List<Int>) : PrismAction
+    data class DeleteEqualizerPreset(val name: String) : PrismAction
+    data class ImportEqualizerPresetCode(val code: String) : PrismAction
+
+    // NetEase Cloud Music Account (VIP priority QR + Cookie login)
+    data object StartNetEaseQrLogin : PrismAction
+    data object CancelNetEaseQrLogin : PrismAction
+    data class LoginNetEaseCookie(val rawCookie: String) : PrismAction
+    data object RefreshNetEaseAccount : PrismAction
+    data object SignOutNetEase : PrismAction
 }

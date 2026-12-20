@@ -1,92 +1,123 @@
 <div align="center">
+  <img src="assets/logo.svg" alt="PrismFlow Pf" width="112">
   <h1>PrismFlow</h1>
-  <img src="assets/logo.svg" alt="PrismFlow Pf 标志" width="128">
-  <br>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="GPLv3"></a>
-  <a href="HANDOFF.md"><img src="https://img.shields.io/badge/source-internal.10-blue" alt="v10 内测源码"></a>
-  <a href="https://kotlinlang.org/"><img src="https://img.shields.io/badge/Kotlin-2.3.10-blue" alt="Kotlin"></a>
-  <a href="https://developer.android.com/compose"><img src="https://img.shields.io/badge/Compose-1.10-blueviolet" alt="Jetpack Compose"></a>
+  <p>
+    <a href="https://github.com/shanbei2033/PrismWave">PrismWave</a> 移动端音乐播放器 · Android &amp; iOS 原生双端实现
+  </p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="GPLv3"></a>
+    <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.1-green" alt="Pre-Release"></a>
+    <img src="https://img.shields.io/badge/Android-10%2B%20(Compose%20%2B%20Media3)-3DDC84" alt="Android">
+    <img src="https://img.shields.io/badge/iOS-17%2B%20(SwiftUI%20%2B%20Liquid%20Glass)-000000" alt="iOS">
+  </p>
 </div>
 
-[PrismWave 桌面版说明](https://github.com/shanbei2033/PrismWave/blob/d2f7b8335a518c38200051664cb74ed3d7fde0f4/README_zh.md)
+PrismFlow 把本地音乐库、多源在线流媒体、逐字卡拉 OK 歌词、10 段专业均衡器与沉浸式流光播放页整合进轻量原生移动端。Android 端采用 **Kotlin + Jetpack Compose + Media3**，iOS 端采用 **Swift + SwiftUI + AVFoundation**（完整适配 iOS 26 原生 Liquid Glass 与 120Hz ProMotion），核心网络与匹配策略专门针对**中国大陆网络与弱网环境**调优。
 
-PrismFlow 是 PrismWave 的 Android 版。用 Kotlin、Jetpack Compose 和 Media3 管理本地曲库、播放队列、专辑、艺人及歌词。支持 Android 10 起步（API 29）；不需要构建 Windows 版。
+---
 
-## v10 私人内测
+## 核心特性
 
-受托制作的个人专用 Debug 包在未保存偏好时，默认开启自动查词、AMLL 和网易云。此前关闭的选项保持关闭。可在设置或长按歌词后调整。仅查询当前歌曲，按 ID 或歌名和艺人检索，优先使用逐字时间戳，没有逐字时退回逐行或纯文本。按 QQ 歌曲编号查询到的社区歌词仍标为 AMLL，不代表 QQ 官方接口可用。
+- **液态玻璃交互与沉浸式全屏播放**
+  - 悬浮式 Liquid Glass 底部播放栏（Dock）与五标签栏（首页 / 艺人 / 曲库 / 歌单 / 更多）；iOS 端支持 Apple Music 风格可拖动玻璃滑块、120Hz ProMotion 适配、平滑深浅主题过渡及封面缩放进入全屏播放。
+  - Full Play 全屏播放页基于专辑封面 3×2 六色提取渲染动态流体背景（iOS 18+/26 使用 GPU `MeshGradient`，Android 使用连续噪声水波），支持带方向感的切歌动效、下拉缩回 Dock、左滑逐字歌词、右滑播放队列。
+- **本地曲库与无损标签解析**
+  - 支持目录授权与单文件导入，增量指纹扫描（按大小与修改时间跳过未改文件）。
+  - 内置 MP3（ID3v2.2/2.3/2.4）、M4A/MP4/ALAC、FLAC、OGG 与 WAV（RIFF INFO 及内嵌 ID3v2）标签、封面与歌词提取，支持外置侧边封面与同名 LRC / YRC / QRC / TXT 歌词，以及 4 曲歌单 2×2 封面拼图。
+  - iOS 端内置文件头魔数嗅探与 CoreAudio `AVAudioPlayer` 自动兜底，兼容扩展名错配或非标封装的 `.m4a` 等本地音频，且覆盖安装时自动重映射沙盒路径防丢库。
+- **中国大陆弱网全自动资料补齐**
+  - **歌曲元数据与封面**：网易云 + Apple iTunes（HK/TW/US）+ GDStudio 首波并发竞速，MusicBrainz / Deezer / TheAudioDB 回退；合并合作主艺人、过滤翻唱/伴奏/致敬干扰，5 并发优先级队列全自动补齐并持久化落盘。
+  - **艺人头像**：网易云 → QQ 音乐 Smartbox（过滤默认占位图并升级 500×500 高清图）→ Deezer → TheAudioDB，带权重消歧与营销号反垃圾守卫，冷启动首帧直接命中本地缓存零闪烁。
+  - **逐字 / 逐行歌词**：本地侧边与内嵌歌词优先，缺逐字时并发查询网易云 YRC、AMLL 社区 TTML、LRCLIB 与 GDStudio；支持逐字高亮、未唱景深模糊（手动拖动找句自动清晰化）、20–44 pt 字号与时间偏移微调。
+- **可用、秒播的在线模式与音源管理**
+  - 对齐桌面版 [PrismWave](https://github.com/shanbei2033/PrismWave) 音源架构：内置 8 组互补大陆音源预设（网易云直连、GDStudio 多平台、酷我/咪咕/酷狗/QQ 原厂直连、OIAPI、Xunhuisi、Meting），主源 300 ms 未返回即并发跨平台竞速，并严格拦截 30 秒 VIP 试听片段。
+  - 支持在独立「在线音源管理」页面切换音质（128k / 320k / FLAC）、一键多曲测速、导入或 HTTPS 订阅**落雪音乐（LX Music）`.js` / `.json` 音源**（iOS 原生 `JavaScriptCore`、Android `QuickJS` 沙盒运行）。
+  - 支持**网易云音乐账号扫码登录（`type=3`）与 Cookie 导入**；绑定黑胶 VIP 后在线搜索与播放享有 600 ms 最高优先级直连会员音质。
+  - 首页「趋势 / 推荐 / 每日专辑 / 频道 / 流派探索」与 HITS 实时电台接入 [prismwave-hits](https://github.com/shanbei2033/prismwave-hits) 数据并竞速 jsDelivr 国内镜像，支持首页封面持久化磁盘缓存。
+- **10 段参数均衡器（与桌面版 PrismWave 互通）**
+  - 完整 10 频段（`31 / 63 / 125 / 250 / 500 / 1k / 2k / 4k / 8k / 16k Hz`，`-12 ~ +12 dB`）实时双二阶峰值滤波与防削波余量补偿（`-maxGain dB`）：iOS 端基于 `MTAudioProcessingTap` 实时 DSP，Android 端基于 Media3 `BaseAudioProcessor`。
+  - 内置 6 组桌面同款预设（平直 / 低音增强 / 清晰人声 / 流行 / 摇滚 / 古典），支持自定义预设保存/删除以及 **`PW-EQ1:` 分享码**与 Windows 版 PrismWave 直接导入导出。
 
-## 源码沿革
+---
 
-`0.1.0-prismflow-internal.8` 是从保留下来的 v5 源码继续恢复的版本。v6 安装包仍保留，但原 v6 源码没有找回。v8 不是该 APK 的反编译，也不是原 v6 提交的恢复。新版本的实际功能、失败项目和设备验证以 [交接文档](HANDOFF.md) 为准。
+## 下载与安装
 
-v10 从保留的 v9 私测源码继续，改进原图与六色背景、图片复用、艺人换图、自动查词和歌词阅读。验收标准见[逐项清单](docs/V10-ACCEPTANCE.md)。
+前往 [GitHub Releases](https://github.com/shanbei2033/PrismFlow/releases) 下载最新 Pre-Release（如 `v0.2.0-beta.1`）：
 
-## 功能
+- **Android（`.apk`）**：直接下载 `PrismFlow-Android-*.apk` 安装（要求 Android 10 / API 29 及以上）。
+- **iOS（`.ipa`）**：下载 `PrismFlow-iOS.ipa`（未签名 Release 包，要求 iOS 17.0 及以上，iOS 26 自动启用原生 Liquid Glass），可通过 **Sideloadly**、**SideStore**、**AltStore**、**TrollStore** 或个人开发者证书签名安装。
 
-- 本地音乐扫描、文件夹授权、文件导入；按艺人、专辑和歌单浏览。
-- 首页有趋势、推荐、每日专辑、频道与流派探索；HITS 电台读取独立节目表。两类公开数据都由 [prismwave-hits](https://github.com/shanbei2033/prismwave-hits) 发布。曲目有封面或简介不代表一定可播。
-- 独立 Dock 支持播放／暂停、下一首与打开 Full Play。Full Play 封面页左滑到歌词，右滑到队列。
-- 手选歌词优先；本地读取已授权的 QRC/YRC 明文、LRC、TXT 和可读的内嵌歌词。除 LRCLIB 外，个人专用 Debug 提供 [AMLL](docs/AMLL-LYRICS.md) 和网易云。Unison 另需私人构建参数和主动开启，不随逐字默认值启用。QQ 官方歌词未接通。详见[移植说明](docs/DESKTOP-LYRICS.md)。
-- 播放时可调整歌词偏移与字号。界面支持深浅主题，提供音频缓存设置与主动诊断日志导出。在「设置 → 液态玻璃」可开关底栏效果。当前系统、硬件或减少动效设置不支持折射时，保留可读的兼容样式，并在设置内标明原因。
-
-## 技术栈
-
-- Kotlin 2.3.10、JDK 21
-- Jetpack Compose 1.10.3 和 AndroidX Media3 1.8.1
-- Android 存储访问框架、Coil 2.7.0、Kyant0 Backdrop 1.0.6
+---
 
 ## 项目结构
 
 ```text
 PrismFlow/
-  app/src/main/java/     界面、曲库、播放、歌词和电台
-  app/src/main/res/      Android 图标与界面资源
-  app/src/test/          宿主测试
-  assets/                README 标志
-  docs/                  依赖许可和声明
-  tools/                 可重建测试素材的脚本
-  HANDOFF.md             交接与验收
-  ROADMAP.md             路线图
+├── app/                     # Android 工程（Kotlin / Jetpack Compose / Media3）
+│   ├── src/main/java/       # 曲库、播放与 Media3 10 段 EQ、音源、歌词、网易云登录、UI
+│   ├── src/main/res/        # 应用图标与资源
+│   └── src/test/            # JVM 宿主单元测试
+├── ios/                     # iOS 工程（Swift / SwiftUI / AVFoundation）
+│   ├── project.yml          # XcodeGen 工程配置
+│   ├── PrismFlow/           # Models / Catalog / Audio(EQ DSP) / Storage / Network / Lyrics / Online / Theme / Components / Views / App
+│   └── PrismFlowTests/      # XCTest 单元测试（CoreTests / NetworkTests）
+├── .github/workflows/       # macOS Xcode 云构建与自动发布流水线
+├── assets/                  # Pf 标志素材
+├── docs/                    # 歌词源说明、第三方许可与验收文档
+└── tools/                   # 测试音频素材生成脚本
 ```
 
-## 运行
-
-用 Android Studio 打开源码，选择 Android 10 或更新版本的测试设备，运行 `app`。首次从「设置 → 本地曲库」添加文件夹。单独导入歌曲时需另选对应 LRC，或授权它所在的文件夹；不需要给应用整个存储空间的权限。
+---
 
 ## 构建与测试
 
-准备 JDK 21、Gradle 8.13、Android SDK Platform 36、Build Tools 36.0.0。用 Android Studio 配置 SDK，或设置 `ANDROID_HOME`。源码不包含 Gradle Wrapper；在根目录运行：
+### Android
 
-```sh
+环境要求：JDK 21（目标字节码 JVM 17）、Gradle 8.13、Android SDK Platform 36、Build Tools 36.0.0。
+
+```powershell
+# 标准 Debug 测试与打包
 gradle :app:testDebugUnitTest :app:assembleDebug
+
+# 个人内测完整开关（localtest）
+gradle :app:testDebugUnitTest :app:assembleLocaltest `
+  -PprismflowOwnerWordLyricsDefaults=true `
+  -PprismflowPersonalArtwork=true `
+  -PprismflowPersonalNetEaseLyrics=true `
+  -PprismflowPersonalLyrics=true
 ```
 
-只有获得授权的个人内测使用 `-PprismflowOwnerWordLyricsDefaults=true -PprismflowPersonalNetEaseLyrics=true -PprismflowPersonalArtwork=true`。前两项组合仅为本人的私测包设置初始查词偏好，第三项提供网易云音乐和 TheAudioDB 的备用图库入口，需用户在应用内单独开启。原有艺人头像查询另有开关，图片权利不随公开榜单转移。普通 Debug 不套用专用包默认值，Release 关闭这些扩展入口。
+### iOS
 
-## 版本与下载
-
-[GitHub Releases](https://github.com/shanbei2033/PrismFlow/releases) 暂无正式发布。私有内测包和源码备份交付给项目所有者。各包的指纹、设备实测与未测项目按版本单独记录，不用旧包的实测替代新包。
-
-## 本地打包
+环境要求：macOS + Xcode 16 / 26（iOS 26 SDK 编译时自动启用原生 `.glassEffect` Liquid Glass）+ [XcodeGen](https://github.com/yonaskolb/XcodeGen)。
 
 ```sh
-gradle :app:assembleDebug
-adb devices -l
-adb -s YOUR_DEVICE_SERIAL install app/build/outputs/apk/debug/app-debug.apk
+cd ios
+xcodegen generate
+
+# 运行 iOS 模拟器单元测试
+xcodebuild test \
+  -project PrismFlow.xcodeproj \
+  -scheme PrismFlow \
+  -destination 'platform=iOS Simulator,name=iPhone 16' \
+  CODE_SIGNING_ALLOWED=NO
+
+# 构建未签名 Release 真机包并生成 .ipa
+xcodebuild build \
+  -project PrismFlow.xcodeproj \
+  -scheme PrismFlow \
+  -configuration Release \
+  -destination 'generic/platform=iOS' \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 ```
 
-把 `YOUR_DEVICE_SERIAL` 替换成独立测试设备序列号。源码包不含内测签名私钥，用本地签名生成的包不能覆盖不同签名的安装。遇到签名冲突请换干净测试环境，不要卸载已有版或清数据。验证覆盖升级时，只在存有合成测试数据的设备上进行。
+仓库已配置 [.github/workflows/ios-build.yml](.github/workflows/ios-build.yml)，推送代码或手动触发即可在 GitHub Actions `macos-26` 云端自动跑完 XCTest 并输出 `PrismFlow-iOS.ipa`。
 
-## 音频说明
+---
 
-Media3 使用 Android 的音频输出和媒体会话，沿用系统的扬声器、有线耳机与蓝牙。不提供 Windows WASAPI 模式。
+## 鸣谢与许可证
 
-## 鸣谢
+- [PrismWave](https://github.com/shanbei2033/PrismWave)：桌面版播放器、均衡器与音源架构参考。
+- [Kyant0/AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass)：Android 端 Backdrop 液态玻璃组件。
 
-- [PrismWave](https://github.com/shanbei2033/PrismWave)：桌面版播放器、项目标志及交互参考。
-- [Kyant0 AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass)：Backdrop 液态玻璃组件。
-
-## 许可证
-
-[GPL-3.0](LICENSE)。详见 [第三方声明](THIRD_PARTY_NOTICES.md) 及 [Backdrop 声明](docs/BACKDROP-NOTICE.md)。这里的软件许可不授予歌曲、封面、歌词或第三方接口使用权。
+本项目采用 [GPL-3.0](LICENSE) 开源许可，第三方依赖声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 [docs/BACKDROP-NOTICE.md](docs/BACKDROP-NOTICE.md)。软件许可本身不授予任何第三方歌曲、封面、歌词或接口的使用权。

@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.View
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -131,18 +132,42 @@ fun PrismGlassSurface(
     preferenceEnabled: Boolean = true,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val animationsEnabled = rememberSystemAnimationsEnabled()
+    val colorSpec = prismThemeColorSpec(animationsEnabled)
     val canRefract = preferenceEnabled && backdrop != null && !reducedTransparency && shape is CornerBasedShape
-    val tint = prismGlassTint(dark, kind, reducedTransparency, refracted = canRefract)
-    val opticalTint = remember(tint, dark) {
+    val rawTint = prismGlassTint(dark, kind, reducedTransparency, refracted = canRefract)
+    val tint by animateColorAsState(rawTint, colorSpec, label = "glass_tint")
+    val plainBackground by animateColorAsState(
+        if (dark) Color(0xFF171922) else Color(0xFFF8F8FE),
+        colorSpec,
+        label = "glass_plain_bg",
+    )
+    val shoulderAlpha = if (dark) 0.39f else 0.43f
+    val shoulderTint by animateColorAsState(rawTint.copy(alpha = shoulderAlpha), colorSpec, label = "glass_shoulder")
+    val opticalTint = remember(tint, shoulderTint) {
         // Reveal clear refracted shoulders, but keep the central strip under labels/buttons readable.
-        val shoulder = tint.copy(alpha = if (dark) 0.39f else 0.43f)
-        Brush.verticalGradient(0f to shoulder, .13f to tint, .87f to tint, 1f to shoulder)
+        Brush.verticalGradient(0f to shoulderTint, .13f to tint, .87f to tint, 1f to shoulderTint)
     }
+    val topSheen by animateColorAsState(
+        Color.White.copy(alpha = if (dark) 0.09f else 0.40f),
+        colorSpec,
+        label = "glass_top_sheen",
+    )
+    val borderShoulder by animateColorAsState(
+        if (dark) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.85f),
+        colorSpec,
+        label = "glass_border_shoulder",
+    )
+    val borderLower by animateColorAsState(
+        if (dark) Color.White.copy(alpha = 0.045f) else Color.Black.copy(alpha = 0.095f),
+        colorSpec,
+        label = "glass_border_lower",
+    )
     val material = when {
         !preferenceEnabled -> Modifier
             .shadow(4.dp, shape, clip = false)
             .clip(shape)
-            .background(if (dark) Color(0xFF171922) else Color(0xFFF8F8FE))
+            .background(plainBackground)
         backdrop != null && !reducedTransparency && shape is CornerBasedShape -> Modifier.drawBackdrop(
             backdrop = backdrop,
             shape = { shape },
@@ -166,18 +191,16 @@ fun PrismGlassSurface(
             onDrawSurface = { drawRect(opticalTint) },
         )
         else -> {
-            val shoulder = if (dark) Color.White.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.85f)
-            val lowerEdge = if (dark) Color.White.copy(alpha = 0.045f) else Color.Black.copy(alpha = 0.095f)
             Modifier
                 .shadow(if (kind == PrismGlassKind.Player) 7.dp else 4.dp, shape, clip = false)
                 .clip(shape)
                 .background(tint)
                 .background(Brush.verticalGradient(listOf(
-                    Color.White.copy(alpha = if (dark) 0.09f else 0.40f),
+                    topSheen,
                     Color.Transparent,
                     Color.Black.copy(alpha = if (dark) 0.055f else 0.04f),
                 )))
-                .border(0.65.dp, Brush.verticalGradient(listOf(shoulder, lowerEdge)), shape)
+                .border(0.65.dp, Brush.verticalGradient(listOf(borderShoulder, borderLower)), shape)
         }
     }
     Box(modifier.then(material), content = content)

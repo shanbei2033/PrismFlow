@@ -18,3 +18,30 @@ internal fun prismPullProgress(pull: Float, height: Float): Float =
 
 internal fun prismShouldDismiss(distance: Float, threshold: Float, velocity: Float, fling: Float): Boolean =
     distance >= threshold || (distance >= threshold * .32f && velocity >= fling)
+
+/**
+ * Determines the directional glide for FullPlay track-switch motion:
+ * `+1` = forward (skip next, incoming slides from right -> left),
+ * `-1` = backward (skip previous, incoming slides from left -> right),
+ * `0` = neutral / initial presentation.
+ */
+internal fun prismTrackSwitchDirection(
+    previousTrackId: String?,
+    currentTrackId: String,
+    queueIds: List<String>,
+    explicitHint: Int = 0,
+): Int {
+    if (previousTrackId == null || previousTrackId == currentTrackId) return 0
+    if (explicitHint > 0) return 1
+    if (explicitHint < 0) return -1
+    val prevIdx = queueIds.indexOf(previousTrackId)
+    val currIdx = queueIds.indexOf(currentTrackId)
+    if (prevIdx >= 0 && currIdx >= 0 && prevIdx != currIdx) {
+        if (queueIds.size >= 3) {
+            if (prevIdx == queueIds.lastIndex && currIdx == 0) return 1
+            if (prevIdx == 0 && currIdx == queueIds.lastIndex) return -1
+        }
+        return if (currIdx > prevIdx) 1 else -1
+    }
+    return 1
+}

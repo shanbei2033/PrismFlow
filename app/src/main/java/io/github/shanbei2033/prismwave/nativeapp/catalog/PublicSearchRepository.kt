@@ -44,7 +44,12 @@ class PublicSearchRepository(private val transport: suspend (String) -> PublicSe
                 catch (_: Exception) { PublicSearchResult(emptyList(), mapOf(source to PublicSearchIssue.NETWORK_OR_PROTOCOL)) }
             }
         }
-        val batches = jobs.values.map { it.await() }
+        val orderedSources = if (NetEaseSessionProvider.isVip()) {
+            listOf(PublicSource.NETEASE, PublicSource.GDSTUDIO, PublicSource.QQ, PublicSource.AUDIUS)
+        } else {
+            listOf(PublicSource.GDSTUDIO, PublicSource.NETEASE, PublicSource.QQ, PublicSource.AUDIUS)
+        }
+        val batches = orderedSources.mapNotNull { jobs[it]?.await() }
         PublicSearchResult(batches.flatMap { it.items }.distinctBy { it.track.id }, batches.flatMap { it.failures.entries }.associate { it.toPair() })
     }
 }
@@ -158,7 +163,10 @@ private suspend fun requestPublicSearch(endpoint: String, reportDiagnostics: Boo
             conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
             conn.setRequestProperty("Accept", "application/json")
             when (conn.url.host.lowercase()) {
-                "music.163.com" -> conn.setRequestProperty("Referer", "https://music.163.com/")
+                "music.163.com" -> {
+                    conn.setRequestProperty("Referer", "https://music.163.com/")
+                    NetEaseSessionProvider.cookieHeader()?.let { conn.setRequestProperty("Cookie", it) }
+                }
                 "c.y.qq.com" -> conn.setRequestProperty("Referer", "https://y.qq.com/")
                 "music-api.gdstudio.xyz" -> conn.setRequestProperty("Referer", GdStudioApi.REFERER)
             }

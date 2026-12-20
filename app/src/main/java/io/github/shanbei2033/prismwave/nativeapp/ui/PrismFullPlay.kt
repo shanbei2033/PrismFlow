@@ -3,11 +3,21 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 import androidx.activity.compose.BackHandler
 import android.os.Build
 import android.os.SystemClock
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -65,6 +75,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
@@ -91,6 +102,7 @@ internal fun PrismFullPlay(
     // Kept for the previous app-shell call until the new measured Dock supplies its bounds.
     coverMotion: (Modifier) -> Modifier = { it },
     dockCoverBounds: Rect = Rect.Zero,
+    onOpenEqualizer: () -> Unit = {},
     onClose: () -> Unit,
 ) {
     val track = state.current ?: return
@@ -227,7 +239,58 @@ internal fun PrismFullPlay(
         // and its closing morph use this screen-sized, original-resolution load.
         val artEdge = with(density) { (maxWidth - 44.dp).coerceIn(1.dp, 400.dp).roundToPx() }
         val art by rememberPlayerArt(track, artEdge)
-        val restingSurface = remember(art.mesh) { prismAmbientSurfaceColor(art.mesh) }
+        val appContext = LocalContext.current.applicationContext
+        val artOnline = LocalArtworkOnline.current
+        LaunchedEffect(track.id, state.queue, artEdge, artOnline) {
+            if (!artOnline || state.queue.size <= 1) return@LaunchedEffect
+            val idx = state.queue.indexOfFirst { it.id == track.id }
+            if (idx < 0) return@LaunchedEffect
+            val neighbors = listOfNotNull(
+                state.queue.getOrNull(idx + 1),
+                state.queue.getOrNull(idx - 1),
+            )
+            val prewarmEdge = ((artEdge + 127) / 128 * 128).coerceIn(384, 1536)
+            for (neighbor in neighbors) {
+                val uri = neighbor.artworkUri?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: continue
+                ArtworkLookup.load(appContext, listOf(uri), null, true, edgeOverride = prewarmEdge)
+            }
+        }
+        val artHistory = remember { LinkedHashMap<String, PrismPlayerArt>(8) }
+        artHistory[track.id] = art
+        if (artHistory.size > 5) {
+            val oldest = artHistory.keys.firstOrNull { it != track.id }
+            if (oldest != null) artHistory.remove(oldest)
+        }
+        var lastTrackId by remember { mutableStateOf<String?>(null) }
+        var pendingSkipHint by remember { mutableIntStateOf(0) }
+        var trackSwitchDirection by remember { mutableIntStateOf(0) }
+        if (lastTrackId != track.id) {
+            val queueIds = state.queue.map(PrismTrack::id)
+            trackSwitchDirection = prismTrackSwitchDirection(
+                previousTrackId = lastTrackId,
+                currentTrackId = track.id,
+                queueIds = queueIds,
+                explicitHint = pendingSkipHint,
+            )
+            lastTrackId = track.id
+            pendingSkipHint = 0
+        }
+        var ambientMesh by remember { mutableStateOf(art.mesh) }
+        LaunchedEffect(track.id, art.bitmap, art.mesh) {
+            if (art.bitmap != null || track.artworkUri.isNullOrBlank()) {
+                ambientMesh = art.mesh
+            } else {
+                delay(180L)
+                ambientMesh = art.mesh
+            }
+        }
+        val restingSurface by animateColorAsState(
+            targetValue = prismAmbientSurfaceColor(ambientMesh),
+            animationSpec = tween(if (moves) 520 else 0, easing = FastOutSlowInEasing),
+            label = "fullplay_surface",
+        )
+        val isChinese = LocalPrismChinese.current
+        val onSkipHint: (Int) -> Unit = { dir -> pendingSkipHint = dir }
         Box(Modifier.fillMaxSize().graphicsLayer {
             val amount = progress.floatValue
             translationY = heightPx * amount
@@ -235,7 +298,7 @@ internal fun PrismFullPlay(
             anchors.scene = it
             refreshArtworkBounds()
         }) {
-            PrismOrganicAmbientField(Modifier.matchParentSize(), art.mesh, movingAllowed = motion == PlayerTransition.Idle, landscape = isWide)
+            PrismOrganicAmbientField(Modifier.matchParentSize(), ambientMesh, movingAllowed = motion == PlayerTransition.Idle, landscape = isWide)
             // One continuous full-screen scrim driven by pager position eliminates any hard vertical
             // seam between the cover, queue and lyrics pages during horizontal swipes.
             Box(Modifier.matchParentSize().drawBehind {
@@ -296,8 +359,8 @@ internal fun PrismFullPlay(
                     if (split) {
                         Row(Modifier.fillMaxWidth().weight(1f)) {
                             Box(Modifier.weight(.98f).fillMaxHeight()) {
-                                CoverPage(state, action, art, compact = true, coverMotion = coverMotion, pull = pull,
-                                    surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
+                                CoverPage(state, action, art, artHistory, trackSwitchDirection, moves, compact = true, coverMotion = coverMotion, pull = pull,
+                                    surface = restingSurface, hiddenArtwork = morphing, onSkipHint = onSkipHint, onCoverMeasured = marker)
                             }
                             Box(Modifier.weight(1.02f).fillMaxHeight()) {
                                 LyricsPage(state, action, moves) { lyricTools = true }
@@ -326,8 +389,8 @@ internal fun PrismFullPlay(
                                 when (index) {
                                     0 -> QueuePage(state, action)
                                     2 -> LyricsPage(state, action, moves) { lyricTools = true }
-                                    else -> CoverPage(state, action, art, compact = false, coverMotion = coverMotion, pull = pull,
-                                        surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
+                                    else -> CoverPage(state, action, art, artHistory, trackSwitchDirection, moves, compact = false, coverMotion = coverMotion, pull = pull,
+                                        surface = restingSurface, hiddenArtwork = morphing, onSkipHint = onSkipHint, onCoverMeasured = marker)
                                 }
                             }
                         }
@@ -382,6 +445,14 @@ internal fun PrismFullPlay(
                 menu = false
                 lyricTools = true
                 if (!split && pager.currentPage != 2) scope.launch { pager.animateScrollToPage(2) }
+            }
+            OptionRow(
+                Glyph.Equalizer,
+                tr("均衡器 (EQ)", "Equalizer (EQ)"),
+                prismEqualizerSummarySubtitle(state.equalizer, isChinese),
+            ) {
+                menu = false
+                onOpenEqualizer()
             }
             OptionRow(Glyph.List,tr("播放队列","Up Next")){
                 menu = false
@@ -498,40 +569,151 @@ private fun Modifier.fullPlayPullDown(pull: FullPlayPull): Modifier {
 }
 
 @Composable
-private fun CoverPage(state:PrismUiState,action:(PrismAction)->Unit,art:PrismPlayerArt,compact:Boolean,coverMotion:(Modifier)->Modifier,
-    pull: FullPlayPull, surface: Color, hiddenArtwork: Boolean,
+private fun CoverPage(
+    state: PrismUiState,
+    action: (PrismAction) -> Unit,
+    art: PrismPlayerArt,
+    artHistory: Map<String, PrismPlayerArt>,
+    trackSwitchDirection: Int,
+    animationsEnabled: Boolean,
+    compact: Boolean,
+    coverMotion: (Modifier) -> Modifier,
+    pull: FullPlayPull,
+    surface: Color,
+    hiddenArtwork: Boolean,
+    onSkipHint: (Int) -> Unit,
     onCoverMeasured: (LayoutCoordinates) -> Unit,
 ) {
-    val track=state.current?:return
-    val coverScroll=rememberScrollState()
+    val track = state.current ?: return
+    val coverScroll = rememberScrollState()
+    val density = LocalDensity.current
+    val titleSlidePx = with(density) { 26.dp.roundToPx() }
+    val artistSlidePx = with(density) { 18.dp.roundToPx() }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val reserved = if (compact) 172.dp else 258.dp
         val artWidth = (maxHeight - reserved).coerceAtLeast(95.dp)
             .coerceAtMost((maxWidth - 44.dp).coerceAtLeast(1.dp)).coerceAtMost(400.dp)
-        Column(Modifier.fillMaxSize().verticalScroll(coverScroll).padding(horizontal=22.dp)
-            .padding(top=if(compact)8.dp else 22.dp,bottom=18.dp),horizontalAlignment=Alignment.CenterHorizontally) {
-            Column(Modifier.fillMaxWidth().fullPlayPullDown(FullPlayPull(
-                canStart = { coverScroll.value == 0 && pull.canStart() },
-                onStart = pull.onStart, onDrag = pull.onDrag, onFinish = pull.onFinish,
-            )), horizontalAlignment = Alignment.CenterHorizontally) {
-            ReactiveCover(track, art, coverMotion(Modifier.size(artWidth).onGloballyPositioned(onCoverMeasured))
-                .graphicsLayer { alpha = if (hiddenArtwork) 0f else 1f })
-            Spacer(Modifier.height(if(compact)10.dp else 24.dp))
-            Text(track.title.ifBlank {tr("未知曲目","Unknown track")},fontSize=if(compact)21.sp else 30.sp,
-                lineHeight=if(compact)25.sp else 34.sp,fontWeight=FontWeight.Bold,maxLines=2,overflow=TextOverflow.Ellipsis,
-                textAlign=androidx.compose.ui.text.style.TextAlign.Center)
-            if(track.artist.isNotBlank())Text(track.artist,Modifier.padding(top=4.dp),fontSize=if(compact)13.sp else 16.sp,
-                lineHeight=20.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+        Column(
+            Modifier.fillMaxSize().verticalScroll(coverScroll).padding(horizontal = 22.dp)
+                .padding(top = if (compact) 8.dp else 22.dp, bottom = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Column(
+                Modifier.fillMaxWidth().fullPlayPullDown(FullPlayPull(
+                    canStart = { coverScroll.value == 0 && pull.canStart() },
+                    onStart = pull.onStart, onDrag = pull.onDrag, onFinish = pull.onFinish,
+                )),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                // Stable outer slot keeps Dock <-> FullPlay zoom bounds 0.00px aligned while
+                // the inner cover glides directionally with spring scale (0.90 -> 1.0) + fade.
+                Box(
+                    coverMotion(Modifier.size(artWidth).onGloballyPositioned(onCoverMeasured))
+                        .graphicsLayer { alpha = if (hiddenArtwork) 0f else 1f },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AnimatedContent(
+                        targetState = track,
+                        contentKey = { it.id },
+                        transitionSpec = {
+                            if (!animationsEnabled || trackSwitchDirection == 0) {
+                                (fadeIn(tween(0)) togetherWith fadeOut(tween(0)))
+                                    .using(SizeTransform(clip = false))
+                            } else {
+                                val dir = trackSwitchDirection
+                                val springSlide = spring<IntOffset>(dampingRatio = 0.82f, stiffness = 360f)
+                                val springScale = spring<Float>(dampingRatio = 0.82f, stiffness = 360f)
+                                val enter = slideInHorizontally(springSlide) { (dir * it * 0.22f).roundToInt() } +
+                                    scaleIn(initialScale = 0.90f, animationSpec = springScale) +
+                                    fadeIn(tween(240, easing = FastOutSlowInEasing))
+                                val exit = slideOutHorizontally(tween(230, easing = FastOutSlowInEasing)) { (-dir * it * 0.18f).roundToInt() } +
+                                    scaleOut(targetScale = 0.90f, animationSpec = tween(230, easing = FastOutSlowInEasing)) +
+                                    fadeOut(tween(180, easing = FastOutSlowInEasing))
+                                (enter togetherWith exit).using(SizeTransform(clip = false))
+                            }
+                        },
+                        label = "fullplay_cover_switch",
+                    ) { slotTrack ->
+                        val slotArt = if (slotTrack.id == track.id) art else artHistory[slotTrack.id] ?: art
+                        ReactiveCover(slotTrack, slotArt, Modifier.fillMaxSize())
+                    }
+                }
+                Spacer(Modifier.height(if (compact) 10.dp else 24.dp))
+                // Staggered micro-slide for Title (+40ms) and Artist (+80ms)
+                AnimatedContent(
+                    targetState = track,
+                    contentKey = { it.id },
+                    transitionSpec = {
+                        if (!animationsEnabled || trackSwitchDirection == 0) {
+                            (fadeIn(tween(0)) togetherWith fadeOut(tween(0)))
+                                .using(SizeTransform(clip = false))
+                        } else {
+                            val dir = trackSwitchDirection
+                            val enter = slideInHorizontally(tween(280, delayMillis = 40, easing = FastOutSlowInEasing)) { dir * titleSlidePx } +
+                                fadeIn(tween(240, delayMillis = 40, easing = FastOutSlowInEasing))
+                            val exit = slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) { -dir * (titleSlidePx * 3 / 4) } +
+                                fadeOut(tween(140, easing = FastOutSlowInEasing))
+                            (enter togetherWith exit).using(SizeTransform(clip = false))
+                        }
+                    },
+                    label = "fullplay_title_switch",
+                ) { slotTrack ->
+                    Text(
+                        slotTrack.title.ifBlank { tr("未知曲目", "Unknown track") },
+                        Modifier.fillMaxWidth(),
+                        fontSize = if (compact) 21.sp else 30.sp,
+                        lineHeight = if (compact) 25.sp else 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    )
+                }
+                AnimatedContent(
+                    targetState = track,
+                    contentKey = { it.id },
+                    transitionSpec = {
+                        if (!animationsEnabled || trackSwitchDirection == 0) {
+                            (fadeIn(tween(0)) togetherWith fadeOut(tween(0)))
+                                .using(SizeTransform(clip = false))
+                        } else {
+                            val dir = trackSwitchDirection
+                            val enter = slideInHorizontally(tween(280, delayMillis = 80, easing = FastOutSlowInEasing)) { dir * artistSlidePx } +
+                                fadeIn(tween(240, delayMillis = 80, easing = FastOutSlowInEasing))
+                            val exit = slideOutHorizontally(tween(170, easing = FastOutSlowInEasing)) { -dir * (artistSlidePx * 3 / 4) } +
+                                fadeOut(tween(130, easing = FastOutSlowInEasing))
+                            (enter togetherWith exit).using(SizeTransform(clip = false))
+                        }
+                    },
+                    label = "fullplay_artist_switch",
+                ) { slotTrack ->
+                    Box(Modifier.fillMaxWidth().heightIn(min = 24.dp).padding(top = 4.dp), contentAlignment = Alignment.Center) {
+                        if (slotTrack.artist.isNotBlank()) {
+                            Text(
+                                slotTrack.artist,
+                                fontSize = if (compact) 13.sp else 16.sp,
+                                lineHeight = 20.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
-            Spacer(Modifier.height(if(compact)3.dp else 16.dp))
-            PlaybackSeek(state,action,Modifier.fillMaxWidth(),surface)
-            Spacer(Modifier.height(if(compact)3.dp else 14.dp))
-            Transport(state,action,compact)
-            if(state.buffering) CircularProgressIndicator(Modifier.padding(top=8.dp).size(18.dp),strokeWidth=2.dp)
-            if(!state.error.isNullOrBlank()) {
-                Text(state.error,Modifier.padding(top=13.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.error,
-                    textAlign=androidx.compose.ui.text.style.TextAlign.Center)
-                TextButton(onClick={action(PrismAction.RetryPlayback)}){Text(tr("重试","Retry"))}
+            Spacer(Modifier.height(if (compact) 3.dp else 16.dp))
+            PlaybackSeek(state, action, Modifier.fillMaxWidth(), surface)
+            Spacer(Modifier.height(if (compact) 3.dp else 14.dp))
+            Transport(state, action, compact, onSkipHint)
+            if (!state.error.isNullOrBlank()) {
+                Text(
+                    state.error,
+                    Modifier.padding(top = 13.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                )
+                TextButton(onClick = { action(PrismAction.RetryPlayback) }) { Text(tr("重试", "Retry")) }
             }
         }
     }
@@ -655,7 +837,12 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
 }
 
 @Composable
-private fun Transport(state:PrismUiState,action:(PrismAction)->Unit,compact:Boolean) {
+private fun Transport(
+    state: PrismUiState,
+    action: (PrismAction) -> Unit,
+    compact: Boolean,
+    onSkipHint: (Int) -> Unit = {},
+) {
     val controlInk=MaterialTheme.colorScheme.onSurface
     val active=if(compact)52.dp else 64.dp
     val playLabel = if (state.playing) tr("暂停", "Pause") else tr("播放", "Play")
@@ -671,13 +858,19 @@ private fun Transport(state:PrismUiState,action:(PrismAction)->Unit,compact:Bool
             tint=controlInk) {
             action(PrismAction.CyclePlaybackMode)
         }
-        IconTap(Glyph.Prev,tr("上一首","Previous"),enabled=state.canSkipPrevious){action(PrismAction.Previous)}
+        IconTap(Glyph.Prev,tr("上一首","Previous"),enabled=state.canSkipPrevious){
+            onSkipHint(-1)
+            action(PrismAction.Previous)
+        }
         FilledIconButton(onClick={action(PrismAction.TogglePlay)},modifier=Modifier.size(active).semantics{
             contentDescription=playLabel
         },colors=IconButtonDefaults.filledIconButtonColors(containerColor=Color.White,contentColor=Color(0xFF181922))){
             PrismGlyph(if(state.playing)Glyph.Pause else Glyph.Play,Modifier.size(26.dp),Color(0xFF181922))
         }
-        IconTap(Glyph.Next,tr("下一首","Next"),enabled=state.canSkipNext){action(PrismAction.Next)}
+        IconTap(Glyph.Next,tr("下一首","Next"),enabled=state.canSkipNext){
+            onSkipHint(1)
+            action(PrismAction.Next)
+        }
         if (track != null) IconTap(if (track.isFavorite) Glyph.HeartFill else Glyph.Heart,
             if (track.isFavorite) tr("取消收藏","Remove favorite") else tr("收藏","Favorite"),
             tint = controlInk) { action(PrismAction.Favorite(track)) }

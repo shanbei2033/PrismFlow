@@ -33,6 +33,7 @@ internal object ArtworkCache {
     private val lock = Mutex()
 
     private fun bytes(app: Context) = automaticImageFiles(app.cacheDir).sumOf(File::length) +
+        RemoteCoverDiskCache.sizeBytes(app) +
         (app.imageLoader.diskCache?.size ?: 0L)
     suspend fun size(app: Context) = withContext(Dispatchers.IO) { bytes(app) }
 
@@ -40,6 +41,7 @@ internal object ArtworkCache {
         withContext(Dispatchers.IO) {
             val before = bytes(app)
             automaticImageFiles(app.cacheDir).forEach { it.delete() }
+            RemoteCoverDiskCache.clear(app)
             // Coil's disk cache here contains only remote images; files and content://
             // are decoded by its file/content fetchers, not written to the HTTP cache.
             app.imageLoader.diskCache?.clear()

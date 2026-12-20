@@ -13,7 +13,10 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -67,7 +70,21 @@ class PrismPlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         snapshots = SessionSnapshotStore(this)
-        val player = ExoPlayer.Builder(this)
+        // Load persisted 10-band equalizer settings into the lock-free audio bridge before creating ExoPlayer.
+        PrismEqualizerStore(this)
+        val equalizerProcessor = PrismEqualizerAudioProcessor()
+        val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(enableFloatOutput)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(equalizerProcessor))
+                .build()
+        }
+        val player = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(this)
                 .setDataSourceFactory(NativeAudioCache.dataSourceFactory(this)))
             .setAudioAttributes(

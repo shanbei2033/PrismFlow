@@ -47,6 +47,13 @@ private val embeddedCache = object : LruCache<String, Bitmap>(12 * 1024 * 1024) 
     override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
 }
 
+// Keep recent FullPlay resolved cover+mesh snapshots in memory so track switching
+// (Next/Previous) renders cached covers immediately on Frame 0 without fallback flash.
+private val recentPlayerArtCache = LruCache<String, PrismPlayerArt>(16)
+
+private fun recentPlayerArtKey(trackId: String, uri: String?, edge: Int, cacheRevision: Int): String =
+    "$trackId|${uri.orEmpty()}|$edge|$cacheRevision"
+
 private suspend fun readOriginal(context: Context, source: String, key: String, edge: Int): Bitmap? {
     embeddedCache.get(key)?.let { return it }
     val resolver = context.contentResolver
@@ -84,12 +91,18 @@ private suspend fun tryLoad(block: suspend () -> Bitmap?): Bitmap? = try {
   catch (_: Exception) { null }
 
 private fun bitmapPalette(bitmap: Bitmap): PrismFlowMesh {
-    val sample = Bitmap.createScaledBitmap(bitmap, 96, 96, true)
+    val cpuBitmap = if (bitmap.config == Bitmap.Config.HARDWARE) {
+        bitmap.copy(Bitmap.Config.ARGB_8888, false)
+    } else {
+        bitmap
+    }
+    val sample = Bitmap.createScaledBitmap(cpuBitmap, 96, 96, true)
     val pixels = IntArray(96 * 96)
     try {
         sample.getPixels(pixels, 0, 96, 0, 0, 96, 96)
     } finally {
-        if (sample !== bitmap) sample.recycle()
+        if (sample !== cpuBitmap && sample !== bitmap) sample.recycle()
+        if (cpuBitmap !== bitmap && !cpuBitmap.isRecycled) cpuBitmap.recycle()
     }
     return PrismFlowMesh.sample(96, 96, pixels)
 }
@@ -107,22 +120,33 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
     }
     val uri = track.artworkUri
     val audio = track.embeddedArtSource
+    val memoryKey = remember(track.id, uri, edge, cacheRevision) {
+        recentPlayerArtKey(track.id, uri, edge, cacheRevision)
+    }
     val fallback = remember(track.id) {
         val ink = identityPalette(track.id).colors.map { it.color().toArgb() }
         PrismPlayerArt(null, PrismFlowMesh.sample(24, 16, IntArray(384) { ink[(it % 24) / 8] }))
     }
-    // Reset the visible bitmap synchronously on a song or cover change.
+    val initialArt = remember(memoryKey) {
+        recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true } ?: fallback
+    }
+    // Reset the visible bitmap synchronously on a song or cover change, hitting the memory cache on Frame 0.
     return key(track.id, uri, audio, edge, cacheRevision) {
-        produceState(fallback, online, foreground, cacheRevision) {
+        produceState(initialArt, online, foreground, cacheRevision) {
             if (uri.isNullOrBlank()) return@produceState
             val parsed = Uri.parse(uri)
             val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
             if (parsed.scheme.equals("https", ignoreCase = true)) {
+                if (value.bitmap != null && !value.bitmap!!.isRecycled) return@produceState
                 // Resolve the same verified alternate and disk entry as the genre grid.
                 // A small in-memory thumbnail is not the final full-screen bitmap.
                 val remote = ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge)
-                if (remote != null) value = withContext(Dispatchers.Default) {
-                    PrismPlayerArt(remote, bitmapPalette(remote))
+                if (remote != null) {
+                    val resolved = withContext(Dispatchers.Default) {
+                        PrismPlayerArt(remote, bitmapPalette(remote))
+                    }
+                    recentPlayerArtCache.put(memoryKey, resolved)
+                    value = resolved
                 }
                 return@produceState
             }
@@ -151,6 +175,7 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
                         bitmap?.let { PrismPlayerArt(it, bitmapPalette(it)) }
                     }
                     if (art != null) {
+                        recentPlayerArtCache.put(memoryKey, art)
                         value = art
                         loadedRevision = revision
                         attempts = 0

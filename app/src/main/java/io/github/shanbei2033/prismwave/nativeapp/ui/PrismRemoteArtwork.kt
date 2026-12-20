@@ -3,7 +3,10 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
+import android.util.LruCache
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -15,6 +18,8 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import io.github.shanbei2033.prismwave.nativeapp.catalog.*
+import java.io.File
+import java.io.FileOutputStream
 import java.net.URI
 import java.security.MessageDigest
 import java.util.Locale
@@ -30,6 +35,214 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal val LocalArtworkOnline = compositionLocalOf { false }
 private val deezerAlbumPath = Regex("""/album/\d+/image""")
 private val appleSmall = Regex("""/(?:60|100|170|200|250|300|400|500|600)x\d+bb\.(?:png|jpg|jpeg)$""")
+
+internal fun normalizeRemoteCoverUrl(url: String): String {
+    val trimmed = url.trim()
+    return when {
+        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+        else -> trimmed
+    }
+}
+
+internal fun remoteCoverCacheKey(url: String): String {
+    val normalized = normalizeRemoteCoverUrl(url)
+    return MessageDigest.getInstance("SHA-256")
+        .digest(normalized.encodeToByteArray())
+        .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 255) }
+}
+
+/**
+ * Persistent URL-keyed RemoteCovers disk + memory cache so cold-starting Home/Trends
+ * renders previously fetched editorial artwork synchronously on Frame 0 with zero flash.
+ * Scrolling rows (section == null) hit only the O(1) memory LRU to keep main-thread frames silky.
+ */
+internal object RemoteCoverDiskCache {
+    private const val DIR_NAME = "remote-covers-v1"
+    private const val MAX_FILES = 256
+    private const val MAX_BYTES = 48L * 1024 * 1024
+    private const val MIN_FILE_BYTES = 10L
+    private const val MAX_FILE_BYTES = 4L * 1024 * 1024
+
+    private val memory = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+    }
+
+    private val writeLock = Any()
+
+    internal fun directory(app: Context): File {
+        val base = app.noBackupFilesDir ?: app.cacheDir
+        return File(base, DIR_NAME)
+    }
+
+    internal fun cachedFile(dir: File, url: String): File? {
+        val file = File(dir, "${remoteCoverCacheKey(url)}.jpg")
+        return file.takeIf { it.isFile && it.length() in MIN_FILE_BYTES..MAX_FILE_BYTES }
+    }
+
+    fun getMemorySync(url: String, requireSoftware: Boolean = false): Bitmap? {
+        val key = remoteCoverCacheKey(url)
+        val hit = memory.get(key)?.takeUnless { it.isRecycled } ?: return null
+        if (requireSoftware && hit.config == Bitmap.Config.HARDWARE) return null
+        return hit
+    }
+
+    fun putMemory(url: String, bitmap: Bitmap) {
+        if (bitmap.isRecycled || minOf(bitmap.width, bitmap.height) < 32) return
+        memory.put(remoteCoverCacheKey(url), bitmap)
+    }
+
+    fun getCachedBitmapSync(
+        app: Context,
+        choices: List<String>,
+        section: String?,
+        allowDiskDecode: Boolean,
+        maxEdge: Int = 1024,
+        requireSoftware: Boolean = false,
+    ): Bitmap? {
+        if (choices.isEmpty()) return null
+        val prefs = app.getSharedPreferences(ArtworkLookup.STORE, Context.MODE_PRIVATE)
+        val sectionKey = section?.let { "section:" + ArtworkLookup.shortHash(it) }
+        val winner = sectionKey?.let { prefs.getString(it, null) }
+        val ranked = if (winner == null) choices else choices.sortedByDescending { ArtworkLookup.shortHash(it) == winner }
+
+        // Pass 1: O(1) in-memory LRU hit (all callers, zero disk I/O)
+        for (url in ranked) {
+            val full = fullQualityArtwork(url)
+            getMemorySync(full, requireSoftware)?.let { return it }
+            if (full != url) getMemorySync(url, requireSoftware)?.let { return it }
+        }
+
+        if (!allowDiskDecode) return null
+
+        // Pass 2: Frame-0 synchronous disk hit strictly for editorial/hero cards (or FullPlay cover)
+        val dir = directory(app)
+        for (url in ranked) {
+            val full = fullQualityArtwork(url)
+            val file = cachedFile(dir, full)
+                ?: (if (full != url) cachedFile(dir, url) else null)
+                ?: PublicArtworkSeeds[url]?.let { hint ->
+                    OnlineCoverFallback.cachedFileUri(app, hint.title, hint.artist)
+                        ?.let { Uri.parse(it).path }
+                        ?.let(::File)
+                        ?.takeIf { it.isFile && it.length() in MIN_FILE_BYTES..MAX_FILE_BYTES }
+                }
+            if (file != null) {
+                decodeFileSync(file, maxEdge)?.let { bmp ->
+                    putMemory(full, bmp)
+                    if (full != url) putMemory(url, bmp)
+                    return bmp
+                }
+            }
+        }
+        return null
+    }
+
+    private fun decodeFileSync(file: File, maxEdge: Int): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val srcW = bounds.outWidth
+        val srcH = bounds.outHeight
+        if (srcW < 32 || srcH < 32) return null
+        var sample = 1
+        while (maxOf(srcW / sample, srcH / sample) > maxEdge * 2) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        BitmapFactory.decodeFile(file.absolutePath, opts)?.takeIf { minOf(it.width, it.height) >= 32 }
+    }.getOrNull()
+
+    fun persist(app: Context, url: String, bitmap: Bitmap) {
+        if (bitmap.isRecycled || minOf(bitmap.width, bitmap.height) < 32) return
+        putMemory(url, bitmap)
+        val full = fullQualityArtwork(url)
+        if (full != url) putMemory(full, bitmap)
+        synchronized(writeLock) {
+            runCatching {
+                val dir = directory(app)
+                val target = File(dir, "${remoteCoverCacheKey(full)}.jpg")
+                if (target.isFile && target.length() in MIN_FILE_BYTES..MAX_FILE_BYTES) {
+                    target.setLastModified(System.currentTimeMillis())
+                    return
+                }
+                dir.mkdirs()
+                val source = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                    bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                } else {
+                    bitmap
+                }
+                val toEncode = try {
+                    val maxDim = maxOf(source.width, source.height)
+                    if (maxDim > 1024) {
+                        val scale = 1024f / maxDim
+                        Bitmap.createScaledBitmap(
+                            source,
+                            (source.width * scale).toInt().coerceAtLeast(32),
+                            (source.height * scale).toInt().coerceAtLeast(32),
+                            true,
+                        )
+                    } else {
+                        source
+                    }
+                } catch (_: Exception) {
+                    source
+                }
+                val tmp = File(dir, "${target.name}.tmp")
+                try {
+                    FileOutputStream(tmp).use { out ->
+                        toEncode.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                    }
+                    if (tmp.isFile && tmp.length() in MIN_FILE_BYTES..MAX_FILE_BYTES) {
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
+                        }
+                    } else {
+                        tmp.delete()
+                    }
+                } finally {
+                    if (tmp.exists()) tmp.delete()
+                    if (toEncode !== source && toEncode !== bitmap && !toEncode.isRecycled) toEncode.recycle()
+                    if (source !== bitmap && !source.isRecycled) source.recycle()
+                }
+                pruneLocked(dir, target)
+            }
+        }
+    }
+
+    private fun pruneLocked(dir: File, keep: File) {
+        val files = dir.listFiles { f -> f.isFile && f.extension == "jpg" }.orEmpty()
+        var total = files.sumOf(File::length)
+        var count = files.size
+        if (total <= MAX_BYTES && count <= MAX_FILES) return
+        for (old in files.filter { it != keep }.sortedBy(File::lastModified)) {
+            if (total <= MAX_BYTES && count <= MAX_FILES) break
+            val len = old.length()
+            if (old.delete()) {
+                total -= len
+                count--
+            }
+        }
+    }
+
+    fun sizeBytes(app: Context): Long {
+        val dir = directory(app)
+        return dir.listFiles { f -> f.isFile && f.extension == "jpg" }?.sumOf(File::length) ?: 0L
+    }
+
+    fun clear(app: Context) {
+        memory.evictAll()
+        synchronized(writeLock) {
+            runCatching {
+                val dir = directory(app)
+                dir.listFiles()?.forEach { child ->
+                    if (child.isFile) child.delete()
+                }
+            }
+        }
+    }
+}
 
 /** Same size-independent URI for Coil's disk key and Full Play. Preserve signed URLs verbatim. */
 internal fun fullQualityArtwork(uri: String): String {
@@ -53,7 +266,17 @@ internal fun RemoteArtwork(urls: List<String>, modifier: Modifier, section: Stri
     val online = LocalArtworkOnline.current
     val cacheRevision by ArtworkCache.revision.collectAsState()
     key(urls, section, cacheRevision) {
-        val art by produceState<Bitmap?>(null, online, cacheRevision) {
+        val initialBitmap = remember(app, urls, section, cacheRevision) {
+            RemoteCoverDiskCache.getCachedBitmapSync(
+                app = app,
+                choices = urls,
+                section = section,
+                allowDiskDecode = section != null,
+                maxEdge = if (section != null) 1024 else 384,
+            )
+        }
+        val art by produceState<Bitmap?>(initialBitmap, online, cacheRevision) {
+            if (value != null && !value!!.isRecycled) return@produceState
             var loaded = ArtworkLookup.load(app, urls, section, online)
             if (loaded == null && online) {
                 kotlinx.coroutines.delay(1_500L)
@@ -61,7 +284,7 @@ internal fun RemoteArtwork(urls: List<String>, modifier: Modifier, section: Stri
             }
             if (loaded != null || value == null) value = loaded
         }
-        art?.let { bitmap ->
+        art?.takeUnless { it.isRecycled }?.let { bitmap ->
             val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
             Image(imageBitmap, null, modifier, contentScale = ContentScale.Crop)
         }
@@ -81,8 +304,9 @@ internal object ArtworkLookup {
     }
     const val STORE = "editorial-artwork-v2"
     fun resetBackoff() { synchronized(retryAfter) { retryAfter.clear() } }
-    private fun hash(value: String) = MessageDigest.getInstance("SHA-256")
+    internal fun shortHash(value: String) = MessageDigest.getInstance("SHA-256")
         .digest(value.encodeToByteArray()).take(16).joinToString("") { "%02x".format(Locale.ROOT, it) }
+    private fun hash(value: String) = shortHash(value)
 
     private fun remember(prefs: SharedPreferences, key: String, value: String) {
         if (prefs.getString(key, null) == value) return
@@ -152,7 +376,18 @@ internal object ArtworkLookup {
                     url.takeUnless { software && online }).distinct()
                 fun selected(url: String, bitmap: Bitmap): Bitmap {
                     if (sectionKey != null) remember(prefs, sectionKey, hash(url))
+                    RemoteCoverDiskCache.persist(app, url, bitmap)
                     return bitmap
+                }
+                RemoteCoverDiskCache.getCachedBitmapSync(
+                    app = app,
+                    choices = ranked,
+                    section = section,
+                    allowDiskDecode = true,
+                    maxEdge = edge,
+                    requireSoftware = software,
+                )?.let {
+                    return@withContext it
                 }
                 for (url in ranked) {
                     for (candidate in routes(url)) {

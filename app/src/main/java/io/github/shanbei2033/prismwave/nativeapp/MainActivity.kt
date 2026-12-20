@@ -24,10 +24,13 @@ import io.github.shanbei2033.prismwave.nativeapp.playback.NativePlayback
 import io.github.shanbei2033.prismwave.nativeapp.playback.NativeStation
 import io.github.shanbei2033.prismwave.nativeapp.playback.StationState
 import io.github.shanbei2033.prismwave.nativeapp.hits.HitsStatus
+import io.github.shanbei2033.prismwave.nativeapp.playback.EqualizerPreset
 import io.github.shanbei2033.prismwave.nativeapp.playback.NativeAudioCache
 import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackTrack
 import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackMode
 import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackRepeatMode
+import io.github.shanbei2033.prismwave.nativeapp.playback.PrismEqualizerBridge
+import io.github.shanbei2033.prismwave.nativeapp.playback.PrismEqualizerStore
 import io.github.shanbei2033.prismwave.nativeapp.ui.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -144,6 +147,8 @@ class MainActivity : ComponentActivity() {
     private val searchRemote = LinkedHashMap<String, CatalogTrack>()
     private val publicSearch = PublicSearchRepository()
     private val musicSources by lazy { MusicSourcesRepository(applicationContext) }
+    private val equalizerStore by lazy { PrismEqualizerStore(applicationContext) }
+    private val netEaseAccount by lazy { NetEaseAccountRepository(applicationContext) }
     private val onlinePlaybackResolver by lazy {
         OnlinePlaybackResolver(
             sources = musicSources,
@@ -156,6 +161,9 @@ class MainActivity : ComponentActivity() {
     private var onlineCoverFallbackJob: Job? = null
     private var testAllSourcesJob: Job? = null
     private var portraitWarmJob: Job? = null
+    private var equalizerPersistJob: Job? = null
+    private var netEaseQrJob: Job? = null
+    private var netEaseAccountJob: Job? = null
     private var portraitWarmedCount = -1
     private val sourceTestStatus = LinkedHashMap<String, String>()
     private val sourceTesting = LinkedHashSet<String>()
@@ -261,6 +269,8 @@ class MainActivity : ComponentActivity() {
         }
         diagnostics.record(NativeEvent.Started)
         publishMusicSources()
+        publishEqualizer()
+        publishNetEaseProfile(netEaseAccount.currentProfile)
         connectivity.start()
         playback.connect()
         launchSafe("无法读取本地曲库。") {
@@ -280,6 +290,14 @@ class MainActivity : ComponentActivity() {
                 considerEnrichment()
                 requestOnlineLyricsForCurrent()
                 refreshHome()
+                if (netEaseAccount.currentProfile != null) {
+                    lifecycleScope.launch {
+                        val refreshed = runCatching { netEaseAccount.refreshProfile() }.getOrNull()
+                        if (refreshed != null || netEaseAccount.currentProfile == null) {
+                            publishNetEaseProfile(refreshed)
+                        }
+                    }
+                }
             }
             connectivity.available.collect { available ->
                 val wasAvailable = ui.value.onlineEnabled
@@ -853,6 +871,142 @@ class MainActivity : ComponentActivity() {
         ui.update { it.copy(onlineQuality = currentQuality, musicSources = items) }
     }
 
+    private fun publishEqualizer() {
+        val cfg = equalizerStore.config.value
+        ui.update { state ->
+            state.copy(
+                equalizer = EqualizerState(
+                    enabled = cfg.enabled,
+                    gains = cfg.gains,
+                    builtInPresets = EqualizerDefaults.BUILT_IN_PRESETS,
+                    customPresets = cfg.saved.map { p -> EqualizerPresetUi(p.name, p.gains, builtIn = false) },
+                ),
+            )
+        }
+    }
+
+    private fun publishNetEaseProfile(profile: NetEaseAccountProfile?) {
+        ui.update { state ->
+            state.copy(
+                netEaseAccount = if (profile != null) {
+                    NetEaseAccountUiState(
+                        status = NetEaseAccountStatus.Authenticated,
+                        nickname = profile.nickname,
+                        avatarUrl = profile.avatarUrl,
+                        isVip = profile.isVip,
+                    )
+                } else {
+                    NetEaseAccountUiState(status = NetEaseAccountStatus.SignedOut)
+                },
+            )
+        }
+    }
+
+    private fun startNetEaseQrLogin() {
+        netEaseQrJob?.cancel()
+        netEaseAccountJob?.cancel()
+        ui.update { state ->
+            state.copy(
+                netEaseAccount = NetEaseAccountUiState(
+                    status = NetEaseAccountStatus.QrLoading,
+                    qrStatusText = "正在获取网易云二维码…",
+                ),
+            )
+        }
+        netEaseQrJob = lifecycleScope.launch {
+            try {
+                val challenge = netEaseAccount.createQrChallenge()
+                ui.update { state ->
+                    state.copy(
+                        netEaseAccount = NetEaseAccountUiState(
+                            status = NetEaseAccountStatus.WaitingForScan,
+                            qrUrl = challenge.qrUrl,
+                            qrStatusText = "请使用网易云音乐 App 扫码登录",
+                        ),
+                    )
+                }
+                while (System.currentTimeMillis() < challenge.expiresAtMs) {
+                    delay(2_000L)
+                    val poll = netEaseAccount.pollQrChallenge(challenge.unikey)
+                    when (poll.status) {
+                        NetEaseQrPollStatus.WAITING -> {
+                            ui.update { state ->
+                                state.copy(
+                                    netEaseAccount = state.netEaseAccount.copy(
+                                        status = NetEaseAccountStatus.WaitingForScan,
+                                        qrUrl = challenge.qrUrl,
+                                        qrStatusText = poll.message ?: "等待网易云音乐 App 扫码",
+                                        errorMessage = null,
+                                    ),
+                                )
+                            }
+                        }
+                        NetEaseQrPollStatus.SCANNED -> {
+                            ui.update { state ->
+                                state.copy(
+                                    netEaseAccount = state.netEaseAccount.copy(
+                                        status = NetEaseAccountStatus.Scanned,
+                                        qrUrl = challenge.qrUrl,
+                                        qrStatusText = poll.message ?: "已扫码，请在手机上确认登录",
+                                        errorMessage = null,
+                                    ),
+                                )
+                            }
+                        }
+                        NetEaseQrPollStatus.AUTHENTICATED -> {
+                            publishNetEaseProfile(poll.profile)
+                            onlinePlaybackResolver.clearCache()
+                            notice("网易云账号已登录：${poll.profile?.nickname.orEmpty()}")
+                            return@launch
+                        }
+                        NetEaseQrPollStatus.EXPIRED -> {
+                            ui.update { state ->
+                                state.copy(
+                                    netEaseAccount = NetEaseAccountUiState(
+                                        status = NetEaseAccountStatus.Expired,
+                                        qrStatusText = poll.message ?: "二维码已过期，请点击刷新",
+                                    ),
+                                )
+                            }
+                            return@launch
+                        }
+                        NetEaseQrPollStatus.FAILED -> {
+                            ui.update { state ->
+                                state.copy(
+                                    netEaseAccount = NetEaseAccountUiState(
+                                        status = NetEaseAccountStatus.Error,
+                                        qrStatusText = poll.message,
+                                        errorMessage = poll.message ?: "扫码登录失败，请重试。",
+                                    ),
+                                )
+                            }
+                            return@launch
+                        }
+                    }
+                }
+                ui.update { state ->
+                    state.copy(
+                        netEaseAccount = NetEaseAccountUiState(
+                            status = NetEaseAccountStatus.Expired,
+                            qrStatusText = "二维码已过期，请点击刷新",
+                        ),
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ui.update { state ->
+                    state.copy(
+                        netEaseAccount = NetEaseAccountUiState(
+                            status = NetEaseAccountStatus.Error,
+                            errorMessage = error.message ?: "获取网易云二维码失败，请检查网络后重试。",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     private fun resolveTrackForPlayback(
         track: CatalogTrack,
         resolution: OnlinePlaybackResolution,
@@ -1219,6 +1373,123 @@ class MainActivity : ComponentActivity() {
                         publishMusicSources()
                     }
                 }
+            }
+            is PrismAction.SetEqualizerEnabled -> {
+                equalizerPersistJob?.cancel()
+                val currentGains = ui.value.equalizer.gains
+                PrismEqualizerBridge.update(action.enabled, currentGains)
+                ui.update { it.copy(equalizer = it.equalizer.copy(enabled = action.enabled)) }
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching { equalizerStore.apply(action.enabled, EqualizerPreset.clampedGains(currentGains)) }
+                }
+            }
+            is PrismAction.SetEqualizerGains -> {
+                val clamped = EqualizerPreset.clampedGains(action.gains)
+                val enabled = ui.value.equalizer.enabled
+                PrismEqualizerBridge.update(enabled, clamped)
+                ui.update { it.copy(equalizer = it.equalizer.copy(gains = clamped)) }
+                equalizerPersistJob?.cancel()
+                equalizerPersistJob = lifecycleScope.launch {
+                    delay(120L)
+                    withContext(Dispatchers.IO) {
+                        runCatching { equalizerStore.apply(ui.value.equalizer.enabled, EqualizerPreset.clampedGains(ui.value.equalizer.gains)) }
+                    }
+                }
+            }
+            is PrismAction.SaveEqualizerPreset -> {
+                equalizerPersistJob?.cancel()
+                runCatching {
+                    equalizerStore.savePreset(EqualizerPreset(action.name.trim(), EqualizerPreset.clampedGains(action.gains)))
+                }.onSuccess {
+                    publishEqualizer()
+                    notice("已保存预设：${action.name.trim()}")
+                }.onFailure { err ->
+                    notice(err.message ?: "无法保存均衡器预设。")
+                }
+            }
+            is PrismAction.DeleteEqualizerPreset -> {
+                equalizerPersistJob?.cancel()
+                equalizerStore.deletePreset(action.name)
+                publishEqualizer()
+                notice("已删除预设：${action.name}")
+            }
+            is PrismAction.ImportEqualizerPresetCode -> {
+                equalizerPersistJob?.cancel()
+                runCatching {
+                    equalizerStore.importPresetCode(action.code)
+                }.onSuccess { (preset, _) ->
+                    publishEqualizer()
+                    notice("已导入并应用预设：${preset.name}")
+                }.onFailure { err ->
+                    notice(err.message ?: "分享码格式无效，请确认以 PW-EQ1: 开头。")
+                }
+            }
+            PrismAction.StartNetEaseQrLogin -> startNetEaseQrLogin()
+            PrismAction.CancelNetEaseQrLogin -> {
+                netEaseQrJob?.cancel()
+                netEaseQrJob = null
+                publishNetEaseProfile(netEaseAccount.currentProfile)
+            }
+            is PrismAction.LoginNetEaseCookie -> {
+                netEaseQrJob?.cancel()
+                netEaseAccountJob?.cancel()
+                ui.update { state ->
+                    state.copy(
+                        netEaseAccount = state.netEaseAccount.copy(
+                            submittingCookie = true,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+                netEaseAccountJob = lifecycleScope.launch {
+                    try {
+                        val profile = netEaseAccount.loginWithCookie(action.rawCookie)
+                        publishNetEaseProfile(profile)
+                        onlinePlaybackResolver.clearCache()
+                        notice("网易云账号已登录：${profile.nickname}")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (err: Exception) {
+                        ui.update { state ->
+                            state.copy(
+                                netEaseAccount = state.netEaseAccount.copy(
+                                    status = NetEaseAccountStatus.Error,
+                                    submittingCookie = false,
+                                    errorMessage = err.message ?: "Cookie 登录失败，请检查后重试。",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+            PrismAction.RefreshNetEaseAccount -> {
+                if (netEaseAccount.currentProfile == null || netEaseAccountJob?.isActive == true) return
+                ui.update { state ->
+                    state.copy(netEaseAccount = state.netEaseAccount.copy(refreshing = true, errorMessage = null))
+                }
+                netEaseAccountJob = lifecycleScope.launch {
+                    try {
+                        val refreshed = netEaseAccount.refreshProfile()
+                        publishNetEaseProfile(refreshed)
+                        onlinePlaybackResolver.clearCache()
+                        notice(if (refreshed != null) "网易云账号信息已刷新" else "登录状态已失效，请重新登录")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        publishNetEaseProfile(netEaseAccount.currentProfile)
+                        notice("刷新账号失败，已保留本地会话。")
+                    }
+                }
+            }
+            PrismAction.SignOutNetEase -> {
+                netEaseQrJob?.cancel()
+                netEaseQrJob = null
+                netEaseAccountJob?.cancel()
+                netEaseAccountJob = null
+                netEaseAccount.signOut()
+                onlinePlaybackResolver.clearCache()
+                publishNetEaseProfile(null)
+                notice("已退出网易云账号")
             }
             PrismAction.RadioOpen, PrismAction.RadioPreview, PrismAction.RadioRefresh, PrismAction.RadioStart, PrismAction.RadioStop,
             PrismAction.RadioRetry -> handleRadio(action)

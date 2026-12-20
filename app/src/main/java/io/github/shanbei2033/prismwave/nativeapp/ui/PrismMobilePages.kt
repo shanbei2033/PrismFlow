@@ -765,8 +765,15 @@ internal fun PrismMore(bottom: Dp, nav: (PrismPage) -> Unit) {
 }
 
 @Composable
-internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit,
-    onOpenSources: () -> Unit, glassRenderer: PrismGlassRenderer) {
+internal fun PrismSettings(
+    state: PrismUiState,
+    bottom: Dp,
+    action: (PrismAction) -> Unit,
+    back: () -> Unit,
+    onOpenSources: () -> Unit,
+    onOpenEqualizer: () -> Unit = {},
+    glassRenderer: PrismGlassRenderer,
+) {
     val formattedLimit = remember(state.cacheLimitGb) {
         val rounded = kotlin.math.round(state.cacheLimitGb * 10.0) / 10.0
         if (rounded % 1.0 == 0.0) rounded.toLong().toString()
@@ -774,6 +781,8 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
     }
     var entry by rememberSaveable(formattedLimit) { mutableStateOf(formattedLimit) }
     var clear by remember { mutableStateOf(false) }
+    var showNetEaseLogin by rememberSaveable { mutableStateOf(false) }
+    val isChinese = LocalPrismChinese.current
     val number = entry.trim().map { ch -> when(ch){in '０'..'９'->'0'+(ch-'０');'．',',','，'->'.';else->ch} }.joinToString("").toDoubleOrNull()
     val valid = number != null && number.isFinite() && number in 0.5..1024.0
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -810,13 +819,28 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
                 Switch(checked = state.liquidGlass, onCheckedChange = null)
             }
         }
+        item("settings-netease-title") { SectionTitle(tr("网易云音乐账号", "NetEase Cloud Music")) }
+        item("settings-netease-card") {
+            NetEaseAccountSettingsCard(
+                account = state.netEaseAccount,
+                action = action,
+                onOpenLogin = { showNetEaseLogin = true },
+            )
+        }
         item("settings-library-title") { SectionTitle(tr("本地曲库","Local library")) }
         item("settings-manage") { OptionRow(Glyph.Folder,tr("管理音乐来源","Manage music sources")) { action(PrismAction.ManageSources) } }
         item("settings-add-folder") { OptionRow(Glyph.Add,tr("添加文件夹","Add folder"),enabled=!state.isImporting) { action(PrismAction.ImportFolder) } }
         item("settings-import") { OptionRow(Glyph.Download,tr("导入音乐文件","Import music files"),enabled=!state.isImporting) { action(PrismAction.ImportFiles) } }
         item("settings-rescan") { OptionRow(Glyph.Refresh,tr("重新扫描","Rescan"),enabled=!state.isImporting) { action(PrismAction.Rescan) } }
         if (state.isImporting) item("settings-import-progress"){LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal=22.dp))}
-        item("settings-output-title") {SectionTitle(tr("音频输出","Audio output"))}
+        item("settings-output-title") { SectionTitle(tr("音频与均衡器", "Audio & Equalizer")) }
+        item("settings-equalizer-entry") {
+            OptionRow(
+                Glyph.Equalizer,
+                tr("均衡器 (EQ)", "Equalizer (EQ)"),
+                subtitle = prismEqualizerSummarySubtitle(state.equalizer, isChinese),
+            ) { onOpenEqualizer() }
+        }
         if (state.outputs.isEmpty()) item("settings-output-default") {OptionRow(Glyph.Device,tr("系统默认","System default"),enabled=false){}}
         else items(state.outputs,key={it.id}){ output ->
             OptionRow(Glyph.Device, output.label,
@@ -867,12 +891,14 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
     }
     if (clear) ConfirmDialog(tr("清除在线歌曲缓存？","Clear online music cache?"),
         tr("不会删除曲库和歌单。","Your library and playlists won’t be affected."),{clear=false}) {clear=false;action(PrismAction.ClearCache)}
+    if (showNetEaseLogin) PrismNetEaseLoginSheet(state.netEaseAccount, action) { showNetEaseLogin = false }
 }
 
 @Composable
 internal fun PrismOnlineSources(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit) {
     var subscribeDialog by remember { mutableStateOf(false) }
     var removeSourceTarget by remember { mutableStateOf<String?>(null) }
+    var showNetEaseLogin by rememberSaveable { mutableStateOf(false) }
     val enabledCount = state.musicSources.count { it.enabled }
     val totalCount = state.musicSources.size
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -884,6 +910,13 @@ internal fun PrismOnlineSources(state: PrismUiState, bottom: Dp, action: (PrismA
                     "$enabledCount/$totalCount active · Built-in, LX Music .js & JSON",
                 ),
                 back = back,
+            )
+        }
+        item("sources-netease-card") {
+            NetEaseAccountSettingsCard(
+                account = state.netEaseAccount,
+                action = action,
+                onOpenLogin = { showNetEaseLogin = true },
             )
         }
         item("sources-quality-title") { SectionTitle(tr("在线音质", "Streaming quality")) }
@@ -1037,6 +1070,7 @@ internal fun PrismOnlineSources(state: PrismUiState, bottom: Dp, action: (PrismA
             action(PrismAction.RemoveMusicSource(target))
         }
     }
+    if (showNetEaseLogin) PrismNetEaseLoginSheet(state.netEaseAccount, action) { showNetEaseLogin = false }
 }
 
 @Composable

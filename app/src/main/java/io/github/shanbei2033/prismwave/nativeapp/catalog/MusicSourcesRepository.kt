@@ -109,11 +109,32 @@ internal fun isValidSourceGroup(group: SourceGroup): Boolean {
 
 internal const val GDSTUDIO_SENTINEL_URL = "builtin://gdstudio"
 internal const val LEGACY_GDSTUDIO_GROUP_NAME = "GDStudio · 在线音源"
+internal const val NETEASE_DIRECT_GROUP_NAME = "网易云 · 原厂直连 (会员优先)"
 internal const val GDSTUDIO_CN_GROUP_NAME = "GDStudio · 网易云 & 酷我"
 internal const val GDSTUDIO_GLOBAL_GROUP_NAME = "GDStudio · JOOX & QQ"
-internal const val GDSTUDIO_FALLBACK_GROUP_NAME = "GDStudio · 咪咕 & 全网兜底"
+internal const val GDSTUDIO_FALLBACK_GROUP_NAME = "GDStudio · 咪咕 & 全网聚合"
+internal const val LEGACY_GDSTUDIO_FALLBACK_GROUP_NAME = "GDStudio · 咪咕 & 全网兜底"
+internal const val CHINA_DIRECT_GROUP_NAME = "酷我 & 咪咕 · 原厂直连"
+internal const val OIAPI_NETEASE_GROUP_NAME = "溯音 · NetEase (OIAPI)"
+internal const val LEGACY_OIAPI_NETEASE_GROUP_NAME = "溯音 · NetEase"
+internal const val XUNHUISI_QQ_GROUP_NAME = "轻量 · QQ Music (Xunhuisi)"
+internal const val LEGACY_XUNHUISI_QQ_GROUP_NAME = "轻量 · QQ Music"
+internal const val METING_FALLBACK_GROUP_NAME = "Meting · 网易云 & QQ 备用"
 
 internal val BuiltInSourceGroups: List<SourceGroup> = listOf(
+    SourceGroup(
+        name = NETEASE_DIRECT_GROUP_NAME,
+        sources = listOf(
+            MusicSource(
+                name = "NetEase Direct",
+                provider = "netease",
+                url = "https://music.163.com/api/song/enhance/player/url?id={id}&ids=[{id}]&br=320000",
+                urlPath = "data.0.url",
+            ),
+        ),
+        enabled = true,
+        builtIn = true,
+    ),
     SourceGroup(
         name = GDSTUDIO_CN_GROUP_NAME,
         sources = listOf(
@@ -134,7 +155,43 @@ internal val BuiltInSourceGroups: List<SourceGroup> = listOf(
         builtIn = true,
     ),
     SourceGroup(
-        name = "溯音 · NetEase",
+        name = GDSTUDIO_FALLBACK_GROUP_NAME,
+        sources = listOf(
+            MusicSource("GDStudio Migu", "migu", GDSTUDIO_SENTINEL_URL),
+            MusicSource("GDStudio Kuwo Aggregate", "kuwo", GDSTUDIO_SENTINEL_URL),
+            MusicSource("GDStudio NetEase Aggregate", "netease", GDSTUDIO_SENTINEL_URL),
+            MusicSource("GDStudio Kugou Aggregate", "kugou", GDSTUDIO_SENTINEL_URL),
+        ),
+        enabled = true,
+        builtIn = true,
+    ),
+    SourceGroup(
+        name = CHINA_DIRECT_GROUP_NAME,
+        sources = listOf(
+            MusicSource(
+                name = "Kuwo Direct",
+                provider = "kuwo",
+                url = "https://www.kuwo.cn/api/v1/www/music/playUrl?mid={id}&type=music",
+                urlPath = "data.url",
+            ),
+            MusicSource(
+                name = "Migu Direct",
+                provider = "migu",
+                url = "https://m.music.migu.cn/migu/remoting/cms_audio_play?copyrightId={id}",
+                urlPath = "data.playUrl",
+            ),
+            MusicSource(
+                name = "Kugou Direct",
+                provider = "kugou",
+                url = "https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={id}",
+                urlPath = "url",
+            ),
+        ),
+        enabled = true,
+        builtIn = true,
+    ),
+    SourceGroup(
+        name = OIAPI_NETEASE_GROUP_NAME,
         sources = listOf(
             MusicSource(
                 name = "OIAPI",
@@ -149,10 +206,10 @@ internal val BuiltInSourceGroups: List<SourceGroup> = listOf(
         builtIn = true,
     ),
     SourceGroup(
-        name = "轻量 · QQ Music",
+        name = XUNHUISI_QQ_GROUP_NAME,
         sources = listOf(
             MusicSource(
-                name = "QQ",
+                name = "Xunhuisi QQ",
                 provider = "qq",
                 url = "https://api.xunhuisi.store/API/QQMusic/Song.php?mid={id}&type=json",
                 urlPath = "music_url",
@@ -163,12 +220,20 @@ internal val BuiltInSourceGroups: List<SourceGroup> = listOf(
         builtIn = true,
     ),
     SourceGroup(
-        name = GDSTUDIO_FALLBACK_GROUP_NAME,
+        name = METING_FALLBACK_GROUP_NAME,
         sources = listOf(
-            MusicSource("GDStudio Migu", "migu", GDSTUDIO_SENTINEL_URL),
-            MusicSource("GDStudio NetEase Fallback", "netease", GDSTUDIO_SENTINEL_URL),
-            MusicSource("GDStudio Kuwo Fallback", "kuwo", GDSTUDIO_SENTINEL_URL),
-            MusicSource("GDStudio JOOX Fallback", "joox", GDSTUDIO_SENTINEL_URL),
+            MusicSource(
+                name = "Meting NetEase",
+                provider = "netease",
+                url = "https://api.i-meto.com/meting/api?server=netease&type=url&id={id}",
+                urlPath = "url",
+            ),
+            MusicSource(
+                name = "Meting QQ",
+                provider = "qq",
+                url = "https://api.i-meto.com/meting/api?server=tencent&type=url&id={id}",
+                urlPath = "url",
+            ),
         ),
         enabled = true,
         builtIn = true,
@@ -220,8 +285,16 @@ internal class MusicSourcesRepository(
                 array.optJSONObject(i)?.toString()?.let(::parseSourceGroupJson)
             }
             val legacyGd = saved.firstOrNull { it.builtIn && it.name == LEGACY_GDSTUDIO_GROUP_NAME }
+            val legacyAliases = mapOf(
+                GDSTUDIO_FALLBACK_GROUP_NAME to LEGACY_GDSTUDIO_FALLBACK_GROUP_NAME,
+                OIAPI_NETEASE_GROUP_NAME to LEGACY_OIAPI_NETEASE_GROUP_NAME,
+                XUNHUISI_QQ_GROUP_NAME to LEGACY_XUNHUISI_QQ_GROUP_NAME,
+            )
             val builtIns = BuiltInSourceGroups.map { defaultGroup ->
-                val savedMatch = saved.firstOrNull { it.builtIn && it.name == defaultGroup.name }
+                val alias = legacyAliases[defaultGroup.name]
+                val savedMatch = saved.firstOrNull {
+                    it.builtIn && (it.name == defaultGroup.name || (alias != null && it.name == alias))
+                }
                 when {
                     savedMatch != null -> defaultGroup.copy(enabled = savedMatch.enabled)
                     legacyGd != null && defaultGroup.sources.any { it.url == GDSTUDIO_SENTINEL_URL } ->
@@ -442,6 +515,9 @@ internal class MusicSourcesRepository(
         if ("qq" in supportedProviders) {
             list += WELL_KNOWN_QQ_PROBES
         }
+        if ("kuwo" in supportedProviders) {
+            list += WELL_KNOWN_KUWO_PROBES
+        }
         return list.distinctBy { "${it.provider}:${it.providerTrackId}" }
     }
 
@@ -452,21 +528,29 @@ internal class MusicSourcesRepository(
         excludedUrls: Set<String> = emptySet(),
     ): OnlinePlaybackResolution? = withContext(Dispatchers.IO) {
         val normalizedProvider = provider.lowercase(Locale.ROOT)
+        val hasNetEaseSession = normalizedProvider == "netease" && NetEaseSessionProvider.hasSession()
         val ranked = _groups
             .filter { it.enabled && it.sources.any { s -> s.provider == normalizedProvider } }
-            .map { it to priority.rank(routeKey(normalizedProvider, it.name)) }
+            .map { group ->
+                val baseRank = priority.rank(routeKey(normalizedProvider, group.name))
+                val effectiveRank = if (hasNetEaseSession && group.name == NETEASE_DIRECT_GROUP_NAME) {
+                    -1000.0
+                } else baseRank
+                group to effectiveRank
+            }
             .filter { it.second.isFinite() }
             .sortedBy { it.second }
         if (ranked.isEmpty()) return@withContext null
 
+        val vipLeadMs = if (hasNetEaseSession && ranked.first().first.name == NETEASE_DIRECT_GROUP_NAME) 600L else 0L
         withTimeoutOrNull(12_000L) {
             coroutineScope {
                 val results = Channel<OnlinePlaybackResolution?>(ranked.size)
                 val jobs = ranked.mapIndexed { index, (group, rank) ->
                     launch {
                         if (index > 0) {
-                            val stagger = if (rank >= 15_000.0) 1L else 180L * index
-                            delay(stagger)
+                            val baseStagger = if (rank >= 15_000.0) 1L else 180L * index
+                            delay(vipLeadMs + baseStagger)
                         }
                         val resolved = try {
                             resolveWithGroup(track, normalizedProvider, trackId, group, excludedUrls = excludedUrls)
@@ -522,6 +606,12 @@ internal class MusicSourcesRepository(
                             http = lxHttp,
                         )
                     }
+                    group.name == NETEASE_DIRECT_GROUP_NAME && provider == "netease" -> {
+                        resolveNetEaseDirectUrl(track, trackId, source) { reason, code ->
+                            outcome = reason
+                            if (code != null) status = code
+                        }
+                    }
                     else -> {
                         val reqUrl = source.url.replace("{id}", URLEncoder.encode(trackId, "UTF-8"))
                         val reply = jsonFetcher.fetch(reqUrl)
@@ -530,8 +620,19 @@ internal class MusicSourcesRepository(
                             outcome = "http"
                             null
                         } else {
-                            val root = JSONObject(reply.body.trimStart('\uFEFF'))
-                            if (source.idPath != null) {
+                            val trimmed = reply.body.trimStart('\uFEFF').trim()
+                            val root: JSONObject? = when {
+                                trimmed.startsWith("[") -> JSONArray(trimmed).optJSONObject(0)
+                                trimmed.startsWith("{") -> JSONObject(trimmed)
+                                else -> null
+                            }
+                            if (root == null) {
+                                outcome = "invalid-json"
+                                null
+                            } else if (isNetEaseVipTrialResponse(root, track.durationMs)) {
+                                outcome = "vip-trial"
+                                null
+                            } else if (source.idPath != null) {
                                 val returnedId = readJsonPath(root, source.idPath)
                                 if (returnedId != trackId) {
                                     outcome = "id-mismatch"
@@ -568,11 +669,8 @@ internal class MusicSourcesRepository(
                     outcome = "not-audio"
                     continue
                 }
-                val durationSec = track.durationMs / 1000.0
-                if (probe.contentSize != null && probe.contentSize > 0L && durationSec > 0.0 &&
-                    probe.contentSize < (durationSec * 4_000.0).toLong()
-                ) {
-                    outcome = "short-clip"
+                if (isShortVipTrialProbe(probe.contentSize, track.durationMs)) {
+                    outcome = "vip-trial"
                     continue
                 }
                 if (probe.sampleBytes < 16) {
@@ -606,6 +704,44 @@ internal class MusicSourcesRepository(
                     report?.invoke(outcome, status)
                 }
             }
+        }
+        return null
+    }
+
+    private suspend fun resolveNetEaseDirectUrl(
+        track: CatalogTrack,
+        trackId: String,
+        source: MusicSource,
+        onStatus: (String, Int?) -> Unit,
+    ): String? {
+        val encodedId = URLEncoder.encode(trackId, "UTF-8")
+        val level = when (quality) {
+            OnlineQualityPreference.LOSSLESS_FLAC -> "lossless"
+            OnlineQualityPreference.HIGH_320 -> "exhigh"
+            OnlineQualityPreference.STANDARD_128 -> "standard"
+        }
+        val br = when (quality) {
+            OnlineQualityPreference.LOSSLESS_FLAC -> "999000"
+            OnlineQualityPreference.HIGH_320 -> "320000"
+            OnlineQualityPreference.STANDARD_128 -> "128000"
+        }
+        val endpoints = buildList {
+            if (NetEaseSessionProvider.hasSession()) {
+                add("https://interface3.music.163.com/api/song/enhance/player/url/v1?ids=%5B$encodedId%5D&level=$level&encodeType=flac")
+            }
+            add("https://music.163.com/api/song/enhance/player/url?id=$encodedId&ids=%5B$encodedId%5D&br=$br")
+        }
+        for (endpoint in endpoints) {
+            val reply = jsonFetcher.fetch(endpoint)
+            onStatus("http", reply.status)
+            if (reply.status !in 200..299) continue
+            val root = runCatching { JSONObject(reply.body.trimStart('\uFEFF')) }.getOrNull() ?: continue
+            if (isNetEaseVipTrialResponse(root, track.durationMs)) {
+                onStatus("vip-trial", reply.status)
+                return null
+            }
+            val url = readJsonPath(root, source.urlPath)
+            if (!url.isNullOrBlank()) return url
         }
         return null
     }
@@ -650,7 +786,38 @@ internal class MusicSourcesRepository(
             CatalogTrack("qq:001OyHbk2MSIi4", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "qq", providerTrackId = "001OyHbk2MSIi4"),
             CatalogTrack("qq:0039MnYb0qxYhV", "晴天", "周杰伦", "叶惠美", 269_000L, provider = "qq", providerTrackId = "0039MnYb0qxYhV"),
         )
+        private val WELL_KNOWN_KUWO_PROBES = listOf(
+            CatalogTrack("kuwo:324244", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "kuwo", providerTrackId = "324244"),
+            CatalogTrack("kuwo:6235776", "演员", "薛之谦", "绅士", 261_000L, provider = "kuwo", providerTrackId = "6235776"),
+        )
     }
+}
+
+/** Rejects NetEase 30s VIP trial clips via `freeTrialInfo` or truncated `time` duration. */
+internal fun isNetEaseVipTrialResponse(root: JSONObject, trackDurationMs: Long): Boolean {
+    val dataArr = root.optJSONArray("data") ?: return false
+    val first = dataArr.optJSONObject(0) ?: return false
+    if (!first.isNull("freeTrialInfo")) {
+        val trial = first.opt("freeTrialInfo")
+        if (trial != null && trial != JSONObject.NULL && trial.toString().let { it.isNotBlank() && it != "null" && it != "{}" }) {
+            return true
+        }
+    }
+    val returnedMs = first.optLong("time", 0L)
+    if (returnedMs > 0L) {
+        if (trackDurationMs >= 90_000L && returnedMs <= 45_000L) return true
+        if (trackDurationMs == 0L && returnedMs <= 35_000L) return true
+    }
+    return false
+}
+
+/** Rejects truncated / 30s VIP trial streams (< 520 KB for full songs or unknown duration, or < 4 KB/s). */
+internal fun isShortVipTrialProbe(contentSize: Long?, trackDurationMs: Long): Boolean {
+    val size = contentSize ?: return false
+    if (size <= 0L) return false
+    if (size < 520_000L && (trackDurationMs == 0L || trackDurationMs >= 90_000L)) return true
+    val durationSec = trackDurationMs / 1000.0
+    return durationSec > 0.0 && size < (durationSec * 4_000.0).toLong()
 }
 
 internal fun providerPlaybackHeaders(provider: String?): Map<String, String> = when (provider?.lowercase(Locale.ROOT)) {
@@ -670,10 +837,29 @@ internal suspend fun defaultFetchSourceJson(endpoint: String): PublicSearchRespo
         conn.readTimeout = 6_500
         conn.instanceFollowRedirects = false
         conn.useCaches = false
-        conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
+        conn.setRequestProperty("User-Agent", NetEaseAccountRepository.NETEASE_USER_AGENT)
         conn.setRequestProperty("Accept", "application/json, text/plain;q=0.8")
+        val host = conn.url.host.lowercase(Locale.ROOT)
+        when {
+            host.endsWith("music.163.com") -> {
+                conn.setRequestProperty("Referer", "https://music.163.com/")
+                NetEaseSessionProvider.cookieHeader()?.let { conn.setRequestProperty("Cookie", it) }
+            }
+            host.endsWith("kuwo.cn") -> conn.setRequestProperty("Referer", "https://www.kuwo.cn/")
+            host.endsWith("migu.cn") -> conn.setRequestProperty("Referer", "https://m.music.migu.cn/")
+            host.endsWith("kugou.com") -> conn.setRequestProperty("Referer", "https://m.kugou.com/")
+        }
         val status = conn.responseCode
         val retryAfter = conn.getHeaderField("Retry-After")
+        if (status in setOf(301, 302, 303, 307, 308)) {
+            val loc = conn.getHeaderField("Location")?.let { raw ->
+                runCatching { URI(endpoint).resolve(raw).toASCIIString() }.getOrNull()
+            }
+            val redirected = normalizeHttpsMediaUrl(loc)
+            if (redirected != null) {
+                return@withContext PublicSearchResponse(200, JSONObject().put("url", redirected).toString(), retryAfter)
+            }
+        }
         if (status !in 200..299) return@withContext PublicSearchResponse(status, "", retryAfter)
         if (conn.contentLength > 1_048_576) throw IOException("Source response exceeds 1 MB")
         val bytes = conn.inputStream.use { input ->

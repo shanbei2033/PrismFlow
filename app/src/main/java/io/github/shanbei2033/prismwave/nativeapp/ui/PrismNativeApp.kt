@@ -3,7 +3,6 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -33,7 +32,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -55,44 +53,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 
-private val darkPrism = darkColorScheme(
-    primary = Color(0xFFB8B3FF), onPrimary = Color(0xFF201D45),
-    primaryContainer = Color(0xFF39395E), onPrimaryContainer = Color(0xFFF1EFFF),
-    background = Color(0xFF0E1017), onBackground = Color(0xFFF7F7FC),
-    surface = Color(0xFF141721), onSurface = Color(0xFFF7F7FC),
-    surfaceVariant = Color(0xFF1D202A), onSurfaceVariant = Color(0xFFBCBDCC),
-    outlineVariant = Color(0xFF343847), error = Color(0xFFFFABAA)
-)
-private val lightPrism = lightColorScheme(
-    primary = Color(0xFF575398), onPrimary = Color.White,
-    primaryContainer = Color(0xFFE5E2FF), onPrimaryContainer = Color(0xFF27244C),
-    background = Color(0xFFF8F8FE), onBackground = Color(0xFF1C1E29),
-    surface = Color.White, onSurface = Color(0xFF1C1E29),
-    surfaceVariant = Color(0xFFEAEAF5), onSurfaceVariant = Color(0xFF595C71),
-    outlineVariant = Color(0xFFD8D9E7), error = Color(0xFFAC262C)
-)
-
-
-@Composable
-private fun animatedPrismTheme(dark: Boolean): ColorScheme {
-    val target=if(dark)darkPrism else lightPrism
-    val time=if(android.animation.ValueAnimator.areAnimatorsEnabled())210 else 0
-    val bg by animateColorAsState(target.background,tween(time),label="theme backdrop")
-    val surface by animateColorAsState(target.surface,tween(time),label="theme surface")
-    val variant by animateColorAsState(target.surfaceVariant,tween(time),label="theme controls")
-    val primary by animateColorAsState(target.primary,tween(time),label="theme accent")
-    val primaryContainer by animateColorAsState(target.primaryContainer,tween(time),label="theme selection")
-    fun ink(fill: Color)=if(fill.luminance()>.179f) Color.Black else Color.White
-    // At the luminance crossover, pick the high-contrast foreground, not two faded colors
-    // crossing through the same gray. The surfaces still ease as the page state stays intact.
-    val finished=bg==target.background && surface==target.surface && variant==target.surfaceVariant
-    return if(finished) target else target.copy(
-        background=bg,surface=surface,surfaceVariant=variant,primary=primary,primaryContainer=primaryContainer,
-        onBackground=ink(bg),onSurface=ink(surface),onSurfaceVariant=ink(variant),
-        onPrimary=ink(primary),onPrimaryContainer=ink(primaryContainer)
-    )
-}
-
 internal val LocalPrismDark = staticCompositionLocalOf { true }
 internal val LocalPrismChinese = staticCompositionLocalOf { true }
 @Composable internal fun tr(zh: String, en: String) = if (LocalPrismChinese.current) zh else en
@@ -110,7 +70,8 @@ fun PrismNativeApp(
         PrismThemeMode.Dark -> true
         PrismThemeMode.System -> (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO
     }
-    MaterialTheme(colorScheme = animatedPrismTheme(dark)) {
+    val animateTheme = rememberSystemAnimationsEnabled()
+    MaterialTheme(colorScheme = animatedPrismColorScheme(dark, animateTheme)) {
         CompositionLocalProvider(
             LocalPrismDark provides dark,
             LocalArtworkOnline provides state.onlineEnabled,
@@ -132,7 +93,7 @@ private val ContentBelowChrome = 8.dp
 private data class PrismRouteFrame(val page: PrismPage, val detail: String? = null) {
     val key: String get() = if (detail == null) page.name else page.name + ":detail:" + detail
     val isDetail: Boolean get() = detail != null ||
-        page in setOf(PrismPage.Search, PrismPage.Settings, PrismPage.OnlineSources, PrismPage.Radio, PrismPage.Albums)
+        page in setOf(PrismPage.Search, PrismPage.Settings, PrismPage.OnlineSources, PrismPage.Equalizer, PrismPage.Radio, PrismPage.Albums)
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
@@ -145,6 +106,8 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     var featuredId by rememberSaveable { mutableStateOf<String?>(null) }
     var settingsReturn by rememberSaveable { mutableStateOf(PrismPage.More) }
     var radioReturn by rememberSaveable { mutableStateOf(PrismPage.More) }
+    var eqReturn by rememberSaveable { mutableStateOf(PrismPage.Settings) }
+    var eqReturnFullPlay by rememberSaveable { mutableStateOf(false) }
     var trackMenu by remember { mutableStateOf<PrismTrackMenuRequest?>(null) }
     val routeStateHolder = rememberSaveableStateHolder()
     LaunchedEffect(state.initialPage, pickedPage) {
@@ -171,7 +134,7 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     val safeDrawing = WindowInsets.safeDrawing
     val systemBottom = with(density) { safeDrawing.getBottom(this).toDp() }
     val navigate: (PrismPage) -> Unit = { target ->
-        if (target == PrismPage.Settings && page != PrismPage.Settings && page != PrismPage.OnlineSources) settingsReturn = when (page) {
+        if (target == PrismPage.Settings && page != PrismPage.Settings && page != PrismPage.OnlineSources && page != PrismPage.Equalizer) settingsReturn = when (page) {
             PrismPage.Home -> PrismPage.Home
             PrismPage.Library -> PrismPage.Library
             else -> PrismPage.More
@@ -186,6 +149,16 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
         when {
             playlistId != null -> playlistId = null
             featuredId != null -> featuredId = null
+            page == PrismPage.Equalizer -> {
+                if (eqReturnFullPlay && state.current != null) {
+                    eqReturnFullPlay = false
+                    pickedPage = eqReturn
+                    fullscreen = true
+                } else {
+                    eqReturnFullPlay = false
+                    navigate(eqReturn)
+                }
+            }
             page == PrismPage.OnlineSources -> navigate(PrismPage.Settings)
             page == PrismPage.Search -> navigate(PrismPage.Home)
             page == PrismPage.Albums -> navigate(PrismPage.More)
@@ -258,8 +231,21 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                                         PrismPlaylists(state, favorite, bottom, action) { playlistId = it }
                                     } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
                                     PrismPage.More -> PrismMore(bottom, navigate)
-                                    PrismPage.Settings -> PrismSettings(state, bottom, action, goBack, { navigate(PrismPage.OnlineSources) }, glassScene.renderer)
+                                    PrismPage.Settings -> PrismSettings(
+                                        state = state,
+                                        bottom = bottom,
+                                        action = action,
+                                        back = goBack,
+                                        onOpenSources = { navigate(PrismPage.OnlineSources) },
+                                        onOpenEqualizer = {
+                                            eqReturn = PrismPage.Settings
+                                            eqReturnFullPlay = false
+                                            navigate(PrismPage.Equalizer)
+                                        },
+                                        glassRenderer = glassScene.renderer,
+                                    )
                                     PrismPage.OnlineSources -> PrismOnlineSources(state, bottom, action, goBack)
+                                    PrismPage.Equalizer -> PrismEqualizerScreen(state, bottom, action, goBack)
                                     PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
                                     PrismPage.Albums -> PrismAlbums(state, bottom, action, onMenu, goBack, enrichThisViewport = ownsViewport)
                                     PrismPage.Artists -> PrismArtists(state, bottom, action, onMenu)
@@ -292,7 +278,17 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                 }
             }
         }
-        if (fullOpen) PrismFullPlay(state, action, dockCoverBounds = dockCoverBounds) { fullscreen = false }
+        if (fullOpen) PrismFullPlay(
+            state = state,
+            action = action,
+            dockCoverBounds = dockCoverBounds,
+            onOpenEqualizer = {
+                eqReturn = page ?: PrismPage.Home
+                eqReturnFullPlay = true
+                fullscreen = false
+                navigate(PrismPage.Equalizer)
+            },
+        ) { fullscreen = false }
         state.notice?.takeIf { it.isNotBlank() }?.let { notice ->
             Surface(
                 Modifier.align(Alignment.TopCenter).statusBarsPadding()
@@ -434,7 +430,7 @@ internal fun AbstractCover(modifier: Modifier, variant: Int = 0) {
 internal enum class Glyph {
     Home, Search, Music, List, More, Play, Pause, Next, Prev, Back, Close, Heart, HeartFill,
     Sequential, Shuffle, Repeat, RepeatOne, Folder, Download, Settings, Arrow, Radio, Refresh, Add, Check,
-    Album, Artist, Lyrics, Expand, Trash, Device, Offline, RadioRefresh
+    Album, Artist, Lyrics, Expand, Trash, Device, Offline, RadioRefresh, Equalizer, QrCode
 }
 
 @Composable
@@ -515,6 +511,18 @@ internal fun PrismGlyph(glyph: Glyph, modifier: Modifier, color: Color) {
             Glyph.Trash -> {lines(7 to 7,8 to 20,16 to 20,17 to 7);lines(5 to 7,19 to 7);lines(10 to 7,10 to 4,14 to 4,14 to 7);lines(11 to 10,11 to 17);lines(14 to 10,14 to 17)}
             Glyph.Device -> {box(6,3,12,18);dot(12,17,1,true)}
             Glyph.Offline -> {lines(5 to 5,19 to 19);lines(5 to 12,9 to 9,15 to 9,19 to 12);lines(8 to 15,12 to 13,16 to 15);dot(12,18,1,true)}
+            Glyph.Equalizer -> {
+                lines(6 to 4, 6 to 20); dot(6, 15, 2.2, true)
+                lines(12 to 4, 12 to 20); dot(12, 8, 2.2, true)
+                lines(18 to 4, 18 to 20); dot(18, 13, 2.2, true)
+            }
+            Glyph.QrCode -> {
+                box(3, 3, 7, 7); dot(6.5, 6.5, 1.3, true)
+                box(14, 3, 7, 7); dot(17.5, 6.5, 1.3, true)
+                box(3, 14, 7, 7); dot(6.5, 17.5, 1.3, true)
+                dot(15, 15, 1.1, true); dot(19.5, 15, 1.1, true)
+                dot(15, 19.5, 1.1, true); dot(19.5, 19.5, 1.1, true)
+            }
         }
     }
 }

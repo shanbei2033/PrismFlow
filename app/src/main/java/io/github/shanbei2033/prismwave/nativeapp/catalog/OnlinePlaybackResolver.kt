@@ -147,22 +147,56 @@ internal class OnlinePlaybackResolver(
         cacheKey: String,
         excludedUrls: Set<String>,
     ): OnlinePlaybackResolution? {
-        // 2. Direct provider ID resolution via enabled MusicSources (GDStudio + OIAPI + Xunhuisi + LX scripts).
+        // 2. Direct provider ID resolution + 300ms speculative cross-platform race.
         val provider = track.provider?.lowercase(Locale.ROOT)
         val providerId = track.providerTrackId?.trim()?.takeIf(String::isNotBlank)
         if (provider != null && providerId != null && provider != "audius") {
-            val direct = sources.resolve(track, provider, providerId, excludedUrls)
-            if (direct != null) {
-                remember(cacheKey, direct)
-                return direct
+            val raced = coroutineScope {
+                val results = Channel<OnlinePlaybackResolution?>(2)
+                val directJob = launch {
+                    val hit = try {
+                        sources.resolve(track, provider, providerId, excludedUrls)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    results.trySend(hit)
+                }
+                val crossJob = launch {
+                    delay(300L)
+                    val hit = try {
+                        searchAndResolve(track, excludedUrls)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    results.trySend(hit)
+                }
+                try {
+                    repeat(2) {
+                        val winner = results.receive()
+                        if (winner != null) return@coroutineScope winner
+                    }
+                    null
+                } finally {
+                    directJob.cancel()
+                    crossJob.cancel()
+                    results.close()
+                }
             }
-        }
-
-        // 3. Cross-source search & resolve (for editorial/Home/Daily Album tracks or when direct source misses).
-        val searchResolved = searchAndResolve(track, excludedUrls)
-        if (searchResolved != null) {
-            remember(cacheKey, searchResolved)
-            return searchResolved
+            if (raced != null) {
+                remember(cacheKey, raced)
+                return raced
+            }
+        } else {
+            // 3. Cross-source search & resolve (for editorial/Home/Daily Album tracks).
+            val searchResolved = searchAndResolve(track, excludedUrls)
+            if (searchResolved != null) {
+                remember(cacheKey, searchResolved)
+                return searchResolved
+            }
         }
 
         // 4. Local library exact fallback (preserves mix/live qualifiers and duration within ±2s).
@@ -178,7 +212,7 @@ internal class OnlinePlaybackResolver(
         val query = listOfNotNull(cleanTitle.takeIf(String::isNotBlank), primaryArtist).joinToString(" ").trim()
         if (query.isEmpty()) return null
 
-        val searchSources = listOf("netease", "kuwo", "joox", "kugou")
+        val searchSources = listOf("netease", "kuwo", "joox", "kugou", "migu")
         return withTimeoutOrNull(9_000L) {
             coroutineScope {
                 val results = Channel<OnlinePlaybackResolution?>(searchSources.size)

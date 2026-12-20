@@ -139,7 +139,7 @@ class OnlinePlaybackAndSourcesTest {
             val resolution = repo.resolve(track, "netease", "186016")
             assertNotNull(resolution)
             assertEquals("https://m7.music.126.net/ok.mp3", resolution!!.playbackUrl)
-            assertEquals("溯音 · NetEase", resolution.backupSourceName)
+            assertEquals(OIAPI_NETEASE_GROUP_NAME, resolution.backupSourceName)
 
             val customJson = """{
                 "name": "Custom JSON Source",
@@ -262,12 +262,13 @@ class OnlinePlaybackAndSourcesTest {
                 qualityGetter = { storedQuality },
                 qualitySetter = { storedQuality = it },
             )
-            // Expanded built-ins: 5 China sources with legacy GDStudio toggle migrated
-            assertEquals(5, repo.groups.size)
+            // Expanded built-ins: 8 China sources with legacy GDStudio toggle migrated
+            assertEquals(8, repo.groups.size)
             assertEquals(OnlineQualityPreference.LOSSLESS_FLAC, repo.quality)
             assertFalse(repo.groups.first { it.name == GDSTUDIO_CN_GROUP_NAME }.enabled)
             assertFalse(repo.groups.first { it.name == GDSTUDIO_GLOBAL_GROUP_NAME }.enabled)
-            assertTrue(repo.groups.first { it.name == "溯音 · NetEase" }.enabled)
+            assertFalse(repo.groups.first { it.name == GDSTUDIO_FALLBACK_GROUP_NAME }.enabled)
+            assertTrue(repo.groups.first { it.name == OIAPI_NETEASE_GROUP_NAME }.enabled)
 
             // Multi-song probe skips unavailable first track and succeeds on 65766 (富士山下) — never stuck on VIP 186016
             val gdCheck = repo.check(GDSTUDIO_CN_GROUP_NAME, null)
@@ -279,10 +280,10 @@ class OnlinePlaybackAndSourcesTest {
             // Batch checkAll tests every group concurrently and emits callback per source
             val callbackNames = java.util.Collections.synchronizedList(mutableListOf<String>())
             val allResults = repo.checkAll(track = null) { name, _ -> callbackNames += name }
-            assertEquals(5, allResults.size)
-            assertEquals(5, callbackNames.size)
-            assertEquals("ready", allResults["溯音 · NetEase"]?.outcome)
-            assertEquals("ready", allResults["轻量 · QQ Music"]?.outcome)
+            assertEquals(8, allResults.size)
+            assertEquals(8, callbackNames.size)
+            assertEquals("ready", allResults[OIAPI_NETEASE_GROUP_NAME]?.outcome)
+            assertEquals("ready", allResults[XUNHUISI_QQ_GROUP_NAME]?.outcome)
         } finally {
             tempFile.delete()
         }
@@ -351,5 +352,23 @@ class OnlinePlaybackAndSourcesTest {
             itunesLookup = { _, _ -> null },
         )
         assertEquals("https://p1.music.126.net/shinian_cover.jpg", cover)
+    }
+
+    @Test fun vipTrialClipRejectionBlocksFreeTrialInfoAndShortStreams() {
+        val trialJson = org.json.JSONObject(
+            """{"data":[{"id":186016,"url":"https://m7.music.126.net/trial.mp3","time":30000,"freeTrialInfo":{"start":0,"end":30}}]}""",
+        )
+        assertTrue(isNetEaseVipTrialResponse(trialJson, trackDurationMs = 269_000L))
+        assertTrue(isNetEaseVipTrialResponse(trialJson, trackDurationMs = 0L))
+
+        val fullJson = org.json.JSONObject(
+            """{"data":[{"id":65528,"url":"https://m7.music.126.net/full.mp3","time":205000,"freeTrialInfo":null}]}""",
+        )
+        assertFalse(isNetEaseVipTrialResponse(fullJson, trackDurationMs = 205_000L))
+
+        // Probe size floor rejects 30s VIP clips (< 520 KB) even when trackDurationMs == 0
+        assertTrue(isShortVipTrialProbe(contentSize = 480_000L, trackDurationMs = 0L))
+        assertTrue(isShortVipTrialProbe(contentSize = 480_000L, trackDurationMs = 240_000L))
+        assertFalse(isShortVipTrialProbe(contentSize = 4_200_000L, trackDurationMs = 240_000L))
     }
 }

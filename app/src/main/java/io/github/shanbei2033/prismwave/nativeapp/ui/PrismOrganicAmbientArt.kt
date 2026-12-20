@@ -250,8 +250,9 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
         var previous = base - 42_000_000L
         while (isActive) {
             val now = withFrameNanos { it }
-            if (now - previous < 42_000_000L) continue
             val progress = ((now - base) / 680_000_000f).coerceIn(0f, 1f)
+            val minFrameInterval = if (progress < 1f) 24_000_000L else 42_000_000L
+            if (now - previous < minFrameInterval) continue
             val blend = progress * progress * (3f - 2f * progress)
             val colors = prior.blend(mesh, blend)
             transitionBlur.floatValue = if (progress < 1f) sin(Math.PI * progress).toFloat() * 1.1f else 0f
