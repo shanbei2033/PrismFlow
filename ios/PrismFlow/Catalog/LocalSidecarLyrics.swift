@@ -397,7 +397,8 @@ public enum LyricParser {
 
 public enum LocalSidecarLyricsReader {
     public static func loadSidecarLyrics(for audioURL: URL) -> LocalLyricText {
-        let directory = audioURL.deletingLastPathComponent()
+        let resolvedAudioURL = audioURL.resolvingSymlinksInPath()
+        let directory = resolvedAudioURL.deletingLastPathComponent()
         let fileManager = FileManager.default
         guard let contents = try? fileManager.contentsOfDirectory(
             at: directory,
@@ -407,11 +408,14 @@ public enum LocalSidecarLyricsReader {
             return LocalLyricText()
         }
 
-        let audioCanonical = SandboxPathRebaser.canonicalFilePath(for: audioURL)
+        let audioCanonical = SandboxPathRebaser.canonicalFilePath(for: resolvedAudioURL)
+        var urlById: [String: URL] = [:]
         let children: [SidecarChild] = contents.prefix(10_000).map { url in
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let cid = SandboxPathRebaser.canonicalFilePath(for: url)
+            urlById[cid] = url
             return SidecarChild(
-                id: SandboxPathRebaser.canonicalFilePath(for: url),
+                id: cid,
                 name: url.lastPathComponent,
                 isDirectory: isDir
             )
@@ -420,7 +424,7 @@ public enum LocalSidecarLyricsReader {
 
         var best = LocalLyricText()
         for candidate in candidates {
-            let fileURL = URL(fileURLWithPath: candidate.id)
+            let fileURL = urlById[candidate.id] ?? URL(fileURLWithPath: candidate.id)
             if let size = try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                size > LyricParser.maxBytes {
                 continue
@@ -442,7 +446,8 @@ public enum LocalSidecarLyricsReader {
     }
 
     public static func discoverSidecarArtwork(for audioURL: URL) -> URL? {
-        let directory = audioURL.deletingLastPathComponent()
+        let resolvedAudioURL = audioURL.resolvingSymlinksInPath()
+        let directory = resolvedAudioURL.deletingLastPathComponent()
         let fileManager = FileManager.default
         guard let contents = try? fileManager.contentsOfDirectory(
             at: directory,
@@ -452,11 +457,14 @@ public enum LocalSidecarLyricsReader {
             return nil
         }
 
-        let audioCanonical = SandboxPathRebaser.canonicalFilePath(for: audioURL)
+        let audioCanonical = SandboxPathRebaser.canonicalFilePath(for: resolvedAudioURL)
+        var urlById: [String: URL] = [:]
         let children: [SidecarChild] = contents.prefix(10_000).map { url in
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let cid = SandboxPathRebaser.canonicalFilePath(for: url)
+            urlById[cid] = url
             return SidecarChild(
-                id: SandboxPathRebaser.canonicalFilePath(for: url),
+                id: cid,
                 name: url.lastPathComponent,
                 isDirectory: isDir
             )
@@ -464,6 +472,6 @@ public enum LocalSidecarLyricsReader {
         guard let first = SidecarSelector.selectArtworkChildren(audioId: audioCanonical, children: children).first else {
             return nil
         }
-        return URL(fileURLWithPath: first.id)
+        return urlById[first.id] ?? URL(fileURLWithPath: first.id)
     }
 }

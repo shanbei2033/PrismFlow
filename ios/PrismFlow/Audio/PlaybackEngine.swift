@@ -128,7 +128,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
     }
 
-    public static let remotePreferredForwardBufferDuration: TimeInterval = 1.5
+    nonisolated public static let remotePreferredForwardBufferDuration: TimeInterval = 1.5
 
     private let player = AVPlayer()
     private let queueManager: PlaybackQueueManager

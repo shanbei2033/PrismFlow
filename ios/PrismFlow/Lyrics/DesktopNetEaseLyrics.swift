@@ -28,7 +28,7 @@ private enum NetEaseLyricPatterns {
     static let validId = try! NSRegularExpression(pattern: #"^[1-9][0-9]{0,19}$"#)
     static let feat = try! NSRegularExpression(pattern: #"\b(?:feat(?:uring)?|ft)\b\.?"#, options: .caseInsensitive)
     static let hardVersion = try! NSRegularExpression(
-        pattern: #"(?:\b(?:live|karaoke|instrumental|remix|sped\s*up|slowed|acoustic|cover|tribute|demo|dj)\b|伴奏|纯音乐|消音|翻唱|致敬|现场版?|演唱版?|原声伴奏)"#,
+        pattern: #"(?:(?<![a-z0-9])(?:live|karaoke|instrumental|remix(?:ed)?|sped\s*up|slowed|acoustic|cover|tribute|demo|dj)(?![a-z0-9])|伴奏|纯音乐|消音|翻唱|致敬|现场版?|演唱版?|原声伴奏)"#,
         options: .caseInsensitive
     )
 }
