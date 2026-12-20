@@ -502,7 +502,7 @@ public final class PrismAppState: ObservableObject {
             if !context.isEmpty {
                 let playableContext = context
                     .filter { Self.isDirectlyPlayableURI($0.playbackUri) }
-                    .compactMap(PlaybackTrack.init(catalogTrack:))
+                    .compactMap { PlaybackTrack(catalogTrack: $0) }
                 if let idx = playableContext.firstIndex(where: { $0.id == playable.id }) {
                     queueTracks = playableContext
                     startIdx = idx
@@ -528,7 +528,7 @@ public final class PrismAppState: ObservableObject {
         guard let first = tracks.first else { return }
         let directPlayable = tracks
             .filter { Self.isDirectlyPlayableURI($0.playbackUri) }
-            .compactMap(PlaybackTrack.init(catalogTrack:))
+            .compactMap { PlaybackTrack(catalogTrack: $0) }
         if !directPlayable.isEmpty && Self.isDirectlyPlayableURI(first.playbackUri) {
             stopRadioIfActive()
             playbackEngine.playQueue(directPlayable, startIndex: 0, autoPlay: true)

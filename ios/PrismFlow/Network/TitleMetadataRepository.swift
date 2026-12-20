@@ -261,7 +261,7 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
     public func writePersistedPatches(_ rows: [String: TrackMetadataPatch]) {
         let entries = Array(rows.suffix(4096))
         let payload: [[String: String]] = entries.map { (id, patch) in
-            let coverName = patch.coverUri.flatMap { URL(string: $0)?.lastPathSegment } ?? ""
+            let coverName = patch.coverUri.flatMap { URL(string: $0)?.lastPathComponent } ?? ""
             return [
                 "id": id,
                 "artist": patch.artist ?? "",
