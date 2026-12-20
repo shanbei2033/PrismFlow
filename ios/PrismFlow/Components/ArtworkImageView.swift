@@ -40,6 +40,36 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         meshCache.removeAllObjects()
     }
 
+    /// Synchronous Frame-0 lookup: returns NSCache hit immediately, or synchronously
+    /// downsamples a local `file://` image (e.g. cached artist portrait / cover) into NSCache
+    /// so cold-start views render with zero placeholder flash.
+    public func cachedImageSync(
+        uri: String?,
+        targetPixelSize: Int = 256,
+        revision: Int = 0
+    ) -> UIImage? {
+        guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let stamp = Self.fileStamp(for: raw)
+        let cacheKey = "\(raw)|\(targetPixelSize)|\(revision)|\(stamp)" as NSString
+        if let cached = memoryCache.object(forKey: cacheKey) {
+            return cached
+        }
+        let lower = raw.lowercased()
+        guard !lower.hasPrefix("http://") && !lower.hasPrefix("https://") else {
+            return nil
+        }
+        let fileURL = raw.hasPrefix("file://") ? URL(string: raw) : URL(fileURLWithPath: raw)
+        guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path),
+              let decoded = Self.downsampleLocalFile(at: fileURL, maxPixelSize: targetPixelSize) else {
+            return nil
+        }
+        let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+        memoryCache.setObject(decoded, forKey: cacheKey, cost: max(cost, 1))
+        return decoded
+    }
+
     public func loadImage(
         uri: String?,
         targetPixelSize: Int = 256,
@@ -211,6 +241,7 @@ public struct ArtworkImageView: View {
     public let onlineAllowed: Bool
     public let useGeneratedPlaceholder: Bool
     public let subduedPlaceholder: Bool
+    public let onLoadFailed: (() -> Void)?
 
     @State private var image: UIImage?
 
@@ -222,7 +253,8 @@ public struct ArtworkImageView: View {
         targetPixelSize: Int = 256,
         onlineAllowed: Bool = true,
         useGeneratedPlaceholder: Bool = false,
-        subduedPlaceholder: Bool = false
+        subduedPlaceholder: Bool = false,
+        onLoadFailed: (() -> Void)? = nil
     ) {
         self.uri = uri
         self.cornerRadius = cornerRadius
@@ -232,20 +264,33 @@ public struct ArtworkImageView: View {
         self.onlineAllowed = onlineAllowed
         self.useGeneratedPlaceholder = useGeneratedPlaceholder
         self.subduedPlaceholder = subduedPlaceholder
+        self.onLoadFailed = onLoadFailed
+        _image = State(
+            initialValue: PrismArtworkLoader.shared.cachedImageSync(
+                uri: uri,
+                targetPixelSize: targetPixelSize,
+                revision: revision
+            )
+        )
     }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let displayedImage = image ?? PrismArtworkLoader.shared.cachedImageSync(
+            uri: uri,
+            targetPixelSize: targetPixelSize,
+            revision: revision
+        )
         ZStack {
-            if image == nil {
+            if displayedImage == nil {
                 if useGeneratedPlaceholder {
                     PrismGeneratedCoverView(identity: variantSeed, subdued: subduedPlaceholder)
                 } else {
                     AbstractCoverView(variant: Int(prismStableHash(variantSeed) % 3))
                 }
             }
-            if let image {
-                Image(uiImage: image)
+            if let displayedImage {
+                Image(uiImage: displayedImage)
                     .resizable()
                     .scaledToFill()
             }
@@ -254,6 +299,15 @@ public struct ArtworkImageView: View {
         .task(id: "\(uri ?? "")|\(revision)|\(targetPixelSize)|\(onlineAllowed)") {
             guard let uri, !uri.isEmpty else {
                 image = nil
+                onLoadFailed?()
+                return
+            }
+            if let syncHit = PrismArtworkLoader.shared.cachedImageSync(
+                uri: uri,
+                targetPixelSize: targetPixelSize,
+                revision: revision
+            ) {
+                image = syncHit
                 return
             }
             let loaded = await PrismArtworkLoader.shared.loadImage(
@@ -264,6 +318,9 @@ public struct ArtworkImageView: View {
             )
             if !Task.isCancelled {
                 image = loaded
+                if loaded == nil {
+                    onLoadFailed?()
+                }
             }
         }
     }
@@ -276,14 +333,26 @@ public struct EditorialArtworkView: View {
     public let candidates: [String]
     public let variant: Int
     public let onlineAllowed: Bool
+    public let onExhausted: (() -> Void)?
 
     @State private var image: UIImage?
 
-    public init(id: String, candidates: [String], variant: Int = 0, onlineAllowed: Bool = true) {
+    public init(
+        id: String,
+        candidates: [String],
+        variant: Int = 0,
+        onlineAllowed: Bool = true,
+        onExhausted: (() -> Void)? = nil
+    ) {
         self.id = id
         self.candidates = candidates
         self.variant = variant
         self.onlineAllowed = onlineAllowed
+        self.onExhausted = onExhausted
+        let firstSync = candidates.lazy.compactMap {
+            PrismArtworkLoader.shared.cachedImageSync(uri: $0, targetPixelSize: 640, revision: 0)
+        }.first
+        _image = State(initialValue: firstSync)
     }
 
     public var body: some View {
@@ -297,13 +366,16 @@ public struct EditorialArtworkView: View {
                     .scaledToFill()
             }
         }
-        .task(id: "\(id)|\(candidates.first ?? "")|\(onlineAllowed)") {
-            guard onlineAllowed, !candidates.isEmpty else {
+        .task(id: "\(id)|\(candidates.joined(separator: ","))|\(onlineAllowed)") {
+            guard !candidates.isEmpty else {
                 image = nil
+                onExhausted?()
                 return
             }
             for url in candidates {
                 if Task.isCancelled { return }
+                let isLocal = !url.lowercased().hasPrefix("http")
+                if !isLocal && !onlineAllowed { continue }
                 if let loaded = await PrismArtworkLoader.shared.loadImage(
                     uri: url,
                     targetPixelSize: 640,
@@ -313,6 +385,9 @@ public struct EditorialArtworkView: View {
                     if !Task.isCancelled { image = loaded }
                     return
                 }
+            }
+            if !Task.isCancelled {
+                onExhausted?()
             }
         }
     }

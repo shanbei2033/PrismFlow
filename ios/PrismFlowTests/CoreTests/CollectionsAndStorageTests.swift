@@ -185,6 +185,57 @@ final class CollectionsAndStorageTests: XCTestCase {
         XCTAssertTrue(reloaded.removeGroup(id: "custom-lx-1"))
     }
 
+    func testMusicSourcesUpgradePreservesEnabledStatesAndCustomGroups() throws {
+        // Simulate a v1 persisted file with only 3 legacy built-ins (gdstudio disabled) + 1 custom group
+        let legacyGroups: [SourceGroup] = [
+            SourceGroup(
+                id: "builtin-gdstudio",
+                name: "GDStudio · 多源聚合",
+                sources: [MusicSource(name: "GDStudio NetEase", provider: "netease", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={id}&br=320")],
+                enabled: false,
+                builtIn: true
+            ),
+            SourceGroup(
+                id: "builtin-oiapi-netease",
+                name: "溯音 · NetEase",
+                sources: [MusicSource(name: "OIAPI", provider: "netease", url: "https://oiapi.net/api/Music_163?id={id}")],
+                enabled: false,
+                builtIn: true
+            ),
+            SourceGroup(
+                id: "custom-saved-1",
+                name: "Saved LX",
+                sources: [MusicSource(name: "LX QQ", provider: "qq", url: "")],
+                enabled: true,
+                builtIn: false,
+                script: "globalThis.lx.on('request', () => {});"
+            )
+        ]
+        let fileURL = tempDir.appendingPathComponent("music-sources-v1.json")
+        try JSONEncoder().encode(legacyGroups).write(to: fileURL)
+
+        let upgraded = MusicSourcesStore(storageDirectory: tempDir)
+        // All 5 new built-ins + 1 preserved custom group
+        XCTAssertEqual(upgraded.groups.count, MusicSourcesStore.builtInDefaults.count + 1)
+        XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-gdstudio" })?.enabled, false)
+        XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-gdstudio-intl" })?.enabled, false)
+        XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-oiapi-netease" })?.enabled, false)
+        XCTAssertEqual(upgraded.groups.first(where: { $0.id == "builtin-meting-fallback" })?.enabled, true)
+        XCTAssertTrue(upgraded.groups.contains(where: { $0.id == "custom-saved-1" && $0.enabled }))
+
+        // Verify SourceCheckResult matchedProvider & effectiveProvider
+        let check = SourceCheckResult(
+            title: "十年",
+            provider: "netease / kuwo",
+            outcome: "ok",
+            httpStatus: 200,
+            elapsedMs: 142,
+            matchedProvider: "netease"
+        )
+        XCTAssertTrue(check.isSuccess)
+        XCTAssertEqual(check.effectiveProvider, "netease")
+    }
+
     // MARK: - AudioCacheManager & DiagnosticsStore
 
     func testAudioCacheBudgetPruningAndLeaseProtection() throws {

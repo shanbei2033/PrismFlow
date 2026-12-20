@@ -505,6 +505,7 @@ public struct PrismTrackRowView: View {
     public let showInformationBadge: Bool
     public let onPlay: () -> Void
     public let onMenu: () -> Void
+    public let onArtworkLoadFailed: (() -> Void)?
 
     public init(
         track: CatalogTrack,
@@ -514,7 +515,8 @@ public struct PrismTrackRowView: View {
         onlineAllowed: Bool = true,
         showInformationBadge: Bool = false,
         onPlay: @escaping () -> Void,
-        onMenu: @escaping () -> Void
+        onMenu: @escaping () -> Void,
+        onArtworkLoadFailed: (() -> Void)? = nil
     ) {
         self.track = track
         self.isCurrent = isCurrent
@@ -524,6 +526,7 @@ public struct PrismTrackRowView: View {
         self.showInformationBadge = showInformationBadge
         self.onPlay = onPlay
         self.onMenu = onMenu
+        self.onArtworkLoadFailed = onArtworkLoadFailed
     }
 
     private var safeTitle: String {
@@ -566,7 +569,8 @@ public struct PrismTrackRowView: View {
                             variantSeed: track.title.isEmpty ? track.id : track.title,
                             revision: artworkRevision,
                             targetPixelSize: 160,
-                            onlineAllowed: onlineAllowed
+                            onlineAllowed: onlineAllowed,
+                            onLoadFailed: onArtworkLoadFailed
                         )
                         if isResolving {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)

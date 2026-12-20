@@ -627,9 +627,32 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
         return backoffEpoch
     }
 
+    // MARK: - Zero-Flash Synchronous Disk Cache Lookup (Frame 0)
+
+    /// Pure synchronous O(1) lookup from the eager disk portrait index (manual > auto). Safe to call on main thread Frame 0.
+    public func cachedPortraitURLSync(for artistName: String) -> URL? {
+        let key = artistPortraitKey(artistName)
+        guard !key.isEmpty else { return nil }
+        return artworkCache.cachedPortraitURLSync(artistKey: key)
+    }
+
+    /// Synchronous URI string helper for views holding `[String: String]` portrait URI dictionaries.
+    public func cachedPortraitURIStringSync(for artistName: String) -> String? {
+        cachedPortraitURLSync(for: artistName)?.absoluteString
+    }
+
+    /// Batch synchronous preload for all artists on cold start so ArtistsView renders cached portraits on Frame 0 with zero flash.
+    public func preloadCachedPortraits(for artists: [String]) -> [String: URL] {
+        let pairs = artists.map { ($0, artistPortraitKey($0)) }
+        return artworkCache.preloadCachedPortraits(artistKeys: pairs)
+    }
+
     // MARK: - ArtistPortraitServiceProtocol
 
     public func cachedPortraitURL(for artist: String) async -> String? {
+        if let syncURL = cachedPortraitURLSync(for: artist) {
+            return syncURL.absoluteString
+        }
         let key = artistPortraitKey(artist)
         guard !key.isEmpty else { return nil }
         return artworkCache.manualPortraitURI(artistKey: key) ?? artworkCache.autoPortraitURI(artistKey: key)

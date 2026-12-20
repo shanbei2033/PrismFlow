@@ -70,6 +70,8 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
 
     private let lock = NSLock()
     private var resolutionCache: [String: (resolution: OnlinePlaybackResolution, expiresAtMs: Int64)] = [:]
+    private var inFlightPrefetchKeys: Set<String> = []
+    private let prefetchSemaphore = AsyncSemaphore(value: 2)
     private let cacheTTLMs: Int64 = 5 * 60_000
 
     public init(
@@ -163,71 +165,250 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         return nil
     }
 
+    /// Silently pre-resolves online stream URLs for visible Trends/Search tracks and upcoming queue tracks
+    /// so tapping play starts almost instantaneously. Deduplicates in-flight & already-cached tracks.
+    public func prefetch(tracks: [CatalogTrack], quality: OnlineQualityPreference = .high320) async {
+        prefetchInBackground(tracks: tracks, quality: quality, maxCount: 4)
+    }
+
+    public func prefetchInBackground(
+        tracks: [CatalogTrack],
+        quality: OnlineQualityPreference = .high320,
+        maxCount: Int = 4
+    ) {
+        guard OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline else { return }
+        let eligible = tracks.filter { !$0.isLocal }.prefix(max(1, maxCount))
+        for track in eligible {
+            let (provider, providerTrackId) = extractDescriptor(for: track)
+            if let direct = track.playbackUri, direct.hasPrefix("https://") { continue }
+            let cacheKey = "\(provider):\(providerTrackId ?? track.id):\(quality.rawValue)"
+            if cachedResolution(for: cacheKey) != nil { continue }
+
+            lock.lock()
+            let inserted = inFlightPrefetchKeys.insert(cacheKey).inserted
+            lock.unlock()
+            guard inserted else { continue }
+
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.lock.lock()
+                    self.inFlightPrefetchKeys.remove(cacheKey)
+                    self.lock.unlock()
+                }
+                _ = try? await self.prefetchSemaphore.withPermit { [self] () async -> Bool in
+                    _ = await self.resolve(track: track, quality: quality)
+                    return true
+                }
+            }
+        }
+    }
+
+    public static func isGDStudioGroup(_ group: SourceGroup) -> Bool {
+        group.isGdStudioGroup ||
+            group.id.hasPrefix("builtin-gdstudio") ||
+            group.sources.contains(where: { $0.url.contains("music-api.gdstudio.xyz") })
+    }
+
+    public func checkAllSources(sampleTrack: CatalogTrack? = nil) async -> [String: SourceCheckResult] {
+        await checkSourceGroups(sourcesStore.groups, sampleTrack: sampleTrack)
+    }
+
+    public func checkSourceGroups(
+        _ targetGroups: [SourceGroup],
+        sampleTrack: CatalogTrack? = nil
+    ) async -> [String: SourceCheckResult] {
+        guard !targetGroups.isEmpty else { return [:] }
+        let gate = AsyncSemaphore(value: 4)
+        return await withTaskGroup(of: (String, SourceCheckResult).self) { group in
+            for sg in targetGroups {
+                group.addTask { [self] in
+                    let result = (try? await gate.withPermit { [self] () async -> SourceCheckResult in
+                        await self.checkSourceGroup(sg, sampleTrack: sampleTrack)
+                    }) ?? SourceCheckResult(title: "", provider: sg.providers.joined(separator: " / "), outcome: "timeout", httpStatus: nil, elapsedMs: 0)
+                    return (sg.id, result)
+                }
+            }
+            var results: [String: SourceCheckResult] = [:]
+            for await (id, res) in group {
+                results[id] = res
+            }
+            return results
+        }
+    }
+
     public func checkSourceGroup(_ group: SourceGroup, sampleTrack: CatalogTrack?) async -> SourceCheckResult {
         let providersLabel = group.providers.joined(separator: " / ")
-        let effectiveSample: CatalogTrack
-        let effectiveProvider: String
-        let effectiveTrackId: String
+        var probes: [(track: CatalogTrack, provider: String, trackId: String)] = []
 
         if let sample = sampleTrack {
             let (rawProvider, rawId) = extractDescriptor(for: sample)
             if let trackId = rawId, !trackId.isEmpty,
                group.sources.contains(where: { $0.provider == rawProvider }) {
-                effectiveSample = sample
-                effectiveProvider = rawProvider
-                effectiveTrackId = trackId
-            } else if let fallback = Self.defaultCheckSample(for: group) {
-                effectiveSample = fallback.track
-                effectiveProvider = fallback.provider
-                effectiveTrackId = fallback.trackId
-            } else {
-                return SourceCheckResult(title: sample.title, provider: providersLabel, outcome: "need-track", httpStatus: nil, elapsedMs: 0)
+                probes.append((sample, rawProvider, trackId))
             }
-        } else if let fallback = Self.defaultCheckSample(for: group) {
-            effectiveSample = fallback.track
-            effectiveProvider = fallback.provider
-            effectiveTrackId = fallback.trackId
-        } else {
-            return SourceCheckResult(title: "", provider: providersLabel, outcome: "need-track", httpStatus: nil, elapsedMs: 0)
+        }
+        probes.append(contentsOf: Self.defaultCheckSamples(for: group))
+
+        // Deduplicate probes by provider:trackId preserving priority order.
+        var seenProbeKeys = Set<String>()
+        probes = probes.filter { seenProbeKeys.insert("\($0.provider):\($0.trackId)").inserted }
+
+        guard !probes.isEmpty else {
+            return SourceCheckResult(title: sampleTrack?.title ?? "", provider: providersLabel, outcome: "need-track", httpStatus: nil, elapsedMs: 0)
         }
 
         let startedAt = monotonicMillis()
-        let (resolution, outcome, status) = await resolveWithGroup(
-            group: group,
-            track: effectiveSample,
-            provider: effectiveProvider,
-            trackId: effectiveTrackId,
-            quality: .high320
-        )
+        var lastOutcome = "unavailable"
+        var lastStatus: Int?
+        var lastTitle = probes[0].track.title
+        var lastProvider = probes[0].provider
+
+        let isGD = Self.isGDStudioGroup(group)
+        for probe in probes.prefix(isGD ? 6 : 4) {
+            if Task.isCancelled {
+                return SourceCheckResult(title: probe.track.title, provider: probe.provider, outcome: "cancelled", httpStatus: nil, elapsedMs: max(0, monotonicMillis() - startedAt))
+            }
+            let probeStart = monotonicMillis()
+            if isGD {
+                if let _ = await resolveViaGDStudioDirect(
+                    provider: probe.provider,
+                    trackId: probe.trackId,
+                    track: probe.track,
+                    quality: .high320
+                ) {
+                    return SourceCheckResult(
+                        title: probe.track.title,
+                        provider: probe.provider,
+                        outcome: "ready",
+                        httpStatus: 200,
+                        elapsedMs: max(1, monotonicMillis() - probeStart),
+                        matchedProvider: probe.provider
+                    )
+                }
+                lastOutcome = "no-url"
+                lastTitle = probe.track.title
+                lastProvider = probe.provider
+            } else {
+                let (resolution, outcome, status) = await resolveWithGroup(
+                    group: group,
+                    track: probe.track,
+                    provider: probe.provider,
+                    trackId: probe.trackId,
+                    quality: .high320
+                )
+                if resolution != nil {
+                    return SourceCheckResult(
+                        title: probe.track.title,
+                        provider: probe.provider,
+                        outcome: "ready",
+                        httpStatus: status ?? 200,
+                        elapsedMs: max(1, monotonicMillis() - probeStart),
+                        matchedProvider: probe.provider
+                    )
+                }
+                lastOutcome = outcome
+                lastStatus = status
+                lastTitle = probe.track.title
+                lastProvider = probe.provider
+            }
+        }
+
+        // For multi-platform GDStudio groups, fall back to search -> url across supported providers if direct IDs missed.
+        if isGD {
+            let searchProviders = group.providers.filter { $0 != "audius" }
+            let queries = [("陈奕迅 十年", "十年"), ("薛之谦 演员", "演员")]
+            for (query, fallbackTitle) in queries {
+                if Task.isCancelled { break }
+                let searchStart = monotonicMillis()
+                let hits = await gdStudio.search(
+                    query: query,
+                    sources: searchProviders.isEmpty ? GDStudioClient.defaultSearchSources : searchProviders.map(GDStudioClient.mapProviderToGDSource),
+                    count: 5
+                )
+                for hit in hits.prefix(3) {
+                    let catalog = hit.toCatalogTrack()
+                    if let _ = await resolveViaGDStudioDirect(
+                        provider: hit.provider,
+                        trackId: hit.id,
+                        track: catalog,
+                        quality: .high320
+                    ) {
+                        return SourceCheckResult(
+                            title: hit.title.isEmpty ? fallbackTitle : hit.title,
+                            provider: hit.provider,
+                            outcome: "ready",
+                            httpStatus: 200,
+                            elapsedMs: max(1, monotonicMillis() - searchStart),
+                            matchedProvider: hit.provider
+                        )
+                    }
+                }
+            }
+        }
+
         let elapsed = max(0, monotonicMillis() - startedAt)
         return SourceCheckResult(
-            title: effectiveSample.title,
-            provider: effectiveProvider,
-            outcome: resolution != nil ? "ready" : outcome,
-            httpStatus: status,
+            title: lastTitle,
+            provider: lastProvider,
+            outcome: lastOutcome,
+            httpStatus: lastStatus,
             elapsedMs: elapsed
         )
     }
 
+    /// Multi-song well-known broadly playable probe list across all supported Mainland China providers.
+    /// Avoids VIP/copyright-locked NetEase tracks like 186016 (晴天) so source health checks reflect real availability.
+    public static func defaultCheckSamples(for group: SourceGroup) -> [(track: CatalogTrack, provider: String, trackId: String)] {
+        let providers = group.providers
+        var list: [(CatalogTrack, String, String)] = []
+
+        if providers.contains("netease") {
+            let neTracks: [(String, String, String, String, Int64)] = [
+                ("65528", "十年", "陈奕迅", "黑白灰", 205_000),
+                ("65766", "富士山下", "陈奕迅", "What's Going On...?", 259_000),
+                ("32507038", "演员", "薛之谦", "绅士", 261_000),
+                ("569200213", "消愁", "毛不易", "平凡的一天", 261_000)
+            ]
+            for (id, title, artist, album, dur) in neTracks {
+                let t = CatalogTrack(id: "netease:\(id)", title: title, artist: artist, album: album, durationMs: dur, provider: "netease", providerTrackId: id)
+                list.append((t, "netease", id))
+            }
+        }
+        if providers.contains("qq") {
+            let qqTracks: [(String, String, String, String, Int64)] = [
+                ("0042QMDR1VzSsx", "十年", "陈奕迅", "黑白灰", 205_000),
+                ("0039MnYb0qxYhV", "晴天", "周杰伦", "叶惠美", 269_000)
+            ]
+            for (mid, title, artist, album, dur) in qqTracks {
+                let t = CatalogTrack(id: "qq:\(mid)", title: title, artist: artist, album: album, durationMs: dur, provider: "qq", providerTrackId: mid)
+                list.append((t, "qq", mid))
+            }
+        }
+        if providers.contains("kuwo") {
+            let kwTracks: [(String, String, String, String, Int64)] = [
+                ("324244", "十年", "陈奕迅", "黑白灰", 205_000),
+                ("6235776", "演员", "薛之谦", "绅士", 261_000),
+                ("228908", "晴天", "周杰伦", "叶惠美", 269_000)
+            ]
+            for (id, title, artist, album, dur) in kwTracks {
+                let t = CatalogTrack(id: "kuwo:\(id)", title: title, artist: artist, album: album, durationMs: dur, provider: "kuwo", providerTrackId: id)
+                list.append((t, "kuwo", id))
+            }
+        }
+        if providers.contains("joox") {
+            let t = CatalogTrack(id: "joox:65528", title: "十年", artist: "陈奕迅", album: "黑白灰", durationMs: 205_000, provider: "joox", providerTrackId: "65528")
+            list.append((t, "joox", "65528"))
+        }
+        if list.isEmpty, let first = providers.first {
+            let t = CatalogTrack(id: "\(first):65528", title: "十年", artist: "陈奕迅", album: "黑白灰", durationMs: 205_000, provider: first, providerTrackId: "65528")
+            list.append((t, first, "65528"))
+        }
+        return list
+    }
+
     public static func defaultCheckSample(for group: SourceGroup) -> (track: CatalogTrack, provider: String, trackId: String)? {
-        let orderedProviders = group.providers
-        if orderedProviders.contains("netease") {
-            let t = CatalogTrack(id: "netease:186016", title: "晴天", artist: "周杰伦", album: "叶惠美", durationMs: 269_000, provider: "netease", providerTrackId: "186016")
-            return (t, "netease", "186016")
-        }
-        if orderedProviders.contains("qq") {
-            let t = CatalogTrack(id: "qq:0039MnYb0qxYhV", title: "晴天", artist: "周杰伦", album: "叶惠美", durationMs: 269_000, provider: "qq", providerTrackId: "0039MnYb0qxYhV")
-            return (t, "qq", "0039MnYb0qxYhV")
-        }
-        if orderedProviders.contains("kuwo") {
-            let t = CatalogTrack(id: "kuwo:228908", title: "晴天", artist: "周杰伦", album: "叶惠美", durationMs: 269_000, provider: "kuwo", providerTrackId: "228908")
-            return (t, "kuwo", "228908")
-        }
-        if let first = orderedProviders.first {
-            let t = CatalogTrack(id: "\(first):186016", title: "晴天", artist: "周杰伦", album: "叶惠美", durationMs: 269_000, provider: first, providerTrackId: "186016")
-            return (t, first, "186016")
-        }
-        return nil
+        defaultCheckSamples(for: group).first
     }
 
     public func importSource(data: Data, subscriptionUrl: String? = nil) async throws -> SourceGroup {
@@ -300,7 +481,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                 .sorted { $0.rank < $1.rank }
                 .map(\.group)
 
-            let gdEnabled = sourcesStore.groups.contains { $0.id == "builtin-gdstudio" && $0.enabled }
+            let gdEnabled = sourcesStore.groups.contains { $0.enabled && Self.isGDStudioGroup($0) }
             let directHit: OnlinePlaybackResolution? = await withTaskGroup(of: OnlinePlaybackResolution?.self) { group in
                 if gdEnabled && Set(["netease", "kuwo", "joox", "kugou", "migu", "qq"]).contains(provider) {
                     group.addTask { [self] in
@@ -312,7 +493,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                         )
                     }
                 }
-                for sg in matchingGroups.filter({ $0.id != "builtin-gdstudio" }).prefix(3) {
+                for sg in matchingGroups.filter({ !Self.isGDStudioGroup($0) }).prefix(4) {
                     group.addTask { [self] in
                         let (res, _, _) = await self.resolveWithGroup(
                             group: sg,
@@ -340,20 +521,20 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
 
-        let gdHits = await gdStudio.search(query: query, sources: ["netease", "kuwo", "joox"], count: 8)
+        let gdHits = await gdStudio.search(query: query, sources: ["netease", "kuwo", "joox", "tencent"], count: 8)
         let rankedHits = rankSearchHits(gdHits, for: track)
         for hit in rankedHits.prefix(3) {
             if Task.isCancelled { return nil }
-            if let res = await resolveViaGDStudioDirect(provider: hit.provider, trackId: hit.id, track: track, quality: quality) {
+            let mappedProvider = normalizeOnlineProvider(hit.provider)
+            if let res = await resolveViaGDStudioDirect(provider: mappedProvider, trackId: hit.id, track: track, quality: quality) {
                 return res
             }
-            // Also try enabled SourceGroups (OIAPI / LX scripts) against the discovered NetEase/Kuwo ID!
-            let backupGroups = sourcesStore.enabledGroups(for: hit.provider).filter { $0.id != "builtin-gdstudio" }
+            let backupGroups = sourcesStore.enabledGroups(for: mappedProvider).filter { !Self.isGDStudioGroup($0) }
             for sg in backupGroups.prefix(2) {
                 let (res, _, _) = await resolveWithGroup(
                     group: sg,
                     track: track,
-                    provider: hit.provider,
+                    provider: mappedProvider,
                     trackId: hit.id,
                     quality: quality
                 )
@@ -440,30 +621,37 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                         maxRetries: 0
                     )
                     httpStatus = response.status
-                    guard (200...299).contains(response.status) else {
-                        outcome = "http"
-                        if response.status == 408 || response.status == 429 || response.status >= 500 {
-                            priority.failed(routeKey)
-                        }
-                        continue
-                    }
-                    guard let jsonRoot = try? JSONSerialization.jsonObject(with: response.data) else {
-                        outcome = "parse-error"
-                        continue
-                    }
-                    if let idPath = source.idPath, !idPath.isEmpty,
-                       readJSONPath(jsonRoot, path: idPath) != trackId {
-                        outcome = "id-mismatch"
-                        continue
-                    }
-                    if let titlePath = source.titlePath, !titlePath.isEmpty {
-                        let returnedTitle = readJSONPath(jsonRoot, path: titlePath) ?? ""
-                        if !sameNormalizedTitle(returnedTitle, track.title) {
-                            outcome = "title-mismatch"
+                    if [301, 302, 303, 307, 308].contains(response.status),
+                       let loc = response.redirectLocation,
+                       let redirectTarget = URL(string: loc, relativeTo: lookupURL)?.absoluteURL {
+                        rawAudioURL = redirectTarget.absoluteString
+                    } else {
+                        guard (200...299).contains(response.status) else {
+                            outcome = "http"
+                            if response.status == 408 || response.status == 429 || response.status >= 500 {
+                                priority.failed(routeKey)
+                            }
                             continue
                         }
+                        guard let jsonRoot = try? JSONSerialization.jsonObject(with: response.data) else {
+                            outcome = "parse-error"
+                            continue
+                        }
+                        if let idPath = source.idPath, !idPath.isEmpty,
+                           readJSONPath(jsonRoot, path: idPath) != trackId {
+                            outcome = "id-mismatch"
+                            continue
+                        }
+                        if let titlePath = source.titlePath, !titlePath.isEmpty {
+                            let returnedTitle = readJSONPath(jsonRoot, path: titlePath) ?? ""
+                            if !sameNormalizedTitle(returnedTitle, track.title) {
+                                outcome = "title-mismatch"
+                                continue
+                            }
+                        }
+                        rawAudioURL = readJSONPath(jsonRoot, path: source.urlPath)
+                            ?? readJSONPath(jsonRoot, path: "0.\(source.urlPath)")
                     }
-                    rawAudioURL = readJSONPath(jsonRoot, path: source.urlPath)
                 }
 
                 guard let normalized = normalizeOnlineMediaURL(rawAudioURL) else {

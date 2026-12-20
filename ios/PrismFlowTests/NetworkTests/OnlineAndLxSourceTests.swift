@@ -144,10 +144,26 @@ final class OnlineAndLxSourceTests: XCTestCase {
         clock.advance(by: 10_000)
         XCTAssertEqual(ranker.rank("broken"), -1) // Eligible for trial after backoff
 
-        // Verify defaultCheckSample returns a valid fallback track for built-in groups when no track is playing.
+        // Verify multi-song defaultCheckSamples across all 5 expanded built-in groups & no VIP-locked 186016 on NetEase.
+        XCTAssertGreaterThanOrEqual(MusicSourcesStore.builtInDefaults.count, 5)
         for builtIn in MusicSourcesStore.builtInDefaults {
-            XCTAssertNotNil(OnlinePlaybackResolver.defaultCheckSample(for: builtIn))
+            let samples = OnlinePlaybackResolver.defaultCheckSamples(for: builtIn)
+            XCTAssertFalse(samples.isEmpty)
+            if builtIn.providers.contains("netease") {
+                let neIds = samples.filter { $0.provider == "netease" }.map(\.trackId)
+                XCTAssertFalse(neIds.contains("186016"), "VIP-locked 186016 must not be used for NetEase health checks")
+                XCTAssertTrue(neIds.contains("65528"))
+                XCTAssertGreaterThanOrEqual(neIds.count, 4)
+            }
         }
+        let gdGroups = MusicSourcesStore.builtInDefaults.filter { OnlinePlaybackResolver.isGDStudioGroup($0) }
+        XCTAssertGreaterThanOrEqual(gdGroups.count, 2)
+
+        // Verify JSON array fallback path parsing (e.g. Meting array responses).
+        let metingArray = try JSONSerialization.jsonObject(
+            with: #"[{"url":"https://cdn.example.com/meting.mp3"}]"#.data(using: .utf8)!
+        )
+        XCTAssertEqual(readJSONPath(metingArray, path: "0.url"), "https://cdn.example.com/meting.mp3")
     }
 
     func testPublicHomeAndDailyAlbumDecoding() throws {

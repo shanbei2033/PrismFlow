@@ -99,6 +99,7 @@ private struct ArtistPortraitCardView: View {
     }
 
     var body: some View {
+        let resolvedPortraitUri = portraitUri ?? ArtistPortraitRepository.shared.cachedPortraitURIStringSync(for: group.name)
         VStack(spacing: 7) {
             ZStack {
                 PrismGeneratedCoverView(identity: "artist:\(group.id)", subdued: true)
@@ -106,9 +107,9 @@ private struct ArtistPortraitCardView: View {
                     .font(.system(size: 36, weight: .semibold))
                     .foregroundStyle(Color(prismHex: 0xF6F5FF))
 
-                if let portraitUri, !portraitUri.isEmpty {
+                if let resolvedPortraitUri, !resolvedPortraitUri.isEmpty {
                     ArtworkImageView(
-                        uri: portraitUri,
+                        uri: resolvedPortraitUri,
                         cornerRadius: 0,
                         variantSeed: "artist:\(group.id)",
                         revision: revision,

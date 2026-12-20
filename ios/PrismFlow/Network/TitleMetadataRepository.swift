@@ -375,6 +375,103 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         artworkCache.clearAutoAlbumCache()
     }
 
+    /// Fast China-accessible cover fallback for Trends / Home / Daily Album / Search tracks whose cover is blank or failed/timed out.
+    /// Races NetEase + iTunes (HK/TW/US) + GDStudio `types=pic` and persists the normalized cover locally so repeat renders are instant.
+    public func resolveOnlineCoverFallback(for track: CatalogTrack) async -> String? {
+        guard OnlineMaterialsPolicy.isEnabled() else { return nil }
+
+        let fallbackKey = onlineCoverFallbackKey(for: track)
+        if let diskCached = artworkCache.cachedAutoAlbumURI(forRemoteURL: fallbackKey) {
+            return diskCached
+        }
+        if let albumCached = cachedAlbumCover(artist: track.artist, album: track.album) {
+            return albumCached
+        }
+        guard client.connectivity.isOnline else { return nil }
+
+        // Race fast metadata lookup (NetEase + iTunes HK/TW/US) alongside GDStudio types=pic.
+        async let gdPicURL: String? = {
+            if let pid = track.providerTrackId, !pid.isEmpty,
+               let provider = track.provider, !provider.isEmpty {
+                if let direct = await GDStudioClient.shared.resolveCoverURL(source: provider, picOrTrackId: pid) {
+                    return direct
+                }
+            }
+            let query = [track.title, primaryArtistHint(track.artist)].compactMap { $0 }.joined(separator: " ")
+            guard !query.isEmpty else { return nil }
+            let hits = await GDStudioClient.shared.search(query: query, sources: ["netease", "kuwo"], count: 5)
+            let targetTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(track.title))
+            if let hit = hits.first(where: {
+                normalizeTrackTag(stripTitleBracketsAndSuffixes($0.title)) == targetTitle &&
+                    (usefulTag(track.artist) == nil || sameArtistEntity(track.artist, $0.artist))
+            }) {
+                if let direct = hit.coverUrl { return direct }
+                let picId = hit.picId ?? hit.id
+                return await GDStudioClient.shared.resolveCoverURL(source: hit.provider, picOrTrackId: picId)
+            }
+            return nil
+        }()
+
+        let lookupResult = await lookup(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationMs: track.durationMs,
+            needCover: true,
+            stopOnFirstMatch: true
+        )
+
+        var coverCandidates: [TrackMetadataCandidate] = []
+        if let best = bestAutomaticMatch(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationMs: track.durationMs,
+            rows: lookupResult.rows
+        ) {
+            coverCandidates = [best] + matchingTracks(
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                durationMs: track.durationMs,
+                candidates: lookupResult.rows
+            ).filter { sameArtistEntity($0.artist, best.artist) }
+        }
+
+        if !coverCandidates.isEmpty {
+            let coverLookup = await fetchCover(options: coverCandidates)
+            if let uri = coverLookup.uri {
+                rememberAlbumCover(artist: track.artist, album: track.album, uri: uri)
+                if let fileURL = URL(string: uri), let bytes = try? Data(contentsOf: fileURL) {
+                    _ = artworkCache.storeAutoAlbumCover(data: bytes, forRemoteURL: fallbackKey)
+                }
+                return uri
+            }
+        }
+
+        if let gdURLString = await gdPicURL, let gdURL = URL(string: gdURLString), isPublicHTTPSURL(gdURLString) {
+            if let response = try? await client.get(
+                url: gdURL,
+                headers: ["Accept": "image/*", "Referer": "https://music.gdstudio.xyz/"],
+                timeout: .metadataImage,
+                maxBytes: 3 * 1024 * 1024,
+                maxRetries: 0
+            ), response.status == 200,
+            let storedURI = artworkCache.storeAutoAlbumCover(data: response.data, forRemoteURL: fallbackKey) {
+                rememberAlbumCover(artist: track.artist, album: track.album, uri: storedURI)
+                return storedURI
+            }
+        }
+
+        return nil
+    }
+
+    private func onlineCoverFallbackKey(for track: CatalogTrack) -> String {
+        let titleKey = normalizeTrackTag(stripTitleBracketsAndSuffixes(track.title))
+        let artistKey = primaryArtistKey(track.artist)
+        return "online-cover-fallback:\(titleKey)|\(artistKey)"
+    }
+
     // MARK: - Two-Wave Concurrent Provider Race
 
     public func lookup(

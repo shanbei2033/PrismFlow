@@ -80,6 +80,8 @@ public final class PrismAppState: ObservableObject {
     @Published public var sourceGroups: [SourceGroup] = []
     @Published public var sourceCheckResults: [String: SourceCheckResult] = [:]
     @Published public var testingSourceGroupIds: Set<String> = []
+    @Published public var isTestingAllSources: Bool = false
+    @Published public var resolvedOnlineCovers: [String: String] = [:]
     @Published public var cacheUsageText: String = ""
 
     // MARK: Local Library & Collections
@@ -137,6 +139,7 @@ public final class PrismAppState: ObservableObject {
     private var radioTickerTask: Task<Void, Never>?
     private var portraitTasks: [String: Task<Void, Never>] = [:]
     private var enrichedTrackIds = Set<String>()
+    private var coverFallbackInFlight = Set<String>()
     private var lastLyricsTrackId: String?
     private var lastArtworkKey: String?
     private var noticeDismissTask: Task<Void, Never>?
@@ -242,6 +245,13 @@ public final class PrismAppState: ObservableObject {
                         self.recentTracks = self.collectionsStore.recentTracks
                     }
                     self.loadLyricsForCurrentTrack(forceOnline: false)
+                    let nextIndex = updated.currentIndex + 1
+                    if nextIndex >= 0 && nextIndex < updated.queue.count {
+                        let nextTrack = updated.queue[nextIndex].toCatalogTrack()
+                        if !nextTrack.isLocal {
+                            self.prefetchOnlineTracks([nextTrack])
+                        }
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -258,6 +268,7 @@ public final class PrismAppState: ObservableObject {
 
         let loaded = await catalogRepository.loadSnapshot()
         snapshot = applyOverrides(to: loaded)
+        preloadCachedArtistPortraitsSync()
         sources = await catalogRepository.listSources()
         syncCollectionsState()
 
@@ -315,7 +326,7 @@ public final class PrismAppState: ObservableObject {
                 id: key,
                 name: entry.name,
                 tracks: entry.tracks,
-                portraitUri: artistPortraits[key],
+                portraitUri: artistPortraits[key] ?? ArtistPortraitRepository.shared.cachedPortraitURIStringSync(for: entry.name),
                 fallbackArtworkUri: entry.tracks.first(where: { $0.artworkUri?.isEmpty == false })?.artworkUri
             )
         }
@@ -778,6 +789,12 @@ public final class PrismAppState: ObservableObject {
         case .loaded(let feed, let fromCache, let issue):
             homeFeed = feed
             rebuildRecommendations(from: feed)
+            if let trendingTracks = feed.trending?.tracks {
+                prefetchOnlineTracks(Array(trendingTracks.prefix(4)))
+            }
+            if !recommendations.isEmpty {
+                prefetchOnlineTracks(Array(recommendations.prefix(3)))
+            }
             if fromCache && issue != nil {
                 homeMessage = PrismL10n.tr("网络较慢，正在显示缓存内容", "Weak network — showing cached discovery")
             }
@@ -837,7 +854,53 @@ public final class PrismAppState: ObservableObject {
         }
         isSearchingOnline = true
         defer { isSearchingOnline = false }
-        onlineSearchResults = await searchService.searchTracks(query: trimmed)
+        let results = await searchService.searchTracks(query: trimmed)
+        onlineSearchResults = results
+        if !results.isEmpty {
+            prefetchOnlineTracks(Array(results.prefix(4)))
+        }
+    }
+
+    // MARK: - Online Cover Fallback & Silent Prefetch
+
+    public func resolvedOnlineCover(for track: CatalogTrack) -> String? {
+        if let fallback = resolvedOnlineCovers[track.id], !fallback.isEmpty {
+            return fallback
+        }
+        return track.artworkUri
+    }
+
+    public func requestOnlineCoverFallback(for track: CatalogTrack) {
+        guard settings.onlineMaterialsEnabled, !track.isLocal else { return }
+        guard resolvedOnlineCovers[track.id] == nil else { return }
+        guard coverFallbackInFlight.insert(track.id).inserted else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.coverFallbackInFlight.remove(track.id) }
+            if let resolved = await TitleMetadataRepository.shared.resolveOnlineCoverFallback(for: track),
+               !resolved.isEmpty {
+                self.resolvedOnlineCovers[track.id] = resolved
+            }
+        }
+    }
+
+    public func prefetchOnlineTracks(_ tracks: [CatalogTrack]) {
+        guard settings.onlineMaterialsEnabled else { return }
+        let onlineOnly = tracks.filter { !$0.isLocal }
+        guard !onlineOnly.isEmpty else { return }
+        let quality = settings.onlineQuality
+        Task { [playbackResolver] in
+            await playbackResolver.prefetch(tracks: Array(onlineOnly.prefix(4)), quality: quality)
+        }
+    }
+
+    public func preloadCachedArtistPortraitsSync() {
+        let names = artistGroups.map(\.name)
+        guard !names.isEmpty else { return }
+        let preloaded = ArtistPortraitRepository.shared.preloadCachedPortraits(for: names)
+        for (artistName, url) in preloaded {
+            artistPortraits[Self.artistKey(artistName)] = url.absoluteString
+        }
     }
 
     // MARK: - Metadata Enrichment & Manual Overrides
@@ -1440,8 +1503,31 @@ public final class PrismAppState: ObservableObject {
     public func testSourceGroup(_ group: SourceGroup) async {
         testingSourceGroupIds.insert(group.id)
         defer { testingSourceGroupIds.remove(group.id) }
-        let sample = snapshot.tracks.first ?? recommendations.first
-        let result = await playbackResolver.checkSourceGroup(group, sampleTrack: sample)
+        let currentOnline = playbackState.currentTrack.flatMap { $0.isLocal ? nil : $0.toCatalogTrack() }
+        let result = await playbackResolver.checkSourceGroup(group, sampleTrack: currentOnline)
         sourceCheckResults[group.id] = result
+    }
+
+    public func testAllSourceGroups() async {
+        guard !isTestingAllSources, !sourceGroups.isEmpty else { return }
+        isTestingAllSources = true
+        let allIds = Set(sourceGroups.map(\.id))
+        testingSourceGroupIds.formUnion(allIds)
+        defer {
+            testingSourceGroupIds.subtract(allIds)
+            isTestingAllSources = false
+        }
+        let currentOnline = playbackState.currentTrack.flatMap { $0.isLocal ? nil : $0.toCatalogTrack() }
+        let results = await playbackResolver.checkAllSources(sampleTrack: currentOnline)
+        for (id, result) in results {
+            sourceCheckResults[id] = result
+        }
+        let okCount = results.values.filter(\.isSuccess).count
+        showNotice(
+            PrismL10n.tr(
+                "测速完成：\(okCount)/\(results.count) 个音源可用",
+                "Speed test complete: \(okCount)/\(results.count) sources ready"
+            )
+        )
     }
 }

@@ -139,6 +139,36 @@ final class ArtistPortraitRepositoryTests: XCTestCase {
         XCTAssertEqual(cacheManager.manualPortraitURI(artistKey: "coldplay"), manualURI)
     }
 
+    func testZeroFlashSynchronousPortraitIndexSurvivesColdRestart() throws {
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("prismflow-sync-portrait-\(UUID().uuidString)")
+        let cachesDir = tempRoot.appendingPathComponent("caches")
+        let supportDir = tempRoot.appendingPathComponent("support")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let jpegData = makeTestJPEG(width: 64, height: 64)
+        let firstCache = ArtworkCacheManager(cachesBase: cachesDir, supportBase: supportDir)
+        let autoFile = firstCache.autoPortraitFileURL(artistKey: artistPortraitKey("周杰伦"))
+        XCTAssertNotNil(firstCache.storeAutoPortrait(data: jpegData, to: autoFile))
+        let manualURI = try firstCache.storeManualPortrait(data: jpegData, artistKey: artistPortraitKey("Coldplay"))
+
+        // Simulate cold app restart with brand-new ArtworkCacheManager & ArtistPortraitRepository instances.
+        let coldCache = ArtworkCacheManager(cachesBase: cachesDir, supportBase: supportDir)
+        let coldRepo = ArtistPortraitRepository(artworkCache: coldCache)
+
+        XCTAssertEqual(coldRepo.cachedPortraitURLSync(for: "周杰伦")?.absoluteString, autoFile.absoluteString)
+        XCTAssertEqual(coldRepo.cachedPortraitURLSync(for: "Coldplay")?.absoluteString, manualURI)
+
+        let preloaded = coldRepo.preloadCachedPortraits(for: ["周杰伦", "Coldplay", "Unknown Artist"])
+        XCTAssertEqual(preloaded.count, 2)
+        XCTAssertEqual(preloaded["周杰伦"]?.absoluteString, autoFile.absoluteString)
+        XCTAssertEqual(preloaded["Coldplay"]?.absoluteString, manualURI)
+
+        // Clearing auto cache must clear auto entry from sync index while preserving manual entry.
+        coldCache.clearAutoPortraitCache()
+        XCTAssertNil(coldRepo.cachedPortraitURLSync(for: "周杰伦"))
+        XCTAssertEqual(coldRepo.cachedPortraitURLSync(for: "Coldplay")?.absoluteString, manualURI)
+    }
+
     private func makeTestJPEG(width: Int, height: Int) -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = CGContext(

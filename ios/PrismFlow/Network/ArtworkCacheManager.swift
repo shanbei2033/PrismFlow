@@ -24,6 +24,8 @@ public final class ArtworkCacheManager: @unchecked Sendable {
     private var versions: [String: Int] = [:]
     private var generation: Int = 0
     private var evictedAlbumURIs: Set<String> = []
+    private var manualPortraitIndex: [String: URL] = [:]
+    private var autoPortraitIndex: [String: URL] = [:]
 
     public init(cachesBase: URL? = nil, supportBase: URL? = nil) {
         let fm = FileManager.default
@@ -34,6 +36,60 @@ public final class ArtworkCacheManager: @unchecked Sendable {
         self.autoPortraitDirectory = caches.appendingPathComponent("artist-portraits-v1", isDirectory: true)
         self.manualAlbumDirectory = support.appendingPathComponent("album-art-manual", isDirectory: true)
         self.manualPortraitDirectory = support.appendingPathComponent("artist-portraits-manual", isDirectory: true)
+        rebuildPortraitDiskIndex()
+    }
+
+    /// Populates the synchronous in-memory disk portrait index so Frame 0 renders cached portraits with zero flash.
+    public func rebuildPortraitDiskIndex() {
+        let manualMap = Self.scanPortraitDirectory(manualPortraitDirectory)
+        let autoMap = Self.scanPortraitDirectory(autoPortraitDirectory)
+        lock.lock()
+        manualPortraitIndex = manualMap
+        autoPortraitIndex = autoMap
+        lock.unlock()
+    }
+
+    private static func scanPortraitDirectory(_ dir: URL) -> [String: URL] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+        var map: [String: URL] = [:]
+        map.reserveCapacity(urls.count)
+        for url in urls where url.pathExtension.lowercased() == "jpg" {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            guard values?.isRegularFile == true,
+                  let size = values?.fileSize,
+                  size >= minImageBytes && size <= maxImageBytes else { continue }
+            let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+            if stem.count == 64 {
+                map[stem] = url
+            }
+        }
+        return map
+    }
+
+    /// O(1) synchronous lookup of a cached manual or auto portrait URL for Frame 0 rendering (zero disk I/O).
+    public func cachedPortraitURLSync(artistKey: String) -> URL? {
+        guard !artistKey.isEmpty else { return nil }
+        let hash = sha256Hex(artistKey)
+        lock.lock()
+        defer { lock.unlock() }
+        return manualPortraitIndex[hash] ?? autoPortraitIndex[hash]
+    }
+
+    public func preloadCachedPortraits(artistKeys: [(name: String, key: String)]) -> [String: URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        var out: [String: URL] = [:]
+        for item in artistKeys where !item.key.isEmpty {
+            let hash = sha256Hex(item.key)
+            if let url = manualPortraitIndex[hash] ?? autoPortraitIndex[hash] {
+                out[item.name] = url
+            }
+        }
+        return out
     }
 
     public func imageVersion(for uri: String?) -> Int {
@@ -218,6 +274,8 @@ public final class ArtworkCacheManager: @unchecked Sendable {
             return nil
         }
         let uri = file.absoluteString
+        let hash = file.deletingPathExtension().lastPathComponent.lowercased()
+        autoPortraitIndex[hash] = file
         generation += 1
         versions[uri] = generation
         let evicted = pruneDirectoryLocked(
@@ -228,6 +286,9 @@ public final class ArtworkCacheManager: @unchecked Sendable {
         )
         for dropped in evicted {
             versions.removeValue(forKey: dropped)
+            if let droppedURL = URL(string: dropped) {
+                autoPortraitIndex.removeValue(forKey: droppedURL.deletingPathExtension().lastPathComponent.lowercased())
+            }
         }
         return uri
     }
@@ -242,6 +303,7 @@ public final class ArtworkCacheManager: @unchecked Sendable {
         try FileManager.default.createDirectory(at: manualPortraitDirectory, withIntermediateDirectories: true)
         try normalized.write(to: file, options: .atomic)
         let uri = file.absoluteString
+        manualPortraitIndex[sha256Hex(artistKey)] = file
         generation += 1
         versions[uri] = generation
         return uri
@@ -252,6 +314,7 @@ public final class ArtworkCacheManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         try? FileManager.default.removeItem(at: file)
+        manualPortraitIndex.removeValue(forKey: sha256Hex(artistKey))
         versions.removeValue(forKey: file.absoluteString)
     }
 
@@ -272,6 +335,7 @@ public final class ArtworkCacheManager: @unchecked Sendable {
     public func clearAutoPortraitCache() {
         lock.lock()
         defer { lock.unlock() }
+        autoPortraitIndex.removeAll()
         if let files = try? FileManager.default.contentsOfDirectory(at: autoPortraitDirectory, includingPropertiesForKeys: nil) {
             for f in files {
                 versions.removeValue(forKey: f.absoluteString)

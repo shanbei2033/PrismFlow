@@ -11,18 +11,28 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
     public static let builtInDefaults: [SourceGroup] = [
         SourceGroup(
             id: "builtin-gdstudio",
-            name: "GDStudio · 多源聚合",
+            name: "GDStudio · 网易云 & 酷我",
             sources: [
                 MusicSource(name: "GDStudio NetEase", provider: "netease", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=netease&id={id}&br=320", urlPath: "url"),
-                MusicSource(name: "GDStudio Kuwo", provider: "kuwo", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=kuwo&id={id}&br=320", urlPath: "url"),
-                MusicSource(name: "GDStudio Joox", provider: "joox", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=joox&id={id}&br=320", urlPath: "url")
+                MusicSource(name: "GDStudio Kuwo", provider: "kuwo", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=kuwo&id={id}&br=320", urlPath: "url")
+            ],
+            enabled: true,
+            builtIn: true
+        ),
+        SourceGroup(
+            id: "builtin-gdstudio-intl",
+            name: "GDStudio · JOOX & QQ",
+            sources: [
+                MusicSource(name: "GDStudio JOOX", provider: "joox", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=joox&id={id}&br=320", urlPath: "url"),
+                MusicSource(name: "GDStudio QQ", provider: "qq", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=qq&id={id}&br=320", urlPath: "url"),
+                MusicSource(name: "GDStudio Kugou", provider: "kugou", url: "https://music-api.gdstudio.xyz/api.php?types=url&source=kugou&id={id}&br=320", urlPath: "url")
             ],
             enabled: true,
             builtIn: true
         ),
         SourceGroup(
             id: "builtin-oiapi-netease",
-            name: "溯音 · NetEase",
+            name: "溯音 · NetEase (OIAPI)",
             sources: [
                 MusicSource(
                     name: "OIAPI",
@@ -38,14 +48,34 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
         ),
         SourceGroup(
             id: "builtin-xunhuisi-qq",
-            name: "轻量 · QQ Music",
+            name: "轻量 · QQ Music (Xunhuisi)",
             sources: [
                 MusicSource(
-                    name: "QQ",
+                    name: "Xunhuisi QQ",
                     provider: "qq",
                     url: "https://api.xunhuisi.store/API/QQMusic/Song.php?mid={id}&type=json",
                     urlPath: "music_url",
                     titlePath: "title"
+                )
+            ],
+            enabled: true,
+            builtIn: true
+        ),
+        SourceGroup(
+            id: "builtin-meting-fallback",
+            name: "Meting · 网易云 & QQ 备用",
+            sources: [
+                MusicSource(
+                    name: "Meting NetEase",
+                    provider: "netease",
+                    url: "https://api.i-meto.com/meting/api?server=netease&type=url&id={id}",
+                    urlPath: "url"
+                ),
+                MusicSource(
+                    name: "Meting QQ",
+                    provider: "qq",
+                    url: "https://api.i-meto.com/meting/api?server=tencent&type=url&id={id}",
+                    urlPath: "url"
                 )
             ],
             enabled: true,
@@ -209,6 +239,9 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
             var copy = def
             if let matched = saved.first(where: { $0.builtIn && ($0.id == def.id || $0.name == def.name) }) {
                 copy.enabled = matched.enabled
+            } else if def.id == "builtin-gdstudio-intl",
+                      let legacyGd = saved.first(where: { $0.builtIn && $0.id == "builtin-gdstudio" }) {
+                copy.enabled = legacyGd.enabled
             }
             return copy
         }

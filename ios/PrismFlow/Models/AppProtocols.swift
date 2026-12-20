@@ -184,6 +184,13 @@ public protocol MusicSourcesStoreProtocol: AnyObject {
 public protocol OnlinePlaybackResolverProtocol: Sendable {
     func resolve(track: CatalogTrack, quality: OnlineQualityPreference) async -> OnlinePlaybackResolution?
     func checkSourceGroup(_ group: SourceGroup, sampleTrack: CatalogTrack?) async -> SourceCheckResult
+    func checkAllSources(sampleTrack: CatalogTrack?) async -> [String: SourceCheckResult]
+    func prefetch(tracks: [CatalogTrack], quality: OnlineQualityPreference) async
     func importSource(data: Data, subscriptionUrl: String?) async throws -> SourceGroup
     func subscribeSource(url: URL) async throws -> SourceGroup
+}
+
+public extension OnlinePlaybackResolverProtocol {
+    func checkAllSources(sampleTrack: CatalogTrack?) async -> [String: SourceCheckResult] { [:] }
+    func prefetch(tracks: [CatalogTrack], quality: OnlineQualityPreference) async {}
 }

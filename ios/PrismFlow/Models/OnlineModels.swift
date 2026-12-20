@@ -599,6 +599,10 @@ public struct SourceGroup: Identifiable, Codable, Hashable, Sendable {
         return !script.isEmpty
     }
 
+    public var isGdStudioGroup: Bool {
+        id == "builtin-gdstudio" || id.hasPrefix("builtin-gdstudio-")
+    }
+
     public var providers: [String] {
         var seen = Set<String>()
         return sources.map(\.provider).filter { seen.insert($0).inserted }
@@ -660,9 +664,15 @@ public struct SourceCheckResult: Equatable, Sendable {
     public let outcome: String
     public let httpStatus: Int?
     public let elapsedMs: Int64
+    public let matchedProvider: String?
 
     public var isSuccess: Bool {
         outcome == "ok" || outcome == "ready"
+    }
+
+    public var effectiveProvider: String {
+        if let matchedProvider, !matchedProvider.isEmpty { return matchedProvider }
+        return provider
     }
 
     public init(
@@ -670,12 +680,14 @@ public struct SourceCheckResult: Equatable, Sendable {
         provider: String,
         outcome: String,
         httpStatus: Int? = nil,
-        elapsedMs: Int64 = 0
+        elapsedMs: Int64 = 0,
+        matchedProvider: String? = nil
     ) {
         self.title = title
         self.provider = provider
         self.outcome = outcome
         self.httpStatus = httpStatus
         self.elapsedMs = max(0, elapsedMs)
+        self.matchedProvider = matchedProvider
     }
 }

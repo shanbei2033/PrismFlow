@@ -80,17 +80,23 @@ public struct HomeView: View {
                     PrismSectionHeader(title: PrismL10n.tr("趋势", "Trending"))
 
                     if let trending {
+                        let trendingCandidates = trending.tracks.compactMap { appState.resolvedOnlineCover(for: $0) }
                         EditorialCardView(
                             id: trending.id,
                             title: trending.title.isEmpty ? PrismL10n.tr("趋势", "Trending") : trending.title,
                             subtitle: trending.subtitle,
                             badgeLabel: nil,
-                            primaryArt: trending.tracks.first(where: { $0.artworkUri != nil })?.artworkUri,
-                            candidateArts: trending.tracks.compactMap(\.artworkUri),
+                            primaryArt: trendingCandidates.first,
+                            candidateArts: trendingCandidates,
                             variant: 1,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
                             onOpen: { selectedSection = trending },
-                            onPlay: trending.tracks.isEmpty ? nil : { appState.playAll(trending.tracks) }
+                            onPlay: trending.tracks.isEmpty ? nil : { appState.playAll(trending.tracks) },
+                            onCoverExhausted: {
+                                if let lead = trending.tracks.first {
+                                    appState.requestOnlineCoverFallback(for: lead)
+                                }
+                            }
                         )
                         .frame(height: 208)
                         .padding(.horizontal, PrismMetrics.horizontalPadding)
@@ -150,15 +156,27 @@ public struct HomeView: View {
 
                             let picks = Array(appState.recommendations.prefix(7))
                             ForEach(picks) { track in
+                                let art = appState.resolvedOnlineCover(for: track)
+                                let displayTrack: CatalogTrack = {
+                                    var copy = track
+                                    copy.artworkUri = art
+                                    return copy
+                                }()
                                 PrismTrackRowView(
-                                    track: track,
+                                    track: displayTrack,
                                     isCurrent: appState.playbackState.currentTrack?.id == track.id,
                                     isResolving: appState.resolvingTrackId == track.id,
                                     artworkRevision: appState.artworkRevision,
                                     onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                                    onPlay: { appState.playTrack(track, inContext: picks) },
-                                    onMenu: { appState.activeSheet = .trackOptions(track: track, contextTracks: picks) }
+                                    onPlay: { appState.playTrack(displayTrack, inContext: picks) },
+                                    onMenu: { appState.activeSheet = .trackOptions(track: displayTrack, contextTracks: picks) },
+                                    onArtworkLoadFailed: { appState.requestOnlineCoverFallback(for: track) }
                                 )
+                                .onAppear {
+                                    if displayTrack.artworkUri?.isEmpty ?? true {
+                                        appState.requestOnlineCoverFallback(for: track)
+                                    }
+                                }
                             }
                         } else {
                             Text(
@@ -176,18 +194,24 @@ public struct HomeView: View {
                     // Daily Album
                     if let daily = dailyAlbumSection {
                         let albumTitle = PrismL10n.tr("每日专辑", "Album of the day")
+                        let dailyCandidates = daily.tracks.compactMap { appState.resolvedOnlineCover(for: $0) }
                         PrismSectionHeader(title: albumTitle)
                         EditorialCardView(
                             id: daily.id,
                             title: daily.title,
                             subtitle: daily.subtitle,
                             badgeLabel: albumTitle,
-                            primaryArt: appState.dailyAlbum?.album.coverUri,
-                            candidateArts: daily.tracks.compactMap(\.artworkUri),
+                            primaryArt: appState.dailyAlbum?.album.coverUri ?? dailyCandidates.first,
+                            candidateArts: dailyCandidates,
                             variant: 2,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
                             onOpen: { selectedSection = daily },
-                            onPlay: daily.tracks.isEmpty ? nil : { appState.playAll(daily.tracks) }
+                            onPlay: daily.tracks.isEmpty ? nil : { appState.playAll(daily.tracks) },
+                            onCoverExhausted: {
+                                if let lead = daily.tracks.first {
+                                    appState.requestOnlineCoverFallback(for: lead)
+                                }
+                            }
                         )
                         .frame(height: 172)
                         .padding(.horizontal, PrismMetrics.horizontalPadding)
@@ -198,7 +222,9 @@ public struct HomeView: View {
                         PrismSectionHeader(title: PrismL10n.tr("频道", "Channels"))
                         HomeFeatureRail(
                             sections: channels,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled
+                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            coverResolver: { appState.resolvedOnlineCover(for: $0) },
+                            onCoverExhausted: { appState.requestOnlineCoverFallback(for: $0) }
                         ) { section in
                             selectedSection = section
                         }
@@ -209,7 +235,9 @@ public struct HomeView: View {
                         PrismSectionHeader(title: PrismL10n.tr("流派探索", "Explore genres"))
                         HomeFeatureRail(
                             sections: explore,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled
+                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            coverResolver: { appState.resolvedOnlineCover(for: $0) },
+                            onCoverExhausted: { appState.requestOnlineCoverFallback(for: $0) }
                         ) { section in
                             selectedSection = section
                         }
@@ -268,23 +296,31 @@ public struct HomeView: View {
 private struct HomeFeatureRail: View {
     let sections: [PublicHomeSection]
     let onlineAllowed: Bool
+    let coverResolver: (CatalogTrack) -> String?
+    let onCoverExhausted: (CatalogTrack) -> Void
     let onSelect: (PublicHomeSection) -> Void
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 12) {
                 ForEach(sections) { section in
+                    let candidates = section.tracks.compactMap { coverResolver($0) }
                     EditorialCardView(
                         id: section.id,
                         title: section.title,
                         subtitle: section.subtitle,
                         badgeLabel: nil,
-                        primaryArt: section.tracks.first(where: { $0.artworkUri != nil })?.artworkUri,
-                        candidateArts: section.tracks.compactMap(\.artworkUri),
+                        primaryArt: candidates.first,
+                        candidateArts: candidates,
                         variant: Int(prismStableHash(section.id) % 3),
                         onlineAllowed: onlineAllowed,
                         onOpen: { onSelect(section) },
-                        onPlay: nil
+                        onPlay: nil,
+                        onCoverExhausted: {
+                            if let lead = section.tracks.first {
+                                onCoverExhausted(lead)
+                            }
+                        }
                     )
                     .frame(width: 248, height: 146)
                 }
@@ -307,17 +343,47 @@ public struct EditorialCardView: View {
     public let onlineAllowed: Bool
     public let onOpen: () -> Void
     public let onPlay: (() -> Void)?
+    public let onCoverExhausted: (() -> Void)?
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        badgeLabel: String?,
+        primaryArt: String?,
+        candidateArts: [String],
+        variant: Int,
+        onlineAllowed: Bool,
+        onOpen: @escaping () -> Void,
+        onPlay: (() -> Void)?,
+        onCoverExhausted: (() -> Void)? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.badgeLabel = badgeLabel
+        self.primaryArt = primaryArt
+        self.candidateArts = candidateArts
+        self.variant = variant
+        self.onlineAllowed = onlineAllowed
+        self.onOpen = onOpen
+        self.onPlay = onPlay
+        self.onCoverExhausted = onCoverExhausted
+    }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        let orderedCandidates = prismVariedArtworkCandidates(primary: primaryArt, candidates: candidateArts)
+        let localFirst: [String] = ([primaryArt].compactMap { $0 } + candidateArts)
+            .filter { !$0.lowercased().hasPrefix("http") && !$0.isEmpty }
+        let orderedCandidates = localFirst + prismVariedArtworkCandidates(primary: primaryArt, candidates: candidateArts)
 
         ZStack(alignment: .bottomLeading) {
             EditorialArtworkView(
                 id: id,
                 candidates: orderedCandidates,
                 variant: variant,
-                onlineAllowed: onlineAllowed
+                onlineAllowed: onlineAllowed,
+                onExhausted: onCoverExhausted
             )
 
             LinearGradient(
@@ -419,20 +485,35 @@ public struct FeatureDetailView: View {
                     )
                 } else {
                     ForEach(section.tracks) { track in
+                        let art = appState.resolvedOnlineCover(for: track)
+                        let displayTrack: CatalogTrack = {
+                            var copy = track
+                            copy.artworkUri = art
+                            return copy
+                        }()
                         PrismTrackRowView(
-                            track: track,
+                            track: displayTrack,
                             isCurrent: appState.playbackState.currentTrack?.id == track.id,
                             isResolving: appState.resolvingTrackId == track.id,
                             artworkRevision: appState.artworkRevision,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            onPlay: { appState.playTrack(track, inContext: section.tracks) },
-                            onMenu: { appState.activeSheet = .trackOptions(track: track, contextTracks: section.tracks) }
+                            onPlay: { appState.playTrack(displayTrack, inContext: section.tracks) },
+                            onMenu: { appState.activeSheet = .trackOptions(track: displayTrack, contextTracks: section.tracks) },
+                            onArtworkLoadFailed: { appState.requestOnlineCoverFallback(for: track) }
                         )
+                        .onAppear {
+                            if displayTrack.artworkUri?.isEmpty ?? true {
+                                appState.requestOnlineCoverFallback(for: track)
+                            }
+                        }
                     }
                 }
             }
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
         .background(colors.background)
+        .onAppear {
+            appState.prefetchOnlineTracks(Array(section.tracks.prefix(4)))
+        }
     }
 }
