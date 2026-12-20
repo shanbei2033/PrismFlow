@@ -31,7 +31,7 @@ public struct ArtistsView: View {
     private func artistGrid(groups: [ArtistGroup]) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                PrismPageHeader(title: PrismL10n.tr("艺人", "Artists")) {
+                PrismPageHeader(title: PrismL10n.tr("艺人", "Artists"), trailing: {
                     if !groups.isEmpty {
                         if appState.isRefreshingPortraits {
                             ProgressView()
@@ -47,7 +47,7 @@ public struct ArtistsView: View {
                             }
                         }
                     }
-                }
+                })
 
                 if groups.isEmpty {
                     PrismEmptyStateView(

@@ -90,8 +90,8 @@ public struct LibraryView: View {
             LazyVStack(alignment: .leading, spacing: 2) {
                 PrismPageHeader(
                     title: PrismL10n.tr("曲库", "Library"),
-                    subtitle: PrismL10n.tr("\(appState.snapshot.tracks.count) 首歌曲", "\(appState.snapshot.tracks.count) tracks")
-                ) {
+                    subtitle: PrismL10n.tr("\(appState.snapshot.tracks.count) 首歌曲", "\(appState.snapshot.tracks.count) tracks"),
+                    trailing: {
                     HStack(spacing: 4) {
                         PrismGlassIconButton(
                             systemName: searchOpen ? "xmark" : "magnifyingglass",
@@ -149,7 +149,7 @@ public struct LibraryView: View {
                             }
                         }
                     }
-                }
+                })
 
                 if searchOpen {
                     PrismSearchBar(

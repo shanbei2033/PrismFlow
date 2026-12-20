@@ -51,7 +51,7 @@ public struct HomeView: View {
     private var homeFeedScroll: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 6) {
-                PrismPageHeader(title: "PrismFlow") {
+                PrismPageHeader(title: "PrismFlow", trailing: {
                     HStack(spacing: 2) {
                         PrismGlassIconButton(
                             systemName: "magnifyingglass",
@@ -64,7 +64,7 @@ public struct HomeView: View {
                             action: onOpenSettings
                         )
                     }
-                }
+                })
 
                 let feed = appState.homeFeed
                 let trending = feed?.trending

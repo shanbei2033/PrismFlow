@@ -84,7 +84,7 @@ public struct PlaylistsView: View {
     private var playlistsGrid: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                PrismPageHeader(title: PrismL10n.tr("歌单", "Playlists")) {
+                PrismPageHeader(title: PrismL10n.tr("歌单", "Playlists"), trailing: {
                     PrismGlassIconButton(
                         systemName: "plus",
                         accessibilityLabel: PrismL10n.tr("新建歌单", "New playlist")
@@ -92,7 +92,7 @@ public struct PlaylistsView: View {
                         newPlaylistName = ""
                         showCreateAlert = true
                     }
-                }
+                })
 
                 LazyVGrid(columns: columns, spacing: 16) {
                     // Built-in Favorites card

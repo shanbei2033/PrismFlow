@@ -79,7 +79,7 @@ public struct PrismCoverPalette: Equatable, Sendable {
 
             func average() -> PrismSwatch {
                 let denom = Float(255 * max(count, 1))
-                return rgbToHsl(Float(r) / denom, Float(g) / denom, Float(b) / denom)
+                return PrismCoverPalette.rgbToHsl(Float(r) / denom, Float(g) / denom, Float(b) / denom)
             }
         }
 

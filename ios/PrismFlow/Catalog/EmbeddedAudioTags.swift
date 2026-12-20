@@ -631,8 +631,10 @@ public enum EmbeddedAudioTagParser {
                 if let listData = try? handle.read(upToCount: Int(chunkLen)), listData.count == Int(chunkLen) {
                     parseWaveListInfo(listData, builder: builder)
                 }
-            case "id3 ", "ID3 " where chunkLen >= 10 && chunkLen <= UInt64(maxTagBytes):
-                if let id3Payload = try? handle.read(upToCount: Int(chunkLen)), id3Payload.count == Int(chunkLen) {
+            case "id3 ", "ID3 ":
+                if chunkLen >= 10 && chunkLen <= UInt64(maxTagBytes),
+                   let id3Payload = try? handle.read(upToCount: Int(chunkLen)),
+                   id3Payload.count == Int(chunkLen) {
                     mergeID3(parseID3(id3Payload), into: builder)
                 }
             default:
@@ -675,8 +677,10 @@ public enum EmbeddedAudioTagParser {
                 dataChunkSize = UInt64(chunkLen)
             case "LIST" where chunkLen >= 4 && chunkLen <= 512 * 1024:
                 parseWaveListInfo(data.subdata(in: offset..<(offset + chunkLen)), builder: builder)
-            case "id3 ", "ID3 " where chunkLen >= 10 && chunkLen <= maxTagBytes:
-                mergeID3(parseID3(data.subdata(in: offset..<(offset + chunkLen))), into: builder)
+            case "id3 ", "ID3 ":
+                if chunkLen >= 10 && chunkLen <= maxTagBytes {
+                    mergeID3(parseID3(data.subdata(in: offset..<(offset + chunkLen))), into: builder)
+                }
             default:
                 break
             }
