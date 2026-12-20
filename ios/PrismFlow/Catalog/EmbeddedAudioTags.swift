@@ -502,7 +502,7 @@ public enum EmbeddedAudioTagParser {
             guard at + 4 <= bytes.count else { return nil }
             let val = littleEndianUInt32(bytes, offset: at)
             at += 4
-            return val <= UInt32(Int.max) ? Int(val) : nil
+            return Int(exactly: val)
         }
         guard let vendorLen = nextLEInt(), at + vendorLen <= bytes.count else { return }
         at += vendorLen
