@@ -1295,10 +1295,11 @@ public final class PrismAppState: ObservableObject {
                 targetPixelSize: 280,
                 revision: rev
             )
+            let resolvedMapped = mapped
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 var next = self.artistPortraits
-                for (key, uri) in mapped {
+                for (key, uri) in resolvedMapped {
                     next[key] = uri
                 }
                 self.artistPortraits = next

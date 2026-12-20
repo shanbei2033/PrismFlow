@@ -701,7 +701,7 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             let host = url.host?.lowercased() ?? ""
             if !host.isEmpty && failedHosts.contains(host) { continue }
             let slowOverseas = !host.isEmpty && isSlowOverseasHost(host)
-            if slowOverseas && (await client.circuitBreaker.isDegraded(host: host)) { continue }
+            if slowOverseas, await client.circuitBreaker.isDegraded(host: host) { continue }
             if remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil { break }
 
             do {
