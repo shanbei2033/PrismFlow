@@ -1,16 +1,31 @@
 import AVFoundation
 import Combine
+import CryptoKit
 import Foundation
 import MediaPlayer
 #if canImport(UIKit)
 import UIKit
 #endif
 
+public struct LocalAudioContainerInfo: Equatable, Sendable {
+    public let detectedExtension: String?
+    public let ftypBrand: String?
+    public let magicHex: String
+    public let fileSizeBytes: Int64
+
+    public init(detectedExtension: String?, ftypBrand: String?, magicHex: String, fileSizeBytes: Int64) {
+        self.detectedExtension = detectedExtension
+        self.ftypBrand = ftypBrand
+        self.magicHex = magicHex
+        self.fileSizeBytes = fileSizeBytes
+    }
+}
+
 /// AVPlayer-backed audio playback engine with background audio session, interruption/route handling,
 /// Lock Screen Now Playing metadata + artwork, Remote Command Center controls, resolved sandbox URL access,
-/// and 120Hz-friendly decoupled progress publishing.
+/// magic-byte container sniffing, CoreAudio AVAudioPlayer fallback, and 120Hz-friendly decoupled progress publishing.
 @MainActor
-public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
+public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlayerDelegate {
     /// Holds non-MainActor teardown state so `deinit` is 100% safe under Swift 5.9 and Swift 6.2 / Xcode 26.
     private final class TeardownState: @unchecked Sendable {
         let lock = NSLock()
@@ -25,8 +40,22 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
         var routeChangeObserver: NSObjectProtocol?
         var artworkLoadTask: Task<Void, Never>?
         var activeScopedURLs: [URL] = []
+        var fallbackAudioPlayer: AVAudioPlayer?
+        var fallbackTimer: Timer?
+
+        func stopFallbackPlayer() {
+            lock.lock()
+            let timer = fallbackTimer; fallbackTimer = nil
+            let fbPlayer = fallbackAudioPlayer; fallbackAudioPlayer = nil
+            lock.unlock()
+
+            timer?.invalidate()
+            fbPlayer?.delegate = nil
+            fbPlayer?.stop()
+        }
 
         func cleanupItemObservers() {
+            stopFallbackPlayer()
             lock.lock()
             let sObs = itemStatusObservation; itemStatusObservation = nil
             let bObs = itemBufferEmptyObservation; itemBufferEmptyObservation = nil
@@ -197,6 +226,19 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
     }
 
     public func play() {
+        if let fbPlayer = activeFallbackPlayer() {
+            activateAudioSession()
+            fbPlayer.play()
+            let posMs = Int64(max(0, fbPlayer.currentTime) * 1000.0)
+            publishState { s in
+                s.isPlaying = true
+                s.positionMs = posMs
+                s.error = nil
+            }
+            publishProgress(positionMs: posMs, durationMs: state.durationMs, isPlaying: true)
+            updateNowPlayingInfo()
+            return
+        }
         if player.currentItem == nil, queueManager.currentTrack != nil {
             loadCurrentItem(autoPlay: true, seekToMs: progress.positionMs, customHeaders: [:])
             return
@@ -213,6 +255,18 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
     }
 
     public func pause() {
+        if let fbPlayer = activeFallbackPlayer() {
+            fbPlayer.pause()
+            let posMs = Int64(max(0, fbPlayer.currentTime) * 1000.0)
+            publishState { s in
+                s.isPlaying = false
+                s.positionMs = posMs
+            }
+            publishProgress(positionMs: posMs, durationMs: state.durationMs, isPlaying: false)
+            saveSnapshot()
+            updateNowPlayingInfo()
+            return
+        }
         player.pause()
         let latestPos = progress.positionMs
         publishState { s in
@@ -251,6 +305,17 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
 
     public func seek(to positionMs: Int64) {
         let clamped = max(0, positionMs)
+        if let fbPlayer = activeFallbackPlayer() {
+            let maxSec = max(0, fbPlayer.duration)
+            let targetSec = min(Double(clamped) / 1000.0, maxSec > 0 ? maxSec : Double(clamped) / 1000.0)
+            fbPlayer.currentTime = targetSec
+            publishProgress(positionMs: clamped, durationMs: state.durationMs, isPlaying: fbPlayer.isPlaying)
+            publishState { s in
+                s.positionMs = clamped
+            }
+            updateNowPlayingInfo()
+            return
+        }
         let target = CMTime(value: clamped, timescale: 1000)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
         publishProgress(positionMs: clamped, durationMs: state.durationMs, isPlaying: state.isPlaying)
@@ -417,6 +482,13 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
                 publishProgress(positionMs: 0, durationMs: track.durationMs, isPlaying: false)
                 return
             }
+
+            // Sniff first 16 bytes for container/extension mismatch (e.g. MP3/FLAC/WAV named .m4a)
+            let sniffed = Self.resolveFormatCorrectedURL(for: playbackURL)
+            playbackURL = sniffed.url
+            if let fromExt = sniffed.correctedFrom, let toExt = sniffed.correctedTo {
+                diagnostics?.recordMessage(category: "Playback", message: "FormatFix ext=\(fromExt) -> \(toExt)")
+            }
         } else if let cache = audioCache, AudioCacheManager.canCache(url: sourceURL, headers: mergedHeaders) {
             if let cached = cache.cachedURL(for: sourceURL) {
                 playbackURL = cached
@@ -443,7 +515,14 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
         }
 
         let item = AVPlayerItem(asset: asset)
-        observePlayerItem(item, loadToken: loadToken, fileExt: playbackURL.isFileURL ? playbackURL.pathExtension.lowercased() : "remote")
+        observePlayerItem(
+            item,
+            loadToken: loadToken,
+            fileExt: playbackURL.isFileURL ? playbackURL.pathExtension.lowercased() : "remote",
+            localPlaybackURL: playbackURL.isFileURL ? playbackURL : nil,
+            seekToMs: seekToMs,
+            autoPlay: autoPlay
+        )
         player.replaceCurrentItem(with: item)
 
         if seekToMs > 0 {
@@ -482,7 +561,14 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
         saveSnapshot()
     }
 
-    private func observePlayerItem(_ item: AVPlayerItem, loadToken: UUID, fileExt: String) {
+    private func observePlayerItem(
+        _ item: AVPlayerItem,
+        loadToken: UUID,
+        fileExt: String,
+        localPlaybackURL: URL?,
+        seekToMs: Int64,
+        autoPlay: Bool
+    ) {
         let statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.currentLoadToken == loadToken else { return }
@@ -505,7 +591,18 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
                     }
                     self.updateNowPlayingInfo()
                 case .failed:
-                    let errorDetail = Self.describePlayerError(item.error, fileExt: fileExt)
+                    if let localURL = localPlaybackURL,
+                       self.tryEngageFallbackAudioPlayer(
+                           url: localURL,
+                           seekToMs: seekToMs,
+                           autoPlay: autoPlay,
+                           loadToken: loadToken,
+                           avPlayerError: item.error,
+                           fileExt: fileExt
+                       ) {
+                        return
+                    }
+                    let errorDetail = Self.describePlayerError(item.error, fileExt: fileExt, localURL: localPlaybackURL)
                     let message = item.error?.localizedDescription ?? "音频加载失败"
                     self.publishProgress(
                         positionMs: self.progress.positionMs,
@@ -569,7 +666,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
             Task { @MainActor [weak self] in
                 guard let self, self.currentLoadToken == loadToken else { return }
                 let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-                let detail = Self.describePlayerError(err, fileExt: fileExt)
+                let detail = Self.describePlayerError(err, fileExt: fileExt, localURL: localPlaybackURL)
                 self.publishProgress(
                     positionMs: self.progress.positionMs,
                     durationMs: self.state.durationMs,
@@ -815,7 +912,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
         nowPlayingArtwork = nil
         teardown.setArtworkTask(nil)
 
-        guard let artString = track.artworkUri, let url = URL(string: artString) else { return }
+        guard let artString = track.artworkUri, let url = Self.parseTrackURL(artString) else { return }
         let task = Task { [weak self] in
             let data: Data?
             if url.isFileURL {
@@ -854,19 +951,224 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol {
         return nil
     }
 
-    private static func describePlayerError(_ error: Error?, fileExt: String) -> String {
-        guard let nsError = error as NSError? else {
-            return "ext=\(fileExt) unknown-error"
+    private static func describePlayerError(
+        _ error: Error?,
+        fileExt: String,
+        localURL: URL? = nil,
+        fallbackError: Error? = nil
+    ) -> String {
+        var parts: [String] = ["ext=\(fileExt)"]
+        if let nsError = error as NSError? {
+            parts.append("domain=\(nsError.domain)")
+            parts.append("code=\(nsError.code)")
+            if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
+                parts.append("underlying=\(underlying.domain):\(underlying.code)")
+            }
+            let desc = nsError.localizedDescription
+                .replacingOccurrences(of: #"(?i)\b(?:https?|file|content)://\S+"#, with: "[redacted]", options: .regularExpression)
+                .prefix(120)
+            parts.append("msg=\(desc)")
+        } else {
+            parts.append("unknown-error")
         }
-        var parts = ["ext=\(fileExt)", "domain=\(nsError.domain)", "code=\(nsError.code)"]
-        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
-            parts.append("underlying=\(underlying.domain):\(underlying.code)")
+        if let fbErr = fallbackError as NSError? {
+            parts.append("avAudio=\(fbErr.domain):\(fbErr.code)")
         }
-        let desc = nsError.localizedDescription
-            .replacingOccurrences(of: #"(?i)\b(?:https?|file|content)://\S+"#, with: "[redacted]", options: .regularExpression)
-            .prefix(160)
-        parts.append("msg=\(desc)")
+        if let localURL {
+            let info = inspectLocalAudioContainer(at: localURL)
+            if !info.magicHex.isEmpty {
+                parts.append("magic=\(info.magicHex)")
+            }
+            if let brand = info.ftypBrand {
+                parts.append("ftyp=\(brand)")
+            }
+            parts.append("bytes=\(info.fileSizeBytes)")
+        }
         return parts.joined(separator: " ")
+    }
+
+    // MARK: - Local Container Sniffing & CoreAudio AVAudioPlayer Fallback
+
+    nonisolated public static func detectContainer(from header: Data) -> (extension: String?, ftypBrand: String?) {
+        let bytes = [UInt8](header.prefix(16))
+        guard bytes.count >= 4 else { return (nil, nil) }
+
+        if bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33 { // "ID3"
+            return ("mp3", nil)
+        }
+        if bytes[0] == 0x66 && bytes[1] == 0x4C && bytes[2] == 0x61 && bytes[3] == 0x43 { // "fLaC"
+            return ("flac", nil)
+        }
+        if bytes[0] == 0x4F && bytes[1] == 0x67 && bytes[2] == 0x67 && bytes[3] == 0x53 { // "OggS"
+            return ("ogg", nil)
+        }
+        if bytes[0] == 0x63 && bytes[1] == 0x61 && bytes[2] == 0x66 && bytes[3] == 0x66 { // "caff"
+            return ("caf", nil)
+        }
+        if bytes.count >= 12 &&
+            bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+            bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x56 && bytes[11] == 0x45 { // RIFF..WAVE
+            return ("wav", nil)
+        }
+        if bytes.count >= 12 &&
+            bytes[0] == 0x46 && bytes[1] == 0x4F && bytes[2] == 0x52 && bytes[3] == 0x4D &&
+            bytes[8] == 0x41 && bytes[9] == 0x49 && bytes[10] == 0x46 { // FORM..AIFF/AIFC
+            return ("aiff", nil)
+        }
+        if bytes.count >= 12 &&
+            bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 { // ....ftyp
+            let brandBytes = bytes[8..<12]
+            let brand = String(bytes: brandBytes, encoding: .ascii)?
+                .trimmingCharacters(in: .controlCharacters)
+            return ("m4a", brand)
+        }
+        // ADTS AAC sync: FF F1 / FF F9
+        if bytes[0] == 0xFF && (bytes[1] == 0xF1 || bytes[1] == 0xF9) {
+            return ("aac", nil)
+        }
+        // Raw MP3 frame sync (MPEG1/2 Layer III): FF FB / FF FA / FF F3 / FF F2 / FF E3 / FF E2
+        if bytes[0] == 0xFF && [0xFB, 0xFA, 0xF3, 0xF2, 0xE3, 0xE2].contains(bytes[1]) {
+            return ("mp3", nil)
+        }
+        return (nil, nil)
+    }
+
+    nonisolated public static func inspectLocalAudioContainer(at url: URL) -> LocalAudioContainerInfo {
+        let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return LocalAudioContainerInfo(detectedExtension: nil, ftypBrand: nil, magicHex: "", fileSizeBytes: size)
+        }
+        defer { try? handle.close() }
+        let header = (try? handle.read(upToCount: 16)) ?? Data()
+        let detected = detectContainer(from: header)
+        let hex = header.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return LocalAudioContainerInfo(
+            detectedExtension: detected.extension,
+            ftypBrand: detected.ftypBrand,
+            magicHex: hex,
+            fileSizeBytes: size
+        )
+    }
+
+    nonisolated public static func resolveFormatCorrectedURL(
+        for url: URL,
+        info providedInfo: LocalAudioContainerInfo? = nil
+    ) -> (url: URL, correctedFrom: String?, correctedTo: String?) {
+        guard url.isFileURL else { return (url, nil, nil) }
+        let info = providedInfo ?? inspectLocalAudioContainer(at: url)
+        guard let realExt = info.detectedExtension else { return (url, nil, nil) }
+        let declaredExt = url.pathExtension.lowercased()
+        let mp4Group: Set<String> = ["m4a", "mp4", "m4b", "alac"]
+        let aiffGroup: Set<String> = ["aif", "aiff", "aifc"]
+        if declaredExt == realExt ||
+            (realExt == "m4a" && mp4Group.contains(declaredExt)) ||
+            (realExt == "aiff" && aiffGroup.contains(declaredExt)) {
+            return (url, nil, nil)
+        }
+
+        let fixDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrismFlowFormatFix", isDirectory: true)
+        try? FileManager.default.createDirectory(at: fixDir, withIntermediateDirectories: true)
+        let key = SHA256.hash(data: Data("\(url.path)|\(info.fileSizeBytes)".utf8))
+            .prefix(16).map { String(format: "%02x", $0) }.joined()
+        let target = fixDir.appendingPathComponent("\(key).\(realExt)", isDirectory: false)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: target.path) {
+            return (target, declaredExt, realExt)
+        }
+        // Prefer hardlink (zero disk overhead), fallback to symlink, then copy
+        if (try? fm.linkItem(at: url, to: target)) != nil {
+            return (target, declaredExt, realExt)
+        }
+        if (try? fm.createSymbolicLink(at: target, withDestinationURL: url)) != nil {
+            return (target, declaredExt, realExt)
+        }
+        if (try? fm.copyItem(at: url, to: target)) != nil {
+            return (target, declaredExt, realExt)
+        }
+        return (url, nil, nil)
+    }
+
+    private func activeFallbackPlayer() -> AVAudioPlayer? {
+        teardown.lock.lock()
+        defer { teardown.lock.unlock() }
+        return teardown.fallbackAudioPlayer
+    }
+
+    private func tryEngageFallbackAudioPlayer(
+        url: URL,
+        seekToMs: Int64,
+        autoPlay: Bool,
+        loadToken: UUID,
+        avPlayerError: Error?,
+        fileExt: String
+    ) -> Bool {
+        do {
+            let audioPlayer = try AVAudioPlayer(contentsOf: url)
+            audioPlayer.delegate = self
+            guard audioPlayer.prepareToPlay() else {
+                throw NSError(domain: "PrismFlowAudio", code: -1, userInfo: [NSLocalizedDescriptionKey: "AVAudioPlayer prepareToPlay failed"])
+            }
+
+            // Clear failed AVPlayer item cleanly without releasing active security-scoped URLs
+            teardown.cleanupItemObservers()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+
+            let durationMs = max(state.durationMs, Int64(max(0, audioPlayer.duration) * 1000.0))
+            if seekToMs > 0 {
+                audioPlayer.currentTime = min(Double(seekToMs) / 1000.0, max(0, audioPlayer.duration))
+            }
+            if autoPlay {
+                activateAudioSession()
+                audioPlayer.play()
+            }
+
+            let timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.currentLoadToken == loadToken,
+                          let fb = self.activeFallbackPlayer() else { return }
+                    let posMs = Int64(max(0, fb.currentTime) * 1000.0)
+                    let durMs = max(self.state.durationMs, Int64(max(0, fb.duration) * 1000.0))
+                    self.publishProgress(positionMs: posMs, durationMs: durMs, isPlaying: fb.isPlaying)
+                }
+            }
+
+            teardown.lock.lock()
+            teardown.fallbackAudioPlayer = audioPlayer
+            teardown.fallbackTimer = timer
+            teardown.lock.unlock()
+
+            publishProgress(positionMs: seekToMs, durationMs: durationMs, isPlaying: autoPlay && audioPlayer.isPlaying)
+            publishState { s in
+                s.durationMs = durationMs
+                s.isPlaying = autoPlay && audioPlayer.isPlaying
+                s.isBuffering = false
+                s.canSeek = durationMs > 0
+                s.error = nil
+            }
+            diagnostics?.recordMessage(category: "Playback", message: "Fallback AVAudioPlayer engaged (ext=\(fileExt))")
+            updateNowPlayingInfo()
+            return true
+        } catch {
+            let detail = Self.describePlayerError(avPlayerError, fileExt: fileExt, localURL: url, fallbackError: error)
+            let message = avPlayerError?.localizedDescription ?? "音频加载失败"
+            publishProgress(positionMs: progress.positionMs, durationMs: state.durationMs, isPlaying: false)
+            publishState { s in
+                s.isPlaying = false
+                s.isBuffering = false
+                s.error = message
+            }
+            diagnostics?.recordMessage(category: "PlaybackError", message: detail)
+            diagnostics?.record(.playbackError)
+            return true
+        }
+    }
+
+    nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.activeFallbackPlayer() === player else { return }
+            self.handleTrackEnded()
+        }
     }
 
     private func syncQueueFlags() {

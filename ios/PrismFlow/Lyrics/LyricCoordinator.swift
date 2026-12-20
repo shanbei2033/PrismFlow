@@ -226,7 +226,9 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         await withTaskGroup(of: (Int, OnlineLyricResult)?.self) { group in
             for (index, entry) in sources.enumerated() {
                 group.addTask { [self] in
-                    let res = await self.runBoundedSource(name: entry.name, lookup: entry.lookup, key: key)
+                    guard let res = await self.runBoundedSource(name: entry.name, lookup: entry.lookup, key: key) else {
+                        return nil
+                    }
                     return (index, res)
                 }
             }
@@ -313,21 +315,39 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         name: String,
         lookup: @escaping LyricSourceLookup,
         key: OnlineLyricKey
-    ) async -> OnlineLyricResult {
+    ) async -> OnlineLyricResult? {
+        if Task.isCancelled { return nil }
         let startedAt = monotonicMillis()
         let timeoutNs = UInt64(max(100, sourceTimeoutMs)) * 1_000_000
-        let result: OnlineLyricResult = await withTaskGroup(of: OnlineLyricResult?.self) { group in
+        let result: OnlineLyricResult? = await withTaskGroup(of: OnlineLyricResult?.self) { group in
             group.addTask {
-                await lookup(key)
+                if Task.isCancelled { return nil }
+                let outcome = await lookup(key)
+                return Task.isCancelled ? nil : outcome
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                return .unavailable(.timeout)
+                do {
+                    try await Task.sleep(nanoseconds: timeoutNs)
+                    return .unavailable(.timeout)
+                } catch {
+                    return nil
+                }
             }
-            let first = await group.next() ?? .unavailable(.timeout)
+            var winner: OnlineLyricResult?
+            for await candidate in group {
+                if let candidate {
+                    winner = candidate
+                    group.cancelAll()
+                    break
+                }
+            }
             group.cancelAll()
-            return first ?? .unavailable(.timeout)
+            return winner
         }
+
+        // Never pollute OnlineLookupDiagnostics when this source was cancelled because another source won or track switched.
+        if Task.isCancelled { return nil }
+        guard let result else { return nil }
 
         let failure: OnlineLookupFailure
         let parse: String

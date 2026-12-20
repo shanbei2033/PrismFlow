@@ -135,6 +135,95 @@ private struct ConditionalGlassCapsuleModifier: ViewModifier {
 
 // MARK: - Apple Music Style Draggable Sliding Liquid Glass Bottom Tab Bar
 
+/// Genuine iOS 26 refractive Liquid Glass slider pill (`小滑块`) with crisp `.ultraThinMaterial`
+/// fallback on iOS 17/18 — zero flat opaque fills so content refracts cleanly through the lens.
+private struct PrismGlassSliderThumb: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismColors) private var colors
+    @Environment(\.prismLiquidGlassEnabled) private var glassEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    let isDragging: Bool
+
+    var body: some View {
+        let shape = Capsule(style: .continuous)
+        let dark = colorScheme == .dark
+
+        if !glassEnabled || reduceTransparency {
+            shape
+                .fill(colors.primaryContainer.opacity(0.92))
+                .overlay(
+                    shape.strokeBorder(
+                        (dark ? Color.white : Color.black).opacity(0.18),
+                        lineWidth: 0.75
+                    )
+                )
+        } else {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                // Native iOS 26 Liquid Glass lens: refracts and magnifies beneath the thumb!
+                Color.clear
+                    .glassEffect(.regular.interactive(), in: shape)
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(isDragging ? 0.78 : (dark ? 0.36 : 0.72)),
+                                    Color.white.opacity(isDragging ? 0.16 : 0.06),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: isDragging ? 1.0 : 0.65
+                        )
+                    )
+            } else {
+                translucentFallbackThumb(shape: shape, dark: dark)
+            }
+            #else
+            translucentFallbackThumb(shape: shape, dark: dark)
+            #endif
+        }
+    }
+
+    private func translucentFallbackThumb(shape: Capsule, dark: Bool) -> some View {
+        shape
+            .fill(.ultraThinMaterial)
+            .overlay(
+                shape.fill(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(isDragging ? (dark ? 0.24 : 0.65) : (dark ? 0.14 : 0.45)),
+                            Color.clear,
+                            Color.black.opacity(dark ? 0.08 : 0.03),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            )
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(isDragging ? 0.85 : (dark ? 0.42 : 0.92)),
+                            (dark ? Color.white : Color.black).opacity(0.10),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: isDragging ? 1.15 : 0.8
+                )
+            )
+            .shadow(
+                color: Color.black.opacity(isDragging ? 0.22 : (dark ? 0.18 : 0.08)),
+                radius: isDragging ? 10 : 5,
+                x: 0,
+                y: isDragging ? 4 : 2
+            )
+    }
+}
+
 public struct PrismFloatingTabBar: View {
     @Environment(\.prismColors) private var colors
     @Environment(\.colorScheme) private var colorScheme
@@ -187,129 +276,101 @@ public struct PrismFloatingTabBar: View {
         let barShape = Capsule(style: .continuous)
         let dark = colorScheme == .dark
 
-        GeometryReader { proxy in
-            let horizontalInset: CGFloat = 5
-            let innerWidth = max(proxy.size.width - horizontalInset * 2, 1)
-            let count = items.count
-            let slotWidth = innerWidth / CGFloat(count)
-            let targetCenterX = horizontalInset + slotWidth * (CGFloat(activeIndex) + 0.5)
-            let minCenterX = horizontalInset + slotWidth * 0.5
-            let maxCenterX = horizontalInset + innerWidth - slotWidth * 0.5
-            let currentCenterX = min(max(dragCenterX ?? targetCenterX, minCenterX), maxCenterX)
-            let highlightedIndex = isDraggingSlider ? lastHoveredIndex : activeIndex
+        PrismGlassContainer(spacing: 0) {
+            GeometryReader { proxy in
+                let horizontalInset: CGFloat = 5
+                let innerWidth = max(proxy.size.width - horizontalInset * 2, 1)
+                let count = items.count
+                let slotWidth = innerWidth / CGFloat(count)
+                let targetCenterX = horizontalInset + slotWidth * (CGFloat(activeIndex) + 0.5)
+                let minCenterX = horizontalInset + slotWidth * 0.5
+                let maxCenterX = horizontalInset + innerWidth - slotWidth * 0.5
+                let currentCenterX = min(max(dragCenterX ?? targetCenterX, minCenterX), maxCenterX)
+                let highlightedIndex = isDraggingSlider ? lastHoveredIndex : activeIndex
 
-            ZStack(alignment: .leading) {
-                // Draggable Apple Music-style Liquid Glass slider pill thumb (小滑块)
-                Capsule(style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: dark
-                                ? [Color.white.opacity(isDraggingSlider ? 0.24 : 0.16), colors.primaryContainer.opacity(0.75)]
-                                : [Color.white.opacity(isDraggingSlider ? 0.96 : 0.88), colors.primaryContainer.opacity(0.72)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                ZStack(alignment: .leading) {
+                    // Draggable Apple Music-style Liquid Glass slider pill thumb (小滑块)
+                    PrismGlassSliderThumb(isDragging: isDraggingSlider)
+                        .frame(width: max(slotWidth - 4, 44), height: proxy.size.height - 10)
+                        .scaleEffect(isDraggingSlider && !reduceMotion ? 1.07 : 1.0)
+                        .position(x: currentCenterX, y: proxy.size.height * 0.5)
+                        .animation(
+                            isDraggingSlider || reduceMotion
+                                ? nil
+                                : .spring(response: 0.30, dampingFraction: 0.78),
+                            value: currentCenterX
                         )
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [
-                                        Color.white.opacity(isDraggingSlider ? 0.72 : (dark ? 0.34 : 0.95)),
-                                        Color.white.opacity(dark ? 0.08 : 0.22),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                ),
-                                lineWidth: isDraggingSlider ? 1.1 : 0.75
-                            )
-                    )
-                    .shadow(
-                        color: Color.black.opacity(isDraggingSlider ? 0.22 : (dark ? 0.20 : 0.08)),
-                        radius: isDraggingSlider ? 10 : 5,
-                        x: 0,
-                        y: isDraggingSlider ? 4 : 2
-                    )
-                    .frame(width: max(slotWidth - 4, 44), height: proxy.size.height - 10)
-                    .scaleEffect(isDraggingSlider && !reduceMotion ? 1.06 : 1.0)
-                    .position(x: currentCenterX, y: proxy.size.height * 0.5)
-                    .animation(
-                        isDraggingSlider || reduceMotion
-                            ? nil
-                            : .spring(response: 0.32, dampingFraction: 0.78),
-                        value: currentCenterX
-                    )
-                    .animation(
-                        reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.76),
-                        value: isDraggingSlider
-                    )
+                        .animation(
+                            reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.74),
+                            value: isDraggingSlider
+                        )
 
-                // 5 Tab Buttons
-                HStack(spacing: 0) {
-                    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                        let active = index == highlightedIndex
-                        let tint = active
-                            ? (dark ? Color.white : colors.primary)
-                            : colors.onSurface.opacity(0.72)
-                        Button {
-                            fireSelectionHaptic()
-                            onSelect(item.page)
-                        } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: active ? item.filledSymbol : item.symbol)
-                                    .font(.system(size: 19, weight: active ? .semibold : .regular))
-                                Text(item.title)
-                                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
+                    // 5 Tab Buttons
+                    HStack(spacing: 0) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            let active = index == highlightedIndex
+                            let tint = active
+                                ? (dark ? Color.white : colors.primary)
+                                : colors.onSurface.opacity(0.74)
+                            Button {
+                                fireSelectionHaptic()
+                                onSelect(item.page)
+                            } label: {
+                                VStack(spacing: 3) {
+                                    Image(systemName: active ? item.filledSymbol : item.symbol)
+                                        .font(.system(size: 19, weight: active ? .semibold : .regular))
+                                    Text(item.title)
+                                        .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .foregroundStyle(tint)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .contentShape(Rectangle())
                             }
-                            .foregroundStyle(tint)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(item.title)
+                            .accessibilityAddTraits(active ? [.isSelected] : [])
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(item.title)
-                        .accessibilityAddTraits(active ? [.isSelected] : [])
                     }
+                    .padding(.horizontal, horizontalInset)
                 }
-                .padding(.horizontal, horizontalInset)
+                .contentShape(barShape)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                        .onChanged { value in
+                            if !isDraggingSlider {
+                                guard abs(value.translation.width) >= abs(value.translation.height) else { return }
+                                isDraggingSlider = true
+                                lastHoveredIndex = activeIndex
+                            }
+                            let clampedX = min(max(value.location.x, minCenterX), maxCenterX)
+                            dragCenterX = clampedX
+                            let rawIndex = Int(floor((clampedX - horizontalInset) / max(slotWidth, 1)))
+                            let idx = min(max(rawIndex, 0), count - 1)
+                            if idx != lastHoveredIndex {
+                                lastHoveredIndex = idx
+                                fireSelectionHaptic()
+                                onSelect(items[idx].page)
+                            }
+                        }
+                        .onEnded { value in
+                            guard isDraggingSlider else { return }
+                            let clampedX = min(max(value.location.x, minCenterX), maxCenterX)
+                            let rawIndex = Int(floor((clampedX - horizontalInset) / max(slotWidth, 1)))
+                            let idx = min(max(rawIndex, 0), count - 1)
+                            isDraggingSlider = false
+                            dragCenterX = nil
+                            if items[idx].page != activeTab {
+                                fireSelectionHaptic()
+                                onSelect(items[idx].page)
+                            }
+                        }
+                )
             }
-            .contentShape(barShape)
-            .simultaneousGesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .local)
-                    .onChanged { value in
-                        // Activate horizontal slider drag only when moving primarily horizontally
-                        if !isDraggingSlider {
-                            guard abs(value.translation.width) >= abs(value.translation.height) else { return }
-                            isDraggingSlider = true
-                            lastHoveredIndex = activeIndex
-                        }
-                        let clampedX = min(max(value.location.x, minCenterX), maxCenterX)
-                        dragCenterX = clampedX
-                        let rawIndex = Int(floor((clampedX - horizontalInset) / max(slotWidth, 1)))
-                        let idx = min(max(rawIndex, 0), count - 1)
-                        if idx != lastHoveredIndex {
-                            lastHoveredIndex = idx
-                            fireSelectionHaptic()
-                            onSelect(items[idx].page)
-                        }
-                    }
-                    .onEnded { value in
-                        guard isDraggingSlider else { return }
-                        let clampedX = min(max(value.location.x, minCenterX), maxCenterX)
-                        let rawIndex = Int(floor((clampedX - horizontalInset) / max(slotWidth, 1)))
-                        let idx = min(max(rawIndex, 0), count - 1)
-                        isDraggingSlider = false
-                        dragCenterX = nil
-                        if items[idx].page != activeTab {
-                            fireSelectionHaptic()
-                            onSelect(items[idx].page)
-                        }
-                    }
-            )
+            .frame(height: PrismMetrics.navigationHeight)
+            .prismLiquidGlass(in: barShape, kind: .navigation, interactive: false)
         }
-        .frame(height: PrismMetrics.navigationHeight)
-        .prismLiquidGlass(in: barShape, kind: .navigation, interactive: true)
     }
 
     private func fireSelectionHaptic() {
@@ -730,5 +791,116 @@ public struct PrismTrackRowView: View {
         )
         .padding(.horizontal, 14)
         .onLongPressGesture(perform: onMenu)
+    }
+}
+
+// MARK: - Native NavigationStack Swipe-Back Enabler & Top Status Bar Safe-Area Protection
+
+public struct PrismPushedScreenModifier: ViewModifier {
+    public init() {}
+
+    public func body(content: Content) -> some View {
+        content
+            .toolbar(.hidden, for: .navigationBar)
+            .background(InteractivePopGestureEnabler())
+    }
+}
+
+public extension View {
+    /// Hides the system nav bar on custom-header pushed screens while preserving iOS's
+    /// native interactive left-edge swipe-back gesture and 120Hz push/pop transitions.
+    func prismPushedScreen() -> some View {
+        modifier(PrismPushedScreenModifier())
+    }
+}
+
+@MainActor
+private final class PrismSafeInteractivePopDelegate: NSObject, UIGestureRecognizerDelegate {
+    private static let delegates = NSMapTable<UINavigationController, PrismSafeInteractivePopDelegate>.weakToStrongObjects()
+
+    private weak var navigationController: UINavigationController?
+
+    private init(navigationController: UINavigationController) {
+        self.navigationController = navigationController
+        super.init()
+    }
+
+    static func install(on nav: UINavigationController) {
+        guard let popGesture = nav.interactivePopGestureRecognizer else { return }
+        let delegate: PrismSafeInteractivePopDelegate
+        if let existing = delegates.object(forKey: nav) {
+            delegate = existing
+        } else {
+            delegate = PrismSafeInteractivePopDelegate(navigationController: nav)
+            delegates.setObject(delegate, forKey: nav)
+        }
+        popGesture.isEnabled = true
+        if popGesture.delegate !== delegate {
+            popGesture.delegate = delegate
+        }
+    }
+
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let nav = navigationController else { return false }
+        guard nav.viewControllers.count > 1 else { return false }
+        if let coordinator = nav.transitionCoordinator, coordinator.isAnimated {
+            return false
+        }
+        return true
+    }
+}
+
+private struct InteractivePopGestureEnabler: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> EnablerViewController {
+        EnablerViewController()
+    }
+
+    func updateUIViewController(_ uiViewController: EnablerViewController, context: Context) {
+        uiViewController.enableInteractivePop()
+    }
+
+    final class EnablerViewController: UIViewController {
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            enableInteractivePop()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            enableInteractivePop()
+        }
+
+        func enableInteractivePop() {
+            guard let nav = navigationController else { return }
+            PrismSafeInteractivePopDelegate.install(on: nav)
+        }
+    }
+}
+
+/// Keeps scrolled content cleanly separated from the iOS status bar / Dynamic Island on all screens.
+public struct PrismStatusBarProtectionOverlay: View {
+    @Environment(\.prismColors) private var colors
+
+    public let topInset: CGFloat
+
+    public init(topInset: CGFloat) {
+        self.topInset = topInset
+    }
+
+    public var body: some View {
+        if topInset > 0 {
+            LinearGradient(
+                stops: [
+                    .init(color: colors.background.opacity(0.96), location: 0.0),
+                    .init(color: colors.background.opacity(0.84), location: 0.72),
+                    .init(color: colors.background.opacity(0.0), location: 1.0),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: topInset + 10)
+            .frame(maxWidth: .infinity)
+            .allowsHitTesting(false)
+        }
     }
 }

@@ -314,6 +314,8 @@ public actor DesktopNetEaseLyrics {
             }
         } catch is CancellationError {
             return DesktopNetEaseHit(result: .unavailable(.timeout))
+        } catch _ where Task.isCancelled {
+            return DesktopNetEaseHit(result: .unavailable(.timeout))
         } catch let e as NetEaseLyricError {
             outcome = DesktopNetEaseHit(result: .unavailable(e.issue))
         } catch WeakNetworkError.timeout {

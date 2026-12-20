@@ -142,6 +142,8 @@ public actor AmllOnlineLyrics {
             return .unavailable(idFault?.issue ?? .notFound)
         } catch is CancellationError {
             return .unavailable(.timeout)
+        } catch _ where Task.isCancelled {
+            return .unavailable(.timeout)
         } catch let fault as AmllFault {
             return .unavailable(fault.issue)
         } catch WeakNetworkError.timeout {

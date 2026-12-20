@@ -36,7 +36,8 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     private let stateFileURL: URL
-    private let coverCacheDir: URL
+    private let legacyCoverCacheDir: URL
+    private let persistentCoversDir: URL
     private let importedAudioDir: URL
     private let overridesStore: MetadataOverridesStoreProtocol
     private let diagnostics: DiagnosticsStoreProtocol?
@@ -52,8 +53,9 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         let appSupport = storageDirectory ?? Self.defaultStorageDirectory()
         let caches = cacheDirectory ?? Self.defaultCacheDirectory()
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
-        self.coverCacheDir = caches.appendingPathComponent("catalog-cover-v1", isDirectory: true)
-        try? FileManager.default.createDirectory(at: self.coverCacheDir, withIntermediateDirectories: true)
+        self.legacyCoverCacheDir = caches.appendingPathComponent("catalog-cover-v1", isDirectory: true)
+        self.persistentCoversDir = appSupport.appendingPathComponent("Covers", isDirectory: true)
+        try? FileManager.default.createDirectory(at: self.persistentCoversDir, withIntermediateDirectories: true)
         self.importedAudioDir = appSupport.appendingPathComponent("ImportedAudio", isDirectory: true)
         try? FileManager.default.createDirectory(at: self.importedAudioDir, withIntermediateDirectories: true)
 
@@ -255,7 +257,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
                 }
                 for trackId in exclusive {
                     self.state.fileStamps.removeValue(forKey: trackId)
-                    try? FileManager.default.removeItem(at: self.coverFileURL(for: trackId))
+                    self.removeStoredCovers(for: trackId)
                 }
                 self.saveLocked()
                 continuation.resume(returning: self.buildSnapshotLocked())
@@ -275,7 +277,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
                 for key in self.state.sources.keys {
                     self.state.sources[key]?.trackIds.remove(id)
                 }
-                try? FileManager.default.removeItem(at: self.coverFileURL(for: id))
+                self.removeStoredCovers(for: id)
                 self.saveLocked()
                 continuation.resume(returning: self.buildSnapshotLocked())
             }
@@ -307,13 +309,13 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
             return LocalLyricText()
         }
 
-        return await withScopedAccess(for: url) {
+        return await withScopedAccess(for: url) { resolvedURL in
             // 2. Sidecar lyrics (YRC > QRC > LRC > TXT)
-            let sidecar = LocalSidecarLyricsReader.loadSidecarLyrics(for: url)
+            let sidecar = LocalSidecarLyricsReader.loadSidecarLyrics(for: resolvedURL)
             if sidecar.lines.hasWordTiming { return sidecar }
 
             // 3. Embedded audio tags (SYLT > USLT/Vorbis/MP4)
-            let tags = EmbeddedAudioTagParser.parse(url: url)
+            let tags = EmbeddedAudioTagParser.parse(url: resolvedURL)
             var embedded = LocalLyricText()
             if !tags.syncedLyrics.isEmpty {
                 embedded = LocalLyricText(lines: tags.syncedLyrics)
@@ -326,20 +328,32 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     public func extractEmbeddedArtwork(for track: CatalogTrack) async -> Data? {
-        if let cachedCover = try? Data(contentsOf: coverFileURL(for: track.id)), !cachedCover.isEmpty {
+        if let existingCoverURL = findStoredCoverURL(for: track.id),
+           let cachedCover = try? Data(contentsOf: existingCoverURL), !cachedCover.isEmpty {
             return cachedCover
         }
         guard let uriStr = track.playbackUri, let url = URL(string: uriStr), url.isFileURL else {
             return nil
         }
-        return await withScopedAccess(for: url) {
-            let tags = EmbeddedAudioTagParser.parse(url: url)
+        return await withScopedAccess(for: url) { resolvedURL in
+            let tags = EmbeddedAudioTagParser.parse(url: resolvedURL)
             if let data = tags.artworkData, !data.isEmpty {
-                try? data.write(to: self.coverFileURL(for: track.id), options: .atomic)
+                _ = Self.writePersistentCover(data, trackId: track.id, directory: self.persistentCoversDir)
                 return data
             }
-            if let sidecarArt = LocalSidecarLyricsReader.discoverSidecarArtwork(for: url),
+            // Fallback to AVURLAsset commonKeyArtwork (handles M4A/ALAC/MP3 variants)
+            let asset = AVURLAsset(url: resolvedURL)
+            if let common = try? await asset.load(.commonMetadata) {
+                for item in common where item.commonKey == .commonKeyArtwork {
+                    if let data = try? await item.load(.dataValue), !data.isEmpty {
+                        _ = Self.writePersistentCover(data, trackId: track.id, directory: self.persistentCoversDir)
+                        return data
+                    }
+                }
+            }
+            if let sidecarArt = LocalSidecarLyricsReader.discoverSidecarArtwork(for: resolvedURL),
                let data = try? Data(contentsOf: sidecarArt), !data.isEmpty {
+                _ = Self.writePersistentCover(data, trackId: track.id, directory: self.persistentCoversDir, preferredExtension: sidecarArt.pathExtension)
                 return data
             }
             return nil
@@ -350,18 +364,18 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         overridesStore.clearAutoEnrichedKeepingManual()
         await withCheckedContinuation { continuation in
             actorQueue.async {
-                if let files = try? FileManager.default.contentsOfDirectory(at: self.coverCacheDir, includingPropertiesForKeys: nil) {
+                if let files = try? FileManager.default.contentsOfDirectory(at: self.legacyCoverCacheDir, includingPropertiesForKeys: nil) {
                     for file in files {
                         try? FileManager.default.removeItem(at: file)
                     }
                 }
-                // Clear cached cover URIs on tracks unless a manual cover override exists
+                // Only clear legacy volatile cache URIs; keep persistent offline embedded/sidecar covers in Covers/
                 for idx in self.state.tracks.indices {
                     let id = self.state.tracks[idx].id
                     if self.overridesStore.override(for: id)?.isManualCover != true {
                         if let uri = self.state.tracks[idx].artworkUri,
                            uri.contains("catalog-cover-v1") {
-                            self.state.tracks[idx].artworkUri = nil
+                            self.state.tracks[idx].artworkUri = self.findStoredCoverURL(for: id)?.absoluteString
                         }
                     }
                 }
@@ -421,13 +435,13 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
                     let prevTrack = existingById[trackId]
                     let prevStamp = existingStamps[trackId]
 
-                    group.addTask { [coverCacheDir = self.coverCacheDir] in
+                    group.addTask { [persistentCoversDir = self.persistentCoversDir] in
                         await Self.scanSingleFile(
                             url: item.url,
                             trackId: trackId,
                             previousTrack: prevTrack,
                             previousStamp: prevStamp,
-                            coverCacheDir: coverCacheDir
+                            persistentCoversDir: persistentCoversDir
                         )
                     }
                 }
@@ -476,7 +490,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         trackId: String,
         previousTrack: CatalogTrack?,
         previousStamp: TrackFileStamp?,
-        coverCacheDir: URL
+        persistentCoversDir: URL
     ) async -> SingleFileResult {
         let scoped = url.startAccessingSecurityScopedResource()
         defer {
@@ -490,14 +504,21 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
             ? TrackFileStamp(sizeBytes: fileSize, modifiedAtMs: modMs)
             : nil
 
-        // Incremental fast-path: skip re-reading tags when size + mtime fingerprint matches.
+        // Incremental fast-path: skip re-reading tags when size + mtime fingerprint matches AND
+        // the track already has a valid persistent non-.img cover (or no cover expected).
         if let currentStamp, let previousStamp, currentStamp == previousStamp, var reused = previousTrack {
             reused.playbackUri = url.absoluteString
-            if let art = reused.artworkUri, art.hasPrefix("file://"),
-               let artURL = URL(string: art), !FileManager.default.fileExists(atPath: artURL.path) {
-                reused.artworkUri = nil
+            let hasValidPersistentCover: Bool = {
+                guard let art = reused.artworkUri, art.hasPrefix("file://"),
+                      !art.hasSuffix(".img"), !art.contains("catalog-cover-v1"),
+                      let artURL = URL(string: art) else {
+                    return false
+                }
+                return FileManager.default.fileExists(atPath: artURL.path)
+            }()
+            if hasValidPersistentCover {
+                return SingleFileResult(track: reused, stamp: currentStamp, stats: CatalogMetadataStats(), failed: false)
             }
-            return SingleFileResult(track: reused, stamp: currentStamp, stats: CatalogMetadataStats(), failed: false)
         }
 
         var stats = CatalogMetadataStats()
@@ -509,8 +530,8 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         var durationMs = pureTags.durationMs ?? 0
         var artworkData = pureTags.artworkData
 
-        // Fallback to AVURLAsset for duration or missing metadata tags
-        if title == nil || artist == nil || album == nil || durationMs <= 0 {
+        // Fallback to AVURLAsset for duration, missing metadata tags, OR missing embedded artwork!
+        if title == nil || artist == nil || album == nil || durationMs <= 0 || artworkData == nil {
             let asset = AVURLAsset(url: url)
             if durationMs <= 0 {
                 if let cmDuration = try? await asset.load(.duration), cmDuration.isNumeric {
@@ -560,13 +581,19 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
 
         var artworkUri: String?
         if let art = artworkData, !art.isEmpty, art.count <= EmbeddedAudioTagParser.maxArtworkBytes {
-            let coverURL = coverCacheDir.appendingPathComponent("\(trackId).img")
-            if (try? art.write(to: coverURL, options: .atomic)) != nil {
+            if let coverURL = writePersistentCover(art, trackId: trackId, directory: persistentCoversDir) {
                 artworkUri = coverURL.absoluteString
             }
         }
+        // Mirror-copy sidecar cover into Application Support/PrismFlow/Covers/ so it survives restarts without external folder scope!
         if artworkUri == nil, let sidecarArt = LocalSidecarLyricsReader.discoverSidecarArtwork(for: url) {
-            artworkUri = sidecarArt.absoluteString
+            if let data = try? Data(contentsOf: sidecarArt), !data.isEmpty,
+               data.count <= EmbeddedAudioTagParser.maxArtworkBytes,
+               let mirrored = writePersistentCover(data, trackId: trackId, directory: persistentCoversDir, preferredExtension: sidecarArt.pathExtension) {
+                artworkUri = mirrored.absoluteString
+            } else {
+                artworkUri = sidecarArt.absoluteString
+            }
         }
 
         let track = CatalogTrack(
@@ -589,13 +616,41 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     // MARK: - Helpers
 
     private func buildSnapshotLocked() -> CatalogSnapshot {
-        let appliedTracks = state.tracks.map { track -> CatalogTrack in
-            var copy = track
-            if let art = copy.artworkUri, art.hasPrefix("file://"),
-               let artURL = URL(string: art), !FileManager.default.fileExists(atPath: artURL.path) {
-                copy.artworkUri = nil
+        var migratedAny = false
+        let coversPrefix = Self.canonicalPath(for: persistentCoversDir) + "/"
+        let legacyPrefix = Self.canonicalPath(for: legacyCoverCacheDir) + "/"
+
+        let appliedTracks = state.tracks.indices.map { idx -> CatalogTrack in
+            var copy = state.tracks[idx]
+            if let art = copy.artworkUri, art.hasPrefix("file://"), let artURL = URL(string: art) {
+                let artCanonical = Self.canonicalPath(for: artURL)
+                if artCanonical.hasPrefix(legacyPrefix) || artURL.pathExtension.lowercased() == "img" {
+                    // Auto-migrate legacy `.img` / volatile Caches cover into persistent Covers/<trackId>.<realExt>
+                    if let healed = migrateLegacyCoverIfPresent(for: copy.id, legacyURL: artURL) {
+                        copy.artworkUri = healed.absoluteString
+                        state.tracks[idx].artworkUri = healed.absoluteString
+                        migratedAny = true
+                    } else if let existing = findStoredCoverURL(for: copy.id) {
+                        copy.artworkUri = existing.absoluteString
+                        state.tracks[idx].artworkUri = existing.absoluteString
+                        migratedAny = true
+                    } else if artCanonical.hasPrefix(legacyPrefix) {
+                        copy.artworkUri = nil
+                    }
+                } else if artCanonical.hasPrefix(coversPrefix), !FileManager.default.fileExists(atPath: artURL.path) {
+                    // Only clear if a cover inside our own Covers/ directory is genuinely missing
+                    copy.artworkUri = findStoredCoverURL(for: copy.id)?.absoluteString
+                }
+                // External sidecar URIs outside our sandbox are NOT wiped blindly when scope isn't active.
+            } else if copy.artworkUri == nil, let existing = findStoredCoverURL(for: copy.id) {
+                copy.artworkUri = existing.absoluteString
+                state.tracks[idx].artworkUri = existing.absoluteString
+                migratedAny = true
             }
             return overridesStore.apply(to: copy)
+        }
+        if migratedAny {
+            saveLocked()
         }
         return CatalogSnapshot(tracks: appliedTracks, favoriteIds: state.favoriteIds)
     }
@@ -624,7 +679,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         resolveAccessibleURL(for: url).scopedRoots
     }
 
-    private func withScopedAccess<T>(for url: URL, _ body: () -> T) async -> T {
+    private func withScopedAccess<T>(for url: URL, _ body: (URL) async -> T) async -> T {
         let sources: [StoredSource] = await withCheckedContinuation { continuation in
             actorQueue.async {
                 continuation.resume(returning: Array(self.state.sources.values))
@@ -634,7 +689,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         defer {
             for s in resolved.scopedRoots { s.stopAccessingSecurityScopedResource() }
         }
-        return body()
+        return await body(resolved.url)
     }
 
     private static func resolveScopedFileURL(_ url: URL, sources: [StoredSource]) -> (url: URL, scopedRoots: [URL]) {
@@ -771,8 +826,78 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         }
     }
 
-    private func coverFileURL(for trackId: String) -> URL {
-        coverCacheDir.appendingPathComponent("\(trackId).img")
+    public static func detectImageExtension(for data: Data, fallback: String? = nil) -> String {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 { return "jpg" }
+        if bytes.count >= 4 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 { return "png" }
+        if bytes.count >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+            bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 { return "webp" }
+        if bytes.count >= 4 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38 { return "gif" }
+        if bytes.count >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii)?.lowercased() ?? ""
+            if brand == "avif" || brand == "avis" { return "avif" }
+            if brand == "heic" || brand == "heix" || brand == "mif1" { return "heic" }
+        }
+        if let fb = fallback?.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased(),
+           ["jpg", "jpeg", "png", "webp", "gif", "heic", "avif", "bmp"].contains(fb) {
+            return fb == "jpeg" ? "jpg" : fb
+        }
+        return "jpg"
+    }
+
+    @discardableResult
+    private static func writePersistentCover(
+        _ data: Data,
+        trackId: String,
+        directory: URL,
+        preferredExtension: String? = nil
+    ) -> URL? {
+        guard !data.isEmpty, data.count <= EmbeddedAudioTagParser.maxArtworkBytes else { return nil }
+        let ext = detectImageExtension(for: data, fallback: preferredExtension)
+        let target = directory.appendingPathComponent("\(trackId).\(ext)", isDirectory: false)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Clean up any stale sibling extension (e.g. legacy `.img` or `.png` replaced by `.jpg`)
+        for oldExt in ["img", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif"] where oldExt != ext {
+            let sibling = directory.appendingPathComponent("\(trackId).\(oldExt)", isDirectory: false)
+            if FileManager.default.fileExists(atPath: sibling.path) {
+                try? FileManager.default.removeItem(at: sibling)
+            }
+        }
+        do {
+            try data.write(to: target, options: .atomic)
+            return target
+        } catch {
+            return nil
+        }
+    }
+
+    private func findStoredCoverURL(for trackId: String) -> URL? {
+        for ext in ["jpg", "png", "webp", "heic", "gif", "avif", "jpeg"] {
+            let candidate = persistentCoversDir.appendingPathComponent("\(trackId).\(ext)", isDirectory: false)
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private func migrateLegacyCoverIfPresent(for trackId: String, legacyURL: URL) -> URL? {
+        guard FileManager.default.fileExists(atPath: legacyURL.path),
+              let data = try? Data(contentsOf: legacyURL), !data.isEmpty,
+              let migrated = Self.writePersistentCover(data, trackId: trackId, directory: persistentCoversDir) else {
+            return nil
+        }
+        if migrated.standardizedFileURL != legacyURL.standardizedFileURL {
+            try? FileManager.default.removeItem(at: legacyURL)
+        }
+        return migrated
+    }
+
+    private func removeStoredCovers(for trackId: String) {
+        for ext in ["img", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif"] {
+            try? FileManager.default.removeItem(at: persistentCoversDir.appendingPathComponent("\(trackId).\(ext)"))
+            try? FileManager.default.removeItem(at: legacyCoverCacheDir.appendingPathComponent("\(trackId).\(ext)"))
+        }
     }
 
     private func removeMirroredAudioIfOwned(track: CatalogTrack) {

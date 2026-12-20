@@ -309,6 +309,7 @@ public actor OfficialOnlineLyrics {
         }
         defer { nextRequestAtMs = monotonicMillis() + max(0, spacingMs) }
 
+        if Task.isCancelled { return .unavailable(.timeout) }
         let startedAt = monotonicMillis()
         do {
             let response = try await client.get(
@@ -318,6 +319,7 @@ public actor OfficialOnlineLyrics {
                 maxBytes: lrclibMaxResponseBytes,
                 maxRetries: 0
             )
+            if Task.isCancelled { return .unavailable(.timeout) }
             if response.status == 429 || response.status == 503 {
                 let advised = parseRetryAfterMilliseconds(response.retryAfter) ?? (response.status == 429 ? 60_000 : 3_000)
                 let jitter = Int64.random(in: 0...max(1, min(advised / 5, 3_000)))
@@ -341,6 +343,8 @@ public actor OfficialOnlineLyrics {
             ))
             return result
         } catch is CancellationError {
+            return .unavailable(.timeout)
+        } catch _ where Task.isCancelled {
             return .unavailable(.timeout)
         } catch WeakNetworkError.timeout {
             return .unavailable(.timeout)

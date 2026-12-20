@@ -61,6 +61,47 @@ final class EmbeddedAudioTagsTests: XCTestCase {
         XCTAssertEqual(parsed.artist, "周杰伦")
     }
 
+    func testParsesID3v24WithNonSyncSafeBigEndianApicFrameSize() {
+        // Real-world taggers sometimes write 32-bit big-endian sizes (>127 byte values) in ID3v2.4 APIC frames
+        var frames = Data()
+        frames.append(makeID3v24Frame(id: "TIT2", payload: Data([0x03]) + Data("Real World MP3".utf8)))
+
+        let bigPng = Data([0x89, 0x50, 0x4E, 0x47]) + Data(repeating: 0xAB, count: 200)
+        let apicPayload = Data([0x00]) + Data("image/png".utf8) + Data([0x00, 0x03, 0x00]) + bigPng
+        // Encode frame size as big-endian (214 = 0xD6 > 127 -> invalid syncsafe!)
+        var badV24Apic = Data("APIC".utf8)
+        appendUInt32BE(&badV24Apic, UInt32(apicPayload.count))
+        badV24Apic.append(contentsOf: [0, 0])
+        badV24Apic.append(apicPayload)
+        frames.append(badV24Apic)
+
+        let parsed = EmbeddedAudioTagParser.parse(data: wrapID3Header(version: 4, body: frames))
+        XCTAssertEqual(parsed.title, "Real World MP3")
+        XCTAssertEqual(parsed.artworkData, bigPng)
+        XCTAssertEqual(parsed.artworkMimeType, "image/png")
+    }
+
+    func testParsesQuickTimeStyleMp4MetaWithoutVersionFlags() {
+        let ftyp = makeMp4Atom(type: "ftyp", payload: Data("M4A \0\0\0\0qt  ".utf8))
+        let jpgBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x55, 0x66])
+        var ilstPayload = Data()
+        ilstPayload.append(makeMp4IlstItem(type: "\u{00A9}nam", dataType: 1, value: Data("QT Track".utf8)))
+        ilstPayload.append(makeMp4IlstItem(type: "covr", dataType: 13, value: jpgBytes))
+        let ilst = makeMp4Atom(type: "ilst", payload: ilstPayload)
+        // QuickTime `meta` starts immediately with `ilst` (no 4-byte version/flags header)
+        let meta = makeMp4Atom(type: "meta", payload: ilst)
+        let moov = makeMp4Atom(type: "moov", payload: meta)
+
+        var mp4 = Data()
+        mp4.append(ftyp)
+        mp4.append(moov)
+
+        let parsed = EmbeddedAudioTagParser.parse(data: mp4)
+        XCTAssertEqual(parsed.title, "QT Track")
+        XCTAssertEqual(parsed.artworkData, jpgBytes)
+        XCTAssertEqual(parsed.artworkMimeType, "image/jpeg")
+    }
+
     func testParsesID3v22ShortFrames() {
         var frames = Data()
         let titlePayload = Data([0x00]) + Data("Classic Song".utf8)

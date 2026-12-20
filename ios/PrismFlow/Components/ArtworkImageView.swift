@@ -14,6 +14,47 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     private let memoryCache = NSCache<NSString, UIImage>()
     private let meshCache = NSCache<NSString, FlowMeshBox>()
     private let session: URLSession
+    private let resolverLock = NSLock()
+    private var _localURLResolver: (@Sendable (URL) -> (url: URL, scopedRoots: [URL]))?
+
+    public func setLocalURLResolver(_ resolver: (@Sendable (URL) -> (url: URL, scopedRoots: [URL]))?) {
+        resolverLock.lock()
+        _localURLResolver = resolver
+        resolverLock.unlock()
+    }
+
+    private func resolveLocalAccess(for url: URL) -> (url: URL, scopedRoots: [URL]) {
+        resolverLock.lock()
+        let resolver = _localURLResolver
+        resolverLock.unlock()
+        if let resolver {
+            return resolver(url)
+        }
+        let started = url.startAccessingSecurityScopedResource()
+        return (url, started ? [url] : [])
+    }
+
+    /// Bucket pixel sizes into 256 / 512 / 1024 so Home, Library, Dock, and FullPlay share NSCache hits.
+    public static func bucketedPixelSize(_ requested: Int) -> Int {
+        if requested <= 280 { return 256 }
+        if requested <= 540 { return 512 }
+        return 1024
+    }
+
+    /// Handles both percent-encoded `file://` URLs and unencoded local paths with Chinese/spaces.
+    public static func resolveLocalFileURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("file://") {
+            if let parsed = URL(string: trimmed), parsed.isFileURL {
+                return parsed
+            }
+            let stripped = String(trimmed.dropFirst("file://".count))
+            let decoded = stripped.removingPercentEncoding ?? stripped
+            return URL(fileURLWithPath: decoded)
+        }
+        return URL(fileURLWithPath: trimmed)
+    }
 
     private final class FlowMeshBox: NSObject {
         let mesh: PrismFlowMesh
@@ -68,9 +109,8 @@ public final class PrismArtworkLoader: @unchecked Sendable {
             for raw in unique {
                 let key = Self.memoryKey(raw: raw, targetPixelSize: targetPixelSize, revision: revision)
                 if self.memoryCache.object(forKey: key) != nil { continue }
-                let fileURL = raw.hasPrefix("file://") ? URL(string: raw) : URL(fileURLWithPath: raw)
-                guard let fileURL,
-                      let decoded = Self.downsampleLocalFile(at: fileURL, maxPixelSize: targetPixelSize) else {
+                guard let fileURL = Self.resolveLocalFileURL(raw),
+                      let decoded = self.downsampleLocalFile(at: fileURL, maxPixelSize: Self.bucketedPixelSize(targetPixelSize)) else {
                     continue
                 }
                 let prepared = await decoded.byPreparingForDisplay() ?? decoded
@@ -90,21 +130,21 @@ public final class PrismArtworkLoader: @unchecked Sendable {
             return nil
         }
 
-        let cacheKey = Self.memoryKey(raw: raw, targetPixelSize: targetPixelSize, revision: revision)
+        let bucket = Self.bucketedPixelSize(targetPixelSize)
+        let cacheKey = Self.memoryKey(raw: raw, targetPixelSize: bucket, revision: revision)
         if let cached = memoryCache.object(forKey: cacheKey) {
             return cached
         }
 
         let decoded: UIImage?
         if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
-            let sized = sizedArtworkURL(raw, targetPixels: targetPixelSize)
+            let sized = sizedArtworkURL(raw, targetPixels: bucket)
             guard onlineAllowed, let url = URL(string: sized) ?? URL(string: raw) else { return nil }
-            decoded = await fetchRemoteImage(url: url, maxPixelSize: targetPixelSize)
+            decoded = await fetchRemoteImage(url: url, maxPixelSize: bucket)
         } else {
-            let fileURL = raw.hasPrefix("file://") ? URL(string: raw) : URL(fileURLWithPath: raw)
-            guard let fileURL else { return nil }
-            decoded = await Task.detached(priority: .userInitiated) {
-                Self.downsampleLocalFile(at: fileURL, maxPixelSize: targetPixelSize)
+            guard let fileURL = Self.resolveLocalFileURL(raw) else { return nil }
+            decoded = await Task.detached(priority: .userInitiated) { [self] in
+                self.downsampleLocalFile(at: fileURL, maxPixelSize: bucket)
             }.value
         }
 
@@ -153,16 +193,21 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     }
 
     private static func memoryKey(raw: String, targetPixelSize: Int, revision: Int) -> NSString {
-        "\(raw)|\(targetPixelSize)|\(revision)" as NSString
+        "\(raw)|\(bucketedPixelSize(targetPixelSize))|\(revision)" as NSString
     }
 
-    private static func downsampleLocalFile(at url: URL, maxPixelSize: Int) -> UIImage? {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return UIImage(contentsOfFile: url.path)
+    private func downsampleLocalFile(at url: URL, maxPixelSize: Int) -> UIImage? {
+        let access = resolveLocalAccess(for: url)
+        defer {
+            for root in access.scopedRoots {
+                root.stopAccessingSecurityScopedResource()
+            }
         }
-        return downsampleImageSource(source, maxPixelSize: maxPixelSize)
+        let targetURL = access.url
+        guard let source = CGImageSourceCreateWithURL(targetURL as CFURL, nil) else {
+            return UIImage(contentsOfFile: targetURL.path)
+        }
+        return Self.downsampleImageSource(source, maxPixelSize: maxPixelSize)
     }
 
     private static func downsampleData(_ data: Data, maxPixelSize: Int) -> UIImage? {

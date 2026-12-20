@@ -69,7 +69,7 @@ public struct MetadataEnrichmentDecision: Sendable, Equatable {
 // MARK: - Regex Helpers (Compiled Once)
 
 private enum MetadataPatterns {
-    static let trackNumber = try! NSRegularExpression(pattern: #"^\s*\d{1,3}(?:\s*[.\-–_]\s*|\s{2,})"#)
+    static let trackNumber = try! NSRegularExpression(pattern: #"^\s*\d{1,3}(?:\s*[.\-–_、]\s*|\s{2,})"#)
     static let audioSuffix = try! NSRegularExpression(pattern: #"\.(?:mp3|flac|m4a|aac|wav|opus|ogg|alac|wma)$"#, options: .caseInsensitive)
     static let hardVersionTerms = try! NSRegularExpression(
         pattern: #"(?:\b(?:live|karaoke|instrumental|remix|sped\s*up|slowed|acoustic|cover|tribute|demo|dj)\b|伴奏|纯音乐|消音|翻唱|致敬|现场版?|演唱版?|原声伴奏)"#,
@@ -120,10 +120,10 @@ private enum MetadataPatterns {
     static let hanSegment = try! NSRegularExpression(pattern: #"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+"#)
     static let albumEditionSuffix = try! NSRegularExpression(pattern: #"\s*[-–—]\s*(?:single|ep)\s*$"#, options: .caseInsensitive)
     static let whitespace = try! NSRegularExpression(pattern: #"\s+"#)
-    static let whitespaceOrDash = try! NSRegularExpression(pattern: #"[\s\p{Pd}]+"#)
+    static let whitespaceOrDash = try! NSRegularExpression(pattern: #"[\s\p{Pd}_]+"#)
     static let itunesThumbSize = try! NSRegularExpression(pattern: #"/\d+x\d+bb\.(?:jpg|jpeg|png)$"#, options: .caseInsensitive)
     static let mbId = try! NSRegularExpression(pattern: #"^[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$"#)
-    static let publicImagePath = try! NSRegularExpression(pattern: #"^/[A-Za-z0-9/_=-]+\.(?:jpe?g|png|webp)$"#, options: .caseInsensitive)
+    static let publicImagePath = try! NSRegularExpression(pattern: #"^/[A-Za-z0-9/_.=+%-]+\.(?:jpe?g|png|webp)$"#, options: .caseInsensitive)
 }
 
 private func regexMatches(_ regex: NSRegularExpression, in text: String) -> [NSTextCheckingResult] {
@@ -536,7 +536,7 @@ public func matchingTracks(
     let normalized = normalizeTrackTag(safeTitle)
     let baseNormalized = normalizeTrackTag(stripTitleBracketsAndSuffixes(safeTitle))
     let knownArtistRaw = networkHint(artist)
-    let dashPair = knownArtistRaw == nil ? splitDashArtistTitle(safeTitle) : nil
+    let dashPair = splitDashArtistTitle(safeTitle)
     let knownAlbum = networkHint(album).map(normalizeTrackTag)
     let knownAlbumBase = networkHint(album).map {
         normalizeTrackTag(stripTitleBracketsAndSuffixes(regexReplace(MetadataPatterns.albumEditionSuffix, in: $0, with: "")))
@@ -559,13 +559,27 @@ public func matchingTracks(
             let rightBase = normalizeTrackTag(stripTitleBracketsAndSuffixes(right))
             let leftIsTitle = !leftBase.isEmpty && hitBase == leftBase
             let rightIsTitle = !rightBase.isEmpty && hitBase == rightBase
-            if rightIsTitle, let score = artistMatchScore(left, hit.artist) {
-                dashArtistScore = score
-                matchedViaDash = true
+            if rightIsTitle {
+                if let knownArtistRaw {
+                    if sameArtistEntity(left, knownArtistRaw), let score = artistMatchScore(knownArtistRaw, hit.artist) {
+                        dashArtistScore = score
+                        matchedViaDash = true
+                    }
+                } else if let score = artistMatchScore(left, hit.artist) {
+                    dashArtistScore = score
+                    matchedViaDash = true
+                }
             }
-            if !matchedViaDash && leftIsTitle, let score = artistMatchScore(right, hit.artist) {
-                dashArtistScore = score
-                matchedViaDash = true
+            if !matchedViaDash && leftIsTitle {
+                if let knownArtistRaw {
+                    if sameArtistEntity(right, knownArtistRaw), let score = artistMatchScore(knownArtistRaw, hit.artist) {
+                        dashArtistScore = score
+                        matchedViaDash = true
+                    }
+                } else if let score = artistMatchScore(right, hit.artist) {
+                    dashArtistScore = score
+                    matchedViaDash = true
+                }
             }
         }
         if !exactTitle && !baseTitleMatch && !matchedViaDash { continue }
@@ -598,7 +612,7 @@ public func matchingTracks(
         }
 
         let diff: Int64? = (durationMs > 0 && hit.durationMs > 0) ? abs(durationMs - hit.durationMs) : nil
-        let maxDiff: Int64 = (artistVerified && effectiveArtistScore >= 14) ? 12_000 : 7_000
+        let maxDiff: Int64 = (artistVerified && effectiveArtistScore >= 14) ? 18_000 : 7_000
         if let diff, diff > maxDiff { continue }
 
         let hitSoft = versionTokens(hit.title, pattern: MetadataPatterns.softVersionTerms)
@@ -649,6 +663,18 @@ public func bestAutomaticMatch(
 ) -> TrackMetadataCandidate? {
     let matches = matchingTracks(title: title, artist: artist, album: album, durationMs: durationMs, candidates: rows)
     guard let best = matches.first else { return nil }
+
+    // When the local track already has a known artist, every candidate in `matches` was already verified
+    // against that artist via `artistMatchScore`. Never falsely reject across collaborations/editions of
+    // the known artist; prefer a cover-bearing match if `best` lacks artwork.
+    if networkHint(artist) != nil {
+        if coverUrls(best).isEmpty,
+           let withCover = matches.first(where: { !coverUrls($0).isEmpty }) {
+            return withCover
+        }
+        return best
+    }
+
     // Fold collaborations to primary artist ("Avicii, Audra Mae" & "Avicii" -> same primary entity).
     let rivals = matches.filter { !sameArtistEntity(best.artist, $0.artist) }
     if !rivals.isEmpty {
@@ -728,8 +754,9 @@ private func dominantClusterAutomaticMatch(
 // MARK: - Provider JSON Decoding & Cover URLs
 
 public func publicImageUrl(_ value: String, audioDb: Bool = false) -> String? {
-    guard value.count <= 512,
-          let components = URLComponents(string: value),
+    let upgraded = value.lowercased().hasPrefix("http://") ? "https://" + value.dropFirst(7) : value
+    guard upgraded.count <= 512,
+          let components = URLComponents(string: upgraded),
           components.scheme?.lowercased() == "https",
           components.port == nil || components.port == 443,
           components.user == nil,
@@ -750,15 +777,18 @@ public func publicImageUrl(_ value: String, audioDb: Bool = false) -> String? {
         allowed = Set(["www.theaudiodb.com", "theaudiodb.com", "r2.theaudiodb.com"]).contains(host) &&
             (path.hasPrefix("/images/media/artist/thumb/") || path.hasPrefix("/images/media/album/thumb/"))
     } else {
-        allowed = host.hasSuffix(".music.126.net")
+        allowed = host == "music.126.net" || host.hasSuffix(".music.126.net")
     }
     guard allowed else { return nil }
     if !audioDb && (path.hasSuffix("/18686200114669622.jpg") || path.hasSuffix("/5639395138885805.jpg")) {
         return nil
     }
-    let normalizedPath = path.replacingOccurrences(of: "%3d", with: "=", options: .caseInsensitive)
-    guard regexContains(MetadataPatterns.publicImagePath, in: normalizedPath) else { return nil }
-    return value
+    let normalizedPath = path
+        .replacingOccurrences(of: "%3d", with: "=", options: .caseInsensitive)
+        .replacingOccurrences(of: "%2b", with: "+", options: .caseInsensitive)
+    guard !normalizedPath.contains(".."),
+          regexContains(MetadataPatterns.publicImagePath, in: normalizedPath) else { return nil }
+    return upgraded
 }
 
 public func titleMetadataRows(json: [String: Any], source: MetadataSource) -> [TrackMetadataCandidate]? {
@@ -887,15 +917,25 @@ public func titleMetadataRows(json: [String: Any], source: MetadataSource) -> [T
 }
 
 public func coverUrls(_ candidate: TrackMetadataCandidate) -> [String] {
+    func normalizeHttps(_ raw: String) -> String {
+        raw.lowercased().hasPrefix("http://") ? "https://" + raw.dropFirst(7) : raw
+    }
     switch candidate.source {
     case .deezer, .itunes:
         return ([candidate.coverRef].compactMap { $0 } + candidate.alternateCovers)
+            .map(normalizeHttps)
             .filter { $0.hasPrefix("https://") }
     case .netEase:
-        return [candidate.coverRef.flatMap { publicImageUrl($0) }].compactMap { $0 }
+        let direct = ([candidate.coverRef].compactMap { $0 } + candidate.alternateCovers).compactMap { url -> String? in
+            if let ne = publicImageUrl(url) { return ne }
+            let up = normalizeHttps(url)
+            return allowedMetadataUrl(up, image: true) != nil ? up : nil
+        }
+        return deduplicatedOrdered(direct)
     case .qqMusic:
         return ([candidate.coverRef].compactMap { $0 } + candidate.alternateCovers)
-            .filter { $0.hasPrefix("https://y.gtimg.cn/") }
+            .map(normalizeHttps)
+            .filter { allowedMetadataUrl($0, image: true) != nil }
     case .theAudioDB:
         return [candidate.coverRef.flatMap { publicImageUrl($0, audioDb: true) }].compactMap { $0 }
     case .musicBrainz:
@@ -914,7 +954,8 @@ public func coverUrls(_ candidate: TrackMetadataCandidate) -> [String] {
 }
 
 public func allowedMetadataUrl(_ value: String, image: Bool) -> URL? {
-    guard let components = URLComponents(string: value),
+    let normalized = value.lowercased().hasPrefix("http://") ? "https://" + value.dropFirst(7) : value
+    guard let components = URLComponents(string: normalized),
           components.scheme?.lowercased() == "https",
           components.user == nil,
           components.password == nil,
@@ -933,9 +974,12 @@ public func allowedMetadataUrl(_ value: String, image: Bool) -> URL? {
             below("archive.org") ||
             below("dzcdn.net") ||
             below("y.gtimg.cn") ||
+            below("kuwo.cn") ||
+            below("joox.com") ||
+            below("gdstudio.xyz") ||
             (below("mzstatic.com") && components.percentEncodedPath.hasPrefix("/image/thumb/")) ||
-            publicImageUrl(value) != nil ||
-            publicImageUrl(value, audioDb: true) != nil
+            publicImageUrl(normalized) != nil ||
+            publicImageUrl(normalized, audioDb: true) != nil
         return allowed ? url : nil
     } else {
         let allowed = host == "musicbrainz.org" || host == "api.deezer.com" || host == "itunes.apple.com"
@@ -1193,6 +1237,26 @@ public final class MetadataRetryCoordinator: @unchecked Sendable {
         defer { lock.unlock() }
         entries.removeAll()
         insertionOrder.removeAll()
+    }
+
+    /// Earliest remaining milliseconds until any `transientPending` key in `keys` becomes due for retry.
+    public func nextTransientRetryDelayMillis(for keys: [String]) -> Int64? {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = clock()
+        var earliest: Int64?
+        for key in keys {
+            guard let entry = entries[key],
+                  entry.state == .transientPending,
+                  entry.attempts <= maxAttempts else { continue }
+            let remaining = max(0, entry.dueAt - now)
+            if let current = earliest {
+                earliest = min(current, remaining)
+            } else {
+                earliest = remaining
+            }
+        }
+        return earliest
     }
 }
 

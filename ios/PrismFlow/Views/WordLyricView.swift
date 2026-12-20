@@ -116,16 +116,14 @@ public struct WordLyricView: View {
                                 }
                                 .padding(.horizontal, 24)
                             }
-                            .simultaneousGesture(
-                                DragGesture(minimumDistance: 6)
-                                    .onChanged { _ in
-                                        if !isDragging {
-                                            isDragging = true
-                                            isBrowsing = true
-                                            sharpenClearTask?.cancel()
-                                        }
-                                    }
-                                    .onEnded { _ in
+                            .modifier(
+                                LyricScrollPhaseObserver(
+                                    onDragBegan: {
+                                        isDragging = true
+                                        isBrowsing = true
+                                        sharpenClearTask?.cancel()
+                                    },
+                                    onDragEnded: {
                                         isDragging = false
                                         resumeAutoScrollAt = Date().addingTimeInterval(6.5)
                                         sharpenClearTask?.cancel()
@@ -139,6 +137,7 @@ public struct WordLyricView: View {
                                             }
                                         }
                                     }
+                                )
                             )
                             .onChange(of: activeIndex) { _, newIndex in
                                 guard isTimed, newIndex >= 0, !isDragging, Date() >= resumeAutoScrollAt else { return }
@@ -389,6 +388,27 @@ public struct WordLyricView: View {
             }
         }
         .padding(.top, 14)
+    }
+}
+
+// MARK: - Non-Interfering Scroll Phase Observer (Never Traps Horizontal TabView(.page) Swipes!)
+
+private struct LyricScrollPhaseObserver: ViewModifier {
+    let onDragBegan: () -> Void
+    let onDragEnded: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollPhaseChange { oldPhase, newPhase in
+                if newPhase == .interacting || newPhase == .tracking {
+                    onDragBegan()
+                } else if (oldPhase == .interacting || oldPhase == .decelerating || oldPhase == .tracking) && newPhase == .idle {
+                    onDragEnded()
+                }
+            }
+        } else {
+            content
+        }
     }
 }
 

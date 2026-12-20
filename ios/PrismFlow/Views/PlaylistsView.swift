@@ -8,7 +8,9 @@ public struct PlaylistsView: View {
     @Environment(\.prismColors) private var colors
     @EnvironmentObject private var appState: PrismAppState
 
-    @State private var selectedPlaylistId: String?
+    public let onOpenFavorites: () -> Void
+    public let onOpenPlaylist: (String) -> Void
+
     @State private var showCreateAlert = false
     @State private var newPlaylistName = ""
     @State private var renameTarget: SavedPlaylist?
@@ -19,23 +21,17 @@ public struct PlaylistsView: View {
         GridItem(.adaptive(minimum: 148), spacing: 14, alignment: .top),
     ]
 
-    public init() {}
+    public init(
+        onOpenFavorites: @escaping () -> Void,
+        onOpenPlaylist: @escaping (String) -> Void
+    ) {
+        self.onOpenFavorites = onOpenFavorites
+        self.onOpenPlaylist = onOpenPlaylist
+    }
 
     public var body: some View {
-        Group {
-            if let id = selectedPlaylistId {
-                if id == prismFavoritesPlaylistId {
-                    FavoritesDetailView { selectedPlaylistId = nil }
-                } else if let playlist = appState.playlists.first(where: { $0.id == id }) {
-                    PlaylistDetailView(playlist: playlist) { selectedPlaylistId = nil }
-                } else {
-                    playlistsGrid
-                }
-            } else {
-                playlistsGrid
-            }
-        }
-        .background(colors.background)
+        playlistsGrid
+            .background(colors.background)
         .alert(PrismL10n.tr("新建歌单", "New playlist"), isPresented: $showCreateAlert) {
             TextField(PrismL10n.tr("歌单名称", "Playlist name"), text: $newPlaylistName)
             Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) { newPlaylistName = "" }
@@ -105,7 +101,7 @@ public struct PlaylistsView: View {
                         collageUris: [],
                         fallbackArt: favorites.first(where: { $0.artworkUri != nil })?.artworkUri,
                         isFavorites: true,
-                        onOpen: { selectedPlaylistId = prismFavoritesPlaylistId }
+                        onOpen: onOpenFavorites
                     )
                     .contextMenu {
                         if !favorites.isEmpty {
@@ -131,7 +127,7 @@ public struct PlaylistsView: View {
                             collageUris: collage,
                             fallbackArt: fallback,
                             isFavorites: false,
-                            onOpen: { selectedPlaylistId = playlist.id }
+                            onOpen: { onOpenPlaylist(playlist.id) }
                         )
                         .contextMenu {
                             if !resolved.isEmpty {
@@ -206,13 +202,17 @@ public struct PlaylistsView: View {
 
 // MARK: - Favorites Detail View
 
-private struct FavoritesDetailView: View {
+public struct FavoritesDetailView: View {
     @Environment(\.prismColors) private var colors
     @EnvironmentObject private var appState: PrismAppState
 
-    let onBack: () -> Void
+    public let onBack: () -> Void
 
-    var body: some View {
+    public init(onBack: @escaping () -> Void) {
+        self.onBack = onBack
+    }
+
+    public var body: some View {
         let tracks = appState.favoriteTracks
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
@@ -261,18 +261,23 @@ private struct FavoritesDetailView: View {
 
 // MARK: - User Playlist Detail View (Reorder, Collage, Rename, Delete)
 
-private struct PlaylistDetailView: View {
+public struct PlaylistDetailView: View {
     @Environment(\.prismColors) private var colors
     @EnvironmentObject private var appState: PrismAppState
 
-    let playlist: SavedPlaylist
-    let onBack: () -> Void
+    public let playlist: SavedPlaylist
+    public let onBack: () -> Void
 
     @State private var showRenameAlert = false
     @State private var renameText = ""
     @State private var showDeleteConfirm = false
 
-    var body: some View {
+    public init(playlist: SavedPlaylist, onBack: @escaping () -> Void) {
+        self.playlist = playlist
+        self.onBack = onBack
+    }
+
+    public var body: some View {
         let current = appState.playlists.first(where: { $0.id == playlist.id }) ?? playlist
         let resolved = appState.resolvedEntries(for: current)
         let tracks = resolved.map(\.track)

@@ -186,6 +186,46 @@ final class LyricsParserAndCoordinatorTests: XCTestCase {
             XCTFail("Expected retry to succeed on attempt 2")
         }
     }
+
+    func testWinningWordLyricCancellationDoesNotLogTransientFailure() async {
+        OnlineLookupDiagnostics.shared.clearLogs()
+        let wordLine = TimedLyric(
+            startMs: 1000,
+            text: "晴天",
+            words: [TimedLyricWord(startMs: 1000, endMs: 1400, text: "晴"), TimedLyricWord(startMs: 1400, endMs: 1800, text: "天")]
+        )
+        let coordinator = LyricCoordinator(sourceTimeoutMs: 2_000, lineGraceMs: 500)
+        let key = OnlineLyricKey(title: "晴天", artist: "周杰伦", album: nil, durationSeconds: 269)
+
+        let result = await coordinator.raceSources(
+            sources: [
+                ("netease-lyrics", { _ in .found(lines: [wordLine]) }),
+                ("lrclib", { _ in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    return .unavailable(.timeout)
+                }),
+                ("gdstudio-lyrics", { _ in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    return .unavailable(.timeout)
+                })
+            ],
+            key: key
+        )
+
+        if case let .found(lines, _, _) = result {
+            XCTAssertTrue(lines.hasWordTiming)
+        } else {
+            XCTFail("Expected fast word-timed winner")
+        }
+
+        // Allow cancelled child tasks to unwind and verify zero fake transient diagnostics were recorded.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let logs = OnlineLookupDiagnostics.shared.snapshotLogs()
+        let fakeCancelledFailures = logs.filter { line in
+            (line.contains("provider=lrclib") || line.contains("provider=gdstudio-lyrics")) && line.contains("failure=transient")
+        }
+        XCTAssertTrue(fakeCancelledFailures.isEmpty, "Cancelled losing lyric sources must NOT log failure=transient: \(fakeCancelledFailures)")
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

@@ -6,26 +6,19 @@ public struct ArtistsView: View {
     @Environment(\.prismColors) private var colors
     @EnvironmentObject private var appState: PrismAppState
 
-    @State private var selectedArtistId: String?
+    public let onOpenArtist: (String) -> Void
 
     private let columns = [
         GridItem(.adaptive(minimum: 118), spacing: 14, alignment: .top),
     ]
 
-    public init() {}
+    public init(onOpenArtist: @escaping (String) -> Void) {
+        self.onOpenArtist = onOpenArtist
+    }
 
     public var body: some View {
-        let groups = appState.artistGroups
-        Group {
-            if let id = selectedArtistId, let artist = groups.first(where: { $0.id == id }) {
-                ArtistDetailView(artist: artist) {
-                    selectedArtistId = nil
-                }
-            } else {
-                artistGrid(groups: groups)
-            }
-        }
-        .background(colors.background)
+        artistGrid(groups: appState.artistGroups)
+            .background(colors.background)
     }
 
     private func artistGrid(groups: [ArtistGroup]) -> some View {
@@ -63,7 +56,7 @@ public struct ArtistsView: View {
                                 portraitUri: group.portraitUri,
                                 revision: appState.portraitRevision,
                                 onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                                onOpen: { selectedArtistId = group.id },
+                                onOpen: { onOpenArtist(group.id) },
                                 onEditPortrait: {
                                     appState.activeSheet = .pickArtistPortrait(artistName: group.name)
                                 }

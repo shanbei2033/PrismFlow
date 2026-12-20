@@ -1,8 +1,29 @@
 import SwiftUI
 
+// MARK: - Root Coordinate Space Cover Frame Preference Keys
+
+public struct PrismDockCoverFrameKey: PreferenceKey {
+    public static var defaultValue: CGRect = .zero
+    public static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 {
+            value = next
+        }
+    }
+}
+
+public struct PrismFullPlayCoverFrameKey: PreferenceKey {
+    public static var defaultValue: CGRect = .zero
+    public static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next.width > 0 && next.height > 0 {
+            value = next
+        }
+    }
+}
+
 /// Floating Liquid Glass bottom playback bar (Dock):
-/// cover art (matchedGeometryEffect source for Dock -> FullPlay zoom), title & artist,
-/// Play/Pause & Next buttons, isolated 200ms progress bar, and tap/swipe-up to open Full Play.
+/// measures its 44x44 cover rect in `PrismRootSpace` for deterministic Dock -> FullPlay cover zoom flight.
 public struct LiquidGlassDock: View {
     @Environment(\.prismColors) private var colors
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -13,8 +34,7 @@ public struct LiquidGlassDock: View {
     public let canSkipNext: Bool
     public let artworkRevision: Int
     public let onlineAllowed: Bool
-    public let isFullPlayPresented: Bool
-    public let coverNamespace: Namespace.ID
+    public let hideArtwork: Bool
     public let onOpenFullPlay: () -> Void
     public let onTogglePlay: () -> Void
     public let onNext: () -> Void
@@ -28,8 +48,7 @@ public struct LiquidGlassDock: View {
         canSkipNext: Bool,
         artworkRevision: Int = 0,
         onlineAllowed: Bool = true,
-        isFullPlayPresented: Bool = false,
-        coverNamespace: Namespace.ID,
+        hideArtwork: Bool = false,
         onOpenFullPlay: @escaping () -> Void,
         onTogglePlay: @escaping () -> Void,
         onNext: @escaping () -> Void
@@ -40,8 +59,7 @@ public struct LiquidGlassDock: View {
         self.canSkipNext = canSkipNext
         self.artworkRevision = artworkRevision
         self.onlineAllowed = onlineAllowed
-        self.isFullPlayPresented = isFullPlayPresented
-        self.coverNamespace = coverNamespace
+        self.hideArtwork = hideArtwork
         self.onOpenFullPlay = onOpenFullPlay
         self.onTogglePlay = onTogglePlay
         self.onNext = onNext
@@ -54,20 +72,26 @@ public struct LiquidGlassDock: View {
             HStack(spacing: 10) {
                 Button(action: onOpenFullPlay) {
                     HStack(spacing: 10) {
-                        ZStack {
-                            if !isFullPlayPresented {
-                                ArtworkImageView(
-                                    uri: track?.artworkUri,
-                                    cornerRadius: 10,
-                                    variantSeed: track?.title ?? "PrismFlow",
-                                    revision: artworkRevision,
-                                    targetPixelSize: 160,
-                                    onlineAllowed: onlineAllowed
-                                )
-                                .matchedGeometryEffect(id: "active-cover-art", in: coverNamespace, isSource: true)
-                            }
-                        }
+                        ArtworkImageView(
+                            uri: track?.artworkUri,
+                            cornerRadius: 10,
+                            variantSeed: track?.title ?? "PrismFlow",
+                            revision: artworkRevision,
+                            targetPixelSize: 256,
+                            onlineAllowed: onlineAllowed
+                        )
                         .frame(width: 44, height: 44)
+                        .opacity(hideArtwork ? 0 : 1)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: PrismDockCoverFrameKey.self,
+                                    value: abs(swipeUpOffset) < 0.5
+                                        ? geo.frame(in: .named("PrismRootSpace"))
+                                        : .zero
+                                )
+                            }
+                        )
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(
@@ -127,7 +151,6 @@ public struct LiquidGlassDock: View {
             .padding(.leading, 10)
             .padding(.trailing, 6)
 
-            // Isolated progress view subscribing ONLY to PlaybackProgressState (zero whole-app invalidation).
             if let track {
                 DockProgressBarView(
                     fallbackDurationMs: track.durationMs,

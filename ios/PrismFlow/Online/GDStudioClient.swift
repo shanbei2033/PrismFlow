@@ -182,39 +182,73 @@ public actor GDStudioClient {
         globalRetryAfterMs = max(globalRetryAfterMs, monotonicMillis() + cooldownMs)
     }
 
-    private func request(types: String, source: String, queryItems: [(String, String)], timeout: NetworkTimeoutBudget = .onlineResolve) async -> Data? {
-        guard OnlineMaterialsPolicy.isEnabled(), !isDeferred(types: types, source: source) else {
-            return nil
-        }
-        return try? await slots.withPermit { [self] () async -> Data? in
-            if await self.isDeferred(types: types, source: source) { return nil }
-            var pairs = [("types", types), ("source", source)]
-            pairs.append(contentsOf: queryItems)
-            let qs = pairs.map { "\($0.0)=\(urlEncodeQueryComponent($0.1))" }.joined(separator: "&")
-            guard let url = URL(string: "\(Self.baseEndpoint)?\(qs)") else { return nil }
-            do {
-                let response = try await client.get(
-                    url: url,
-                    headers: Self.headers,
-                    timeout: timeout,
-                    maxBytes: 1_048_576,
-                    maxRetries: 0
-                )
-                if response.status == 429 {
-                    let wait = parseRetryAfterMilliseconds(response.retryAfter) ?? 60_000
-                    await self.deferGlobal(cooldownMs: min(max(wait, 10_000), 300_000))
-                    return nil
+    private enum GDRequestOutcome {
+        case data(Data)
+        case throttled
+        case accessDenied
+        case transient
+        case cancelled
+    }
+
+    private func requestOutcome(
+        types: String,
+        source: String,
+        queryItems: [(String, String)],
+        timeout: NetworkTimeoutBudget = .onlineResolve
+    ) async -> GDRequestOutcome {
+        if Task.isCancelled { return .cancelled }
+        guard OnlineMaterialsPolicy.isEnabled() else { return .accessDenied }
+        if isDeferred(types: types, source: source) { return .throttled }
+
+        do {
+            return try await slots.withPermit { [self] () async -> GDRequestOutcome in
+                if Task.isCancelled { return .cancelled }
+                if await self.isDeferred(types: types, source: source) { return .throttled }
+                var pairs = [("types", types), ("source", source)]
+                pairs.append(contentsOf: queryItems)
+                let qs = pairs.map { "\($0.0)=\(urlEncodeQueryComponent($0.1))" }.joined(separator: "&")
+                guard let url = URL(string: "\(Self.baseEndpoint)?\(qs)") else { return .transient }
+                do {
+                    let response = try await client.get(
+                        url: url,
+                        headers: Self.headers,
+                        timeout: timeout,
+                        maxBytes: 1_048_576,
+                        maxRetries: 0
+                    )
+                    if response.status == 429 {
+                        let wait = parseRetryAfterMilliseconds(response.retryAfter) ?? 45_000
+                        await self.deferGlobal(cooldownMs: min(max(wait, 10_000), 180_000))
+                        return .throttled
+                    }
+                    if response.status == 403 {
+                        await self.deferSource(types: types, source: source, cooldownMs: 30_000)
+                        return .accessDenied
+                    }
+                    if response.status == 400 {
+                        // Bad query for this specific track — do NOT poison the provider for other tracks.
+                        return .transient
+                    }
+                    guard (200...299).contains(response.status) else { return .transient }
+                    return .data(response.data)
+                } catch is CancellationError {
+                    return .cancelled
+                } catch _ where Task.isCancelled {
+                    return .cancelled
+                } catch {
+                    return .transient
                 }
-                if response.status == 403 || response.status == 400 {
-                    await self.deferSource(types: types, source: source, cooldownMs: 120_000)
-                    return nil
-                }
-                guard (200...299).contains(response.status) else { return nil }
-                return response.data
-            } catch {
-                return nil
             }
+        } catch {
+            return .cancelled
         }
+    }
+
+    private func request(types: String, source: String, queryItems: [(String, String)], timeout: NetworkTimeoutBudget = .onlineResolve) async -> Data? {
+        if case let .data(data) = await requestOutcome(types: types, source: source, queryItems: queryItems, timeout: timeout) {
+            return data
+        }
+        return nil
     }
 
     public func search(query: String, sources: [String] = defaultSearchSources, count: Int = 10) async -> [GDStudioTrack] {
@@ -292,11 +326,12 @@ public actor GDStudioClient {
         preferredProvider: String? = nil,
         trackId: String? = nil
     ) async -> OnlineLyricResult {
+        if Task.isCancelled { return .unavailable(.timeout) }
         guard OnlineMaterialsPolicy.isEnabled() else { return .unavailable(.accessDenied) }
 
         if let provider = preferredProvider, let id = trackId, !id.isEmpty {
             let gdSource = Self.mapProviderToGDSource(provider)
-            if let data = await request(types: "lyric", source: gdSource, queryItems: [("id", id)], timeout: .lyrics) {
+            if case let .data(data) = await requestOutcome(types: "lyric", source: gdSource, queryItems: [("id", id)], timeout: .lyrics) {
                 let parsed = parseGDStudioLyricResponse(data: data)
                 if !parsed.lines.isEmpty || !parsed.plainLines.isEmpty {
                     return .found(lines: parsed.lines, plainLines: parsed.plainLines)
@@ -304,26 +339,101 @@ public actor GDStudioClient {
             }
         }
 
-        let query = [key.title, primaryArtistHint(key.artist)].compactMap { $0 }.joined(separator: " ")
-        let hits = await search(query: query, sources: ["netease", "kuwo"], count: 6)
-        let localWantsCover = isCoverOrTributeNoise(title: key.title, album: key.album ?? "", artist: key.artist ?? "")
-        let targetTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(key.title))
+        if Task.isCancelled { return .unavailable(.timeout) }
+
+        // Build clean query for local tracks (no providerTrackId): strip track numbers, brackets, and Artist - Title duplication.
+        let baseKey = key.withoutTrackNumber() ?? key
+        let cleanTitle = stripTitleBracketsAndSuffixes(baseKey.title)
+        let dashPair = splitDashArtistTitle(baseKey.title)
+        let primaryArtist = primaryArtistHint(baseKey.artist)
+        let query: String
+        if let artist = primaryArtist, let (left, right) = dashPair {
+            if sameArtistEntity(left, artist) {
+                query = "\(stripTitleBracketsAndSuffixes(right)) \(artist)"
+            } else if sameArtistEntity(right, artist) {
+                query = "\(stripTitleBracketsAndSuffixes(left)) \(artist)"
+            } else {
+                query = "\(cleanTitle.isEmpty ? baseKey.title : cleanTitle) \(artist)"
+            }
+        } else if primaryArtist == nil, let (left, right) = dashPair {
+            query = "\(stripTitleBracketsAndSuffixes(left)) \(stripTitleBracketsAndSuffixes(right))"
+        } else {
+            query = [cleanTitle.isEmpty ? baseKey.title : cleanTitle, primaryArtist].compactMap { $0 }.joined(separator: " ")
+        }
+        let trimmedQuery = query.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return .unavailable(.notFound) }
+
+        let searchSources = ["netease", "kuwo", "joox"]
+        var hits: [GDStudioTrack] = []
+        var anySucceeded = false
+        var sawThrottled = false
+        var sawTransient = false
+
+        await withTaskGroup(of: (String, GDRequestOutcome).self) { group in
+            for source in searchSources {
+                group.addTask { [self] in
+                    let outcome = await self.requestOutcome(
+                        types: "search",
+                        source: source,
+                        queryItems: [("name", trimmedQuery), ("count", "6"), ("pages", "1")],
+                        timeout: .publicSearch
+                    )
+                    return (source, outcome)
+                }
+            }
+            var seen = Set<String>()
+            for await (source, outcome) in group {
+                switch outcome {
+                case .data(let data):
+                    anySucceeded = true
+                    for item in parseGDStudioSearchResponse(data: data, provider: source) where seen.insert("\(item.provider):\(item.id)").inserted {
+                        hits.append(item)
+                    }
+                case .throttled:
+                    sawThrottled = true
+                case .transient, .accessDenied:
+                    sawTransient = true
+                case .cancelled:
+                    break
+                }
+            }
+        }
+
+        if Task.isCancelled { return .unavailable(.timeout) }
+        if !anySucceeded {
+            if sawThrottled && !sawTransient { return .unavailable(.throttled) }
+            if sawTransient || sawThrottled { return .unavailable(.network) }
+            return .unavailable(.notFound)
+        }
+
+        let localWantsCover = isCoverOrTributeNoise(title: baseKey.title, album: baseKey.album ?? "", artist: baseKey.artist ?? "")
+        let targetTitle = normalizeTrackTag(cleanTitle.isEmpty ? baseKey.title : cleanTitle)
+        let dashLeftTitle = dashPair.map { normalizeTrackTag(stripTitleBracketsAndSuffixes($0.0)) }
+        let dashRightTitle = dashPair.map { normalizeTrackTag(stripTitleBracketsAndSuffixes($0.1)) }
 
         let matched = hits.filter { hit in
             if !localWantsCover && isCoverOrTributeNoise(title: hit.title, album: hit.album, artist: hit.artist) {
                 return false
             }
             let hitTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(hit.title))
-            guard hitTitle == targetTitle else { return false }
-            if let artist = key.artist {
+            let titleOk = hitTitle == targetTitle ||
+                (dashPair != nil && (hitTitle == dashRightTitle || hitTitle == dashLeftTitle))
+            guard titleOk else { return false }
+            if let artist = baseKey.artist {
                 return sameArtistEntity(artist, hit.artist)
+            }
+            if let (left, right) = dashPair {
+                if hitTitle == dashRightTitle { return sameArtistEntity(left, hit.artist) }
+                if hitTitle == dashLeftTitle { return sameArtistEntity(right, hit.artist) }
             }
             return true
         }
 
         for candidate in matched.prefix(2) {
+            if Task.isCancelled { return .unavailable(.timeout) }
             let id = candidate.lyricId ?? candidate.id
-            if let data = await request(types: "lyric", source: candidate.provider, queryItems: [("id", id)], timeout: .lyrics) {
+            if case let .data(data) = await requestOutcome(types: "lyric", source: candidate.provider, queryItems: [("id", id)], timeout: .lyrics) {
                 let parsed = parseGDStudioLyricResponse(data: data)
                 if !parsed.lines.isEmpty || !parsed.plainLines.isEmpty {
                     return .found(lines: parsed.lines, plainLines: parsed.plainLines)

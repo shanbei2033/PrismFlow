@@ -190,7 +190,18 @@ public enum EmbeddedAudioTagParser {
             if version == 2 {
                 frameSize = bigEndianInt(body, offset: offset + 3, length: 3)
             } else if version == 4 {
-                frameSize = syncSafeInt(body, offset: offset + 4, length: 4)
+                let syncSize = syncSafeInt(body, offset: offset + 4, length: 4)
+                let beSize = bigEndianInt(body, offset: offset + 4, length: 4)
+                let payloadStartCandidate = offset + frameHeaderLen
+                if syncSize > 0 && syncSize <= body.count - payloadStartCandidate &&
+                    isValidNextFrameBoundary(body, offset: payloadStartCandidate + syncSize) {
+                    frameSize = syncSize
+                } else if beSize > 0 && beSize <= body.count - payloadStartCandidate &&
+                    isValidNextFrameBoundary(body, offset: payloadStartCandidate + beSize) {
+                    frameSize = beSize
+                } else {
+                    frameSize = syncSize > 0 ? syncSize : beSize
+                }
             } else {
                 frameSize = bigEndianInt(body, offset: offset + 4, length: 4)
             }
@@ -802,8 +813,12 @@ public enum EmbeddedAudioTagParser {
             case "moov", "udta":
                 parseMP4Container(data, start: payloadStart, end: payloadEnd, builder: builder)
             case "meta":
-                // ISO BMFF `meta` box has 4 bytes version+flags before child atoms
-                if payloadStart + 4 <= payloadEnd {
+                // ISO BMFF `meta` box usually has 4 bytes version+flags before child atoms,
+                // while QuickTime-style `meta` starts child atoms immediately at `payloadStart`.
+                if payloadStart + 8 <= payloadEnd,
+                   ["hdlr", "ilst", "keys", "mhdr", "free"].contains(ascii(data, offset: payloadStart + 4, length: 4)) {
+                    parseMP4Container(data, start: payloadStart, end: payloadEnd, builder: builder)
+                } else if payloadStart + 4 <= payloadEnd {
                     parseMP4Container(data, start: payloadStart + 4, end: payloadEnd, builder: builder)
                 }
             case "ilst":
@@ -953,6 +968,15 @@ public enum EmbeddedAudioTagParser {
             (UInt32(data[s + 3]) << 24)
     }
 
+    private static func isValidNextFrameBoundary(_ body: Data, offset: Int) -> Bool {
+        if offset == body.count { return true }
+        guard offset < body.count else { return false }
+        if body[body.startIndex + offset] == 0 { return true } // ID3 padding
+        guard offset + 4 <= body.count else { return false }
+        let nextKey = ascii(body, offset: offset, length: 4)
+        return nextKey.count == 4 && nextKey.unicodeScalars.allSatisfy { ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") }
+    }
+
     private static func detectImageMime(_ data: Data) -> String? {
         guard data.count >= 4 else { return nil }
         let b0 = data[data.startIndex]
@@ -962,6 +986,7 @@ public enum EmbeddedAudioTagParser {
         if b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47 { return "image/png" }
         if b0 == 0xFF && b1 == 0xD8 { return "image/jpeg" }
         if b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 { return "image/webp" }
+        if b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38 { return "image/gif" }
         return nil
     }
 }

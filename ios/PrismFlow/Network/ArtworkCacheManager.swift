@@ -105,7 +105,8 @@ public final class ArtworkCacheManager: @unchecked Sendable {
 
     /// Downloads artwork bytes using CDN thumbnail sizing and high-concurrency URLSession.
     public func downloadArtworkData(from urlString: String, targetPixels: Int) async -> Data? {
-        let sized = sizedArtworkURL(urlString, targetPixels: targetPixels)
+        let httpsURL = urlString.lowercased().hasPrefix("http://") ? "https://" + urlString.dropFirst(7) : urlString
+        let sized = sizedArtworkURL(httpsURL, targetPixels: targetPixels)
         guard let url = URL(string: sized),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
@@ -116,10 +117,12 @@ public final class ArtworkCacheManager: @unchecked Sendable {
         request.setValue("image/*", forHTTPHeaderField: "Accept")
         request.setValue(ChinaWeakNetworkClient.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         if let host = url.host?.lowercased() {
-            if host.hasSuffix("music.126.net") {
+            if host == "music.126.net" || host.hasSuffix(".music.126.net") {
                 request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-            } else if host.hasSuffix("y.gtimg.cn") {
+            } else if host == "y.gtimg.cn" || host.hasSuffix(".y.gtimg.cn") {
                 request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            } else if host.hasSuffix("gdstudio.xyz") || host.hasSuffix("kuwo.cn") || host.hasSuffix("joox.com") {
+                request.setValue("https://music.gdstudio.xyz/", forHTTPHeaderField: "Referer")
             }
         }
         do {
@@ -197,14 +200,68 @@ public final class ArtworkCacheManager: @unchecked Sendable {
 
     public init(cachesBase: URL? = nil, supportBase: URL? = nil) {
         let fm = FileManager.default
-        let caches = cachesBase ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
         let support = supportBase ?? fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+        let root = support.appendingPathComponent("PrismFlow", isDirectory: true)
+            .appendingPathComponent("ArtworkCache", isDirectory: true)
 
-        self.autoAlbumDirectory = caches.appendingPathComponent("album-art-enrichment-v1", isDirectory: true)
-        self.autoPortraitDirectory = caches.appendingPathComponent("artist-portraits-v1", isDirectory: true)
-        self.manualAlbumDirectory = support.appendingPathComponent("album-art-manual", isDirectory: true)
-        self.manualPortraitDirectory = support.appendingPathComponent("artist-portraits-manual", isDirectory: true)
+        // Persist BOTH auto and manual artwork under Application Support/PrismFlow/ArtworkCache/
+        // so iOS never purges enriched covers/portraits on low-storage sweeps.
+        if let cachesBase {
+            self.autoAlbumDirectory = cachesBase.appendingPathComponent("album-art-enrichment-v1", isDirectory: true)
+            self.autoPortraitDirectory = cachesBase.appendingPathComponent("artist-portraits-v1", isDirectory: true)
+        } else {
+            self.autoAlbumDirectory = root.appendingPathComponent("album-art-auto", isDirectory: true)
+            self.autoPortraitDirectory = root.appendingPathComponent("artist-portraits-auto", isDirectory: true)
+        }
+        self.manualAlbumDirectory = root.appendingPathComponent("album-art-manual", isDirectory: true)
+        self.manualPortraitDirectory = root.appendingPathComponent("artist-portraits-manual", isDirectory: true)
+        migrateLegacyManualArtworkIfNeeded(supportBase: support)
         rebuildPortraitDiskIndex()
+    }
+
+    private func migrateLegacyManualArtworkIfNeeded(supportBase: URL) {
+        let fm = FileManager.default
+        let pairs: [(URL, URL)] = [
+            (supportBase.appendingPathComponent("artist-portraits-manual", isDirectory: true), manualPortraitDirectory),
+            (supportBase.appendingPathComponent("album-art-manual", isDirectory: true), manualAlbumDirectory)
+        ]
+        for (legacy, target) in pairs where legacy != target {
+            guard let files = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil), !files.isEmpty else {
+                continue
+            }
+            try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+            for file in files {
+                let dest = target.appendingPathComponent(file.lastPathComponent)
+                if !fm.fileExists(atPath: dest.path) {
+                    try? fm.moveItem(at: file, to: dest)
+                }
+            }
+        }
+    }
+
+    /// Detects real image file extension from magic bytes (never `.img`).
+    public static func imageExtension(from data: Data) -> String {
+        guard data.count >= 4 else { return "jpg" }
+        let b = [UInt8](data.prefix(12))
+        if b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 { return "png" }
+        if b[0] == 0xFF && b[1] == 0xD8 { return "jpg" }
+        if b.count >= 12,
+           b[0] == 0x52 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x46,
+           b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50 {
+            return "webp"
+        }
+        return "jpg"
+    }
+
+    public static func isValidImageData(_ data: Data) -> Bool {
+        guard data.count >= minImageBytes && data.count <= maxImageBytes else { return false }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else {
+            return false
+        }
+        return w >= 16 && h >= 16
     }
 
     /// Populates the synchronous in-memory disk portrait index so Frame 0 renders cached portraits with zero flash.
@@ -225,7 +282,8 @@ public final class ArtworkCacheManager: @unchecked Sendable {
         ) else { return [:] }
         var map: [String: URL] = [:]
         map.reserveCapacity(urls.count)
-        for url in urls where url.pathExtension.lowercased() == "jpg" {
+        let allowedExts: Set<String> = ["jpg", "jpeg", "png", "webp"]
+        for url in urls where allowedExts.contains(url.pathExtension.lowercased()) {
             let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
             guard values?.isRegularFile == true,
                   let size = values?.fileSize,
@@ -538,7 +596,8 @@ public final class ArtworkCacheManager: @unchecked Sendable {
 
         var entries: [(url: URL, size: Int64, modified: Date)] = []
         var totalSize: Int64 = 0
-        for url in urls where url.pathExtension.lowercased() == "jpg" {
+        let allowedExts: Set<String> = ["jpg", "jpeg", "png", "webp"]
+        for url in urls where allowedExts.contains(url.pathExtension.lowercased()) {
             let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey])
             guard values?.isRegularFile == true else { continue }
             let size = Int64(values?.fileSize ?? 0)

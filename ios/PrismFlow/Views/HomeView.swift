@@ -10,19 +10,20 @@ public struct HomeView: View {
     public let onOpenSettings: () -> Void
     public let onOpenRadio: () -> Void
     public let onOpenLibrary: () -> Void
-
-    @State private var selectedSection: PublicHomeSection?
+    public let onOpenSection: (PublicHomeSection) -> Void
 
     public init(
         onOpenSearch: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onOpenRadio: @escaping () -> Void,
-        onOpenLibrary: @escaping () -> Void
+        onOpenLibrary: @escaping () -> Void,
+        onOpenSection: @escaping (PublicHomeSection) -> Void
     ) {
         self.onOpenSearch = onOpenSearch
         self.onOpenSettings = onOpenSettings
         self.onOpenRadio = onOpenRadio
         self.onOpenLibrary = onOpenLibrary
+        self.onOpenSection = onOpenSection
     }
 
     private var dailyAlbumSection: PublicHomeSection? {
@@ -36,16 +37,8 @@ public struct HomeView: View {
     }
 
     public var body: some View {
-        Group {
-            if let section = selectedSection {
-                FeatureDetailView(section: section) {
-                    selectedSection = nil
-                }
-            } else {
-                homeFeedScroll
-            }
-        }
-        .background(colors.background)
+        homeFeedScroll
+            .background(colors.background)
     }
 
     private var homeFeedScroll: some View {
@@ -90,7 +83,7 @@ public struct HomeView: View {
                             candidateArts: trendingCandidates,
                             variant: 1,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            onOpen: { selectedSection = trending },
+                            onOpen: { onOpenSection(trending) },
                             onPlay: trending.tracks.isEmpty ? nil : { appState.playAll(trending.tracks) },
                             onCoverExhausted: {
                                 if let lead = trending.tracks.first {
@@ -205,7 +198,7 @@ public struct HomeView: View {
                             candidateArts: dailyCandidates,
                             variant: 2,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            onOpen: { selectedSection = daily },
+                            onOpen: { onOpenSection(daily) },
                             onPlay: daily.tracks.isEmpty ? nil : { appState.playAll(daily.tracks) },
                             onCoverExhausted: {
                                 if let lead = daily.tracks.first {
@@ -226,7 +219,7 @@ public struct HomeView: View {
                             coverResolver: { appState.resolvedOnlineCover(for: $0) },
                             onCoverExhausted: { appState.requestOnlineCoverFallback(for: $0) }
                         ) { section in
-                            selectedSection = section
+                            onOpenSection(section)
                         }
                     }
 
@@ -239,7 +232,7 @@ public struct HomeView: View {
                             coverResolver: { appState.resolvedOnlineCover(for: $0) },
                             onCoverExhausted: { appState.requestOnlineCoverFallback(for: $0) }
                         ) { section in
-                            selectedSection = section
+                            onOpenSection(section)
                         }
                     }
                 }

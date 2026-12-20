@@ -7,29 +7,20 @@ public struct AlbumsView: View {
     @EnvironmentObject private var appState: PrismAppState
 
     public let onBack: (() -> Void)?
-
-    @State private var selectedAlbumId: String?
+    public let onOpenAlbum: (String) -> Void
 
     private let columns = [
         GridItem(.adaptive(minimum: 142), spacing: 14, alignment: .top),
     ]
 
-    public init(onBack: (() -> Void)? = nil) {
+    public init(onBack: (() -> Void)? = nil, onOpenAlbum: @escaping (String) -> Void) {
         self.onBack = onBack
+        self.onOpenAlbum = onOpenAlbum
     }
 
     public var body: some View {
-        let albums = appState.albumGroups
-        Group {
-            if let id = selectedAlbumId, let album = albums.first(where: { $0.id == id }) {
-                AlbumDetailView(album: album) {
-                    selectedAlbumId = nil
-                }
-            } else {
-                albumsGrid(albums: albums)
-            }
-        }
-        .background(colors.background)
+        albumsGrid(albums: appState.albumGroups)
+            .background(colors.background)
     }
 
     private func albumsGrid(albums: [AlbumGroup]) -> some View {
@@ -47,7 +38,7 @@ public struct AlbumsView: View {
                     LazyVGrid(columns: columns, spacing: 16) {
                         ForEach(albums) { album in
                             Button {
-                                selectedAlbumId = album.id
+                                onOpenAlbum(album.id)
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
                                     ArtworkImageView(
@@ -55,7 +46,7 @@ public struct AlbumsView: View {
                                         cornerRadius: 16,
                                         variantSeed: album.id,
                                         revision: appState.artworkRevision,
-                                        targetPixelSize: 360,
+                                        targetPixelSize: 512,
                                         onlineAllowed: appState.settings.onlineMaterialsEnabled
                                     )
                                     .aspectRatio(1, contentMode: .fit)

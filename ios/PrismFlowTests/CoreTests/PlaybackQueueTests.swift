@@ -209,4 +209,74 @@ final class PlaybackQueueTests: XCTestCase {
         XCTAssertTrue(diag.exportLogText().contains("Local file missing"))
         XCTAssertFalse(progressUpdates.isEmpty)
     }
+
+    func testDetectImageExtensionAndPersistentCoversSurviveReloadAndAutoClear() async throws {
+        // Magic-byte format detection
+        XCTAssertEqual(LocalCatalogRepository.detectImageExtension(for: Data([0xFF, 0xD8, 0xFF, 0xE0])), "jpg")
+        XCTAssertEqual(LocalCatalogRepository.detectImageExtension(for: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])), "png")
+        XCTAssertEqual(LocalCatalogRepository.detectImageExtension(for: Data("RIFF\u{00}\u{00}\u{00}\u{00}WEBP".utf8)), "webp")
+        XCTAssertEqual(LocalCatalogRepository.detectImageExtension(for: Data([0x01, 0x02, 0x03])), "jpg")
+
+        let storageDir = tempDir.appendingPathComponent("cover-storage", isDirectory: true)
+        let cacheDir = tempDir.appendingPathComponent("cover-cache", isDirectory: true)
+        let folderDir = tempDir.appendingPathComponent("music-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folderDir, withIntermediateDirectories: true)
+
+        // Create an audio file + sidecar cover.png inside a folder
+        let songURL = folderDir.appendingPathComponent("Evening Walk.mp3")
+        try Data("not-an-id3-tag".utf8).write(to: songURL)
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00])
+        let sidecarURL = folderDir.appendingPathComponent("cover.png")
+        try pngBytes.write(to: sidecarURL)
+
+        let repo = LocalCatalogRepository(storageDirectory: storageDir, cacheDirectory: cacheDir)
+        let importResult = await repo.importURLs([folderDir])
+        XCTAssertEqual(importResult.imported, 1)
+        let track = try XCTUnwrap(importResult.snapshot.tracks.first)
+        let coverURI = try XCTUnwrap(track.artworkUri)
+        let coverURL = try XCTUnwrap(URL(string: coverURI))
+
+        // Must be mirrored into persistent Covers/ with real `.png` extension (never `.img` or `catalog-cover-v1`)
+        XCTAssertEqual(coverURL.pathExtension.lowercased(), "png")
+        XCTAssertTrue(coverURL.path.contains("/Covers/"))
+        XCTAssertFalse(coverURL.path.contains("catalog-cover-v1"))
+
+        // Even after deleting original sidecar & clearing auto-cached online art, mirrored local cover survives reload!
+        try FileManager.default.removeItem(at: sidecarURL)
+        await repo.clearAutoCachedArtworkKeepingManual()
+        let reloaded = LocalCatalogRepository(storageDirectory: storageDir, cacheDirectory: cacheDir)
+        let reloadedSnap = await reloaded.loadSnapshot()
+        let reloadedArt = try XCTUnwrap(reloadedSnap.tracks.first?.artworkUri)
+        let reloadedArtURL = try XCTUnwrap(URL(string: reloadedArt))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: reloadedArtURL.path))
+        XCTAssertEqual(try Data(contentsOf: reloadedArtURL), pngBytes)
+    }
+
+    func testMagicByteSniffingDetectsMismatchedM4AContainersAndProducesCorrectedURL() throws {
+        // 1. MP3 bytes inside a misnamed `.m4a` file -> detected as `.mp3` and linked/copied with `.mp3` ext
+        let fakeM4A = tempDir.appendingPathComponent("misnamed_mp3.m4a")
+        try (Data("ID3".utf8) + Data([0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB])).write(to: fakeM4A)
+        let mp3Info = PlaybackEngine.inspectLocalAudioContainer(at: fakeM4A)
+        XCTAssertEqual(mp3Info.detectedExtension, "mp3")
+        XCTAssertTrue(mp3Info.magicHex.hasPrefix("494433"))
+        let correctedMp3 = PlaybackEngine.resolveFormatCorrectedURL(for: fakeM4A, info: mp3Info)
+        XCTAssertEqual(correctedMp3.correctedFrom, "m4a")
+        XCTAssertEqual(correctedMp3.correctedTo, "mp3")
+        XCTAssertEqual(correctedMp3.url.pathExtension.lowercased(), "mp3")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: correctedMp3.url.path))
+
+        // 2. FLAC bytes inside a misnamed `.m4a` file -> detected as `.flac`
+        let flacHeader = Data("fLaC\u{00}\u{00}\u{00}\u{22}".utf8)
+        XCTAssertEqual(PlaybackEngine.detectContainer(from: flacHeader).extension, "flac")
+
+        // 3. Genuine M4A `ftypM4A ` -> no rewrite needed, captures ftyp brand
+        let realM4A = tempDir.appendingPathComponent("genuine.m4a")
+        try Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4D, 0x34, 0x41, 0x20]).write(to: realM4A)
+        let m4aInfo = PlaybackEngine.inspectLocalAudioContainer(at: realM4A)
+        XCTAssertEqual(m4aInfo.detectedExtension, "m4a")
+        XCTAssertEqual(m4aInfo.ftypBrand, "M4A ")
+        let unchanged = PlaybackEngine.resolveFormatCorrectedURL(for: realM4A, info: m4aInfo)
+        XCTAssertNil(unchanged.correctedFrom)
+        XCTAssertEqual(unchanged.url, realM4A)
+    }
 }

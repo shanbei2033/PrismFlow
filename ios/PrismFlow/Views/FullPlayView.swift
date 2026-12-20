@@ -3,15 +3,16 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Full Play View (Unobstructed TabView Pager + Strictly Vertical UIPanGestureRecognizer + Edge-to-Edge + MatchedGeometry Zoom)
+// MARK: - Full Play View (Unobstructed TabView Pager + Strictly Vertical UIPanGestureRecognizer + Edge-to-Edge + Deterministic Cover Flight)
 
 public struct FullPlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
     @EnvironmentObject private var appState: PrismAppState
 
-    public let coverNamespace: Namespace.ID
-    public let onDismiss: () -> Void
+    public let hideArtwork: Bool
+    public let chromeOpacity: Double
+    public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
 
     /// 0 = Queue, 1 = Cover, 2 = Lyrics
     @State private var currentPage: Int = 1
@@ -22,8 +23,13 @@ public struct FullPlayView: View {
     @State private var queueActionIndex: Int?
     @State private var hasTriggeredDismiss: Bool = false
 
-    public init(coverNamespace: Namespace.ID, onDismiss: @escaping () -> Void) {
-        self.coverNamespace = coverNamespace
+    public init(
+        hideArtwork: Bool = false,
+        chromeOpacity: Double = 1.0,
+        onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
+    ) {
+        self.hideArtwork = hideArtwork
+        self.chromeOpacity = chromeOpacity
         self.onDismiss = onDismiss
     }
 
@@ -56,14 +62,13 @@ public struct FullPlayView: View {
                 // Full edge-to-edge Metal-accelerated fluid backdrop (ZERO bottom gap!)
                 AmbientFluidBackdrop(
                     mesh: appState.fullPlayMesh,
-                    movingAllowed: !isPulling,
+                    movingAllowed: !isPulling && chromeOpacity > 0.9,
                     scrimAlpha: backdropScrimAlpha(isSplit: isSplit),
                     landscape: isWide
                 )
                 .animation(animate ? .easeInOut(duration: 0.28) : nil, value: currentPage)
 
                 VStack(spacing: 0) {
-                    // Header bar with vertical-only pull-down recognizer
                     topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold)
                         .padding(.top, topInset)
 
@@ -84,8 +89,6 @@ public struct FullPlayView: View {
                             .padding(.bottom, bottomInset)
                         }
                     } else {
-                        // Native unobstructed UIPageViewController-backed horizontal pager:
-                        // Queue (0) <-> Cover (1) <-> Lyrics (2)
                         TabView(selection: $currentPage) {
                             queuePage(bottomInset: bottomInset)
                                 .tag(0)
@@ -111,7 +114,7 @@ public struct FullPlayView: View {
             .frame(width: size.width, height: size.height)
             .clipShape(RoundedRectangle(cornerRadius: pullOffset > 2 ? 32 : 0, style: .continuous))
             .offset(y: pullOffset)
-            .opacity(1.0 - Double(pullProgress) * 0.16)
+            .opacity(chromeOpacity * (1.0 - Double(pullProgress) * 0.16))
             .onChange(of: isWide) { _, wide in
                 if !wide { wideSplitOptIn = false }
             }
@@ -197,14 +200,13 @@ public struct FullPlayView: View {
     private func triggerAtomicDismiss() {
         guard !hasTriggeredDismiss else { return }
         hasTriggeredDismiss = true
-        onDismiss()
+        onDismiss(pullOffset, currentPage)
     }
 
     // MARK: - Top Header Bar
 
     private func topHeader(isSplit: Bool, isWide: Bool, dismissThreshold: CGFloat) -> some View {
         ZStack {
-            // Vertical-only pull-down gesture strictly behind buttons so buttons & horizontal swipes stay unobstructed
             VerticalPullDownGestureView(
                 onChanged: { translationY in
                     isPulling = true
@@ -309,8 +311,6 @@ public struct FullPlayView: View {
         return VStack(spacing: compact ? 10 : 18) {
             Spacer(minLength: 4)
 
-            // Artwork + Title region wrapped with vertical-only pull-down recognizer
-            // (strictly yields horizontal swipes to TabView(.page)!)
             ZStack {
                 VerticalPullDownGestureView(
                     onChanged: { translationY in
@@ -337,8 +337,18 @@ public struct FullPlayView: View {
                         seed: track?.id ?? "PrismFlow",
                         cornerRadius: 18
                     )
-                    .matchedGeometryEffect(id: "active-cover-art", in: coverNamespace, isSource: true)
                     .frame(width: artSize, height: artSize)
+                    .opacity(hideArtwork ? 0 : 1)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: PrismFullPlayCoverFrameKey.self,
+                                value: (!isPulling && abs(pullOffset) < 0.5)
+                                    ? geo.frame(in: .named("PrismRootSpace"))
+                                    : .zero
+                            )
+                        }
+                    )
                     .allowsHitTesting(false)
 
                     VStack(spacing: 4) {
@@ -375,7 +385,6 @@ public struct FullPlayView: View {
 
             transportRow(compact: compact)
 
-            // Bottom utility bar: Queue shortcut, AirPlay, Lyrics shortcut
             HStack(spacing: 32) {
                 Button {
                     withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
@@ -556,7 +565,7 @@ public struct FullPlayView: View {
                                             cornerRadius: 8,
                                             variantSeed: track.title,
                                             revision: appState.artworkRevision,
-                                            targetPixelSize: 140,
+                                            targetPixelSize: 256,
                                             onlineAllowed: appState.settings.onlineMaterialsEnabled
                                         )
                                         .frame(width: 44, height: 44)
@@ -609,7 +618,7 @@ public struct FullPlayView: View {
                         cornerRadius: 8,
                         variantSeed: current.title,
                         revision: appState.artworkRevision,
-                        targetPixelSize: 128,
+                        targetPixelSize: 256,
                         onlineAllowed: appState.settings.onlineMaterialsEnabled
                     )
                     .frame(width: 40, height: 40)
@@ -654,7 +663,7 @@ public struct FullPlayView: View {
     }
 }
 
-// MARK: - Strictly Vertical-Only UIPanGestureRecognizer (Never Steals Horizontal TabView Swipes!)
+// MARK: - Strictly Vertical-Only UIPanGestureRecognizer
 
 private struct VerticalPullDownGestureView: UIViewRepresentable {
     let onChanged: (CGFloat) -> Void
@@ -694,7 +703,6 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
             }
             let velocity = pan.velocity(in: view)
             let translation = pan.translation(in: view)
-            // Strictly downward vertical motion only — horizontal swipes always pass straight to TabView(.page)!
             return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.5 && translation.y >= 0
         }
 
@@ -744,7 +752,7 @@ private struct FullPlayProgressScrubberContainer: View {
     }
 }
 
-// MARK: - Expandable Tactile Playback Seek Bar (6pt -> 13pt while scrubbing)
+// MARK: - Expandable Tactile Playback Seek Bar
 
 private struct FullPlaySeekBarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

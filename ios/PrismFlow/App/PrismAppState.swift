@@ -165,13 +165,13 @@ public final class PrismAppState: ObservableObject {
     // MARK: Internal Tasks & Subscriptions
 
     private var cancellables = Set<AnyCancellable>()
+    private let enrichmentQueue: MetadataEnrichmentQueue
+    private var visibleLibraryIds: [String] = []
     private var lyricsTask: Task<Void, Never>?
     private var onlineSearchTask: Task<Void, Never>?
     private var fullPlayArtTask: Task<Void, Never>?
-    private var enrichmentTask: Task<Void, Never>?
     private var radioTickerTask: Task<Void, Never>?
     private var portraitTasks: [String: Task<Void, Never>] = [:]
-    private var enrichedTrackIds = Set<String>()
     private var coverFallbackInFlight = Set<String>()
     private var lastLyricsTrackId: String?
     private var lastArtworkKey: String?
@@ -223,6 +223,9 @@ public final class PrismAppState: ObservableObject {
         self.settings = settingsStore.settings
         OnlineMaterialsPolicy.setEnabled(settingsStore.settings.onlineMaterialsEnabled)
         self.progressState = PlaybackProgressState(engine: playbackEngine)
+        self.enrichmentQueue = MetadataEnrichmentQueue(
+            repository: (metadataService as? TitleMetadataRepository) ?? TitleMetadataRepository.shared
+        )
         self.sourceGroups = musicSourcesStore.groups
         self.playlists = collectionsStore.playlists
         self.recentTracks = collectionsStore.recentTracks
@@ -231,6 +234,33 @@ public final class PrismAppState: ObservableObject {
         self.cacheUsageText = audioCache.formattedUsageText()
 
         bindPublishers()
+        bindEnrichmentQueue()
+    }
+
+    private func bindEnrichmentQueue() {
+        enrichmentQueue.statusPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] status in
+                self?.enrichmentStatus = status
+            }
+            .store(in: &cancellables)
+
+        enrichmentQueue.onPatchApplied = { [weak self] trackId, patch in
+            Task { @MainActor [weak self] in
+                guard let self, !patch.isEmpty else { return }
+                self.overridesStore.setAutoEnrichedMetadata(trackId: trackId, patch: patch)
+                self.artworkRevision += 1
+                self.applyOverrideToState(trackId: trackId, retriggerLyricsIfCurrent: true)
+            }
+        }
+
+        enrichmentQueue.onMetadataDiscovered = { [weak self] trackId, _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackState.currentTrack?.id == trackId else { return }
+                await LyricCoordinator.shared.invalidateNegativeCaches()
+                self.loadLyricsForCurrentTrack(forceOnline: true)
+            }
+        }
     }
 
     private func bindPublishers() {
@@ -249,6 +279,11 @@ public final class PrismAppState: ObservableObject {
                 }
                 if onlineChanged && updated.onlineMaterialsEnabled {
                     Task { await self.refreshHome(explicitRetry: false) }
+                    if updated.autoEnrichmentEnabled {
+                        self.syncEnrichmentQueueCatalog(autoStart: true)
+                    }
+                } else if onlineChanged && !updated.onlineMaterialsEnabled {
+                    self.enrichmentQueue.stop()
                 }
             }
             .store(in: &cancellables)
@@ -277,6 +312,7 @@ public final class PrismAppState: ObservableObject {
                     if let current {
                         self.collectionsStore.recordRecent(current.toCatalogTrack())
                         self.recentTracks = self.collectionsStore.recentTracks
+                        self.enrichmentQueue.prioritize(currentId: current.id, visibleIds: self.visibleLibraryIds)
                     }
                     self.loadLyricsForCurrentTrack(forceOnline: false)
                     let nextIndex = updated.currentIndex + 1
@@ -286,6 +322,9 @@ public final class PrismAppState: ObservableObject {
                             self.prefetchOnlineTracks([nextTrack])
                         }
                     }
+                }
+                if let current, updated.durationMs > 0 {
+                    self.enrichmentQueue.notifyDurationDiscovered(trackId: current.id, durationMs: updated.durationMs)
                 }
             }
             .store(in: &cancellables)
@@ -305,6 +344,7 @@ public final class PrismAppState: ObservableObject {
         preloadCachedArtistPortraitsSync()
         sources = await catalogRepository.listSources()
         syncCollectionsState()
+        syncEnrichmentQueueCatalog(autoStart: settings.onlineMaterialsEnabled && settings.autoEnrichmentEnabled)
 
         if !playbackEngine.restoreSnapshot() {
             diagnosticsStore.record(.localRoute)
@@ -456,17 +496,18 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func clearAutoArtworkCacheKeepingManual() async {
+        enrichmentQueue.stop()
         await catalogRepository.clearAutoCachedArtworkKeepingManual()
         overridesStore.clearAutoEnrichedKeepingManual()
         await metadataService.clearAutoCache()
         await portraitService.clearAutoCache()
         PrismArtworkLoader.shared.clearMemoryCache()
-        enrichedTrackIds.removeAll()
         artistPortraits.removeAll()
         artworkRevision += 1
         portraitRevision += 1
         let reloaded = await catalogRepository.loadSnapshot()
         snapshot = applyOverrides(to: reloaded)
+        syncEnrichmentQueueCatalog(autoStart: false)
         showNotice(PrismL10n.tr("已清除自动封面与头像缓存（保留手动选择）", "Cleared auto artwork cache (manual picks kept)"))
     }
 
@@ -501,9 +542,7 @@ public final class PrismAppState: ObservableObject {
                     "Imported \(result.imported) tracks"
                 )
             )
-            if settings.autoEnrichmentEnabled && settings.onlineMaterialsEnabled {
-                enrichTracks(Array(snapshot.tracks.prefix(24)))
-            }
+            syncEnrichmentQueueCatalog(autoStart: settings.autoEnrichmentEnabled && settings.onlineMaterialsEnabled)
         } else if let warning = result.warning, !warning.isEmpty {
             showNotice(warning)
         } else {
@@ -520,6 +559,7 @@ public final class PrismAppState: ObservableObject {
         snapshot = applyOverrides(to: result.snapshot)
         sources = await catalogRepository.listSources()
         artworkRevision += 1
+        syncEnrichmentQueueCatalog(autoStart: settings.autoEnrichmentEnabled && settings.onlineMaterialsEnabled)
         showNotice(PrismL10n.tr("曲库已重新扫描", "Library rescanned"))
     }
 
@@ -979,65 +1019,52 @@ public final class PrismAppState: ObservableObject {
         )
     }
 
-    // MARK: - Metadata Enrichment & Manual Overrides
+    // MARK: - Persistent 5-Worker Priority Metadata Enrichment Queue (Never Cancels on Scroll!)
 
-    public func enrichVisibleTracks(ids: [String]) {
-        guard settings.onlineMaterialsEnabled, settings.autoEnrichmentEnabled else { return }
-        let candidates = ids.compactMap { id -> CatalogTrack? in
-            guard !enrichedTrackIds.contains(id) else { return nil }
-            guard let track = snapshot.tracks.first(where: { $0.id == id }), track.isLocal else { return nil }
-            let missingInfo = (track.artworkUri?.isEmpty ?? true)
-                || track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            return missingInfo ? track : nil
-        }
-        guard !candidates.isEmpty else { return }
-        enrichTracks(candidates)
+    private func syncEnrichmentQueueCatalog(autoStart: Bool) {
+        enrichmentQueue.updateCatalog(
+            tracks: snapshot.tracks,
+            currentId: playbackState.currentTrack?.id,
+            visibleIds: visibleLibraryIds,
+            autoStart: autoStart
+        )
     }
 
-    public func enrichTracks(_ tracks: [CatalogTrack]) {
-        guard !tracks.isEmpty, settings.onlineMaterialsEnabled else { return }
-        enrichmentTask?.cancel()
-        enrichmentTask = Task { [weak self] in
-            guard let self else { return }
-            let total = tracks.count
-            var completed = 0
-            var updatedCount = 0
-            self.enrichmentStatus = .running(completed: 0, total: total)
-
-            for track in tracks {
-                if Task.isCancelled { break }
-                self.enrichedTrackIds.insert(track.id)
-                if let patch = await self.metadataService.enrichTrack(track), !patch.isEmpty {
-                    self.overridesStore.setAutoEnrichedMetadata(trackId: track.id, patch: patch)
-                    self.applyOverrideToState(trackId: track.id, retriggerLyricsIfCurrent: true)
-                    updatedCount += 1
-                }
-                completed += 1
-                self.enrichmentStatus = .running(completed: completed, total: total)
-            }
-
-            if !Task.isCancelled {
-                self.enrichmentStatus = .completed(updated: updatedCount)
-                if updatedCount > 0 {
-                    self.artworkRevision += 1
-                }
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                if !Task.isCancelled {
-                    self.enrichmentStatus = .idle
-                }
-            }
+    public func enrichVisibleTracks(ids: [String]) {
+        guard settings.onlineMaterialsEnabled, settings.autoEnrichmentEnabled, !ids.isEmpty else { return }
+        // Prioritize newly visible tracks WITHOUT cancelling in-flight enrichment workers!
+        var merged = ids
+        for existing in visibleLibraryIds where !merged.contains(existing) {
+            merged.append(existing)
+            if merged.count >= 40 { break }
         }
+        visibleLibraryIds = merged
+        enrichmentQueue.prioritize(currentId: playbackState.currentTrack?.id, visibleIds: visibleLibraryIds)
+        enrichmentQueue.start()
     }
 
     public func retryAllMissingArtwork() {
-        enrichedTrackIds.removeAll()
-        let missing = snapshot.tracks.filter { $0.isLocal && ($0.artworkUri?.isEmpty ?? true) }
+        guard settings.onlineMaterialsEnabled else {
+            showNotice(PrismL10n.tr("请先在设置中开启“在线资料”开关", "Enable Online Materials in Settings first"))
+            return
+        }
+        let missing = snapshot.tracks.filter {
+            $0.isLocal && (
+                !TitleMetadataRepository.hasUsableCover($0.artworkUri)
+                    || $0.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || $0.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            )
+        }
         if missing.isEmpty {
-            showNotice(PrismL10n.tr("所有本地曲目均已有封面", "All local tracks already have artwork"))
+            showNotice(PrismL10n.tr("所有本地曲目均已有完整封面与资料", "All local tracks already have complete artwork & tags"))
         } else {
-            enrichTracks(Array(missing.prefix(40)))
-            showNotice(PrismL10n.tr("正在重新匹配 \(missing.count) 首歌曲封面", "Retrying artwork for \(missing.count) tracks"))
+            syncEnrichmentQueueCatalog(autoStart: false)
+            enrichmentQueue.retryMissingTracks(
+                missing,
+                currentId: playbackState.currentTrack?.id,
+                visibleIds: visibleLibraryIds
+            )
+            showNotice(PrismL10n.tr("正在并行匹配 \(missing.count) 首歌曲封面与资料", "Enriching \(missing.count) tracks in parallel"))
         }
     }
 
