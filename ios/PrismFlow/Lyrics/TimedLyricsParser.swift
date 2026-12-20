@@ -23,7 +23,7 @@ private enum LyricPatterns {
 private let maxLyricBytes = 512 * 1024
 private let maxWordLyricChars = 96 * 1024
 private let maxWordLyricLines = 2_000
-private let maxTrackLimitMs: Int64 = 3_602_000
+public let maxTrackLimitMs: Int64 = 3_602_000
 
 private func parseStampMillis(match: NSTextCheckingResult, in text: String) -> Int64? {
     guard match.numberOfRanges >= 4,

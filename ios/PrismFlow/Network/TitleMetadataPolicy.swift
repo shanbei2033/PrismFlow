@@ -1078,7 +1078,7 @@ public final class MetadataRetryCoordinator: @unchecked Sendable {
     private let random: @Sendable () -> Double
 
     public init(
-        clock: @escaping @Sendable () -> Int64 = monotonicMillis,
+        clock: @escaping @Sendable () -> Int64 = { monotonicMillis() },
         maxAttempts: Int = metadataRetryMaxAttempts,
         random: @escaping @Sendable () -> Double = { Double.random(in: 0.0...1.0) }
     ) {

@@ -317,7 +317,7 @@ public actor HostCircuitBreaker {
         failureThreshold: Int = 2,
         baseCooldownMs: Int64 = 90_000,
         maxCooldownMs: Int64 = 300_000,
-        clock: @escaping @Sendable () -> Int64 = monotonicMillis
+        clock: @escaping @Sendable () -> Int64 = { monotonicMillis() }
     ) {
         self.failureThreshold = max(1, failureThreshold)
         self.baseCooldownMs = baseCooldownMs
@@ -375,7 +375,7 @@ public final class SourcePriorityRanker: @unchecked Sendable {
     private let clock: @Sendable () -> Int64
     private let freshnessWindowMs: Int64 = 5 * 60_000
 
-    public init(clock: @escaping @Sendable () -> Int64 = monotonicMillis) {
+    public init(clock: @escaping @Sendable () -> Int64 = { monotonicMillis() }) {
         self.clock = clock
     }
 
