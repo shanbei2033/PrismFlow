@@ -43,7 +43,7 @@ public struct HomeView: View {
 
     private var homeFeedScroll: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 6) {
                 PrismPageHeader(title: "PrismFlow", trailing: {
                     HStack(spacing: 2) {
                         PrismGlassIconButton(
@@ -86,9 +86,7 @@ public struct HomeView: View {
                             onOpen: { onOpenSection(trending) },
                             onPlay: trending.tracks.isEmpty ? nil : { appState.playAll(trending.tracks) },
                             onCoverExhausted: {
-                                if let lead = trending.tracks.first {
-                                    appState.requestOnlineCoverFallback(for: lead)
-                                }
+                                appState.requestSectionCoverFallback(for: trending.tracks)
                             }
                         )
                         .frame(height: 208)
@@ -187,23 +185,22 @@ public struct HomeView: View {
                     // Daily Album
                     if let daily = dailyAlbumSection {
                         let albumTitle = PrismL10n.tr("每日专辑", "Album of the day")
-                        let dailyCandidates = daily.tracks.compactMap { appState.resolvedOnlineCover(for: $0) }
+                        let dailyCandidates = ([appState.dailyAlbum?.album.coverUri].compactMap { $0 })
+                            + daily.tracks.compactMap { appState.resolvedOnlineCover(for: $0) }
                         PrismSectionHeader(title: albumTitle)
                         EditorialCardView(
                             id: daily.id,
                             title: daily.title,
                             subtitle: daily.subtitle,
                             badgeLabel: albumTitle,
-                            primaryArt: appState.dailyAlbum?.album.coverUri ?? dailyCandidates.first,
+                            primaryArt: dailyCandidates.first,
                             candidateArts: dailyCandidates,
                             variant: 2,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
                             onOpen: { onOpenSection(daily) },
                             onPlay: daily.tracks.isEmpty ? nil : { appState.playAll(daily.tracks) },
                             onCoverExhausted: {
-                                if let lead = daily.tracks.first {
-                                    appState.requestOnlineCoverFallback(for: lead)
-                                }
+                                appState.requestSectionCoverFallback(for: daily.tracks)
                             }
                         )
                         .frame(height: 172)
@@ -217,7 +214,7 @@ public struct HomeView: View {
                             sections: channels,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
                             coverResolver: { appState.resolvedOnlineCover(for: $0) },
-                            onCoverExhausted: { appState.requestOnlineCoverFallback(for: $0) }
+                            onSectionCoverExhausted: { appState.requestSectionCoverFallback(for: $0.tracks) }
                         ) { section in
                             onOpenSection(section)
                         }
@@ -230,7 +227,7 @@ public struct HomeView: View {
                             sections: explore,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
                             coverResolver: { appState.resolvedOnlineCover(for: $0) },
-                            onCoverExhausted: { appState.requestOnlineCoverFallback(for: $0) }
+                            onSectionCoverExhausted: { appState.requestSectionCoverFallback(for: $0.tracks) }
                         ) { section in
                             onOpenSection(section)
                         }
@@ -290,12 +287,13 @@ private struct HomeFeatureRail: View {
     let sections: [PublicHomeSection]
     let onlineAllowed: Bool
     let coverResolver: (CatalogTrack) -> String?
-    let onCoverExhausted: (CatalogTrack) -> Void
+    let onSectionCoverExhausted: (PublicHomeSection) -> Void
     let onSelect: (PublicHomeSection) -> Void
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 12) {
+            // Eager HStack so all Channel & Explore Genre cards mount and load covers immediately without waiting for swipe.
+            HStack(spacing: 12) {
                 ForEach(sections) { section in
                     let candidates = section.tracks.compactMap { coverResolver($0) }
                     EditorialCardView(
@@ -310,9 +308,7 @@ private struct HomeFeatureRail: View {
                         onOpen: { onSelect(section) },
                         onPlay: nil,
                         onCoverExhausted: {
-                            if let lead = section.tracks.first {
-                                onCoverExhausted(lead)
-                            }
+                            onSectionCoverExhausted(section)
                         }
                     )
                     .frame(width: 248, height: 146)
@@ -366,9 +362,7 @@ public struct EditorialCardView: View {
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        let localFirst: [String] = ([primaryArt].compactMap { $0 } + candidateArts)
-            .filter { !$0.lowercased().hasPrefix("http") && !$0.isEmpty }
-        let orderedCandidates = localFirst + prismVariedArtworkCandidates(primary: primaryArt, candidates: candidateArts)
+        let orderedCandidates = prismVariedArtworkCandidates(primary: primaryArt, candidates: candidateArts)
 
         Color.clear
             .overlay {

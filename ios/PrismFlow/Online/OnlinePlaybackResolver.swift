@@ -59,14 +59,42 @@ public func playbackHeaders(for provider: String) -> [String: String] {
     }
 }
 
+private enum SpeculativeRaceEvent<V: Sendable>: Sendable {
+    case pinned(V?)
+    case timer
+    case speculative(V?)
+}
+
+private struct ProbedStream: Sendable {
+    let finalURL: String
+    let status: Int
+}
+
+private final class NoRedirectProbeDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unchecked Sendable {
     public static let shared = OnlinePlaybackResolver()
+    public static let defaultSpeculativeDelayMs: Int64 = 300
 
     private let client: ChinaWeakNetworkClient
     private let gdStudio: GDStudioClient
+    private let directProviders: DirectChinaProviders
     private let sourcesStore: MusicSourcesStoreProtocol
     private let priority: SourcePriorityRanker
     private let localLibraryProvider: (@Sendable () -> [CatalogTrack])?
+    private let speculativeDelayMs: Int64
+    private let probeSession: URLSession
+    private let probeDelegate: NoRedirectProbeDelegate
 
     private let lock = NSLock()
     private var resolutionCache: [String: (resolution: OnlinePlaybackResolution, expiresAtMs: Int64)] = [:]
@@ -77,15 +105,34 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
     public init(
         client: ChinaWeakNetworkClient = .shared,
         gdStudio: GDStudioClient = .shared,
+        directProviders: DirectChinaProviders = .shared,
         sourcesStore: MusicSourcesStoreProtocol = MusicSourcesStore(),
         priority: SourcePriorityRanker = SourcePriorityRanker(),
-        localLibraryProvider: (@Sendable () -> [CatalogTrack])? = nil
+        localLibraryProvider: (@Sendable () -> [CatalogTrack])? = nil,
+        speculativeDelayMs: Int64 = OnlinePlaybackResolver.defaultSpeculativeDelayMs
     ) {
         self.client = client
         self.gdStudio = gdStudio
+        self.directProviders = directProviders
         self.sourcesStore = sourcesStore
         self.priority = priority
         self.localLibraryProvider = localLibraryProvider
+        self.speculativeDelayMs = max(0, speculativeDelayMs)
+        self.probeDelegate = NoRedirectProbeDelegate()
+
+        let probeConfig = URLSessionConfiguration.ephemeral
+        probeConfig.waitsForConnectivity = false
+        probeConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        probeConfig.httpMaximumConnectionsPerHost = 8
+        probeConfig.timeoutIntervalForRequest = 2.0
+        probeConfig.timeoutIntervalForResource = 2.2
+        probeConfig.httpShouldSetCookies = false
+        probeConfig.httpCookieAcceptPolicy = .never
+        self.probeSession = URLSession(configuration: probeConfig, delegate: probeDelegate, delegateQueue: nil)
+    }
+
+    deinit {
+        probeSession.invalidateAndCancel()
     }
 
     public func invalidateCache(for url: String? = nil) {
@@ -116,7 +163,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                     durationMs: track.durationMs > 0 ? track.durationMs : nil
                 )
             }
-            if scheme == "https" && !direct.isEmpty {
+            if (scheme == "https" || scheme == "http") && isPublicMediaStreamURL(direct) {
                 return OnlinePlaybackResolution(
                     playbackUrl: direct,
                     provider: normalizeOnlineProvider(track.provider),
@@ -377,7 +424,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         }
         if providers.contains("qq") {
             let qqTracks: [(String, String, String, String, Int64)] = [
-                ("0042QMDR1VzSsx", "十年", "陈奕迅", "黑白灰", 205_000),
+                ("001OyHbk2MSIi4", "十年", "陈奕迅", "黑白灰", 205_000),
                 ("0039MnYb0qxYhV", "晴天", "周杰伦", "叶惠美", 269_000)
             ]
             for (mid, title, artist, album, dur) in qqTracks {
@@ -465,7 +512,67 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         return try await importSource(data: response.data, subscriptionUrl: url.absoluteString)
     }
 
-    // MARK: - Multi-Source Resolution Engine
+    // MARK: - Multi-Source Resolution Engine (Desktop 300ms Speculative Cross-Platform Race)
+
+    /// Desktop PrismWave `OnlinePlaybackResolver.cs` 300ms speculative race using ONE structured TaskGroup:
+    /// - Fast pinned hit (< delayMs): returns immediately with ZERO speculative traffic and cancels timer.
+    /// - Fast pinned miss (< delayMs, e.g. NetEase VIP 30s snippet): launches speculative IMMEDIATELY (0ms wasted).
+    /// - Slow pinned (> delayMs): launches speculative in parallel at `delayMs`; first non-nil result cancels the loser immediately.
+    public static func racePinnedAndSpeculative<T: Sendable>(
+        delayMs: Int64 = defaultSpeculativeDelayMs,
+        pinned: @escaping @Sendable () async -> T?,
+        speculative: @escaping @Sendable () async -> T?
+    ) async -> T? {
+        if Task.isCancelled { return nil }
+
+        return await withTaskGroup(of: SpeculativeRaceEvent<T>?.self) { group in
+            group.addTask {
+                .pinned(await pinned())
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(max(0, delayMs)) * 1_000_000)
+                    return .timer
+                } catch {
+                    return nil
+                }
+            }
+
+            var speculativeStarted = false
+
+            for await maybeEvent in group {
+                guard let event = maybeEvent else { continue }
+                switch event {
+                case .pinned(let hit):
+                    if let hit {
+                        group.cancelAll()
+                        return hit
+                    }
+                    if !speculativeStarted && !Task.isCancelled {
+                        speculativeStarted = true
+                        group.addTask {
+                            .speculative(await speculative())
+                        }
+                    }
+
+                case .timer:
+                    if !speculativeStarted && !Task.isCancelled {
+                        speculativeStarted = true
+                        group.addTask {
+                            .speculative(await speculative())
+                        }
+                    }
+
+                case .speculative(let hit):
+                    if let hit {
+                        group.cancelAll()
+                        return hit
+                    }
+                }
+            }
+            return nil
+        }
+    }
 
     private func resolveOnline(
         track: CatalogTrack,
@@ -473,75 +580,251 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         trackId: String?,
         quality: OnlineQualityPreference
     ) async -> OnlinePlaybackResolution? {
-        // Phase 1: If we have a pinned provider + trackId, race enabled SourceGroups supporting that provider + GDStudio.
-        if let trackId, !trackId.isEmpty {
-            let matchingGroups = sourcesStore.enabledGroups(for: provider)
-                .map { (group: $0, rank: priority.rank("\(provider):\($0.name)")) }
-                .filter { $0.rank.isFinite }
-                .sorted { $0.rank < $1.rank }
-                .map(\.group)
+        guard let trackId, !trackId.isEmpty else {
+            return await resolveCrossPlatform(track: track, preferredProvider: provider, quality: quality)
+        }
 
-            let gdEnabled = sourcesStore.groups.contains { $0.enabled && Self.isGDStudioGroup($0) }
-            let directHit: OnlinePlaybackResolution? = await withTaskGroup(of: OnlinePlaybackResolution?.self) { group in
-                if gdEnabled && Set(["netease", "kuwo", "joox", "kugou", "migu", "qq"]).contains(provider) {
-                    group.addTask { [self] in
-                        await self.resolveViaGDStudioDirect(
+        return await Self.racePinnedAndSpeculative(
+            delayMs: speculativeDelayMs,
+            pinned: { [self] in
+                await self.resolvePinned(track: track, provider: provider, trackId: trackId, quality: quality)
+            },
+            speculative: { [self] in
+                await self.resolveCrossPlatform(track: track, preferredProvider: provider, quality: quality)
+            }
+        )
+    }
+
+    private func resolvePinned(
+        track: CatalogTrack,
+        provider: String,
+        trackId: String,
+        quality: OnlineQualityPreference
+    ) async -> OnlinePlaybackResolution? {
+        let matchingGroups = sourcesStore.enabledGroups(for: provider)
+            .map { (group: $0, rank: priority.rank("\(provider):\($0.name)")) }
+            .filter { $0.rank.isFinite }
+            .sorted { $0.rank < $1.rank }
+            .map(\.group)
+
+        let gdEnabled = sourcesStore.groups.contains { $0.enabled && Self.isGDStudioGroup($0) }
+        let nativeSupported = Set(["netease", "kuwo", "migu", "kugou", "qq"]).contains(provider)
+        let gdSupported = Set(["netease", "kuwo", "joox", "kugou", "migu", "qq"]).contains(provider)
+
+        return await withTaskGroup(of: OnlinePlaybackResolution?.self) { group in
+            // 1. Direct Native China Resolver (100-300ms; NetEase strictly rejects 30s VIP freeTrialInfo).
+            if nativeSupported {
+                group.addTask { [self] in
+                    await self.resolveViaDirectNative(
+                        provider: provider,
+                        trackId: trackId,
+                        track: track
+                    )
+                }
+            }
+            // 2. GDStudio Direct on dedicated 6-slot playback lane.
+            if gdEnabled && gdSupported {
+                group.addTask { [self] in
+                    await self.resolveViaGDStudioDirect(
+                        provider: provider,
+                        trackId: trackId,
+                        track: track,
+                        quality: quality
+                    )
+                }
+            }
+            // 3. Enabled Backup SourceGroups (OIAPI, Xunhuisi, Custom JSON, LX JS).
+            for sg in matchingGroups.filter({ !Self.isGDStudioGroup($0) }).prefix(4) {
+                group.addTask { [self] in
+                    let (res, _, _) = await self.resolveWithGroup(
+                        group: sg,
+                        track: track,
+                        provider: provider,
+                        trackId: trackId,
+                        quality: quality
+                    )
+                    return res
+                }
+            }
+            for await candidate in group {
+                if let ready = candidate {
+                    group.cancelAll()
+                    return ready
+                }
+            }
+            return nil
+        }
+    }
+
+    /// Parallel cross-platform search-and-resolve across Direct Kuwo, Migu, Kugou, QQ, and GDStudio (`kuwo`/`netease`/`joox`/`tencent`).
+    /// Each platform streams independently and races its top 2 ranked hits IN PARALLEL — first verified full-track stream wins immediately!
+    private func resolveCrossPlatform(
+        track: CatalogTrack,
+        preferredProvider: String,
+        quality: OnlineQualityPreference
+    ) async -> OnlinePlaybackResolution? {
+        let cleanTitle = stripTitleBracketsAndSuffixes(track.title)
+        let effectiveTitle = cleanTitle.isEmpty ? track.title : cleanTitle
+        let query = [effectiveTitle, primaryArtistHint(track.artist)]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+
+        let nativeProviders = ["netease", "kuwo", "migu", "kugou", "qq"]
+        let gdEnabled = sourcesStore.groups.contains { $0.enabled && Self.isGDStudioGroup($0) }
+        let gdSources = gdEnabled ? ["kuwo", "netease", "joox", "tencent"] : []
+
+        return await withTaskGroup(of: OnlinePlaybackResolution?.self) { group in
+            // Direct native Mainland China platform races (no GDStudio bottleneck).
+            for p in nativeProviders {
+                group.addTask { [self] in
+                    await self.searchAndResolveNativeProvider(provider: p, query: query, track: track, quality: quality)
+                }
+            }
+            // Parallel per-source GDStudio playback-lane races.
+            for src in gdSources {
+                group.addTask { [self] in
+                    await self.searchAndResolveGDStudioSource(source: src, query: query, track: track, quality: quality)
+                }
+            }
+            for await candidate in group {
+                if let ready = candidate {
+                    group.cancelAll()
+                    return ready
+                }
+            }
+            return nil
+        }
+    }
+
+    private func searchAndResolveNativeProvider(
+        provider: String,
+        query: String,
+        track: CatalogTrack,
+        quality: OnlineQualityPreference
+    ) async -> OnlinePlaybackResolution? {
+        if Task.isCancelled { return nil }
+        let hits = await directProviders.search(provider: provider, query: query)
+        let ranked = rankDirectHits(hits, for: track)
+        guard !ranked.isEmpty else { return nil }
+
+        return await withTaskGroup(of: OnlinePlaybackResolution?.self) { group in
+            for hit in ranked.prefix(2) {
+                group.addTask { [self] in
+                    if Task.isCancelled { return nil }
+                    if let directURL = hit.directAudioUrl,
+                       let probed = await self.probeAudioURL(url: directURL, durationMs: hit.durationMs > 0 ? hit.durationMs : track.durationMs, provider: provider) {
+                        return OnlinePlaybackResolution(
+                            playbackUrl: probed.finalURL,
                             provider: provider,
-                            trackId: trackId,
-                            track: track,
-                            quality: quality
+                            headers: playbackHeaders(for: provider),
+                            coverUrl: track.artworkUri ?? hit.coverUrl,
+                            durationMs: hit.durationMs > 0 ? hit.durationMs : (track.durationMs > 0 ? track.durationMs : nil),
+                            candidateKey: "direct:\(provider):\(hit.id)",
+                            backupSourceName: "\(provider.uppercased())直连"
                         )
                     }
-                }
-                for sg in matchingGroups.filter({ !Self.isGDStudioGroup($0) }).prefix(4) {
-                    group.addTask { [self] in
+                    if let direct = await self.resolveViaDirectNative(
+                        provider: provider,
+                        trackId: hit.id,
+                        track: track,
+                        fallbackCover: hit.coverUrl,
+                        fallbackDurationMs: hit.durationMs
+                    ) {
+                        return direct
+                    }
+                    let backups = self.sourcesStore.enabledGroups(for: provider).filter { !Self.isGDStudioGroup($0) }
+                    for sg in backups.prefix(1) {
                         let (res, _, _) = await self.resolveWithGroup(
                             group: sg,
                             track: track,
                             provider: provider,
-                            trackId: trackId,
+                            trackId: hit.id,
                             quality: quality
                         )
-                        return res
+                        if let res { return res }
                     }
+                    return nil
                 }
-                for await candidate in group {
-                    if let ready = candidate {
-                        group.cancelAll()
-                        return ready
-                    }
+            }
+            for await candidate in group {
+                if let ready = candidate {
+                    group.cancelAll()
+                    return ready
                 }
-                return nil
             }
-            if let directHit { return directHit }
+            return nil
         }
+    }
 
-        // Phase 2: Cross-source search & resolve (works for ANY editorial/Home/HITS/NetEase/QQ track!).
-        let query = [track.title, primaryArtistHint(track.artist)].compactMap { $0 }.joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return nil }
+    private func searchAndResolveGDStudioSource(
+        source: String,
+        query: String,
+        track: CatalogTrack,
+        quality: OnlineQualityPreference
+    ) async -> OnlinePlaybackResolution? {
+        if Task.isCancelled { return nil }
+        let hits = await gdStudio.searchSingleSource(source: source, query: query, count: 6, lane: .playback)
+        let ranked = rankSearchHits(hits, for: track)
+        guard !ranked.isEmpty else { return nil }
 
-        let gdHits = await gdStudio.search(query: query, sources: ["netease", "kuwo", "joox", "tencent"], count: 8)
-        let rankedHits = rankSearchHits(gdHits, for: track)
-        for hit in rankedHits.prefix(3) {
-            if Task.isCancelled { return nil }
-            let mappedProvider = normalizeOnlineProvider(hit.provider)
-            if let res = await resolveViaGDStudioDirect(provider: mappedProvider, trackId: hit.id, track: track, quality: quality) {
-                return res
+        return await withTaskGroup(of: OnlinePlaybackResolution?.self) { group in
+            for hit in ranked.prefix(2) {
+                group.addTask { [self] in
+                    if Task.isCancelled { return nil }
+                    let mappedProvider = normalizeOnlineProvider(hit.provider)
+                    return await self.resolveViaGDStudioDirect(
+                        provider: mappedProvider,
+                        trackId: hit.id,
+                        track: track,
+                        quality: quality
+                    )
+                }
             }
-            let backupGroups = sourcesStore.enabledGroups(for: mappedProvider).filter { !Self.isGDStudioGroup($0) }
-            for sg in backupGroups.prefix(2) {
-                let (res, _, _) = await resolveWithGroup(
-                    group: sg,
-                    track: track,
-                    provider: mappedProvider,
-                    trackId: hit.id,
-                    quality: quality
-                )
-                if let res { return res }
+            for await candidate in group {
+                if let ready = candidate {
+                    group.cancelAll()
+                    return ready
+                }
             }
+            return nil
         }
-        return nil
+    }
+
+    private func resolveViaDirectNative(
+        provider: String,
+        trackId: String,
+        track: CatalogTrack,
+        fallbackCover: String? = nil,
+        fallbackDurationMs: Int64 = 0
+    ) async -> OnlinePlaybackResolution? {
+        let routeKey = "direct:\(provider)"
+        let startedAt = monotonicMillis()
+        let effectiveDuration = track.durationMs > 0 ? track.durationMs : fallbackDurationMs
+        guard let raw = await directProviders.resolveDirect(
+            provider: provider,
+            trackId: trackId,
+            coverUrl: track.artworkUri ?? fallbackCover,
+            durationMs: effectiveDuration
+        ) else {
+            priority.failed(routeKey)
+            return nil
+        }
+        guard let probed = await probeAudioURL(url: raw.playbackUrl, durationMs: effectiveDuration, provider: provider) else {
+            priority.failed(routeKey)
+            return nil
+        }
+        priority.ready(routeKey, milliseconds: Double(max(1, monotonicMillis() - startedAt)))
+        return OnlinePlaybackResolution(
+            playbackUrl: probed.finalURL,
+            provider: raw.provider,
+            headers: raw.headers,
+            coverUrl: raw.coverUrl ?? track.artworkUri ?? fallbackCover,
+            durationMs: raw.durationMs ?? (effectiveDuration > 0 ? effectiveDuration : nil),
+            candidateKey: raw.candidateKey,
+            backupSourceName: raw.backupSourceName
+        )
     }
 
     private func resolveViaGDStudioDirect(
@@ -654,7 +937,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                     }
                 }
 
-                guard let normalized = normalizeOnlineMediaURL(rawAudioURL) else {
+                guard let normalized = normalizeAudioStreamURL(rawAudioURL) else {
                     outcome = rawAudioURL == nil ? "no-url" : "invalid-url"
                     continue
                 }
@@ -689,45 +972,130 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         return (nil, "unavailable", nil)
     }
 
-    /// Probes resolved stream URL using `Range: bytes=0-127`, validating up to 3 public HTTPS redirect hops
-    /// (upgrading `http://` redirects to `https://`), provider headers (`Referer`), audio MIME, and non-short-clip size.
+    /// Fast 2.0s streaming audio probe using `URLSession.bytes(for:)` + `Range: bytes=0-127`.
+    /// - Reads ONLY the first 16 bytes so CDNs that ignore `Range` never stall or fail with `.sizeExceeded`.
+    /// - For originally `http://` public China music CDN URLs (`sycdn.kuwo.cn`, `freetyst.nf.migu.cn`, `ws.stream.qqmusic.qq.com`, etc.),
+    ///   races `https://` at 0ms with a staggered `http://` fallback at 250ms (or immediately on HTTPS failure) — zero 2.0s port-443 blackhole stall!
     public func probeAudioURL(
         url initialURL: String,
         durationMs: Int64,
         provider: String = "online"
     ) async -> (finalURL: String, status: Int)? {
-        var current = initialURL
+        guard isPublicMediaStreamURL(initialURL) else { return nil }
+        let isOriginalHTTP = initialURL.lowercased().hasPrefix("http://")
+        guard isOriginalHTTP else {
+            return await probeSingleCandidate(url: initialURL, durationMs: durationMs, provider: provider)
+        }
+        let httpsCandidate = "https://" + initialURL.dropFirst(7)
+        let probed: ProbedStream? = await Self.racePinnedAndSpeculative(
+            delayMs: 250,
+            pinned: { [self] in
+                guard let hit = await self.probeSingleCandidate(url: httpsCandidate, durationMs: durationMs, provider: provider) else {
+                    return nil
+                }
+                return ProbedStream(finalURL: hit.finalURL, status: hit.status)
+            },
+            speculative: { [self] in
+                guard let hit = await self.probeSingleCandidate(url: initialURL, durationMs: durationMs, provider: provider) else {
+                    return nil
+                }
+                return ProbedStream(finalURL: hit.finalURL, status: hit.status)
+            }
+        )
+        return probed.map { ($0.finalURL, $0.status) }
+    }
+
+    public static func isValidProbedAudioSize(
+        status: Int,
+        contentRangeHeader: String?,
+        contentLengthHeader: String?,
+        durationMs: Int64
+    ) -> Bool {
+        guard durationMs > 0 else { return true }
+        // On HTTP 206 Partial Content, Content-Length is only the requested 128-byte range slice —
+        // NEVER treat a 206 Content-Length as the total file size when Content-Range total is unknown (`/*`).
+        let totalSize = parseContentRangeTotal(contentRangeHeader)
+            ?? (status == 200 ? contentLengthHeader.flatMap(Int64.init) : nil)
+            ?? 0
+        guard totalSize > 0 else { return true }
+        let minBytes = Int64(Double(durationMs) / 1000.0 * 4_000.0)
+        return totalSize >= minBytes
+    }
+
+    public static func isLikelyErrorBodyPayload(_ bytes: [UInt8]) -> Bool {
+        guard !bytes.isEmpty else { return true }
+        let prefix = String(decoding: bytes, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return prefix.hasPrefix("<!doc")
+            || prefix.hasPrefix("<html")
+            || prefix.hasPrefix("<xml")
+            || prefix.hasPrefix("<?xml")
+            || prefix.hasPrefix("{\"code\"")
+            || prefix.hasPrefix("{\"err")
+            || prefix.hasPrefix("{\"msg\"")
+            || prefix.hasPrefix("{\"status\"")
+    }
+
+    private func probeSingleCandidate(
+        url startURL: String,
+        durationMs: Int64,
+        provider: String
+    ) async -> (finalURL: String, status: Int)? {
+        var current = startURL
         var headers = playbackHeaders(for: provider)
         headers["Range"] = "bytes=0-127"
+        headers["User-Agent"] = DirectChinaProviders.desktopUserAgent
 
-        for _ in 0..<4 {
-            guard isPublicHTTPSURL(current), let parsed = URL(string: current) else { return nil }
+        for _ in 0..<3 {
+            if Task.isCancelled { return nil }
+            guard isPublicMediaStreamURL(current), let parsed = URL(string: current) else { return nil }
+            var request = URLRequest(url: parsed)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 2.0
+            for (k, v) in headers {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
             do {
-                let response = try await client.get(
-                    url: parsed,
-                    headers: headers,
-                    timeout: NetworkTimeoutBudget(connectMillis: 3_000, readMillis: 4_000, totalMillis: 7_000),
-                    maxBytes: 256 * 1024,
-                    maxRetries: 0
-                )
-                if [301, 302, 303, 307, 308].contains(response.status),
-                   let loc = response.redirectLocation,
+                let (bytes, rawResponse) = try await probeSession.bytes(for: request)
+                guard let http = rawResponse as? HTTPURLResponse else { return nil }
+                let status = http.statusCode
+                if [301, 302, 303, 307, 308].contains(status),
+                   let loc = http.value(forHTTPHeaderField: "Location"),
                    let nextURL = URL(string: loc, relativeTo: parsed)?.absoluteURL,
-                   let upgraded = normalizeOnlineMediaURL(nextURL.absoluteString) {
-                    current = upgraded
+                   let validated = normalizeAudioStreamURL(nextURL.absoluteString) {
+                    current = validated
                     continue
                 }
-                guard (200...299).contains(response.status) else { return nil }
-                let mime = response.contentType?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() ?? ""
-                let isAudioMime = mime.hasPrefix("audio/") || mime == "application/octet-stream" || mime == "binary/octet-stream" || mime.isEmpty
+                guard (200...299).contains(status) else { return nil }
+                let mime = http.value(forHTTPHeaderField: "Content-Type")?
+                    .split(separator: ";").first?
+                    .trimmingCharacters(in: .whitespaces).lowercased() ?? ""
+                let isAudioMime = mime.hasPrefix("audio/")
+                    || mime == "application/octet-stream"
+                    || mime == "binary/octet-stream"
+                    || mime == "application/ogg"
+                    || mime.isEmpty
                 guard isAudioMime else { return nil }
-                let totalSize = response.contentRangeLength ?? response.contentLength ?? Int64(response.data.count)
-                if durationMs > 0 && totalSize > 0 {
-                    let minBytes = Int64(Double(durationMs) / 1000.0 * 4_000.0)
-                    if totalSize < minBytes { return nil } // Reject 30s VIP preview clips.
+
+                guard Self.isValidProbedAudioSize(
+                    status: status,
+                    contentRangeHeader: http.value(forHTTPHeaderField: "Content-Range"),
+                    contentLengthHeader: http.value(forHTTPHeaderField: "Content-Length"),
+                    durationMs: durationMs
+                ) else {
+                    return nil
                 }
-                guard response.data.count >= 16 else { return nil }
-                return (current, response.status)
+
+                // Read ONLY 16 bytes from the stream and stop immediately (zero full-file download).
+                var headBytes: [UInt8] = []
+                headBytes.reserveCapacity(16)
+                for try await byte in bytes {
+                    headBytes.append(byte)
+                    if headBytes.count >= 16 { break }
+                }
+                guard headBytes.count >= 16, !Self.isLikelyErrorBodyPayload(headBytes) else { return nil }
+                return (current, status)
             } catch {
                 return nil
             }
@@ -735,32 +1103,127 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         return nil
     }
 
+    private static func parseContentRangeTotal(_ header: String?) -> Int64? {
+        guard let header, let slash = header.lastIndex(of: "/") else { return nil }
+        let suffix = header[header.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+        return Int64(suffix)
+    }
+
+    private static let playbackHardVersionRegex = try! NSRegularExpression(
+        pattern: #"(?:\b(?:live|karaoke|instrumental|remix|sped\s*up|slowed|acoustic|cover|tribute|demo|dj)\b|伴奏|纯音乐|消音|翻唱|致敬|现场版?|演唱版?|原声伴奏)"#,
+        options: .caseInsensitive
+    )
+
+    private static func playbackHardVersionTokens(_ title: String) -> Set<String> {
+        let normalized = title.precomposedStringWithCompatibilityMapping.lowercased()
+        let range = NSRange(normalized.startIndex..<normalized.endIndex, in: normalized)
+        var out: Set<String> = []
+        for match in playbackHardVersionRegex.matches(in: normalized, range: range) {
+            guard let r = Range(match.range, in: normalized) else { continue }
+            let token = String(normalized[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            switch token {
+            case "现场", "现场版", "演唱", "演唱版": out.insert("live")
+            case "伴奏", "纯音乐", "消音", "原声伴奏", "karaoke": out.insert("instrumental")
+            case "翻唱", "致敬", "tribute": out.insert("cover")
+            default: out.insert(token)
+            }
+        }
+        return out
+    }
+
+    /// Strict cross-platform playback candidate scorer:
+    /// - Rejects cover/tribute noise unless requested
+    /// - Rejects hard version mismatches (`Live`/`Remix`/`DJ`/`伴奏`/`纯音乐`/`现场版`)
+    /// - Strictly requires `sameArtistEntity` when `requested.artist` is known (never plays the wrong singer!)
+    public static func scorePlaybackCandidate(
+        requested: CatalogTrack,
+        candidateTitle: String,
+        candidateArtist: String,
+        candidateAlbum: String = "",
+        candidateDurationMs: Int64 = 0,
+        candidateProvider: String = "",
+        hasDirectAudio: Bool = false
+    ) -> Int? {
+        let localWantsCover = isCoverOrTributeNoise(title: requested.title, album: requested.album, artist: requested.artist)
+        if !localWantsCover && isCoverOrTributeNoise(title: candidateTitle, album: candidateAlbum, artist: candidateArtist) {
+            return nil
+        }
+
+        // Reject hard version mismatches (e.g. Live / Remix / DJ / 伴奏 when original studio track was requested).
+        let reqVersions = playbackHardVersionTokens(requested.title)
+        let candVersions = playbackHardVersionTokens(candidateTitle)
+        if reqVersions != candVersions {
+            return nil
+        }
+
+        let targetTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(requested.title))
+        let hitTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(candidateTitle))
+        guard !targetTitle.isEmpty, !hitTitle.isEmpty else { return nil }
+
+        var score = 0
+        if hitTitle == targetTitle {
+            score += 50
+        } else if hitTitle.contains(targetTitle) || targetTitle.contains(hitTitle) {
+            score += 24
+        } else {
+            return nil
+        }
+
+        if let targetArtist = usefulTag(requested.artist) {
+            guard sameArtistEntity(targetArtist, candidateArtist) else { return nil }
+            if let artistScore = artistMatchScore(targetArtist, candidateArtist) {
+                score += artistScore + 16
+            } else {
+                score += 24
+            }
+        }
+
+        if requested.durationMs > 0 && candidateDurationMs > 0 {
+            let diff = abs(requested.durationMs - candidateDurationMs)
+            if diff > 12_000 { return nil }
+            if diff <= 3_000 { score += 14 }
+            else if diff <= 8_000 { score += 8 }
+        }
+        if hasDirectAudio { score += 6 }
+        if normalizeOnlineProvider(candidateProvider) == normalizeOnlineProvider(requested.provider) { score += 10 }
+        return score >= 44 ? score : nil
+    }
+
+    private func rankDirectHits(_ hits: [DirectChinaTrack], for track: CatalogTrack) -> [DirectChinaTrack] {
+        hits.compactMap { hit -> (DirectChinaTrack, Int)? in
+            guard let score = Self.scorePlaybackCandidate(
+                requested: track,
+                candidateTitle: hit.title,
+                candidateArtist: hit.artist,
+                candidateAlbum: hit.album,
+                candidateDurationMs: hit.durationMs,
+                candidateProvider: hit.provider,
+                hasDirectAudio: hit.directAudioUrl != nil
+            ) else {
+                return nil
+            }
+            return (hit, score)
+        }
+        .sorted { $0.1 > $1.1 }
+        .map(\.0)
+    }
+
     // MARK: - Helpers
 
     private func rankSearchHits(_ hits: [GDStudioTrack], for track: CatalogTrack) -> [GDStudioTrack] {
-        let localWantsCover = isCoverOrTributeNoise(title: track.title, album: track.album, artist: track.artist)
-        let targetTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(track.title))
-        let targetArtist = usefulTag(track.artist)
-
-        return hits.compactMap { hit -> (GDStudioTrack, Int)? in
-            if !localWantsCover && isCoverOrTributeNoise(title: hit.title, album: hit.album, artist: hit.artist) {
+        hits.compactMap { hit -> (GDStudioTrack, Int)? in
+            guard let score = Self.scorePlaybackCandidate(
+                requested: track,
+                candidateTitle: hit.title,
+                candidateArtist: hit.artist,
+                candidateAlbum: hit.album,
+                candidateDurationMs: 0,
+                candidateProvider: hit.provider,
+                hasDirectAudio: false
+            ) else {
                 return nil
             }
-            let hitTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(hit.title))
-            var score = 0
-            if hitTitle == targetTitle { score += 50 }
-            else if !targetTitle.isEmpty && (hitTitle.contains(targetTitle) || targetTitle.contains(hitTitle)) { score += 24 }
-            else { return nil }
-
-            if let targetArtist {
-                if let artistScore = artistMatchScore(targetArtist, hit.artist) {
-                    score += artistScore + 16
-                } else {
-                    score -= 10
-                }
-            }
-            if hit.provider == normalizeOnlineProvider(track.provider) { score += 12 }
-            return score >= 44 ? (hit, score) : nil
+            return (hit, score)
         }
         .sorted { $0.1 > $1.1 }
         .map(\.0)
@@ -804,9 +1267,14 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
     }
 
     private func sameNormalizedTitle(_ a: String, _ b: String) -> Bool {
-        let na = a.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCompatibilityMapping.lowercased()
-        let nb = b.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCompatibilityMapping.lowercased()
-        return !na.isEmpty && na == nb
+        let normA = normalizeTrackTag(a)
+        let normB = normalizeTrackTag(b)
+        if normB.isEmpty { return true }
+        guard !normA.isEmpty else { return false }
+        if normA == normB { return true }
+        let baseA = normalizeTrackTag(stripTitleBracketsAndSuffixes(a))
+        let baseB = normalizeTrackTag(stripTitleBracketsAndSuffixes(b))
+        return !baseA.isEmpty && baseA == baseB
     }
 
     private func parseCustomJSONSourceGroup(_ json: [String: Any], subscription: String?) throws -> SourceGroup {

@@ -84,6 +84,31 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.preferredLanguage = preferredLanguage
         self.onlineQuality = onlineQuality
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case themeMode, liquidGlassEnabled, reduceAnimations, onlineMaterialsEnabled, autoEnrichmentEnabled
+        case amllLyricsEnabled, netEaseLyricsEnabled, qqLyricsEnabled, lrcLibLyricsEnabled, unisonLyricsEnabled
+        case lyricFontSizePt, lyricOffsetMs, audioCacheLimitGB, preferredLanguage, onlineQuality
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.themeMode = try c.decodeIfPresent(PrismThemeMode.self, forKey: .themeMode) ?? .dark
+        self.liquidGlassEnabled = try c.decodeIfPresent(Bool.self, forKey: .liquidGlassEnabled) ?? true
+        self.reduceAnimations = try c.decodeIfPresent(Bool.self, forKey: .reduceAnimations) ?? false
+        self.onlineMaterialsEnabled = try c.decodeIfPresent(Bool.self, forKey: .onlineMaterialsEnabled) ?? true
+        self.autoEnrichmentEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoEnrichmentEnabled) ?? true
+        self.amllLyricsEnabled = try c.decodeIfPresent(Bool.self, forKey: .amllLyricsEnabled) ?? true
+        self.netEaseLyricsEnabled = try c.decodeIfPresent(Bool.self, forKey: .netEaseLyricsEnabled) ?? true
+        self.qqLyricsEnabled = try c.decodeIfPresent(Bool.self, forKey: .qqLyricsEnabled) ?? true
+        self.lrcLibLyricsEnabled = try c.decodeIfPresent(Bool.self, forKey: .lrcLibLyricsEnabled) ?? true
+        self.unisonLyricsEnabled = try c.decodeIfPresent(Bool.self, forKey: .unisonLyricsEnabled) ?? true
+        self.lyricFontSizePt = LyricSizeConstraints.clamp(try c.decodeIfPresent(Int.self, forKey: .lyricFontSizePt) ?? LyricSizeConstraints.defaultPt)
+        self.lyricOffsetMs = min(max(try c.decodeIfPresent(Int64.self, forKey: .lyricOffsetMs) ?? 0, -15_000), 15_000)
+        self.audioCacheLimitGB = min(max(try c.decodeIfPresent(Double.self, forKey: .audioCacheLimitGB) ?? 2.0, 0.25), 16.0)
+        self.preferredLanguage = try c.decodeIfPresent(String.self, forKey: .preferredLanguage) ?? "zh-Hans"
+        self.onlineQuality = try c.decodeIfPresent(OnlineQualityPreference.self, forKey: .onlineQuality) ?? .high320
+    }
 }
 
 // MARK: - Diagnostics Models

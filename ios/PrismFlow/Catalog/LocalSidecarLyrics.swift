@@ -407,11 +407,16 @@ public enum LocalSidecarLyricsReader {
             return LocalLyricText()
         }
 
+        let audioCanonical = SandboxPathRebaser.canonicalFilePath(for: audioURL)
         let children: [SidecarChild] = contents.prefix(10_000).map { url in
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            return SidecarChild(id: url.path, name: url.lastPathComponent, isDirectory: isDir)
+            return SidecarChild(
+                id: SandboxPathRebaser.canonicalFilePath(for: url),
+                name: url.lastPathComponent,
+                isDirectory: isDir
+            )
         }
-        let candidates = SidecarSelector.selectLyricChildren(audioId: audioURL.path, children: children)
+        let candidates = SidecarSelector.selectLyricChildren(audioId: audioCanonical, children: children)
 
         var best = LocalLyricText()
         for candidate in candidates {
@@ -447,11 +452,16 @@ public enum LocalSidecarLyricsReader {
             return nil
         }
 
+        let audioCanonical = SandboxPathRebaser.canonicalFilePath(for: audioURL)
         let children: [SidecarChild] = contents.prefix(10_000).map { url in
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            return SidecarChild(id: url.path, name: url.lastPathComponent, isDirectory: isDir)
+            return SidecarChild(
+                id: SandboxPathRebaser.canonicalFilePath(for: url),
+                name: url.lastPathComponent,
+                isDirectory: isDir
+            )
         }
-        guard let first = SidecarSelector.selectArtworkChildren(audioId: audioURL.path, children: children).first else {
+        guard let first = SidecarSelector.selectArtworkChildren(audioId: audioCanonical, children: children).first else {
             return nil
         }
         return URL(fileURLWithPath: first.id)

@@ -26,10 +26,12 @@ public struct LocalAudioContainerInfo: Equatable, Sendable {
 /// magic-byte container sniffing, CoreAudio AVAudioPlayer fallback, and 120Hz-friendly decoupled progress publishing.
 @MainActor
 public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlayerDelegate {
-    /// Holds non-MainActor teardown state so `deinit` is 100% safe under Swift 5.9 and Swift 6.2 / Xcode 26.
+    /// Holds non-MainActor teardown state so `deinit` is 100% safe under Swift 5.9 and Swift 6.3 / Xcode 26.
     private final class TeardownState: @unchecked Sendable {
         let lock = NSLock()
         weak var player: AVPlayer?
+        weak var audioCache: AudioCacheManager?
+        var activeCachedRemoteURL: URL?
         var timeObserverToken: Any?
         var itemStatusObservation: NSKeyValueObservation?
         var itemBufferEmptyObservation: NSKeyValueObservation?
@@ -38,10 +40,11 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         var itemFailObserver: NSObjectProtocol?
         var interruptionObserver: NSObjectProtocol?
         var routeChangeObserver: NSObjectProtocol?
+        var remoteCommandTargets: [(command: MPRemoteCommand, target: Any)] = []
         var artworkLoadTask: Task<Void, Never>?
         var activeScopedURLs: [URL] = []
         var fallbackAudioPlayer: AVAudioPlayer?
-        var fallbackTimer: Timer?
+        var fallbackTimer: DispatchSourceTimer?
 
         func stopFallbackPlayer() {
             lock.lock()
@@ -49,13 +52,15 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             let fbPlayer = fallbackAudioPlayer; fallbackAudioPlayer = nil
             lock.unlock()
 
-            timer?.invalidate()
+            timer?.cancel()
             fbPlayer?.delegate = nil
             fbPlayer?.stop()
         }
 
-        func cleanupItemObservers() {
-            stopFallbackPlayer()
+        func cleanupItemObservers(stopFallback: Bool = true) {
+            if stopFallback {
+                stopFallbackPlayer()
+            }
             lock.lock()
             let sObs = itemStatusObservation; itemStatusObservation = nil
             let bObs = itemBufferEmptyObservation; itemBufferEmptyObservation = nil
@@ -79,6 +84,17 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             for u in previous { u.stopAccessingSecurityScopedResource() }
         }
 
+        func replaceCachedRemoteURL(_ url: URL?) {
+            lock.lock()
+            let previous = activeCachedRemoteURL
+            let cache = audioCache
+            activeCachedRemoteURL = url
+            lock.unlock()
+            if let previous, let cache {
+                cache.releaseLease(for: previous)
+            }
+        }
+
         func setArtworkTask(_ task: Task<Void, Never>?) {
             lock.lock()
             let previous = artworkLoadTask
@@ -88,15 +104,17 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
 
         func teardownAll() {
-            cleanupItemObservers()
+            cleanupItemObservers(stopFallback: true)
             setArtworkTask(nil)
             replaceScopedURLs([])
+            replaceCachedRemoteURL(nil)
 
             lock.lock()
             let currentPlayer = player
             let token = timeObserverToken; timeObserverToken = nil
             let intObs = interruptionObserver; interruptionObserver = nil
             let routeObs = routeChangeObserver; routeChangeObserver = nil
+            let remoteTargets = remoteCommandTargets; remoteCommandTargets = []
             lock.unlock()
 
             if let token, let currentPlayer {
@@ -104,8 +122,13 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             }
             if let intObs { NotificationCenter.default.removeObserver(intObs) }
             if let routeObs { NotificationCenter.default.removeObserver(routeObs) }
+            for entry in remoteTargets {
+                entry.command.removeTarget(entry.target)
+            }
         }
     }
+
+    public static let remotePreferredForwardBufferDuration: TimeInterval = 1.5
 
     private let player = AVPlayer()
     private let queueManager: PlaybackQueueManager
@@ -116,10 +139,11 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     private let progressSubject: CurrentValueSubject<PlaybackProgressSnapshot, Never>
     private let teardown = TeardownState()
 
-    private var activeCachedRemoteURL: URL?
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var nowPlayingArtworkKey: String?
+    private var isUserPlayingIntent = false
     private var shouldResumeAfterInterruption = false
+    private var pendingSeekMs: Int64?
     private var lastStartedEventTrackId: String?
     private var lastStartedEventUptime: TimeInterval = 0
     private var currentLoadToken = UUID()
@@ -178,6 +202,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         super.init()
 
         teardown.player = player
+        teardown.audioCache = audioCache as? AudioCacheManager
         player.automaticallyWaitsToMinimizeStalling = true
         configureAudioSession()
         configureRemoteCommands()
@@ -226,10 +251,22 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func play() {
+        isUserPlayingIntent = true
         if let fbPlayer = activeFallbackPlayer() {
             activateAudioSession()
-            fbPlayer.play()
+            let started = fbPlayer.play()
             let posMs = Int64(max(0, fbPlayer.currentTime) * 1000.0)
+            if !started {
+                isUserPlayingIntent = false
+                publishState { s in
+                    s.isPlaying = false
+                    s.positionMs = posMs
+                    s.error = "无法启动本地音频播放"
+                }
+                publishProgress(positionMs: posMs, durationMs: state.durationMs, isPlaying: false)
+                diagnostics?.record(.playbackError)
+                return
+            }
             publishState { s in
                 s.isPlaying = true
                 s.positionMs = posMs
@@ -239,7 +276,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             updateNowPlayingInfo()
             return
         }
-        if player.currentItem == nil, queueManager.currentTrack != nil {
+        if (player.currentItem == nil || player.currentItem?.status == .failed), queueManager.currentTrack != nil {
             loadCurrentItem(autoPlay: true, seekToMs: progress.positionMs, customHeaders: [:])
             return
         }
@@ -255,6 +292,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func pause() {
+        isUserPlayingIntent = false
         if let fbPlayer = activeFallbackPlayer() {
             fbPlayer.pause()
             let posMs = Int64(max(0, fbPlayer.currentTime) * 1000.0)
@@ -279,11 +317,17 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func stop() {
+        isUserPlayingIntent = false
+        shouldResumeAfterInterruption = false
+        pendingSeekMs = nil
+        currentLoadToken = UUID()
         player.pause()
         player.replaceCurrentItem(with: nil)
-        teardown.cleanupItemObservers()
+        teardown.cleanupItemObservers(stopFallback: true)
         teardown.setArtworkTask(nil)
         releaseActiveResources()
+        nowPlayingArtwork = nil
+        nowPlayingArtworkKey = nil
         queueManager.clear()
         lastStartedEventTrackId = nil
         lastStartedEventUptime = 0
@@ -300,14 +344,16 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             s.canSkipNext = false
         }
         publishProgress(positionMs: 0, durationMs: 0, isPlaying: false)
+        updateRemoteCommandAvailability()
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
     public func seek(to positionMs: Int64) {
         let clamped = max(0, positionMs)
+        pendingSeekMs = nil
         if let fbPlayer = activeFallbackPlayer() {
             let maxSec = max(0, fbPlayer.duration)
-            let targetSec = min(Double(clamped) / 1000.0, maxSec > 0 ? maxSec : Double(clamped) / 1000.0)
+            let targetSec = maxSec > 0 ? min(Double(clamped) / 1000.0, maxSec) : Double(clamped) / 1000.0
             fbPlayer.currentTime = targetSec
             publishProgress(positionMs: clamped, durationMs: state.durationMs, isPlaying: fbPlayer.isPlaying)
             publishState { s in
@@ -315,6 +361,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             }
             updateNowPlayingInfo()
             return
+        }
+        if player.currentItem?.status != .readyToPlay {
+            pendingSeekMs = clamped
         }
         let target = CMTime(value: clamped, timescale: 1000)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -378,7 +427,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             return
         }
         if removedCurrent {
-            loadCurrentItem(autoPlay: state.isPlaying, seekToMs: 0, customHeaders: [:])
+            loadCurrentItem(autoPlay: isUserPlayingIntent, seekToMs: 0, customHeaders: [:])
         } else {
             syncQueueFlags()
         }
@@ -418,7 +467,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         syncQueueFlags()
         if queueManager.currentTrack?.id == track.id {
             updateNowPlayingInfo()
-            loadNowPlayingArtwork(for: track)
+            loadNowPlayingArtwork(for: track, forceReload: true)
         }
     }
 
@@ -437,20 +486,35 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     // MARK: - Item Loading & Observers
 
     private func loadCurrentItem(autoPlay: Bool, seekToMs: Int64, customHeaders: [String: String]) {
-        teardown.cleanupItemObservers()
+        // Immediately stop any previous audio source so old audio can NEVER keep playing on early failure
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        teardown.cleanupItemObservers(stopFallback: true)
         releaseActiveResources()
 
         let loadToken = UUID()
         currentLoadToken = loadToken
+        isUserPlayingIntent = autoPlay
+        pendingSeekMs = seekToMs > 0 ? seekToMs : nil
 
         guard let track = queueManager.currentTrack,
               let sourceURL = Self.parseTrackURL(track.uri) else {
+            isUserPlayingIntent = false
+            pendingSeekMs = nil
             publishState { s in
+                s.queue = queueManager.queue
+                s.currentIndex = queueManager.currentIndex
+                s.positionMs = 0
+                s.durationMs = 0
                 s.isPlaying = false
                 s.isBuffering = false
+                s.canSeek = false
+                s.canSkipPrevious = queueManager.canSkipPrevious
+                s.canSkipNext = queueManager.canSkipNext
                 s.error = "无法解析音频地址"
             }
             publishProgress(positionMs: 0, durationMs: 0, isPlaying: false)
+            updateNowPlayingInfo()
             diagnostics?.record(.mediaUnavailable)
             return
         }
@@ -470,20 +534,29 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
             if !FileManager.default.fileExists(atPath: playbackURL.path) {
                 let ext = playbackURL.pathExtension.lowercased()
+                releaseActiveResources()
+                isUserPlayingIntent = false
+                pendingSeekMs = nil
                 diagnostics?.recordMessage(category: "Playback", message: "Local file missing before AVPlayer load (ext=\(ext))")
                 diagnostics?.record(.mediaUnavailable)
                 publishState { s in
                     s.queue = queueManager.queue
                     s.currentIndex = queueManager.currentIndex
+                    s.positionMs = 0
+                    s.durationMs = track.durationMs
                     s.isPlaying = false
                     s.isBuffering = false
+                    s.canSeek = false
+                    s.canSkipPrevious = queueManager.canSkipPrevious
+                    s.canSkipNext = queueManager.canSkipNext
                     s.error = "本地音频文件不可访问，请重新导入该文件或文件夹"
                 }
                 publishProgress(positionMs: 0, durationMs: track.durationMs, isPlaying: false)
+                updateNowPlayingInfo()
                 return
             }
 
-            // Sniff first 16 bytes for container/extension mismatch (e.g. MP3/FLAC/WAV named .m4a)
+            // Sniff first bytes for container/extension mismatch (e.g. MP3/FLAC/WAV named .m4a)
             let sniffed = Self.resolveFormatCorrectedURL(for: playbackURL)
             playbackURL = sniffed.url
             if let fromExt = sniffed.correctedFrom, let toExt = sniffed.correctedTo {
@@ -494,7 +567,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 playbackURL = cached
                 if let concreteCache = cache as? AudioCacheManager {
                     concreteCache.acquireLease(for: sourceURL)
-                    activeCachedRemoteURL = sourceURL
+                    teardown.replaceCachedRemoteURL(sourceURL)
                 }
             }
         }
@@ -515,19 +588,26 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
 
         let item = AVPlayerItem(asset: asset)
+        let isRemote = !playbackURL.isFileURL
+        if isRemote {
+            item.preferredForwardBufferDuration = Self.remotePreferredForwardBufferDuration
+            item.canUseNetworkResourcesForLiveStreamingWhilePaused = false
+        }
         observePlayerItem(
             item,
             loadToken: loadToken,
             fileExt: playbackURL.isFileURL ? playbackURL.pathExtension.lowercased() : "remote",
-            localPlaybackURL: playbackURL.isFileURL ? playbackURL : nil,
-            seekToMs: seekToMs,
-            autoPlay: autoPlay
+            localPlaybackURL: playbackURL.isFileURL ? playbackURL : nil
         )
         player.replaceCurrentItem(with: item)
 
         if seekToMs > 0 {
             let target = CMTime(value: seekToMs, timescale: 1000)
             player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+
+        if autoPlay {
+            player.play()
         }
 
         publishProgress(positionMs: seekToMs, durationMs: track.durationMs, isPlaying: autoPlay)
@@ -537,7 +617,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             s.positionMs = seekToMs
             s.durationMs = track.durationMs
             s.isPlaying = autoPlay
-            s.isBuffering = !playbackURL.isFileURL
+            s.isBuffering = isRemote
             s.shuffleEnabled = queueManager.shuffleEnabled
             s.repeatMode = queueManager.repeatMode
             s.error = nil
@@ -547,7 +627,6 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
 
         if autoPlay {
-            player.play()
             let now = ProcessInfo.processInfo.systemUptime
             if lastStartedEventTrackId != track.id || (now - lastStartedEventUptime) >= 0.5 {
                 lastStartedEventTrackId = track.id
@@ -557,17 +636,15 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
 
         updateNowPlayingInfo()
-        loadNowPlayingArtwork(for: track)
-        saveSnapshot()
+        loadNowPlayingArtwork(for: track, forceReload: false)
+        queueManager.saveSnapshotAsync(positionMs: seekToMs)
     }
 
     private func observePlayerItem(
         _ item: AVPlayerItem,
         loadToken: UUID,
         fileExt: String,
-        localPlaybackURL: URL?,
-        seekToMs: Int64,
-        autoPlay: Bool
+        localPlaybackURL: URL?
     ) {
         let statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
@@ -578,10 +655,19 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                     let resolvedDuration: Int64 = (seconds.isFinite && seconds > 0)
                         ? Int64(seconds * 1000.0)
                         : self.state.durationMs
+                    if let deferredSeek = self.pendingSeekMs, deferredSeek > 0 {
+                        self.pendingSeekMs = nil
+                        let target = CMTime(value: deferredSeek, timescale: 1000)
+                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                    }
+                    if self.isUserPlayingIntent && item.isPlaybackLikelyToKeepUp &&
+                        self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                        self.player.playImmediately(atRate: 1.0)
+                    }
                     self.publishProgress(
                         positionMs: self.progress.positionMs,
                         durationMs: resolvedDuration,
-                        isPlaying: self.state.isPlaying
+                        isPlaying: self.isUserPlayingIntent
                     )
                     self.publishState { s in
                         s.durationMs = resolvedDuration
@@ -594,14 +680,12 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                     if let localURL = localPlaybackURL,
                        self.tryEngageFallbackAudioPlayer(
                            url: localURL,
-                           seekToMs: seekToMs,
-                           autoPlay: autoPlay,
-                           loadToken: loadToken,
                            avPlayerError: item.error,
                            fileExt: fileExt
                        ) {
                         return
                     }
+                    self.isUserPlayingIntent = false
                     let errorDetail = Self.describePlayerError(item.error, fileExt: fileExt, localURL: localPlaybackURL)
                     let message = item.error?.localizedDescription ?? "音频加载失败"
                     self.publishProgress(
@@ -614,6 +698,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                         s.isBuffering = false
                         s.error = message
                     }
+                    self.updateNowPlayingInfo()
                     self.diagnostics?.recordMessage(category: "PlaybackError", message: errorDetail)
                     self.diagnostics?.record(.playbackError)
                 case .unknown:
@@ -626,7 +711,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
         let bufferEmptyObs = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
-                guard let self, self.currentLoadToken == loadToken else { return }
+                guard let self, self.currentLoadToken == loadToken, self.activeFallbackPlayer() == nil else { return }
                 let empty = item.isPlaybackBufferEmpty
                 if self.state.isBuffering != empty {
                     self.publishState { s in
@@ -638,7 +723,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
         let keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
-                guard let self, self.currentLoadToken == loadToken else { return }
+                guard let self, self.currentLoadToken == loadToken, self.activeFallbackPlayer() == nil else { return }
                 if item.isPlaybackLikelyToKeepUp && self.state.isBuffering {
                     self.publishState { s in
                         s.isBuffering = false
@@ -652,8 +737,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             object: item,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.currentLoadToken == loadToken else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.currentLoadToken == loadToken, self.activeFallbackPlayer() == nil else { return }
                 self.handleTrackEnded()
             }
         }
@@ -663,9 +748,10 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             object: item,
             queue: .main
         ) { [weak self] note in
-            Task { @MainActor [weak self] in
-                guard let self, self.currentLoadToken == loadToken else { return }
-                let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            MainActor.assumeIsolated {
+                guard let self, self.currentLoadToken == loadToken, self.activeFallbackPlayer() == nil else { return }
+                self.isUserPlayingIntent = false
                 let detail = Self.describePlayerError(err, fileExt: fileExt, localURL: localPlaybackURL)
                 self.publishProgress(
                     positionMs: self.progress.positionMs,
@@ -677,6 +763,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                     s.isBuffering = false
                     s.error = err?.localizedDescription ?? "播放中断"
                 }
+                self.updateNowPlayingInfo()
                 self.diagnostics?.recordMessage(category: "PlaybackError", message: detail)
                 self.diagnostics?.record(.playbackError)
             }
@@ -698,6 +785,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             return
         }
         guard queueManager.advanceNext(manual: false) != nil else {
+            isUserPlayingIntent = false
             publishProgress(positionMs: state.durationMs, durationMs: state.durationMs, isPlaying: false)
             publishState { s in
                 s.isPlaying = false
@@ -711,17 +799,14 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     private func releaseActiveResources() {
         teardown.replaceScopedURLs([])
-        if let remote = activeCachedRemoteURL, let concreteCache = audioCache as? AudioCacheManager {
-            concreteCache.releaseLease(for: remote)
-            activeCachedRemoteURL = nil
-        }
+        teardown.replaceCachedRemoteURL(nil)
     }
 
     private func installTimeObserver() {
         let interval = CMTime(value: 200, timescale: 1000) // 200ms cadence for word-by-word lyrics
         let token = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.activeFallbackPlayer() == nil, self.player.currentItem != nil else { return }
                 let seconds = CMTimeGetSeconds(time)
                 guard seconds.isFinite && seconds >= 0 else { return }
                 let posMs = Int64(seconds * 1000.0)
@@ -780,7 +865,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             object: AVAudioSession.sharedInstance(),
             queue: .main
         ) { [weak self] notification in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleInterruption(notification)
             }
         }
@@ -790,7 +875,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             object: AVAudioSession.sharedInstance(),
             queue: .main
         ) { [weak self] notification in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 self?.handleRouteChange(notification)
             }
         }
@@ -811,15 +896,16 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
         switch type {
         case .began:
-            shouldResumeAfterInterruption = state.isPlaying
+            shouldResumeAfterInterruption = isUserPlayingIntent || state.isPlaying
             pause()
         case .ended:
             let optionsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
-            if shouldResumeAfterInterruption && options.contains(.shouldResume) {
+            let shouldResume = shouldResumeAfterInterruption
+            shouldResumeAfterInterruption = false
+            if shouldResume && options.contains(.shouldResume) {
                 play()
             }
-            shouldResumeAfterInterruption = false
         @unknown default:
             break
         }
@@ -841,49 +927,62 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
+        var targets: [(command: MPRemoteCommand, target: Any)] = []
 
         center.playCommand.isEnabled = true
-        center.playCommand.addTarget { [weak self] _ in
+        targets.append((center.playCommand, center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.play() }
             return .success
-        }
+        }))
 
         center.pauseCommand.isEnabled = true
-        center.pauseCommand.addTarget { [weak self] _ in
+        targets.append((center.pauseCommand, center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.pause() }
             return .success
-        }
+        }))
 
         center.togglePlayPauseCommand.isEnabled = true
-        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+        targets.append((center.togglePlayPauseCommand, center.togglePlayPauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.togglePlayPause() }
             return .success
-        }
+        }))
 
-        center.nextTrackCommand.isEnabled = true
-        center.nextTrackCommand.addTarget { [weak self] _ in
+        center.nextTrackCommand.isEnabled = false
+        targets.append((center.nextTrackCommand, center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.next() }
             return .success
-        }
+        }))
 
-        center.previousTrackCommand.isEnabled = true
-        center.previousTrackCommand.addTarget { [weak self] _ in
+        center.previousTrackCommand.isEnabled = false
+        targets.append((center.previousTrackCommand, center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.previous() }
             return .success
-        }
+        }))
 
-        center.changePlaybackPositionCommand.isEnabled = true
-        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+        center.changePlaybackPositionCommand.isEnabled = false
+        targets.append((center.changePlaybackPositionCommand, center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
                 return .commandFailed
             }
             let targetMs = Int64(positionEvent.positionTime * 1000.0)
             Task { @MainActor in self?.seek(to: targetMs) }
             return .success
-        }
+        }))
+
+        teardown.lock.lock()
+        teardown.remoteCommandTargets = targets
+        teardown.lock.unlock()
+    }
+
+    private func updateRemoteCommandAvailability() {
+        let center = MPRemoteCommandCenter.shared()
+        center.nextTrackCommand.isEnabled = state.canSkipNext
+        center.previousTrackCommand.isEnabled = state.canSkipPrevious
+        center.changePlaybackPositionCommand.isEnabled = state.canSeek && state.durationMs > 0
     }
 
     private func updateNowPlayingInfo() {
+        updateRemoteCommandAvailability()
         guard let track = queueManager.currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
@@ -904,27 +1003,38 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
-    private func loadNowPlayingArtwork(for track: PlaybackTrack) {
+    private func loadNowPlayingArtwork(for track: PlaybackTrack, forceReload: Bool) {
         #if canImport(UIKit)
         let key = track.artworkUri ?? track.id
-        if nowPlayingArtworkKey == key && nowPlayingArtwork != nil { return }
+        if !forceReload && nowPlayingArtworkKey == key && nowPlayingArtwork != nil { return }
         nowPlayingArtworkKey = key
         nowPlayingArtwork = nil
         teardown.setArtworkTask(nil)
 
         guard let artString = track.artworkUri, let url = Self.parseTrackURL(artString) else { return }
-        let task = Task { [weak self] in
+        let fileAccess: (url: URL, scopedRoots: [URL])?
+        if url.isFileURL {
+            fileAccess = resolvedAccessProvider?(url) ?? (url, url.startAccessingSecurityScopedResource() ? [url] : [])
+        } else {
+            fileAccess = nil
+        }
+        let task = Task.detached(priority: .utility) { [weak self] in
             let data: Data?
-            if url.isFileURL {
-                data = try? Data(contentsOf: url)
+            if let access = fileAccess {
+                defer {
+                    for root in access.scopedRoots { root.stopAccessingSecurityScopedResource() }
+                }
+                data = try? Data(contentsOf: access.url)
             } else {
-                data = try? await URLSession.shared.data(from: url).0
+                var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 5.0)
+                req.setValue("Mozilla/5.0 PrismFlow/1.0", forHTTPHeaderField: "User-Agent")
+                data = try? await URLSession.shared.data(for: req).0
             }
             guard !Task.isCancelled, let data, let image = UIImage(data: data) else { return }
-            let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-            await MainActor.run {
+            let size = image.size
+            await MainActor.run { [weak self] in
                 guard let self, self.nowPlayingArtworkKey == key else { return }
-                self.nowPlayingArtwork = artwork
+                self.nowPlayingArtwork = MPMediaItemArtwork(boundsSize: size) { _ in image }
                 self.updateNowPlayingInfo()
             }
         }
@@ -934,24 +1044,11 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     // MARK: - Helpers
 
-    private static func parseTrackURL(_ uriString: String) -> URL? {
-        let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("/") {
-            return URL(fileURLWithPath: trimmed)
-        }
-        if let parsed = URL(string: trimmed) {
-            return parsed
-        }
-        if trimmed.hasPrefix("file://") {
-            let stripped = String(trimmed.dropFirst("file://".count))
-            let decoded = stripped.removingPercentEncoding ?? stripped
-            return URL(fileURLWithPath: decoded)
-        }
-        return nil
+    nonisolated private static func parseTrackURL(_ uriString: String) -> URL? {
+        SandboxPathRebaser.parseFileURL(uriString)
     }
 
-    private static func describePlayerError(
+    nonisolated private static func describePlayerError(
         _ error: Error?,
         fileExt: String,
         localURL: URL? = nil,
@@ -1007,7 +1104,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
         if bytes.count >= 12 &&
             bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
-            bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x56 && bytes[11] == 0x45 { // RIFF..WAVE
+            bytes[8] == 0x57 && bytes[9] == 0x41 && bytes[10] == 0x56 && bytes[11] == 0x45 { // RIFF..WAVE
             return ("wav", nil)
         }
         if bytes.count >= 12 &&
@@ -1040,7 +1137,35 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
         defer { try? handle.close() }
         let header = (try? handle.read(upToCount: 16)) ?? Data()
-        let detected = detectContainer(from: header)
+        var detected = detectContainer(from: header)
+
+        // Real-world FLAC / AAC files frequently carry a prepended ID3v2 tag.
+        // Skip `10 + syncSafeSize` and sniff the underlying stream before defaulting to `.mp3`.
+        if header.count >= 10,
+           header[header.startIndex] == 0x49,
+           header[header.startIndex + 1] == 0x44,
+           header[header.startIndex + 2] == 0x33 {
+            let b6 = header[header.startIndex + 6]
+            let b7 = header[header.startIndex + 7]
+            let b8 = header[header.startIndex + 8]
+            let b9 = header[header.startIndex + 9]
+            if b6 <= 127 && b7 <= 127 && b8 <= 127 && b9 <= 127 {
+                let tagSize = (UInt64(b6) << 21) | (UInt64(b7) << 14) | (UInt64(b8) << 7) | UInt64(b9)
+                let flags = header[header.startIndex + 5]
+                let footerSize: UInt64 = (flags & 0x10) != 0 ? 10 : 0
+                let audioOffset = 10 + tagSize + footerSize
+                if audioOffset < UInt64(max(0, size)) {
+                    try? handle.seek(toOffset: audioOffset)
+                    if let payloadHeader = try? handle.read(upToCount: 16), payloadHeader.count >= 4 {
+                        let inner = detectContainer(from: payloadHeader)
+                        if inner.extension != nil {
+                            detected = inner
+                        }
+                    }
+                }
+            }
+        }
+
         let hex = header.prefix(12).map { String(format: "%02x", $0) }.joined()
         return LocalAudioContainerInfo(
             detectedExtension: detected.extension,
@@ -1058,7 +1183,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         let info = providedInfo ?? inspectLocalAudioContainer(at: url)
         guard let realExt = info.detectedExtension else { return (url, nil, nil) }
         let declaredExt = url.pathExtension.lowercased()
-        let mp4Group: Set<String> = ["m4a", "mp4", "m4b", "alac"]
+        let mp4Group: Set<String> = ["m4a", "mp4", "m4b"]
         let aiffGroup: Set<String> = ["aif", "aiff", "aifc"]
         if declaredExt == realExt ||
             (realExt == "m4a" && mp4Group.contains(declaredExt)) ||
@@ -1068,18 +1193,17 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
         let fixDir = FileManager.default.temporaryDirectory.appendingPathComponent("PrismFlowFormatFix", isDirectory: true)
         try? FileManager.default.createDirectory(at: fixDir, withIntermediateDirectories: true)
-        let key = SHA256.hash(data: Data("\(url.path)|\(info.fileSizeBytes)".utf8))
+        let modMs = Int64(((try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0) * 1000)
+        let key = SHA256.hash(data: Data("\(url.path)|\(info.fileSizeBytes)|\(modMs)".utf8))
             .prefix(16).map { String(format: "%02x", $0) }.joined()
         let target = fixDir.appendingPathComponent("\(key).\(realExt)", isDirectory: false)
         let fm = FileManager.default
         if fm.fileExists(atPath: target.path) {
             return (target, declaredExt, realExt)
         }
-        // Prefer hardlink (zero disk overhead), fallback to symlink, then copy
+        // Clean up any stale/dangling inode before writing; never use symlinks (mediaserverd rejects external symlink targets)
+        try? fm.removeItem(at: target)
         if (try? fm.linkItem(at: url, to: target)) != nil {
-            return (target, declaredExt, realExt)
-        }
-        if (try? fm.createSymbolicLink(at: target, withDestinationURL: url)) != nil {
             return (target, declaredExt, realExt)
         }
         if (try? fm.copyItem(at: url, to: target)) != nil {
@@ -1096,9 +1220,6 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     private func tryEngageFallbackAudioPlayer(
         url: URL,
-        seekToMs: Int64,
-        autoPlay: Bool,
-        loadToken: UUID,
         avPlayerError: Error?,
         fileExt: String
     ) -> Bool {
@@ -1109,39 +1230,61 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 throw NSError(domain: "PrismFlowAudio", code: -1, userInfo: [NSLocalizedDescriptionKey: "AVAudioPlayer prepareToPlay failed"])
             }
 
-            // Clear failed AVPlayer item cleanly without releasing active security-scoped URLs
-            teardown.cleanupItemObservers()
+            // Rotate load token so stale AVPlayerItem KVO tasks can NEVER mutate state while AVAudioPlayer plays
+            let fallbackToken = UUID()
+            currentLoadToken = fallbackToken
+            teardown.cleanupItemObservers(stopFallback: true)
             player.pause()
             player.replaceCurrentItem(with: nil)
 
             let durationMs = max(state.durationMs, Int64(max(0, audioPlayer.duration) * 1000.0))
-            if seekToMs > 0 {
-                audioPlayer.currentTime = min(Double(seekToMs) / 1000.0, max(0, audioPlayer.duration))
-            }
-            if autoPlay {
-                activateAudioSession()
-                audioPlayer.play()
+            let targetSeekMs = pendingSeekMs ?? progress.positionMs
+            pendingSeekMs = nil
+            if targetSeekMs > 0 {
+                let maxSec = max(0, audioPlayer.duration)
+                audioPlayer.currentTime = maxSec > 0 ? min(Double(targetSeekMs) / 1000.0, maxSec) : Double(targetSeekMs) / 1000.0
             }
 
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.currentLoadToken == loadToken,
+            let wantPlay = isUserPlayingIntent
+            var actuallyPlaying = false
+            if wantPlay {
+                activateAudioSession()
+                actuallyPlaying = audioPlayer.play()
+                if !actuallyPlaying {
+                    throw NSError(domain: "PrismFlowAudio", code: -2, userInfo: [NSLocalizedDescriptionKey: "AVAudioPlayer play returned false"])
+                }
+            }
+
+            // DispatchSourceTimer on .main ticks smoothly during UIScrollView scroll & cancels safely from any thread in deinit
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200))
+            timer.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.currentLoadToken == fallbackToken,
                           let fb = self.activeFallbackPlayer() else { return }
                     let posMs = Int64(max(0, fb.currentTime) * 1000.0)
                     let durMs = max(self.state.durationMs, Int64(max(0, fb.duration) * 1000.0))
-                    self.publishProgress(positionMs: posMs, durationMs: durMs, isPlaying: fb.isPlaying)
+                    let fbPlaying = fb.isPlaying
+                    self.publishProgress(positionMs: posMs, durationMs: durMs, isPlaying: fbPlaying)
+                    if self.state.isPlaying != fbPlaying {
+                        self.publishState { s in
+                            s.isPlaying = fbPlaying
+                            s.positionMs = posMs
+                        }
+                    }
                 }
             }
+            timer.resume()
 
             teardown.lock.lock()
             teardown.fallbackAudioPlayer = audioPlayer
             teardown.fallbackTimer = timer
             teardown.lock.unlock()
 
-            publishProgress(positionMs: seekToMs, durationMs: durationMs, isPlaying: autoPlay && audioPlayer.isPlaying)
+            publishProgress(positionMs: targetSeekMs, durationMs: durationMs, isPlaying: actuallyPlaying)
             publishState { s in
                 s.durationMs = durationMs
-                s.isPlaying = autoPlay && audioPlayer.isPlaying
+                s.isPlaying = actuallyPlaying
                 s.isBuffering = false
                 s.canSeek = durationMs > 0
                 s.error = nil
@@ -1150,6 +1293,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             updateNowPlayingInfo()
             return true
         } catch {
+            isUserPlayingIntent = false
             let detail = Self.describePlayerError(avPlayerError, fileExt: fileExt, localURL: url, fallbackError: error)
             let message = avPlayerError?.localizedDescription ?? "音频加载失败"
             publishProgress(positionMs: progress.positionMs, durationMs: state.durationMs, isPlaying: false)
@@ -1158,6 +1302,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 s.isBuffering = false
                 s.error = message
             }
+            updateNowPlayingInfo()
             diagnostics?.recordMessage(category: "PlaybackError", message: detail)
             diagnostics?.record(.playbackError)
             return true
@@ -1167,7 +1312,37 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
             guard let self, self.activeFallbackPlayer() === player else { return }
-            self.handleTrackEnded()
+            if flag {
+                self.handleTrackEnded()
+            } else {
+                self.isUserPlayingIntent = false
+                self.publishProgress(positionMs: self.progress.positionMs, durationMs: self.state.durationMs, isPlaying: false)
+                self.publishState { s in
+                    s.isPlaying = false
+                    s.error = "音频播放未能正常完成"
+                }
+                self.updateNowPlayingInfo()
+                self.diagnostics?.record(.playbackError)
+            }
+        }
+    }
+
+    nonisolated public func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+        let message = error?.localizedDescription ?? "音频解码失败"
+        let detail = Self.describePlayerError(error, fileExt: "fallback")
+        Task { @MainActor [weak self] in
+            guard let self, self.activeFallbackPlayer() === player else { return }
+            self.isUserPlayingIntent = false
+            self.teardown.stopFallbackPlayer()
+            self.publishProgress(positionMs: self.progress.positionMs, durationMs: self.state.durationMs, isPlaying: false)
+            self.publishState { s in
+                s.isPlaying = false
+                s.isBuffering = false
+                s.error = message
+            }
+            self.updateNowPlayingInfo()
+            self.diagnostics?.recordMessage(category: "PlaybackError", message: detail)
+            self.diagnostics?.record(.playbackError)
         }
     }
 
@@ -1180,6 +1355,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             s.canSkipPrevious = queueManager.canSkipPrevious
             s.canSkipNext = queueManager.canSkipNext
         }
+        updateRemoteCommandAvailability()
     }
 
     private func publishProgress(positionMs: Int64, durationMs: Int64, isPlaying: Bool) {

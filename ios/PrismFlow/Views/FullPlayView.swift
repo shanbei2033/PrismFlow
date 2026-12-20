@@ -3,7 +3,35 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Full Play View (Unobstructed TabView Pager + Strictly Vertical UIPanGestureRecognizer + Edge-to-Edge + Deterministic Cover Flight)
+// MARK: - Deterministic Shared FullPlay Cover Layout Metrics
+
+public enum FullPlayLayoutMetrics {
+    public static let headerHeight: CGFloat = 54
+    public static let topBreathingPadding: CGFloat = 6
+
+    public static func coverSize(containerSize: CGSize, compact: Bool) -> CGFloat {
+        let reserved: CGFloat = compact ? 185 : 270
+        return min(
+            max(min(containerSize.height - reserved, containerSize.width - 48), 160),
+            368
+        )
+    }
+
+    /// Deterministic fallback resting cover rect in `PrismRootSpace` (same safe-area origin as `FullPlayView`).
+    public static func estimatedCoverRect(in rootSize: CGSize) -> CGRect {
+        let headerTotal = topBreathingPadding + headerHeight
+        let pageHeight = max(rootSize.height - headerTotal, 300)
+        let artSize = coverSize(containerSize: CGSize(width: rootSize.width, height: pageHeight), compact: false)
+        // Matches coverPage VStack: top Spacer + cover + title block + scrubber + transport + bottom actions + bottom Spacer.
+        let nonCoverStackHeight: CGFloat = 20 + 56 + 18 + 52 + 18 + 66 + 18 + 44 + 12
+        let topSpacer = max(4, (pageHeight - artSize - nonCoverStackHeight) * 0.5)
+        let x = (rootSize.width - artSize) * 0.5
+        let y = headerTotal + topSpacer
+        return CGRect(x: x, y: y, width: artSize, height: artSize)
+    }
+}
+
+// MARK: - Full Play View (Unobstructed TabView Pager + Strictly Vertical UIPanGestureRecognizer + Safe-Area Header + Deterministic Cover Flight)
 
 public struct FullPlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -12,6 +40,7 @@ public struct FullPlayView: View {
 
     public let hideArtwork: Bool
     public let chromeOpacity: Double
+    public let controlsOpacity: Double
     public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
 
     /// 0 = Queue, 1 = Cover, 2 = Lyrics
@@ -26,12 +55,32 @@ public struct FullPlayView: View {
     public init(
         hideArtwork: Bool = false,
         chromeOpacity: Double = 1.0,
+        controlsOpacity: Double = 1.0,
         onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
     ) {
         self.hideArtwork = hideArtwork
         self.chromeOpacity = chromeOpacity
+        self.controlsOpacity = controlsOpacity
         self.onDismiss = onDismiss
     }
+
+    #if canImport(UIKit)
+    @MainActor
+    private static func keyWindowSafeAreaInsets() -> UIEdgeInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        return window?.safeAreaInsets ?? .zero
+    }
+
+    @MainActor
+    private static func keyWindowBounds() -> CGRect {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+        let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
+        return window?.bounds ?? .zero
+    }
+    #endif
 
     private var animate: Bool {
         animationsEnabled && !reduceMotion
@@ -51,76 +100,97 @@ public struct FullPlayView: View {
     public var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            let topInset = proxy.safeAreaInsets.top
-            let bottomInset = proxy.safeAreaInsets.bottom
+            let globalFrame = proxy.frame(in: .global)
+            #if canImport(UIKit)
+            let winInsets = Self.keyWindowSafeAreaInsets()
+            let winBounds = Self.keyWindowBounds()
+            let winHeight = winBounds.height
+            #else
+            let winInsets = (top: CGFloat(0), bottom: CGFloat(0), left: CGFloat(0), right: CGFloat(0))
+            let winBounds = CGRect.zero
+            let winHeight: CGFloat = 0
+            #endif
+            let neededTopInset = max(0, max(proxy.safeAreaInsets.top, winInsets.top) - globalFrame.minY)
+            let topInset = neededTopInset + FullPlayLayoutMetrics.topBreathingPadding
+            let neededBottomInset: CGFloat = winHeight > 0
+                ? max(0, max(proxy.safeAreaInsets.bottom, winInsets.bottom) - max(0, winHeight - globalFrame.maxY))
+                : 0
+            let bottomInset = neededBottomInset
+            let neededLeadingInset = max(0, max(proxy.safeAreaInsets.leading, winInsets.left) - globalFrame.minX)
+            let neededTrailingInset: CGFloat = winBounds.width > 0
+                ? max(0, max(proxy.safeAreaInsets.trailing, winInsets.right) - max(0, winBounds.width - globalFrame.maxX))
+                : 0
             let isWide = size.width >= 560 && size.width > size.height
+            let horizontalInset: CGFloat = isWide ? max(neededLeadingInset, neededTrailingInset) : 0
             let isSplit = isWide && wideSplitOptIn
             let dismissThreshold = min(116, size.height * 0.28)
             let pullProgress = min(max(pullOffset / max(size.height, 1), 0), 1)
+            let pageHeight = max(size.height - topInset - bottomInset - FullPlayLayoutMetrics.headerHeight, 300)
 
-            ZStack {
-                // Full edge-to-edge Metal-accelerated fluid backdrop (ZERO bottom gap!)
+            VStack(spacing: 0) {
+                topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold)
+                    .padding(.top, topInset)
+
+                if isSplit {
+                    HStack(spacing: 0) {
+                        coverPage(
+                            compact: true,
+                            containerSize: CGSize(width: max(size.width - horizontalInset * 2, 240) * 0.49, height: max(pageHeight, 260)),
+                            bottomInset: bottomInset,
+                            dismissThreshold: dismissThreshold
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        WordLyricView(isActivePage: true) {
+                            openLyricTools()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.bottom, bottomInset)
+                    }
+                } else {
+                    TabView(selection: $currentPage) {
+                        queuePage(bottomInset: bottomInset)
+                            .tag(0)
+
+                        coverPage(
+                            compact: false,
+                            containerSize: CGSize(width: max(size.width - horizontalInset * 2, 240), height: pageHeight),
+                            bottomInset: bottomInset,
+                            dismissThreshold: dismissThreshold
+                        )
+                        .tag(1)
+
+                        WordLyricView(isActivePage: currentPage == 2) {
+                            openLyricTools()
+                        }
+                        .padding(.bottom, bottomInset)
+                        .tag(2)
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
+                }
+            }
+            .padding(.horizontal, horizontalInset)
+            .frame(width: size.width, height: size.height)
+            .background {
+                // Full edge-to-edge Metal-accelerated fluid backdrop ONLY ignores safe area
+                // so the Dynamic Island & home indicator are bathed in fluid color while topHeader stays below status bar!
                 AmbientFluidBackdrop(
                     mesh: appState.fullPlayMesh,
                     movingAllowed: !isPulling && chromeOpacity > 0.9,
                     scrimAlpha: backdropScrimAlpha(isSplit: isSplit),
                     landscape: isWide
                 )
+                .ignoresSafeArea()
+                .modifier(PullDownCornerClipModifier(isPullingDown: pullOffset > 2))
                 .animation(animate ? .easeInOut(duration: 0.28) : nil, value: currentPage)
-
-                VStack(spacing: 0) {
-                    topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold)
-                        .padding(.top, topInset)
-
-                    if isSplit {
-                        HStack(spacing: 0) {
-                            coverPage(
-                                compact: true,
-                                containerSize: CGSize(width: size.width * 0.49, height: max(size.height - topInset - bottomInset - 54, 260)),
-                                bottomInset: bottomInset,
-                                dismissThreshold: dismissThreshold
-                            )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                            WordLyricView {
-                                openLyricTools()
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .padding(.bottom, bottomInset)
-                        }
-                    } else {
-                        TabView(selection: $currentPage) {
-                            queuePage(bottomInset: bottomInset)
-                                .tag(0)
-
-                            coverPage(
-                                compact: false,
-                                containerSize: CGSize(width: size.width, height: max(size.height - topInset - bottomInset - 54, 300)),
-                                bottomInset: bottomInset,
-                                dismissThreshold: dismissThreshold
-                            )
-                            .tag(1)
-
-                            WordLyricView {
-                                openLyricTools()
-                            }
-                            .padding(.bottom, bottomInset)
-                            .tag(2)
-                        }
-                        .tabViewStyle(.page(indexDisplayMode: .never))
-                    }
-                }
             }
-            .frame(width: size.width, height: size.height)
-            .clipShape(RoundedRectangle(cornerRadius: pullOffset > 2 ? 32 : 0, style: .continuous))
             .offset(y: pullOffset)
             .opacity(chromeOpacity * (1.0 - Double(pullProgress) * 0.16))
             .onChange(of: isWide) { _, wide in
                 if !wide { wideSplitOptIn = false }
             }
         }
-        .ignoresSafeArea()
-        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
         .confirmationDialog(
             PrismL10n.tr("播放选项", "Playback options"),
             isPresented: $showMoreMenu,
@@ -223,6 +293,12 @@ public struct FullPlayView: View {
                             pullOffset = 0
                         }
                     }
+                },
+                onCancelled: {
+                    isPulling = false
+                    withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+                        pullOffset = 0
+                    }
                 }
             )
 
@@ -302,11 +378,7 @@ public struct FullPlayView: View {
         dismissThreshold: CGFloat
     ) -> some View {
         let track = appState.playbackState.currentTrack
-        let reserved: CGFloat = compact ? 185 : 270
-        let artSize = min(
-            max(min(containerSize.height - reserved, containerSize.width - 48), 160),
-            368
-        )
+        let artSize = FullPlayLayoutMetrics.coverSize(containerSize: containerSize, compact: compact)
 
         return VStack(spacing: compact ? 10 : 18) {
             Spacer(minLength: 4)
@@ -327,6 +399,12 @@ public struct FullPlayView: View {
                             withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
                                 pullOffset = 0
                             }
+                        }
+                    },
+                    onCancelled: {
+                        isPulling = false
+                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+                            pullOffset = 0
                         }
                     }
                 )
@@ -370,71 +448,76 @@ public struct FullPlayView: View {
                         }
                     }
                     .padding(.horizontal, 12)
+                    .opacity(controlsOpacity)
                     .allowsHitTesting(false)
                 }
             }
 
-            FullPlayProgressScrubberContainer(
-                fallbackDurationMs: track?.durationMs ?? 0,
-                canSeek: appState.playbackState.canSeek && !appState.radioState.active,
-                isLive: appState.radioState.active,
-                surfaceLuminance: appState.fullPlayMesh.surfaceLuminance
-            ) { targetMs in
-                appState.seek(to: targetMs)
-            }
+            Group {
+                FullPlayProgressScrubberContainer(
+                    trackId: track?.id ?? "",
+                    fallbackDurationMs: track?.durationMs ?? 0,
+                    canSeek: appState.playbackState.canSeek && !appState.radioState.active,
+                    isLive: appState.radioState.active,
+                    surfaceLuminance: appState.fullPlayMesh.surfaceLuminance
+                ) { targetMs in
+                    appState.seek(to: targetMs)
+                }
 
-            transportRow(compact: compact)
+                transportRow(compact: compact)
 
-            HStack(spacing: 32) {
-                Button {
-                    withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
-                        currentPage = 0
+                HStack(spacing: 32) {
+                    Button {
+                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
+                            currentPage = 0
+                        }
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.82))
+                            .frame(width: 44, height: 44)
                     }
-                } label: {
-                    Image(systemName: "list.bullet")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.82))
+                    .buttonStyle(PrismPressScaleButtonStyle())
+                    .accessibilityLabel(PrismL10n.tr("播放队列", "Up Next"))
+
+                    AirPlayRoutePickerView(tintColor: .white)
                         .frame(width: 44, height: 44)
-                }
-                .buttonStyle(PrismPressScaleButtonStyle())
-                .accessibilityLabel(PrismL10n.tr("播放队列", "Up Next"))
 
-                AirPlayRoutePickerView(tintColor: .white)
-                    .frame(width: 44, height: 44)
-
-                Button {
-                    withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
-                        currentPage = 2
+                    Button {
+                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
+                            currentPage = 2
+                        }
+                    } label: {
+                        Image(systemName: "quote.bubble")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.82))
+                            .frame(width: 44, height: 44)
                     }
-                } label: {
-                    Image(systemName: "quote.bubble")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.82))
-                        .frame(width: 44, height: 44)
+                    .buttonStyle(PrismPressScaleButtonStyle())
+                    .accessibilityLabel(PrismL10n.tr("歌词", "Lyrics"))
                 }
-                .buttonStyle(PrismPressScaleButtonStyle())
-                .accessibilityLabel(PrismL10n.tr("歌词", "Lyrics"))
-            }
 
-            if appState.playbackState.isBuffering {
-                ProgressView()
-                    .tint(.white)
-                    .scaleEffect(0.85)
-            }
+                if appState.playbackState.isBuffering {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(0.85)
+                }
 
-            if let error = appState.playbackState.error, !error.isEmpty {
-                VStack(spacing: 4) {
-                    Text(error)
-                        .font(.system(size: 12))
-                        .foregroundStyle(Color(prismHex: 0xFFDFD9))
-                        .multilineTextAlignment(.center)
-                    Button(PrismL10n.tr("重试", "Retry")) {
-                        appState.retryCurrentPlayback()
+                if let error = appState.playbackState.error, !error.isEmpty {
+                    VStack(spacing: 4) {
+                        Text(error)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color(prismHex: 0xFFDFD9))
+                            .multilineTextAlignment(.center)
+                        Button(PrismL10n.tr("重试", "Retry")) {
+                            appState.retryCurrentPlayback()
+                        }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
                     }
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
                 }
             }
+            .opacity(controlsOpacity)
 
             Spacer(minLength: 4)
         }
@@ -553,7 +636,12 @@ public struct FullPlayView: View {
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 4) {
-                        ForEach(Array(appState.playbackState.queue.enumerated()), id: \.offset) { index, track in
+                        let queueItems = appState.playbackState.queue.enumerated().map {
+                            QueueRowItem(offset: $0.offset, track: $0.element)
+                        }
+                        ForEach(queueItems) { row in
+                            let index = row.offset
+                            let track = row.track
                             let isCurrent = index == appState.playbackState.currentIndex
                             HStack(spacing: 12) {
                                 Button {
@@ -663,14 +751,37 @@ public struct FullPlayView: View {
     }
 }
 
-// MARK: - Strictly Vertical-Only UIPanGestureRecognizer
+// MARK: - Queue Row Identity (Prevents Stale Artwork Cell Reuse on Reorder)
+
+private struct QueueRowItem: Identifiable {
+    let offset: Int
+    let track: PlaybackTrack
+    var id: String { "\(offset)|\(track.id)" }
+}
+
+// MARK: - Conditional Pull-Down Rounded Top Corners (Zero Safe-Area Clipping at Rest)
+
+private struct PullDownCornerClipModifier: ViewModifier {
+    let isPullingDown: Bool
+
+    func body(content: Content) -> some View {
+        if isPullingDown {
+            content.clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Strictly Vertical-Only UIPanGestureRecognizer (Window Reference Frame — Zero Offset Oscillation!)
 
 private struct VerticalPullDownGestureView: UIViewRepresentable {
     let onChanged: (CGFloat) -> Void
     let onEnded: (CGFloat, CGFloat) -> Void
+    let onCancelled: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onChanged: onChanged, onEnded: onEnded)
+        Coordinator(onChanged: onChanged, onEnded: onEnded, onCancelled: onCancelled)
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -686,23 +797,31 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.onChanged = onChanged
         context.coordinator.onEnded = onEnded
+        context.coordinator.onCancelled = onCancelled
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onChanged: (CGFloat) -> Void
         var onEnded: (CGFloat, CGFloat) -> Void
+        var onCancelled: () -> Void
 
-        init(onChanged: @escaping (CGFloat) -> Void, onEnded: @escaping (CGFloat, CGFloat) -> Void) {
+        init(
+            onChanged: @escaping (CGFloat) -> Void,
+            onEnded: @escaping (CGFloat, CGFloat) -> Void,
+            onCancelled: @escaping () -> Void
+        ) {
             self.onChanged = onChanged
             self.onEnded = onEnded
+            self.onCancelled = onCancelled
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
                 return false
             }
-            let velocity = pan.velocity(in: view)
-            let translation = pan.translation(in: view)
+            let ref = view.window ?? view.superview ?? view
+            let velocity = pan.velocity(in: ref)
+            let translation = pan.translation(in: ref)
             return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.5 && translation.y >= 0
         }
 
@@ -715,13 +834,18 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
 
         @objc func handlePan(_ pan: UIPanGestureRecognizer) {
             guard let view = pan.view else { return }
-            let translation = pan.translation(in: view)
-            let velocity = pan.velocity(in: view)
+            // Always measure in the stationary window reference frame so `.offset(y: pullOffset)`
+            // never feeds back into `pan.translation(in:)` and causes 120Hz oscillation!
+            let ref = view.window ?? view.superview ?? view
+            let translation = pan.translation(in: ref)
+            let velocity = pan.velocity(in: ref)
             switch pan.state {
             case .began, .changed:
                 onChanged(max(0, translation.y))
-            case .ended, .cancelled, .failed:
+            case .ended:
                 onEnded(max(0, translation.y), velocity.y)
+            case .cancelled, .failed:
+                onCancelled()
             default:
                 break
             }
@@ -734,6 +858,7 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
 private struct FullPlayProgressScrubberContainer: View {
     @EnvironmentObject private var progressState: PlaybackProgressState
 
+    let trackId: String
     let fallbackDurationMs: Int64
     let canSeek: Bool
     let isLive: Bool
@@ -742,6 +867,7 @@ private struct FullPlayProgressScrubberContainer: View {
 
     var body: some View {
         FullPlaySeekBarView(
+            trackId: trackId,
             positionMs: progressState.positionMs,
             durationMs: progressState.durationMs > 0 ? progressState.durationMs : fallbackDurationMs,
             canSeek: canSeek,
@@ -757,6 +883,7 @@ private struct FullPlayProgressScrubberContainer: View {
 private struct FullPlaySeekBarView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    let trackId: String
     let positionMs: Int64
     let durationMs: Int64
     let canSeek: Bool
@@ -764,15 +891,19 @@ private struct FullPlaySeekBarView: View {
     let surfaceLuminance: Double
     let onSeek: (Int64) -> Void
 
-    @State private var isDragging = false
+    @GestureState private var isGestureActive = false
     @State private var dragFraction: Double?
+
+    private var isDragging: Bool {
+        isGestureActive && dragFraction != nil
+    }
 
     private var showsProgress: Bool {
         durationMs > 0 && !isLive
     }
 
     private var activeFraction: Double {
-        if let dragFraction { return dragFraction }
+        if let dragFraction, isGestureActive { return dragFraction }
         guard showsProgress else { return 0 }
         return min(max(Double(positionMs) / Double(durationMs), 0), 1)
     }
@@ -800,20 +931,17 @@ private struct FullPlaySeekBarView: View {
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
+                        .updating($isGestureActive) { _, state, _ in
+                            state = true
+                        }
                         .onChanged { value in
                             guard canSeek, showsProgress else { return }
-                            isDragging = true
                             dragFraction = min(max(Double(value.location.x / width), 0), 1)
                         }
                         .onEnded { value in
-                            guard canSeek, showsProgress else {
-                                isDragging = false
-                                dragFraction = nil
-                                return
-                            }
+                            defer { dragFraction = nil }
+                            guard canSeek, showsProgress else { return }
                             let finalFraction = min(max(Double(value.location.x / width), 0), 1)
-                            isDragging = false
-                            dragFraction = nil
                             onSeek(Int64((finalFraction * Double(durationMs)).rounded()))
                         }
                 )
@@ -821,6 +949,14 @@ private struct FullPlaySeekBarView: View {
             .frame(height: 36)
             .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: isDragging)
             .accessibilityLabel(PrismL10n.tr("播放进度", "Playback position"))
+            .onChange(of: trackId) { _, _ in
+                dragFraction = nil
+            }
+            .onChange(of: isGestureActive) { _, active in
+                if !active {
+                    dragFraction = nil
+                }
+            }
 
             HStack {
                 Text(showsProgress ? prismFormatDuration(Int64((activeFraction * Double(durationMs)).rounded())) : "—:—")

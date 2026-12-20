@@ -7,14 +7,29 @@ public final class MetadataOverridesStore: MetadataOverridesStoreProtocol, @unch
         var version: Int = 1
         var trackOverrides: [String: TrackMetadataOverride] = [:]
         var manualArtistPortraits: [String: String] = [:]
+
+        enum CodingKeys: String, CodingKey {
+            case version, trackOverrides, manualArtistPortraits
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            self.trackOverrides = try c.decodeIfPresent([String: TrackMetadataOverride].self, forKey: .trackOverrides) ?? [:]
+            self.manualArtistPortraits = try c.decodeIfPresent([String: String].self, forKey: .manualArtistPortraits) ?? [:]
+        }
     }
 
+    private let storageDirectory: URL
     private let fileURL: URL
     private let lock = NSLock()
     private var state: PersistedState
 
     public init(storageDirectory: URL? = nil) {
         let dir = storageDirectory ?? Self.defaultDirectory()
+        self.storageDirectory = dir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("metadata-overrides-v1.json")
         self.state = Self.loadFromDisk(url: self.fileURL) ?? PersistedState()
@@ -158,7 +173,17 @@ public final class MetadataOverridesStore: MetadataOverridesStoreProtocol, @unch
         if let title = ov.title, !title.isEmpty { updated.title = title }
         if let artist = ov.artist, !artist.isEmpty { updated.artist = artist }
         if let album = ov.album, !album.isEmpty { updated.album = album }
-        if let coverUri = ov.coverUri, !coverUri.isEmpty { updated.artworkUri = coverUri }
+        if let coverUri = ov.coverUri, !coverUri.isEmpty {
+            let rebased = SandboxPathRebaser.rebaseManagedFileURI(coverUri, storageDirectory: storageDirectory)
+            if let fileURL = SandboxPathRebaser.parseFileURL(rebased), fileURL.isFileURL {
+                // Skip stale/purged file:// override covers so they never hide a valid local cover
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    updated.artworkUri = fileURL.absoluteString
+                }
+            } else {
+                updated.artworkUri = rebased
+            }
+        }
         return updated
     }
 

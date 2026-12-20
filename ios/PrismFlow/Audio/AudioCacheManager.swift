@@ -110,6 +110,10 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
     public func cachedURL(for remoteURL: URL) -> URL? {
         guard Self.canCache(url: remoteURL) else { return nil }
         let key = Self.cacheKey(for: remoteURL)
+        lock.lock()
+        let isMarkedForDeletion = deferredDeletions.contains(key)
+        lock.unlock()
+        guard !isMarkedForDeletion else { return nil }
         guard let match = findFileMatchingKey(key) else { return nil }
         // Touch mtime for LRU tracking
         try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: match.path)
@@ -128,6 +132,15 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
         }()
         let target = cacheDirectory.appendingPathComponent("\(key).\(ext)")
         try FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+
+        lock.lock()
+        deferredDeletions.remove(key)
+        // Remove any stale sibling files for the same key with a different extension
+        for existing in allCachedFiles() where existing.key == key && existing.url != target {
+            try? FileManager.default.removeItem(at: existing.url)
+        }
+        lock.unlock()
+
         try data.write(to: target, options: .atomic)
         pruneToBudget()
         return target
@@ -146,16 +159,18 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
     }
 
     public func pruneToBudget() {
-        let cap = limitBytes
+        lock.lock()
+        defer { lock.unlock() }
+        let cap = _limitBytes
         var files = allCachedFiles()
         var total = files.reduce(Int64(0)) { $0 + $1.size }
         guard total > cap else { return }
 
-        // Evict oldest modified files first, skipping actively leased tracks
+        // Evict oldest modified files first under lock, skipping actively leased tracks (zero TOCTOU race)
         files.sort { $0.modifiedAt < $1.modifiedAt }
         for item in files {
             if total <= cap { break }
-            if isLeased(key: item.key) { continue }
+            if (activeLeases[item.key] ?? 0) > 0 { continue }
             if (try? FileManager.default.removeItem(at: item.url)) != nil {
                 total -= item.size
             }
@@ -211,7 +226,14 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
     }
 
     private func findFileMatchingKey(_ key: String) -> URL? {
-        allCachedFiles().first(where: { $0.key == key })?.url
+        let fm = FileManager.default
+        for ext in ["mp3", "m4a", "flac", "aac", "ogg", "wav", "audio"] {
+            let candidate = cacheDirectory.appendingPathComponent("\(key).\(ext)", isDirectory: false)
+            if fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+        }
+        return allCachedFiles().first(where: { $0.key == key })?.url
     }
 
     private func removeFilesMatchingKey(_ key: String) {

@@ -283,6 +283,14 @@ public enum EmbeddedAudioTagParser {
         let pictureType = Int(bytes[bytes.startIndex + typePos])
         let step = (encoding == 1 || encoding == 2) ? 2 : 1
         var pos = typePos + 1
+        // Handle real-world UTF-16 APIC frames whose empty description was written as a single 0x00 byte
+        // immediately followed by JPEG/PNG/WebP/GIF magic bytes.
+        if step == 2, pos < bytes.count, bytes[bytes.startIndex + pos] == 0,
+           startsWithKnownImageMagic(bytes, at: pos + 1) {
+            let imageData = bytes.subdata(in: (pos + 1)..<bytes.count)
+            builder.setImage(type: pictureType, mime: mime, bytes: imageData)
+            return
+        }
         while pos + step <= bytes.count {
             let isNull = bytes[bytes.startIndex + pos] == 0 && (step == 1 || bytes[bytes.startIndex + pos + 1] == 0)
             if isNull {
@@ -420,17 +428,19 @@ public enum EmbeddedAudioTagParser {
                 if let info = try? handle.read(upToCount: 34), info.count == 34 {
                     parseFLACStreamInfo(info, builder: builder)
                 } else { return builder.build() }
-            case 4 where length <= 512 * 1024:
+            case 4 where length > 0 && length <= maxTagBytes:
                 if let commentData = try? handle.read(upToCount: length), commentData.count == length {
                     parseVorbisComments(commentData, offset: 0, builder: builder)
                 } else { return builder.build() }
-            case 6 where length <= maxTagBytes:
+            case 6 where length > 0 && length <= maxTagBytes:
                 if let picData = try? handle.read(upToCount: length), picData.count == length {
                     parseFLACPicture(picData, builder: builder)
                 } else { return builder.build() }
             default:
-                let current = handle.offsetInFile
-                try? handle.seek(toOffset: current + UInt64(length))
+                if length > 0 {
+                    let current = handle.offsetInFile
+                    try? handle.seek(toOffset: current + UInt64(length))
+                }
             }
 
             if isLast { break }
@@ -457,9 +467,9 @@ public enum EmbeddedAudioTagParser {
             switch blockType {
             case 0 where length == 34:
                 parseFLACStreamInfo(data.subdata(in: offset..<(offset + 34)), builder: builder)
-            case 4 where length <= 512 * 1024:
+            case 4 where length > 0 && length <= maxTagBytes:
                 parseVorbisComments(data.subdata(in: offset..<(offset + length)), offset: 0, builder: builder)
-            case 6 where length <= maxTagBytes:
+            case 6 where length > 0 && length <= maxTagBytes:
                 parseFLACPicture(data.subdata(in: offset..<(offset + length)), builder: builder)
             default:
                 break
@@ -494,10 +504,11 @@ public enum EmbeddedAudioTagParser {
         }
         guard let picType = nextInt(),
               let mimeLen = nextInt(),
-              (1...128).contains(mimeLen),
+              (0...128).contains(mimeLen),
               at + mimeLen <= bytes.count else { return }
-        let mime = ascii(bytes, offset: at, length: mimeLen)
-        if mime == "-->" { return }
+        let mimeRaw = mimeLen > 0 ? ascii(bytes, offset: at, length: mimeLen) : ""
+        if mimeRaw == "-->" { return }
+        let mime: String? = mimeRaw.isEmpty ? nil : mimeRaw
         at += mimeLen
         guard let descLen = nextInt(), at + descLen <= bytes.count else { return }
         at += descLen
@@ -532,7 +543,7 @@ public enum EmbeddedAudioTagParser {
                 let valLen = entryEnd - valStart
                 if key.caseInsensitiveCompare("METADATA_BLOCK_PICTURE") == .orderedSame && valLen <= maxTagBytes {
                     let b64 = ascii(bytes, offset: valStart, length: valLen)
-                    if let decoded = Data(base64Encoded: b64) {
+                    if let decoded = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
                         parseFLACPicture(decoded, builder: builder)
                     }
                 } else if valLen <= maxLyricBytes,
@@ -860,46 +871,52 @@ public enum EmbeddedAudioTagParser {
             let atomType = latin1(data, offset: offset + 4, length: 4)
             let atomEnd = offset + atomSize
 
-            // Search child `data` atom
+            // Search child `data` atom (allow 8..15 byte non-`data` atoms like `free`/`mean`/`name`)
             var childOffset = offset + 8
-            while childOffset + 16 <= atomEnd {
+            while childOffset + 8 <= atomEnd {
                 let childSize = Int(bigEndianUInt32(data, offset: childOffset))
-                guard childSize >= 16, childOffset + childSize <= atomEnd else { break }
+                guard childSize >= 8, childOffset + childSize <= atomEnd else { break }
                 let childType = ascii(data, offset: childOffset + 4, length: 4)
-                if childType == "data" {
-                    let dataType = bigEndianUInt32(data, offset: childOffset + 8)
+                if childType == "data", childSize >= 16 {
+                    let dataType = bigEndianUInt32(data, offset: childOffset + 8) & 0x00FFFFFF
                     let valueStart = childOffset + 16
                     let valueEnd = childOffset + childSize
                     let valueBytes = data.subdata(in: valueStart..<valueEnd)
+                    let decodedText: String? = (dataType == 2)
+                        ? String(data: valueBytes, encoding: .utf16BigEndian)
+                        : String(data: valueBytes, encoding: .utf8)
 
                     switch atomType {
                     case "\u{00A9}nam":
-                        if let text = String(data: valueBytes, encoding: .utf8) {
-                            builder.setText(field: "TITLE", value: text)
-                        }
+                        if let text = decodedText { builder.setText(field: "TITLE", value: text) }
+                        childOffset = atomEnd
+                        continue
                     case "\u{00A9}ART":
-                        if let text = String(data: valueBytes, encoding: .utf8) {
-                            builder.setText(field: "ARTIST", value: text)
-                        }
+                        if let text = decodedText { builder.setText(field: "ARTIST", value: text) }
+                        childOffset = atomEnd
+                        continue
                     case "aART":
-                        if let text = String(data: valueBytes, encoding: .utf8) {
-                            builder.setText(field: "ALBUMARTIST", value: text)
-                        }
+                        if let text = decodedText { builder.setText(field: "ALBUMARTIST", value: text) }
+                        childOffset = atomEnd
+                        continue
                     case "\u{00A9}alb":
-                        if let text = String(data: valueBytes, encoding: .utf8) {
-                            builder.setText(field: "ALBUM", value: text)
-                        }
+                        if let text = decodedText { builder.setText(field: "ALBUM", value: text) }
+                        childOffset = atomEnd
+                        continue
                     case "\u{00A9}lyr":
-                        if let text = String(data: valueBytes, encoding: .utf8) {
-                            builder.setText(field: "LYRICS", value: text)
-                        }
+                        if let text = decodedText { builder.setText(field: "LYRICS", value: text) }
+                        childOffset = atomEnd
+                        continue
                     case "covr":
-                        let mime: String? = (dataType == 14) ? "image/png" : (dataType == 13 ? "image/jpeg" : nil)
-                        builder.setImage(type: 3, mime: mime, bytes: valueBytes)
+                        if !valueBytes.isEmpty {
+                            let mime: String? = (dataType == 14) ? "image/png" : (dataType == 13 ? "image/jpeg" : nil)
+                            builder.setImage(type: 3, mime: mime, bytes: valueBytes)
+                            childOffset = atomEnd
+                            continue
+                        }
                     default:
                         break
                     }
-                    break
                 }
                 childOffset += childSize
             }
@@ -971,10 +988,25 @@ public enum EmbeddedAudioTagParser {
     private static func isValidNextFrameBoundary(_ body: Data, offset: Int) -> Bool {
         if offset == body.count { return true }
         guard offset < body.count else { return false }
-        if body[body.startIndex + offset] == 0 { return true } // ID3 padding
+        // Require a genuine zero-padding run (up to 16 bytes or end of tag) so a lone 0x00 inside JPEG data doesn't false-match
+        if body[body.startIndex + offset] == 0 {
+            let checkEnd = min(offset + 16, body.count)
+            return (offset..<checkEnd).allSatisfy { body[body.startIndex + $0] == 0 }
+        }
         guard offset + 4 <= body.count else { return false }
         let nextKey = ascii(body, offset: offset, length: 4)
         return nextKey.count == 4 && nextKey.unicodeScalars.allSatisfy { ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") }
+    }
+
+    private static func startsWithKnownImageMagic(_ data: Data, at offset: Int) -> Bool {
+        guard offset + 4 <= data.count else { return false }
+        let s = data.startIndex + offset
+        let b0 = data[s], b1 = data[s + 1], b2 = data[s + 2], b3 = data[s + 3]
+        if b0 == 0xFF && b1 == 0xD8 { return true } // JPEG
+        if b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47 { return true } // PNG
+        if b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46 { return true } // RIFF/WebP
+        if b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38 { return true } // GIF
+        return false
     }
 
     private static func detectImageMime(_ data: Data) -> String? {

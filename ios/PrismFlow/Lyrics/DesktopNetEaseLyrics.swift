@@ -85,11 +85,27 @@ struct NetEaseSongCandidate: Sendable {
         }
 
         let exactTitle = candId == targetId
+        var dashArtistMatched = false
         if !exactTitle {
             let baseCand = neIdentity(stripTitleBracketsAndSuffixes(title))
             let baseTarget = neIdentity(stripTitleBracketsAndSuffixes(key.title))
-            guard !baseCand.isEmpty, baseCand == baseTarget else { return false }
-            if neHardVersionSet(title) != neHardVersionSet(key.title) { return false }
+            if !baseCand.isEmpty && baseCand == baseTarget {
+                if neHardVersionSet(title) != neHardVersionSet(key.title) { return false }
+            } else if key.artist == nil, let (left, right) = splitDashArtistTitle(key.title) {
+                let leftId = neIdentity(stripTitleBracketsAndSuffixes(left))
+                let rightId = neIdentity(stripTitleBracketsAndSuffixes(right))
+                if !rightId.isEmpty && baseCand == rightId && sameArtistEntity(left, artist) {
+                    if neHardVersionSet(title) != neHardVersionSet(right) { return false }
+                    dashArtistMatched = true
+                } else if !leftId.isEmpty && baseCand == leftId && sameArtistEntity(right, artist) {
+                    if neHardVersionSet(title) != neHardVersionSet(left) { return false }
+                    dashArtistMatched = true
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
         }
         if let known = key.artist {
             // Treat solo vs collab credits ("Avicii" vs "Avicii, Audra Mae") as compatible!
@@ -102,8 +118,8 @@ struct NetEaseSongCandidate: Sendable {
             if !compatible { return false }
         }
         guard let hint = key.durationSeconds else { return true }
-        guard let actual = seconds else { return key.artist != nil }
-        return abs(hint - actual) <= (key.artist == nil ? 3.5 : 10.0)
+        guard let actual = seconds else { return key.artist != nil || dashArtistMatched }
+        return abs(hint - actual) <= ((key.artist == nil && !dashArtistMatched) ? 3.5 : 10.0)
     }
 
     func score(_ key: OnlineLyricKey) -> Int {
@@ -376,8 +392,16 @@ public actor DesktopNetEaseLyrics {
         var firstError: Error?
         for cand in choices {
             try Task.checkCancellation()
+            let hasFoundLyrics: Bool = {
+                if case .found = best?.result { return true }
+                return false
+            }()
+            // Cap candidate 2/3 fetches to 2s once synced lyrics are already in hand (matches DesktopNetEaseLyrics.kt).
+            let budget = hasFoundLyrics
+                ? NetworkTimeoutBudget(connectMillis: 1_000, readMillis: 1_500, totalMillis: 2_000)
+                : .lyrics
             do {
-                let hit = try await fetch(id: cand.id, durationSeconds: key.durationSeconds ?? cand.seconds)
+                let hit = try await fetch(id: cand.id, durationSeconds: key.durationSeconds ?? cand.seconds, timeout: budget)
                 if hit.wordSynced { return hit }
                 if case let .found(lines, _, _) = hit.result {
                     if let prev = best, case let .found(prevLines, _, _) = prev.result {
@@ -412,12 +436,12 @@ public actor DesktopNetEaseLyrics {
         return try decodeNetEaseCandidates(root: root, key: key)
     }
 
-    private func fetch(id: String, durationSeconds: Double?) async throws -> DesktopNetEaseHit {
-        let root = try await readJSON(path: "/api/song/lyric/v1?id=\(id)&cp=false&tv=-1&lv=-1&rv=-1&kv=-1&yv=-1&ytv=-1&yrv=-1")
+    private func fetch(id: String, durationSeconds: Double?, timeout: NetworkTimeoutBudget = .lyrics) async throws -> DesktopNetEaseHit {
+        let root = try await readJSON(path: "/api/song/lyric/v1?id=\(id)&cp=false&tv=-1&lv=-1&rv=-1&kv=-1&yv=-1&ytv=-1&yrv=-1", timeout: timeout)
         return try parseNetEaseLyricsPayload(root: root, durationSeconds: durationSeconds)
     }
 
-    private func readJSON(path: String) async throws -> [String: Any] {
+    private func readJSON(path: String, timeout: NetworkTimeoutBudget = .lyrics) async throws -> [String: Any] {
         let now = monotonicMillis()
         if let retryAtMs, retryAtMs > now { throw NetEaseLyricError(.throttled) }
         if let nextAtMs, nextAtMs > now {
@@ -435,7 +459,7 @@ public actor DesktopNetEaseLyrics {
                 "Accept": "application/json",
                 "Referer": "https://music.163.com/"
             ],
-            timeout: .lyrics,
+            timeout: timeout,
             maxBytes: 512 * 1024,
             maxRetries: 0
         )

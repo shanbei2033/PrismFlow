@@ -87,6 +87,8 @@ public struct NetworkTimeoutBudget: Sendable, Equatable {
     public static let overseasPortrait = NetworkTimeoutBudget(connectMillis: 1_200, readMillis: 1_500, totalMillis: 2_200)
     public static let overseasMetadata = NetworkTimeoutBudget(connectMillis: 1_200, readMillis: 1_800, totalMillis: 2_500)
     public static let onlineResolve = NetworkTimeoutBudget(connectMillis: 3_500, readMillis: 5_500, totalMillis: 9_000)
+    public static let directChinaAPI = NetworkTimeoutBudget(connectMillis: 1_600, readMillis: 2_400, totalMillis: 3_800)
+    public static let directStreamProbe = NetworkTimeoutBudget(connectMillis: 1_100, readMillis: 1_500, totalMillis: 2_000)
 }
 
 public func isSlowOverseasHost(_ host: String) -> Bool {
@@ -577,6 +579,7 @@ public struct WeakNetworkResponse: Sendable {
     public let redirectHost: String?
     public let finalURL: URL?
     public let fromStaleCache: Bool
+    public let setCookie: String?
 
     public init(
         status: Int,
@@ -589,7 +592,8 @@ public struct WeakNetworkResponse: Sendable {
         redirectLocation: String? = nil,
         redirectHost: String? = nil,
         finalURL: URL? = nil,
-        fromStaleCache: Bool = false
+        fromStaleCache: Bool = false,
+        setCookie: String? = nil
     ) {
         self.status = status
         self.data = data
@@ -602,6 +606,7 @@ public struct WeakNetworkResponse: Sendable {
         self.redirectHost = redirectHost
         self.finalURL = finalURL
         self.fromStaleCache = fromStaleCache
+        self.setCookie = setCookie
     }
 }
 
@@ -911,6 +916,7 @@ public final class ChinaWeakNetworkClient: @unchecked Sendable {
                 let contentRangeLength = parseContentRangeTotalLength(http.value(forHTTPHeaderField: "Content-Range"))
                 let retryAfter = http.value(forHTTPHeaderField: "Retry-After")
                 let responseEtag = http.value(forHTTPHeaderField: "ETag")
+                let setCookie = http.value(forHTTPHeaderField: "Set-Cookie")
                 let location = http.value(forHTTPHeaderField: "Location")
                 let resolvedRedirectURL = location.flatMap { URL(string: $0, relativeTo: currentURL)?.absoluteURL }
                 let redirectHost = resolvedRedirectURL?.host?.lowercased()
@@ -950,7 +956,8 @@ public final class ChinaWeakNetworkClient: @unchecked Sendable {
                     redirectLocation: location,
                     redirectHost: redirectHost,
                     finalURL: currentURL,
-                    fromStaleCache: false
+                    fromStaleCache: false,
+                    setCookie: setCookie
                 )
             } catch is CancellationError {
                 throw CancellationError()

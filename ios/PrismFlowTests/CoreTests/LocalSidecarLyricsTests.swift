@@ -82,4 +82,28 @@ final class LocalSidecarLyricsTests: XCTestCase {
         let preferredArt = SidecarSelector.selectArtworkChildren(audioId: "audio", children: withStemArt)
         XCTAssertEqual(preferredArt.map(\.id), ["stem-art"])
     }
+
+    func testSidecarDiscoveryCanonicalizesSymlinkedDirectoryPaths() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismFlowSidecarSymlink-\(UUID().uuidString)", isDirectory: true)
+        let realDir = base.appendingPathComponent("real", isDirectory: true)
+        let linkDir = base.appendingPathComponent("link", isDirectory: false)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        let audioReal = realDir.appendingPathComponent("Track.flac")
+        let lrcReal = realDir.appendingPathComponent("Track.lrc")
+        let coverReal = realDir.appendingPathComponent("cover.png")
+        try Data("fLaC".utf8).write(to: audioReal)
+        try Data("[00:01.00]Found via symlink".utf8).write(to: lrcReal)
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: coverReal)
+
+        // Pass the symlinked path (simulating /var vs /private/var on real iOS devices)
+        let audioViaSymlink = linkDir.appendingPathComponent("Track.flac")
+        let lyrics = LocalSidecarLyricsReader.loadSidecarLyrics(for: audioViaSymlink)
+        XCTAssertEqual(lyrics.lines.first?.text, "Found via symlink")
+        let artwork = LocalSidecarLyricsReader.discoverSidecarArtwork(for: audioViaSymlink)
+        XCTAssertEqual(artwork?.lastPathComponent, "cover.png")
+    }
 }

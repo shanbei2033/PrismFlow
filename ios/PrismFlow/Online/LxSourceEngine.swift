@@ -215,6 +215,7 @@ public enum LxSourceEngine {
         var totalJobs = 0
         var totalRequests = 0
         var timedOut = false
+        var emptyPolls = 0
         var pendingTasks: [Int: Task<Void, Never>] = [:]
 
         let (completionStream, continuation) = AsyncStream<(Int, String, Bool)>.makeStream()
@@ -252,6 +253,9 @@ public enum LxSourceEngine {
             }
 
             let jobs = (state["jobs"] as? [[String: Any]]) ?? []
+            if !jobs.isEmpty {
+                emptyPolls = 0
+            }
             for job in jobs {
                 let jobId = jsonInt(job["id"])
                 if jsonBool(job["cancel"]) {
@@ -295,24 +299,13 @@ public enum LxSourceEngine {
             }
 
             if pendingTasks.isEmpty {
-                // Allow JavaScriptCore microtasks (Promises) to settle via a tiny yield.
+                // Allow JavaScriptCore Promise microtasks to enqueue jobs without popping/discarding them via __drain().
+                if emptyPolls >= 2 { return nil }
+                emptyPolls += 1
                 try await Task.sleep(nanoseconds: 10_000_000)
-                if let recheckStr = context.evaluateScript("__drain()")?.toString(),
-                   let recheckData = recheckStr.data(using: .utf8),
-                   let recheck = try? JSONSerialization.jsonObject(with: recheckData) as? [String: Any] {
-                    if jsonBool(recheck["done"]) {
-                        let res = (recheck["result"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if (timedOut || jsonBool(recheck["expired"])) && (res == nil || res!.isEmpty) {
-                            throw LxSourceError.timeout
-                        }
-                        return (res?.isEmpty == false) ? res : nil
-                    }
-                    if ((recheck["jobs"] as? [[String: Any]]) ?? []).isEmpty {
-                        return nil
-                    }
-                }
                 continue
             }
+            emptyPolls = 0
 
             // Wait for the FIRST pending job (request or timer) to complete, respecting the overall deadline.
             let remainingNs = UInt64(max(1, remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) ?? 1)) * 1_000_000

@@ -26,29 +26,32 @@ public struct OnlineSourcesView: View {
                     onBack: onBack
                 )
 
-                // Liquid Glass Quality Selector
+                // Content-Layer Quality Selector (never Liquid Glass inside scrolling content)
                 PrismSectionHeader(title: PrismL10n.tr("在线播放音质", "Streaming quality"))
-                PrismGlassContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(OnlineQualityPreference.allCases, id: \.self) { quality in
-                            let selected = appState.settings.onlineQuality == quality
-                            Button {
-                                appState.updateSettings { $0.onlineQuality = quality }
-                            } label: {
-                                Text(quality.displayName)
-                                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? colors.onPrimary : colors.onSurface)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(minHeight: 42)
-                                    .prismLiquidGlass(
-                                        in: Capsule(style: .continuous),
-                                        kind: .control,
-                                        interactive: true,
-                                        tint: selected ? colors.primary : nil
-                                    )
-                            }
-                            .buttonStyle(PrismPressScaleButtonStyle())
+                HStack(spacing: 8) {
+                    ForEach(OnlineQualityPreference.allCases, id: \.self) { quality in
+                        let selected = appState.settings.onlineQuality == quality
+                        Button {
+                            appState.updateSettings { $0.onlineQuality = quality }
+                        } label: {
+                            Text(quality.displayName)
+                                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? colors.onPrimary : colors.onSurface)
+                                .frame(maxWidth: .infinity)
+                                .frame(minHeight: 42)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(selected ? colors.primary : colors.surfaceVariant)
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(
+                                            selected ? Color.clear : colors.outlineVariant.opacity(0.65),
+                                            lineWidth: 0.75
+                                        )
+                                )
                         }
+                        .buttonStyle(PrismPressScaleButtonStyle())
                     }
                 }
                 .padding(.horizontal, PrismMetrics.horizontalPadding)
@@ -75,7 +78,7 @@ public struct OnlineSourcesView: View {
                             : PrismL10n.tr("一键测速全部音源", "Test All"),
                         systemName: appState.isTestingAllSources ? nil : "gauge.with.dots.needle.67percent",
                         prominent: true,
-                        useGlass: true
+                        useGlass: false
                     ) {
                         Task { await appState.testAllSourceGroups() }
                     }
@@ -123,7 +126,7 @@ public struct OnlineSourcesView: View {
                         PrismGlassPillButton(
                             title: isSubscribing ? PrismL10n.tr("订阅中…", "Adding…") : PrismL10n.tr("订阅", "Add"),
                             prominent: true,
-                            useGlass: true
+                            useGlass: false
                         ) {
                             let url = subscriptionUrl
                             isSubscribing = true
@@ -184,7 +187,7 @@ public struct OnlineSourcesView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(colors.onSurface)
                         Text(group.builtIn ? PrismL10n.tr("内置", "Built-in") : (group.isLxScript ? "LX JS" : "JSON"))
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(colors.onPrimaryContainer)
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)

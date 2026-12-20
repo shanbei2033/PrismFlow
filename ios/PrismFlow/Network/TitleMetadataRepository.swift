@@ -389,14 +389,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         }
         guard client.connectivity.isOnline else { return nil }
 
-        // Race fast metadata lookup (NetEase + iTunes HK/TW/US) alongside GDStudio types=pic.
+        // Race fast China-first metadata lookup (Wave 1: NetEase + iTunes HK/TW/US + GDStudio; skip slow Wave 2 overseas) alongside GDStudio types=pic.
         async let gdPicURL: String? = {
-            if let pid = track.providerTrackId, !pid.isEmpty,
-               let provider = track.provider, !provider.isEmpty {
-                if let direct = await GDStudioClient.shared.resolveCoverURL(source: provider, picOrTrackId: pid) {
-                    return direct
-                }
-            }
             let query = [track.title, primaryArtistHint(track.artist)].compactMap { $0 }.joined(separator: " ")
             guard !query.isEmpty else { return nil }
             let hits = await GDStudioClient.shared.search(query: query, sources: ["netease", "kuwo"], count: 5)
@@ -418,7 +412,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             album: track.album,
             durationMs: track.durationMs,
             needCover: true,
-            stopOnFirstMatch: true
+            stopOnFirstMatch: true,
+            includeSlowOverseasWave: false
         )
 
         var coverCandidates: [TrackMetadataCandidate] = []
@@ -546,7 +541,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         album: String?,
         durationMs: Int64 = 0,
         needCover: Bool = true,
-        stopOnFirstMatch: Bool = true
+        stopOnFirstMatch: Bool = true,
+        includeSlowOverseasWave: Bool = true
     ) async -> TrackMetadataLookup {
         guard OnlineMaterialsPolicy.isEnabled() else {
             return TrackMetadataLookup(rows: [], providerAvailable: false, failure: .permission)
@@ -641,7 +637,7 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         await runWave(fastWave)
 
         // Wave 2: fallback sources (MusicBrainz, Deezer, TheAudioDB) ONLY if Wave 1 didn't complete match + cover.
-        if (!earlyMatched || !stopOnFirstMatch) && OnlineMaterialsPolicy.isEnabled() {
+        if includeSlowOverseasWave && (!earlyMatched || !stopOnFirstMatch) && OnlineMaterialsPolicy.isEnabled() {
             await runWave(slowWave)
         }
 
@@ -704,13 +700,15 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             guard permitted(urlString), let url = allowedMetadataUrl(fetchCandidate, image: true) else { continue }
             let host = url.host?.lowercased() ?? ""
             if !host.isEmpty && failedHosts.contains(host) { continue }
+            let slowOverseas = !host.isEmpty && isSlowOverseasHost(host)
+            if slowOverseas && (await client.circuitBreaker.isDegraded(host: host)) { continue }
             if remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil { break }
 
             do {
                 let response = try await client.get(
                     url: url,
                     headers: Self.coverHeaders(for: url),
-                    timeout: .metadataImage,
+                    timeout: slowOverseas ? .overseasMetadata : .metadataImage,
                     maxBytes: 3 * 1024 * 1024,
                     maxRetries: 0,
                     followSafeRedirects: { sourceURL, targetURL in
@@ -1274,6 +1272,7 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             try? await Task.sleep(nanoseconds: UInt64(waitMs) * 1_000_000)
         }
         if Task.isCancelled || !OnlineMaterialsPolicy.isEnabled() { return MetadataSourceOutcome() }
+        if await client.circuitBreaker.isDegraded(host: "musicbrainz.org") { return MetadataSourceOutcome() }
 
         let deadline = monotonicMillis() + budgetMs
         do {

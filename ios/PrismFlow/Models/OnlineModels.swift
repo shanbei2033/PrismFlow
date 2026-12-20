@@ -431,6 +431,7 @@ public struct HitsSchedule: Codable, Equatable, Sendable {
     public func position(at now: Date) -> HitsPosition {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "yyyy-MM-dd"
         let todayUtc = formatter.string(from: now)
@@ -583,6 +584,20 @@ public struct MusicSource: Identifiable, Codable, Hashable, Sendable {
         self.titlePath = titlePath
         self.idPath = idPath
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case name, provider, url, urlPath, titlePath, idPath
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.provider = (try c.decodeIfPresent(String.self, forKey: .provider) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        self.urlPath = try c.decodeIfPresent(String.self, forKey: .urlPath) ?? "url"
+        self.titlePath = try c.decodeIfPresent(String.self, forKey: .titlePath)
+        self.idPath = try c.decodeIfPresent(String.self, forKey: .idPath)
+    }
 }
 
 public struct SourceGroup: Identifiable, Codable, Hashable, Sendable {
@@ -624,6 +639,21 @@ public struct SourceGroup: Identifiable, Codable, Hashable, Sendable {
         self.subscription = subscription
         self.builtIn = builtIn
         self.script = script
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, sources, enabled, subscription, builtIn, script
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.sources = try c.decodeIfPresent([MusicSource].self, forKey: .sources) ?? []
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.subscription = try c.decodeIfPresent(String.self, forKey: .subscription)
+        self.builtIn = try c.decodeIfPresent(Bool.self, forKey: .builtIn) ?? false
+        self.script = try c.decodeIfPresent(String.self, forKey: .script)
     }
 }
 

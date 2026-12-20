@@ -25,6 +25,36 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         var bookmarkData: Data?
         var isDirectory: Bool
         var trackIds: Set<String>
+
+        init(
+            id: String,
+            displayName: String,
+            uri: String,
+            bookmarkData: Data?,
+            isDirectory: Bool,
+            trackIds: Set<String>
+        ) {
+            self.id = id
+            self.displayName = displayName
+            self.uri = uri
+            self.bookmarkData = bookmarkData
+            self.isDirectory = isDirectory
+            self.trackIds = trackIds
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case id, displayName, uri, bookmarkData, isDirectory, trackIds
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = try c.decode(String.self, forKey: .id)
+            self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+            self.uri = try c.decodeIfPresent(String.self, forKey: .uri) ?? ""
+            self.bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
+            self.isDirectory = try c.decodeIfPresent(Bool.self, forKey: .isDirectory) ?? true
+            self.trackIds = try c.decodeIfPresent(Set<String>.self, forKey: .trackIds) ?? []
+        }
     }
 
     private struct PersistedCatalog: Codable {
@@ -33,8 +63,24 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         var favoriteIds: Set<String> = []
         var sources: [String: StoredSource] = [:]
         var fileStamps: [String: TrackFileStamp] = [:]
+
+        init() {}
+
+        enum CodingKeys: String, CodingKey {
+            case version, tracks, favoriteIds, sources, fileStamps
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            self.tracks = try c.decodeIfPresent([CatalogTrack].self, forKey: .tracks) ?? []
+            self.favoriteIds = try c.decodeIfPresent(Set<String>.self, forKey: .favoriteIds) ?? []
+            self.sources = try c.decodeIfPresent([String: StoredSource].self, forKey: .sources) ?? [:]
+            self.fileStamps = try c.decodeIfPresent([String: TrackFileStamp].self, forKey: .fileStamps) ?? [:]
+        }
     }
 
+    private let storageDirectory: URL
     private let stateFileURL: URL
     private let legacyCoverCacheDir: URL
     private let persistentCoversDir: URL
@@ -42,6 +88,8 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     private let overridesStore: MetadataOverridesStoreProtocol
     private let diagnostics: DiagnosticsStoreProtocol?
     private let actorQueue = DispatchQueue(label: "io.prismflow.localcatalog", qos: .userInitiated)
+    private let sourcesLock = NSLock()
+    private var sourcesMirror: [StoredSource]
     private var state: PersistedCatalog
 
     public init(
@@ -52,6 +100,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     ) {
         let appSupport = storageDirectory ?? Self.defaultStorageDirectory()
         let caches = cacheDirectory ?? Self.defaultCacheDirectory()
+        self.storageDirectory = appSupport
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         self.legacyCoverCacheDir = caches.appendingPathComponent("catalog-cover-v1", isDirectory: true)
         self.persistentCoversDir = appSupport.appendingPathComponent("Covers", isDirectory: true)
@@ -62,7 +111,9 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         self.stateFileURL = appSupport.appendingPathComponent("catalog-v1.json")
         self.overridesStore = overridesStore
         self.diagnostics = diagnostics
-        self.state = Self.loadPersisted(url: self.stateFileURL) ?? PersistedCatalog()
+        let loaded = Self.loadPersisted(url: self.stateFileURL) ?? PersistedCatalog()
+        self.state = loaded
+        self.sourcesMirror = Array(loaded.sources.values)
     }
 
     // MARK: - LocalCatalogRepositoryProtocol
@@ -99,7 +150,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
             return CatalogImportResult(snapshot: snap, imported: 0, failed: 0)
         }
 
-        var discoveredAudio: [(url: URL, trackId: String, sourceId: String)] = []
+        var discoveredAudio: [(url: URL, trackId: String, sourceId: String, fallbackTitle: String)] = []
         var newSources: [StoredSource] = []
         var activeScopedRoots: [URL] = []
         var failedCount = 0
@@ -136,10 +187,12 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
                 ))
                 for file in files {
                     Self.triggerUbiquitousDownloadIfNeeded(for: file)
-                    discoveredAudio.append((file, Self.stableId(for: file), sourceId))
+                    let stem = file.deletingPathExtension().lastPathComponent
+                    discoveredAudio.append((file, Self.stableId(for: file), sourceId, stem))
                 }
             } else if Self.isSupportedAudioFile(url) {
                 let trackId = Self.stableId(for: url)
+                let originalStem = url.deletingPathExtension().lastPathComponent
                 // Copy external single-file picks into app sandbox so iOS never revokes access after picker dismissal.
                 let playableURL = mirrorImportToSandboxIfNeeded(sourceURL: url, trackId: trackId)
                 let storedBookmark = playableURL == url ? bookmark : nil
@@ -151,14 +204,14 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
                     isDirectory: false,
                     trackIds: [trackId]
                 ))
-                discoveredAudio.append((playableURL, trackId, sourceId))
+                discoveredAudio.append((playableURL, trackId, sourceId, originalStem))
             } else {
                 failedCount += 1
                 stats.lookupIssues += 1
             }
         }
 
-        let scanOutcome = await scanDiscoveredFiles(discoveredAudio, updatedSources: newSources)
+        let scanOutcome = await scanDiscoveredFiles(discoveredAudio, updatedSources: newSources, pruneRescannedSources: false)
         let totalFailed = failedCount + scanOutcome.failed
         let combinedStats = stats + scanOutcome.stats
         diagnostics?.recordCatalogMetadata(combinedStats)
@@ -181,7 +234,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
             }
         }
 
-        var discovered: [(url: URL, trackId: String, sourceId: String)] = []
+        var discovered: [(url: URL, trackId: String, sourceId: String, fallbackTitle: String)] = []
         var updatedSources: [StoredSource] = []
         var activeScopedRoots: [URL] = []
         var failedCount = 0
@@ -194,14 +247,31 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         }
 
         for var source in currentSources {
-            guard let resolvedURL = Self.resolveBookmark(source.bookmarkData) ?? URL(string: source.uri) else {
+            let resolvedURL: URL
+            if let bookmarkResult = Self.resolveBookmarkWithStaleness(source.bookmarkData) {
+                resolvedURL = bookmarkResult.url
+                if resolvedURL.startAccessingSecurityScopedResource() {
+                    activeScopedRoots.append(resolvedURL)
+                }
+                if bookmarkResult.isStale, let refreshed = Self.createBookmark(for: resolvedURL) {
+                    source.bookmarkData = refreshed
+                    source.uri = resolvedURL.absoluteString
+                }
+            } else if let parsed = SandboxPathRebaser.parseFileURL(source.uri) {
+                let rebased = SandboxPathRebaser.rebaseManagedFileURL(parsed, storageDirectory: storageDirectory)
+                resolvedURL = rebased
+                if rebased.absoluteString != source.uri {
+                    source.uri = rebased.absoluteString
+                }
+                if resolvedURL.startAccessingSecurityScopedResource() {
+                    activeScopedRoots.append(resolvedURL)
+                }
+            } else {
                 failedCount += 1
                 stats.permissionFailures += 1
                 continue
             }
-            if resolvedURL.startAccessingSecurityScopedResource() {
-                activeScopedRoots.append(resolvedURL)
-            }
+
             Self.triggerUbiquitousDownloadIfNeeded(for: resolvedURL)
             guard FileManager.default.fileExists(atPath: resolvedURL.path) else {
                 failedCount += 1
@@ -215,17 +285,20 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
                 updatedSources.append(source)
                 for file in files {
                     Self.triggerUbiquitousDownloadIfNeeded(for: file)
-                    discovered.append((file, Self.stableId(for: file), source.id))
+                    let stem = file.deletingPathExtension().lastPathComponent
+                    discovered.append((file, Self.stableId(for: file), source.id, stem))
                 }
             } else {
                 let existingTrackId = source.trackIds.first ?? Self.stableId(for: resolvedURL)
                 source.trackIds = [existingTrackId]
                 updatedSources.append(source)
-                discovered.append((resolvedURL, existingTrackId, source.id))
+                let fallbackStem = URL(fileURLWithPath: source.displayName).deletingPathExtension().lastPathComponent
+                let stem = fallbackStem.isEmpty ? resolvedURL.deletingPathExtension().lastPathComponent : fallbackStem
+                discovered.append((resolvedURL, existingTrackId, source.id, stem))
             }
         }
 
-        let scanOutcome = await scanDiscoveredFiles(discovered, updatedSources: updatedSources)
+        let scanOutcome = await scanDiscoveredFiles(discovered, updatedSources: updatedSources, pruneRescannedSources: true)
         let totalFailed = failedCount + scanOutcome.failed
         let combinedStats = stats + scanOutcome.stats
         diagnostics?.recordCatalogMetadata(combinedStats)
@@ -305,9 +378,12 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
             if !parsed.isEmpty { return parsed }
         }
 
-        guard let uriStr = track.playbackUri, let url = URL(string: uriStr), url.isFileURL else {
+        guard let uriStr = track.playbackUri,
+              let parsed = SandboxPathRebaser.parseFileURL(uriStr),
+              parsed.isFileURL else {
             return LocalLyricText()
         }
+        let url = SandboxPathRebaser.rebaseManagedFileURL(parsed, storageDirectory: storageDirectory)
 
         return await withScopedAccess(for: url) { resolvedURL in
             // 2. Sidecar lyrics (YRC > QRC > LRC > TXT)
@@ -332,9 +408,12 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
            let cachedCover = try? Data(contentsOf: existingCoverURL), !cachedCover.isEmpty {
             return cachedCover
         }
-        guard let uriStr = track.playbackUri, let url = URL(string: uriStr), url.isFileURL else {
+        guard let uriStr = track.playbackUri,
+              let parsed = SandboxPathRebaser.parseFileURL(uriStr),
+              parsed.isFileURL else {
             return nil
         }
+        let url = SandboxPathRebaser.rebaseManagedFileURL(parsed, storageDirectory: storageDirectory)
         return await withScopedAccess(for: url) { resolvedURL in
             let tags = EmbeddedAudioTagParser.parse(url: resolvedURL)
             if let data = tags.artworkData, !data.isEmpty {
@@ -402,8 +481,9 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     private func scanDiscoveredFiles(
-        _ files: [(url: URL, trackId: String, sourceId: String)],
-        updatedSources: [StoredSource]
+        _ files: [(url: URL, trackId: String, sourceId: String, fallbackTitle: String)],
+        updatedSources: [StoredSource],
+        pruneRescannedSources: Bool
     ) async -> ScanOutcome {
         let (existingById, existingStamps): ([String: CatalogTrack], [String: TrackFileStamp]) = await withCheckedContinuation { continuation in
             actorQueue.async {
@@ -435,13 +515,15 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
                     let prevTrack = existingById[trackId]
                     let prevStamp = existingStamps[trackId]
 
-                    group.addTask { [persistentCoversDir = self.persistentCoversDir] in
+                    group.addTask { [persistentCoversDir = self.persistentCoversDir, storageDirectory = self.storageDirectory] in
                         await Self.scanSingleFile(
                             url: item.url,
                             trackId: trackId,
+                            fallbackTitle: item.fallbackTitle,
                             previousTrack: prevTrack,
                             previousStamp: prevStamp,
-                            persistentCoversDir: persistentCoversDir
+                            persistentCoversDir: persistentCoversDir,
+                            storageDirectory: storageDirectory
                         )
                     }
                 }
@@ -464,8 +546,32 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
 
         let snapshot: CatalogSnapshot = await withCheckedContinuation { continuation in
             actorQueue.async {
+                var droppedTrackIds = Set<String>()
+                if pruneRescannedSources {
+                    for updated in updatedSources {
+                        if let old = self.state.sources[updated.id] {
+                            droppedTrackIds.formUnion(old.trackIds.subtracting(updated.trackIds))
+                        }
+                    }
+                }
                 for src in updatedSources {
                     self.state.sources[src.id] = src
+                }
+                if pruneRescannedSources && !droppedTrackIds.isEmpty {
+                    let stillOwned = self.state.sources.values.reduce(into: Set<String>()) { $0.formUnion($1.trackIds) }
+                    let orphans = droppedTrackIds.subtracting(stillOwned)
+                    if !orphans.isEmpty {
+                        let removedTracks = self.state.tracks.filter { orphans.contains($0.id) }
+                        self.state.tracks.removeAll { orphans.contains($0.id) }
+                        self.state.favoriteIds.subtract(orphans)
+                        for track in removedTracks {
+                            self.removeMirroredAudioIfOwned(track: track)
+                        }
+                        for orphanId in orphans {
+                            self.state.fileStamps.removeValue(forKey: orphanId)
+                            self.removeStoredCovers(for: orphanId)
+                        }
+                    }
                 }
                 var mergedById = Dictionary(uniqueKeysWithValues: self.state.tracks.map { ($0.id, $0) })
                 for track in scannedTracks {
@@ -488,9 +594,11 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     private static func scanSingleFile(
         url: URL,
         trackId: String,
+        fallbackTitle: String,
         previousTrack: CatalogTrack?,
         previousStamp: TrackFileStamp?,
-        persistentCoversDir: URL
+        persistentCoversDir: URL,
+        storageDirectory: URL
     ) async -> SingleFileResult {
         let scoped = url.startAccessingSecurityScopedResource()
         defer {
@@ -505,16 +613,20 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
             : nil
 
         // Incremental fast-path: skip re-reading tags when size + mtime fingerprint matches AND
-        // the track already has a valid persistent non-.img cover (or no cover expected).
+        // the track already has a valid persistent non-.img cover.
         if let currentStamp, let previousStamp, currentStamp == previousStamp, var reused = previousTrack {
             reused.playbackUri = url.absoluteString
             let hasValidPersistentCover: Bool = {
                 guard let art = reused.artworkUri, art.hasPrefix("file://"),
                       !art.hasSuffix(".img"), !art.contains("catalog-cover-v1"),
-                      let artURL = URL(string: art) else {
+                      let parsed = SandboxPathRebaser.parseFileURL(art) else {
                     return false
                 }
-                return FileManager.default.fileExists(atPath: artURL.path)
+                let rebased = SandboxPathRebaser.rebaseManagedFileURL(parsed, storageDirectory: storageDirectory)
+                if rebased.absoluteString != art {
+                    reused.artworkUri = rebased.absoluteString
+                }
+                return FileManager.default.fileExists(atPath: rebased.path)
             }()
             if hasValidPersistentCover {
                 return SingleFileResult(track: reused, stamp: currentStamp, stats: CatalogMetadataStats(), failed: false)
@@ -577,7 +689,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
 
         let resolvedTitle = (cleanTitle?.isEmpty == false)
             ? cleanTitle!
-            : url.deletingPathExtension().lastPathComponent
+            : (fallbackTitle.isEmpty ? url.deletingPathExtension().lastPathComponent : fallbackTitle)
 
         var artworkUri: String?
         if let art = artworkData, !art.isEmpty, art.count <= EmbeddedAudioTagParser.maxArtworkBytes {
@@ -622,7 +734,25 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
 
         let appliedTracks = state.tracks.indices.map { idx -> CatalogTrack in
             var copy = state.tracks[idx]
-            if let art = copy.artworkUri, art.hasPrefix("file://"), let artURL = URL(string: art) {
+
+            // Rebase sandbox-mirrored ImportedAudio playback URI if iOS container UUID rotated
+            if let playUri = copy.playbackUri, playUri.lowercased().hasPrefix("file://") {
+                let rebasedPlay = SandboxPathRebaser.rebaseManagedFileURI(playUri, storageDirectory: storageDirectory)
+                if rebasedPlay != playUri {
+                    copy.playbackUri = rebasedPlay
+                    state.tracks[idx].playbackUri = rebasedPlay
+                    migratedAny = true
+                }
+            }
+
+            if let art = copy.artworkUri, art.lowercased().hasPrefix("file://"),
+               let parsedArtURL = SandboxPathRebaser.parseFileURL(art) {
+                let artURL = SandboxPathRebaser.rebaseManagedFileURL(parsedArtURL, storageDirectory: storageDirectory)
+                if artURL.absoluteString != art {
+                    copy.artworkUri = artURL.absoluteString
+                    state.tracks[idx].artworkUri = artURL.absoluteString
+                    migratedAny = true
+                }
                 let artCanonical = Self.canonicalPath(for: artURL)
                 if artCanonical.hasPrefix(legacyPrefix) || artURL.pathExtension.lowercased() == "img" {
                     // Auto-migrate legacy `.img` / volatile Caches cover into persistent Covers/<trackId>.<realExt>
@@ -657,22 +787,28 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
 
     /// Resolves persisted security-scoped folder/file bookmarks covering `url`, starts access,
     /// and returns a freshly constructed accessible child URL alongside all started scoped roots.
-    /// Caller MUST call `stopAccessingSecurityScopedResource()` on every returned root when finished.
+    /// Uses a lightweight NSLock-guarded sources mirror so calling from `@MainActor` never blocks on catalog scans.
     public func resolveAccessibleURL(for url: URL) -> (url: URL, scopedRoots: [URL]) {
         guard url.isFileURL else { return (url, []) }
 
-        // Files mirrored into our own sandbox ImportedAudio directory need no external bookmark scope.
-        let targetCanonical = Self.canonicalPath(for: url)
+        // Rebase rotated iOS container UUIDs for sandbox-managed ImportedAudio / Covers files
+        let rebased = SandboxPathRebaser.rebaseManagedFileURL(url, storageDirectory: storageDirectory)
+        let targetCanonical = Self.canonicalPath(for: rebased)
         let importedDirCanonical = Self.canonicalPath(for: importedAudioDir)
         let importedPrefix = importedDirCanonical.hasSuffix("/") ? importedDirCanonical : importedDirCanonical + "/"
-        if targetCanonical.hasPrefix(importedPrefix) && FileManager.default.fileExists(atPath: url.path) {
-            return (url, [])
+        if targetCanonical.hasPrefix(importedPrefix) && FileManager.default.fileExists(atPath: rebased.path) {
+            return (rebased, [])
+        }
+        let coversDirCanonical = Self.canonicalPath(for: persistentCoversDir)
+        let coversPrefix = coversDirCanonical.hasSuffix("/") ? coversDirCanonical : coversDirCanonical + "/"
+        if targetCanonical.hasPrefix(coversPrefix) && FileManager.default.fileExists(atPath: rebased.path) {
+            return (rebased, [])
         }
 
-        let sources: [StoredSource] = actorQueue.sync {
-            Array(self.state.sources.values)
-        }
-        return Self.resolveScopedFileURL(url, sources: sources)
+        sourcesLock.lock()
+        let sources = sourcesMirror
+        sourcesLock.unlock()
+        return Self.resolveScopedFileURL(rebased, sources: sources)
     }
 
     public func acquireScopedAccess(for url: URL) -> [URL] {
@@ -857,7 +993,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         let target = directory.appendingPathComponent("\(trackId).\(ext)", isDirectory: false)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Clean up any stale sibling extension (e.g. legacy `.img` or `.png` replaced by `.jpg`)
-        for oldExt in ["img", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif"] where oldExt != ext {
+        for oldExt in ["img", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif", "bmp"] where oldExt != ext {
             let sibling = directory.appendingPathComponent("\(trackId).\(oldExt)", isDirectory: false)
             if FileManager.default.fileExists(atPath: sibling.path) {
                 try? FileManager.default.removeItem(at: sibling)
@@ -872,7 +1008,7 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     private func findStoredCoverURL(for trackId: String) -> URL? {
-        for ext in ["jpg", "png", "webp", "heic", "gif", "avif", "jpeg"] {
+        for ext in ["jpg", "png", "webp", "heic", "gif", "avif", "jpeg", "bmp"] {
             let candidate = persistentCoversDir.appendingPathComponent("\(trackId).\(ext)", isDirectory: false)
             if FileManager.default.fileExists(atPath: candidate.path) {
                 return candidate
@@ -894,14 +1030,17 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     private func removeStoredCovers(for trackId: String) {
-        for ext in ["img", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif"] {
+        for ext in ["img", "jpg", "jpeg", "png", "webp", "gif", "heic", "avif", "bmp"] {
             try? FileManager.default.removeItem(at: persistentCoversDir.appendingPathComponent("\(trackId).\(ext)"))
             try? FileManager.default.removeItem(at: legacyCoverCacheDir.appendingPathComponent("\(trackId).\(ext)"))
         }
     }
 
     private func removeMirroredAudioIfOwned(track: CatalogTrack) {
-        guard let uri = track.playbackUri, let url = URL(string: uri), url.isFileURL else { return }
+        guard let uri = track.playbackUri,
+              let parsed = SandboxPathRebaser.parseFileURL(uri),
+              parsed.isFileURL else { return }
+        let url = SandboxPathRebaser.rebaseManagedFileURL(parsed, storageDirectory: storageDirectory)
         let targetCanonical = Self.canonicalPath(for: url)
         let importedCanonical = Self.canonicalPath(for: importedAudioDir)
         let prefix = importedCanonical.hasSuffix("/") ? importedCanonical : importedCanonical + "/"
@@ -914,8 +1053,9 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         if let resolved = Self.resolveBookmark(source.bookmarkData) {
             return FileManager.default.fileExists(atPath: resolved.path)
         }
-        if let url = URL(string: source.uri), url.isFileURL {
-            return FileManager.default.fileExists(atPath: url.path)
+        if let parsed = SandboxPathRebaser.parseFileURL(source.uri), parsed.isFileURL {
+            let rebased = SandboxPathRebaser.rebaseManagedFileURL(parsed, storageDirectory: storageDirectory)
+            return FileManager.default.fileExists(atPath: rebased.path)
         }
         return false
     }
@@ -929,9 +1069,16 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     private static func resolveBookmark(_ data: Data?) -> URL? {
+        resolveBookmarkWithStaleness(data)?.url
+    }
+
+    private static func resolveBookmarkWithStaleness(_ data: Data?) -> (url: URL, isStale: Bool)? {
         guard let data else { return nil }
         var isStale = false
-        return try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale)
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale) else {
+            return nil
+        }
+        return (url, isStale)
     }
 
     private static func isSupportedAudioFile(_ url: URL) -> Bool {
@@ -958,7 +1105,8 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     public static func stableId(for url: URL) -> String {
-        let digest = SHA256.hash(data: Data(url.standardizedFileURL.path.utf8))
+        let canonical = SandboxPathRebaser.canonicalFilePath(for: url)
+        let digest = SHA256.hash(data: Data(canonical.utf8))
         return "local-" + digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -980,6 +1128,10 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     private func saveLocked() {
+        let snapshotSources = Array(state.sources.values)
+        sourcesLock.lock()
+        sourcesMirror = snapshotSources
+        sourcesLock.unlock()
         guard let data = try? JSONEncoder().encode(state) else { return }
         try? data.write(to: stateFileURL, options: .atomic)
     }

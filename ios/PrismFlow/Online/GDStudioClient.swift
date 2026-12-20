@@ -85,7 +85,7 @@ public func parseGDStudioURLResponse(data: Data) -> String? {
         return nil
     }
     let raw = htmlDecodeMinimal(jsonString(json["url"]))
-    return normalizeOnlineMediaURL(raw)
+    return normalizeAudioStreamURL(raw)
 }
 
 public func parseGDStudioPicResponse(data: Data) -> String? {
@@ -107,34 +107,79 @@ public func parseGDStudioLyricResponse(data: Data) -> LocalLyricText {
     }
     let rawLyric = jsonString(json["lyric"])
     guard !rawLyric.isEmpty else { return LocalLyricText() }
-    let parsed = parseLocalLyricText(rawLyric)
+    let cleanLyric = rawLyric
+        .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }
+        .joined(separator: "\n")
+    let parsed = parseLocalLyricText(cleanLyric)
+    let cappedLines = Array(parsed.lines.prefix(2_000))
+    let cappedPlain = Array(parsed.plainLines.prefix(2_000))
     let rawTrans = jsonString(json["tlyric"])
-    if !rawTrans.isEmpty && !parsed.lines.isEmpty {
-        let transLines = parseLrc(rawTrans)
+    if !rawTrans.isEmpty && !cappedLines.isEmpty {
+        let cleanTrans = rawTrans
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }
+            .joined(separator: "\n")
+        let transLines = parseLrc(cleanTrans)
         if !transLines.isEmpty {
             let transByStart = Dictionary(transLines.map { ($0.startMs, $0.text) }, uniquingKeysWith: { first, _ in first })
-            let merged = parsed.lines.map { line -> TimedLyric in
+            let merged = cappedLines.map { line -> TimedLyric in
                 var copy = line
                 if let t = transByStart[line.startMs], !t.isEmpty {
                     copy.translation = t
                 }
                 return copy
             }
-            return LocalLyricText(lines: merged, plainLines: parsed.plainLines)
+            return LocalLyricText(lines: merged, plainLines: cappedPlain)
         }
     }
-    return parsed
+    return LocalLyricText(lines: cappedLines, plainLines: cappedPlain)
 }
 
 public func normalizeOnlineMediaURL(_ value: String?) -> String? {
     guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
         return nil
     }
-    let decoded = htmlDecodeMinimal(raw)
+    var decoded = htmlDecodeMinimal(raw)
+    if decoded.hasPrefix("//") {
+        decoded = "https:" + decoded
+    }
     let upgraded = decoded.lowercased().hasPrefix("http://")
         ? "https://" + decoded.dropFirst(7)
         : decoded
     return isPublicHTTPSURL(upgraded) ? upgraded : nil
+}
+
+/// Validates a public audio stream URL (allowing `https://` or `http://` on public hosts only; rejects private/loopback IPs).
+/// Used so Chinese music CDNs (`sycdn.kuwo.cn`, `freetyst.nf.migu.cn`, `ws.stream.qqmusic.qq.com`, etc.) can try HTTPS first
+/// and fall back to their original HTTP CDN URL when TLS/SNI verification fails.
+public func isPublicMediaStreamURL(_ raw: String) -> Bool {
+    guard let components = URLComponents(string: raw),
+          let scheme = components.scheme?.lowercased(),
+          scheme == "https" || scheme == "http",
+          components.user == nil,
+          components.password == nil,
+          let host = components.host?.lowercased(),
+          !host.isEmpty else {
+        return false
+    }
+    if let port = components.port, port != 80 && port != 443 {
+        return false
+    }
+    let upgraded = scheme == "http" ? "https://" + raw.dropFirst(7) : raw
+    return isPublicHTTPSURL(upgraded)
+}
+
+/// Preserves original `http://` or `https://` scheme for verified public audio CDN streams after HTML decoding (upgrades `//...` to `https://...`).
+public func normalizeAudioStreamURL(_ value: String?) -> String? {
+    guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return nil
+    }
+    var decoded = htmlDecodeMinimal(raw)
+    if decoded.hasPrefix("//") {
+        decoded = "https:" + decoded
+    }
+    return isPublicMediaStreamURL(decoded) ? decoded : nil
 }
 
 public func htmlDecodeMinimal(_ value: String) -> String {
@@ -157,8 +202,14 @@ public actor GDStudioClient {
     ]
     public static let defaultSearchSources: [String] = ["netease", "kuwo", "joox"]
 
+    public enum RequestLane: Sendable {
+        case playback
+        case background
+    }
+
     private let client: ChinaWeakNetworkClient
-    private let slots = AsyncSemaphore(value: 2)
+    private let playbackSlots = AsyncSemaphore(value: 6)
+    private let backgroundSlots = AsyncSemaphore(value: 3)
     private var globalRetryAfterMs: Int64 = 0
     private var deferredSources: [String: Int64] = [:]
 
@@ -194,14 +245,16 @@ public actor GDStudioClient {
         types: String,
         source: String,
         queryItems: [(String, String)],
-        timeout: NetworkTimeoutBudget = .onlineResolve
+        timeout: NetworkTimeoutBudget = .onlineResolve,
+        lane: RequestLane = .background
     ) async -> GDRequestOutcome {
         if Task.isCancelled { return .cancelled }
         guard OnlineMaterialsPolicy.isEnabled() else { return .accessDenied }
         if isDeferred(types: types, source: source) { return .throttled }
 
+        let pool = lane == .playback ? playbackSlots : backgroundSlots
         do {
-            return try await slots.withPermit { [self] () async -> GDRequestOutcome in
+            return try await pool.withPermit { [self] () async -> GDRequestOutcome in
                 if Task.isCancelled { return .cancelled }
                 if await self.isDeferred(types: types, source: source) { return .throttled }
                 var pairs = [("types", types), ("source", source)]
@@ -244,8 +297,14 @@ public actor GDStudioClient {
         }
     }
 
-    private func request(types: String, source: String, queryItems: [(String, String)], timeout: NetworkTimeoutBudget = .onlineResolve) async -> Data? {
-        if case let .data(data) = await requestOutcome(types: types, source: source, queryItems: queryItems, timeout: timeout) {
+    private func request(
+        types: String,
+        source: String,
+        queryItems: [(String, String)],
+        timeout: NetworkTimeoutBudget = .onlineResolve,
+        lane: RequestLane = .background
+    ) async -> Data? {
+        if case let .data(data) = await requestOutcome(types: types, source: source, queryItems: queryItems, timeout: timeout, lane: lane) {
             return data
         }
         return nil
@@ -272,40 +331,72 @@ public actor GDStudioClient {
         }
     }
 
-    public func searchSingleSource(source: String, query: String, count: Int = 10) async -> [GDStudioTrack] {
+    public func searchSingleSource(
+        source: String,
+        query: String,
+        count: Int = 10,
+        lane: RequestLane = .background
+    ) async -> [GDStudioTrack] {
         guard let data = await request(
             types: "search",
             source: source,
             queryItems: [("name", query), ("count", String(min(max(count, 1), 20))), ("pages", "1")],
-            timeout: .publicSearch
+            timeout: lane == .playback ? .directChinaAPI : .publicSearch,
+            lane: lane
         ) else {
             return []
         }
         return parseGDStudioSearchResponse(data: data, provider: source)
     }
 
-    /// Resolves a playable HTTPS audio stream URL using the requested quality preference with automatic bitrate fallback.
+    /// Resolves a playable audio stream URL using the requested quality preference with fast parallel bitrate fallback.
     public func resolveStreamURL(
         source: String,
         trackId: String,
         quality: OnlineQualityPreference = .high320
     ) async -> String? {
         let gdSource = Self.mapProviderToGDSource(source)
-        for bitrate in quality.fallbackBitrates {
-            if Task.isCancelled { return nil }
-            guard let data = await request(
-                types: "url",
-                source: gdSource,
-                queryItems: [("id", trackId), ("br", String(bitrate))],
-                timeout: .onlineResolve
-            ) else {
-                continue
-            }
-            if let url = parseGDStudioURLResponse(data: data) {
-                return url
-            }
+        let bitrates = quality.fallbackBitrates
+        guard let preferred = bitrates.first else { return nil }
+
+        if Task.isCancelled { return nil }
+        if let data = await request(
+            types: "url",
+            source: gdSource,
+            queryItems: [("id", trackId), ("br", String(preferred))],
+            timeout: .directChinaAPI,
+            lane: .playback
+        ), let url = parseGDStudioURLResponse(data: data) {
+            return url
         }
-        return nil
+
+        // Race remaining fallback bitrates concurrently instead of serial round-trips.
+        let fallbacks = Array(bitrates.dropFirst().prefix(3))
+        guard !fallbacks.isEmpty, !Task.isCancelled else { return nil }
+        return await withTaskGroup(of: String?.self) { group in
+            for bitrate in fallbacks {
+                group.addTask { [self] in
+                    if Task.isCancelled { return nil }
+                    guard let data = await self.request(
+                        types: "url",
+                        source: gdSource,
+                        queryItems: [("id", trackId), ("br", String(bitrate))],
+                        timeout: .directChinaAPI,
+                        lane: .playback
+                    ) else {
+                        return nil
+                    }
+                    return parseGDStudioURLResponse(data: data)
+                }
+            }
+            for await candidate in group {
+                if let url = candidate {
+                    group.cancelAll()
+                    return url
+                }
+            }
+            return nil
+        }
     }
 
     public func resolveCoverURL(source: String, picOrTrackId: String) async -> String? {
@@ -430,7 +521,32 @@ public actor GDStudioClient {
             return true
         }
 
-        for candidate in matched.prefix(2) {
+        let candidatePool: [GDStudioTrack]
+        if baseKey.artist == nil && dashPair == nil && matched.count > 1 {
+            // Cluster by primary artist entity and require a unique or >=2x dominant cluster (avoid picking unrelated artist).
+            var clusters: [[GDStudioTrack]] = []
+            for item in matched {
+                if let idx = clusters.firstIndex(where: { sameArtistEntity($0[0].artist, item.artist) }) {
+                    clusters[idx].append(item)
+                } else {
+                    clusters.append([item])
+                }
+            }
+            if clusters.count == 1 {
+                candidatePool = clusters[0]
+            } else {
+                let sorted = clusters.sorted { $0.count > $1.count }
+                if sorted[0].count >= 2 && sorted[0].count >= sorted[1].count * 2 {
+                    candidatePool = sorted[0]
+                } else {
+                    return .unavailable(.ambiguous)
+                }
+            }
+        } else {
+            candidatePool = matched
+        }
+
+        for candidate in candidatePool.prefix(2) {
             if Task.isCancelled { return .unavailable(.timeout) }
             let id = candidate.lyricId ?? candidate.id
             if case let .data(data) = await requestOutcome(types: "lyric", source: candidate.provider, queryItems: [("id", id)], timeout: .lyrics) {

@@ -403,7 +403,7 @@ public struct OnlineCoverPickerSheet: View {
             guard let item else { return }
             Task {
                 if let data = try? await item.loadTransferable(type: Data.self),
-                   let savedURL = saveManualImageData(data, prefix: "cover_\(track.id)") {
+                   let savedURL = await saveManualImageDataAsync(data, prefix: "cover_\(track.id)") {
                     appState.saveManualCover(trackId: track.id, coverUri: savedURL.absoluteString)
                     dismiss()
                 }
@@ -748,7 +748,7 @@ public struct LyricPickerSheet: View {
                                             .foregroundStyle(colors.onSurface)
                                         Spacer()
                                         Text(candidate.hasWordTiming ? PrismL10n.tr("逐字", "Word") : PrismL10n.tr("同步", "Synced"))
-                                            .font(.system(size: 10, weight: .bold))
+                                            .font(.system(size: 11, weight: .bold))
                                             .foregroundStyle(colors.onPrimaryContainer)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
@@ -891,7 +891,7 @@ public struct TrackInfoSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
     }
 
@@ -1087,20 +1087,22 @@ public struct PlaylistCollageSheet: View {
     }
 }
 
-// MARK: - Local Manual Image Storage Helper
+// MARK: - Local Manual Image Storage Helper (Off-Main-Thread Atomic Write)
 
-private func saveManualImageData(_ data: Data, prefix: String) -> URL? {
-    guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-        return nil
-    }
-    let dir = appSupport.appendingPathComponent("PrismFlowManualArt", isDirectory: true)
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let safeName = prefix.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
-    let fileURL = dir.appendingPathComponent("\(safeName)_\(Int(Date().timeIntervalSince1970)).jpg")
-    do {
-        try data.write(to: fileURL, options: .atomic)
-        return fileURL
-    } catch {
-        return nil
-    }
+private func saveManualImageDataAsync(_ data: Data, prefix: String) async -> URL? {
+    await Task.detached(priority: .userInitiated) {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = appSupport.appendingPathComponent("PrismFlowManualArt", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeName = prefix.replacingOccurrences(of: "[^a-zA-Z0-9_-]", with: "_", options: .regularExpression)
+        let fileURL = dir.appendingPathComponent("\(safeName)_\(Int(Date().timeIntervalSince1970)).jpg")
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            return fileURL
+        } catch {
+            return nil
+        }
+    }.value
 }

@@ -85,12 +85,13 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
 
     private let fileURL: URL
     private let lock = NSLock()
+    private var _groups: [SourceGroup]
     private let subject: CurrentValueSubject<[SourceGroup], Never>
 
     public var groups: [SourceGroup] {
         lock.lock()
         defer { lock.unlock() }
-        return subject.value
+        return _groups
     }
 
     public var groupsPublisher: AnyPublisher<[SourceGroup], Never> {
@@ -102,42 +103,53 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("music-sources-v1.json")
         let merged = Self.loadAndMergeDefaults(url: self.fileURL)
+        self._groups = merged
         self.subject = CurrentValueSubject(merged)
     }
 
     // MARK: - MusicSourcesStoreProtocol
 
     public func toggleGroup(id: String) {
+        var updated: [SourceGroup]?
         lock.lock()
-        var current = subject.value
-        if let idx = current.firstIndex(where: { $0.id == id }) {
-            current[idx].enabled.toggle()
-            saveLocked(current)
-            subject.send(current)
+        if let idx = _groups.firstIndex(where: { $0.id == id }) {
+            _groups[idx].enabled.toggle()
+            saveLocked(_groups)
+            updated = _groups
         }
         lock.unlock()
+
+        if let updated {
+            subject.send(updated)
+        }
     }
 
     public func setGroupEnabled(id: String, enabled: Bool) {
+        var updated: [SourceGroup]?
         lock.lock()
-        var current = subject.value
-        if let idx = current.firstIndex(where: { $0.id == id }), current[idx].enabled != enabled {
-            current[idx].enabled = enabled
-            saveLocked(current)
-            subject.send(current)
+        if let idx = _groups.firstIndex(where: { $0.id == id }), _groups[idx].enabled != enabled {
+            _groups[idx].enabled = enabled
+            saveLocked(_groups)
+            updated = _groups
         }
         lock.unlock()
+
+        if let updated {
+            subject.send(updated)
+        }
     }
 
     @discardableResult
     public func upsertCustomGroup(_ group: SourceGroup) -> Bool {
         guard Self.isValidCustomGroup(group) else { return false }
-        lock.lock()
-        defer { lock.unlock() }
+        let builtInIds = Set(Self.builtInDefaults.map(\.id))
+        let safeId = (group.id.isEmpty || builtInIds.contains(group.id)) ? UUID().uuidString : group.id
 
-        var current = subject.value
+        var updated: [SourceGroup]?
+        lock.lock()
+        var current = _groups
         var clean = SourceGroup(
-            id: group.id.isEmpty ? UUID().uuidString : group.id,
+            id: safeId,
             name: group.name.trimmingCharacters(in: .whitespacesAndNewlines),
             sources: group.sources,
             enabled: group.enabled,
@@ -146,6 +158,7 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
             script: group.script
         )
 
+        var accepted = true
         if let sub = clean.subscription,
            let existingSubIdx = current.firstIndex(where: { !$0.builtIn && $0.subscription == sub }) {
             clean.enabled = current[existingSubIdx].enabled
@@ -153,34 +166,47 @@ public final class MusicSourcesStore: MusicSourcesStoreProtocol, @unchecked Send
         } else if let existingIdIdx = current.firstIndex(where: { !$0.builtIn && $0.id == clean.id }) {
             current[existingIdIdx] = clean
         } else if current.contains(where: { $0.name.caseInsensitiveCompare(clean.name) == .orderedSame }) {
-            return false
+            accepted = false
         } else {
             current.append(clean)
         }
 
-        saveLocked(current)
-        subject.send(current)
-        return true
+        if accepted {
+            _groups = current
+            saveLocked(current)
+            updated = current
+        }
+        lock.unlock()
+
+        if let updated {
+            subject.send(updated)
+            return true
+        }
+        return false
     }
 
     @discardableResult
     public func removeGroup(id: String) -> Bool {
+        var updated: [SourceGroup]?
         lock.lock()
-        defer { lock.unlock() }
-        var current = subject.value
-        guard let idx = current.firstIndex(where: { $0.id == id && !$0.builtIn }) else {
-            return false
+        if let idx = _groups.firstIndex(where: { $0.id == id && !$0.builtIn }) {
+            _groups.remove(at: idx)
+            saveLocked(_groups)
+            updated = _groups
         }
-        current.remove(at: idx)
-        saveLocked(current)
-        subject.send(current)
-        return true
+        lock.unlock()
+
+        if let updated {
+            subject.send(updated)
+            return true
+        }
+        return false
     }
 
     public func enabledGroups(for provider: String) -> [SourceGroup] {
         let normalized = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         lock.lock()
-        let snapshot = subject.value
+        let snapshot = _groups
         lock.unlock()
         return snapshot.filter { group in
             group.enabled && group.sources.contains(where: { $0.provider == normalized })

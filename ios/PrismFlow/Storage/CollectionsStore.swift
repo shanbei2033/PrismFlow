@@ -32,6 +32,7 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         }
     }
 
+    private let storageDirectory: URL
     private let fileURL: URL
     private let lock = NSLock()
     private var state: PersistedState
@@ -56,9 +57,24 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
 
     public init(storageDirectory: URL? = nil) {
         let dir = storageDirectory ?? Self.defaultDirectory()
+        self.storageDirectory = dir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("collections-v2.json")
-        self.state = Self.loadFromDisk(url: self.fileURL) ?? PersistedState()
+        var loaded = Self.loadFromDisk(url: self.fileURL) ?? PersistedState()
+        for i in loaded.playlists.indices {
+            if let cover = loaded.playlists[i].customCoverUri {
+                loaded.playlists[i].customCoverUri = SandboxPathRebaser.rebaseManagedFileURI(cover, storageDirectory: dir)
+            }
+        }
+        for i in loaded.recents.indices {
+            if let art = loaded.recents[i].artworkUri {
+                loaded.recents[i].artworkUri = SandboxPathRebaser.rebaseManagedFileURI(art, storageDirectory: dir)
+            }
+            if let play = loaded.recents[i].playbackUri {
+                loaded.recents[i].playbackUri = SandboxPathRebaser.rebaseManagedFileURI(play, storageDirectory: dir)
+            }
+        }
+        self.state = loaded
     }
 
     // MARK: - Favorites (Local + Persistent Online Snapshots)
@@ -107,7 +123,13 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
             state.favoriteIds.insert(clean)
             state.favoriteOrder.removeAll { $0 == clean }
             state.favoriteOrder.insert(clean, at: 0)
-            state.favoriteSnapshots[clean] = Self.sanitizedSnapshot(from: track)
+            // Only persist standalone snapshots for online tracks; local tracks resolve from the live catalog
+            // so deleted local files never reappear as unplayable ghost favorites.
+            if !track.isLocal {
+                state.favoriteSnapshots[clean] = Self.sanitizedSnapshot(from: track)
+            } else {
+                state.favoriteSnapshots.removeValue(forKey: clean)
+            }
             nowFav = true
         }
         saveLocked()
@@ -181,10 +203,13 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
             if let freshOnline = onlineById[id] {
                 return freshOnline
             }
-            if let snap = snapshots[id] {
+            if var snap = snapshots[id], !snap.isLocal {
                 if let identity = PlaylistProviderIdentity.safe(provider: snap.provider, trackId: snap.providerTrackId),
                    let fresh = onlineByProvider[identity] {
                     return fresh
+                }
+                if let art = snap.artworkUri {
+                    snap.artworkUri = SandboxPathRebaser.rebaseManagedFileURI(art, storageDirectory: storageDirectory)
                 }
                 return snap
             }
@@ -335,7 +360,7 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
                 fallback.playbackUri = "online://\(remoteId.provider)/\(remoteId.trackId)"
             }
             if let art = artworkHints[entry.trackId] ?? favoriteSnaps[entry.trackId]?.artworkUri {
-                fallback.artworkUri = art
+                fallback.artworkUri = SandboxPathRebaser.rebaseManagedFileURI(art, storageDirectory: storageDirectory)
             }
             return ResolvedPlaylistEntry(
                 entry: entry,
@@ -410,8 +435,11 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
     private static func safeArtworkHint(_ uri: String?) -> String? {
         guard let trimmed = uri?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
-              trimmed.count <= 1024,
-              (trimmed.hasPrefix("https://") || trimmed.hasPrefix("file://")) else {
+              trimmed.count <= 1024 else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("file://") else {
             return nil
         }
         return trimmed
@@ -480,9 +508,9 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         return copy
     }
 
-    private static func removing(from playlist: SavedPlaylist, where shouldRemove: (SavedPlaylistEntry) -> Bool) -> SavedPlaylist {
+    private static func removing(from playlist: SavedPlaylist, where shouldRemove: (SavedPlaylistEntry) -> Bool) -> SavedPlaylist? {
         let remaining = playlist.entries.filter { !shouldRemove($0) }
-        if remaining.count == playlist.entries.count { return playlist }
+        if remaining.count == playlist.entries.count { return nil }
         var copy = playlist
         copy.entries = remaining
         let survivingIds = Set(remaining.map(\.entryId))

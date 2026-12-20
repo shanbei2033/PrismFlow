@@ -72,12 +72,28 @@ public final class PlaybackProgressState: ObservableObject {
     }
 }
 
+// MARK: - Decoupled 1s Radio Progress Container (Zero Global Invalidations Across 5 Tabs)
+
+@MainActor
+public final class RadioProgressState: ObservableObject {
+    @Published public var elapsedMs: Int64 = 0
+    @Published public var durationMs: Int64 = 0
+
+    public var progress: Double? {
+        guard durationMs > 0 else { return nil }
+        return min(max(Double(elapsedMs) / Double(durationMs), 0), 1)
+    }
+
+    public init() {}
+}
+
 // MARK: - Reactive MainActor App State Container
 
 @MainActor
 public final class PrismAppState: ObservableObject {
 
     public let progressState: PlaybackProgressState
+    public let radioProgressState = RadioProgressState()
 
     // MARK: Dependencies
 
@@ -117,7 +133,11 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: Local Library & Collections
 
-    @Published public var snapshot: CatalogSnapshot = CatalogSnapshot()
+    @Published public var snapshot: CatalogSnapshot = CatalogSnapshot() {
+        didSet { rebuildDerivedGroups() }
+    }
+    @Published public private(set) var artistGroups: [ArtistGroup] = []
+    @Published public private(set) var albumGroups: [AlbumGroup] = []
     @Published public var sources: [CatalogSource] = []
     @Published public var playlists: [SavedPlaylist] = []
     @Published public var favoriteIdsVersion: Int = 0
@@ -128,7 +148,9 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: Artists & Portraits
 
-    @Published public var artistPortraits: [String: String] = [:]
+    @Published public var artistPortraits: [String: String] = [:] {
+        didSet { rebuildDerivedGroups() }
+    }
     @Published public var portraitRevision: Int = 0
     @Published public var isRefreshingPortraits: Bool = false
 
@@ -171,6 +193,9 @@ public final class PrismAppState: ObservableObject {
     private var onlineSearchTask: Task<Void, Never>?
     private var fullPlayArtTask: Task<Void, Never>?
     private var radioTickerTask: Task<Void, Never>?
+    private var isRadioViewVisible: Bool = false
+    private var homeCoverWarmTask: Task<Void, Never>?
+    private var dailyAlbumWarmTask: Task<Void, Never>?
     private var portraitTasks: [String: Task<Void, Never>] = [:]
     private var coverFallbackInFlight = Set<String>()
     private var lastLyricsTrackId: String?
@@ -231,7 +256,7 @@ public final class PrismAppState: ObservableObject {
         self.recentTracks = collectionsStore.recentTracks
         self.playbackState = playbackEngine.state
         self.availableOutputs = playbackEngine.availableOutputs
-        self.cacheUsageText = audioCache.formattedUsageText()
+        self.cacheUsageText = ""
 
         bindPublishers()
         bindEnrichmentQueue()
@@ -249,7 +274,8 @@ public final class PrismAppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, !patch.isEmpty else { return }
                 self.overridesStore.setAutoEnrichedMetadata(trackId: trackId, patch: patch)
-                self.artworkRevision += 1
+                // Enriched tracks get a unique file:// artworkUri; do NOT bump artworkRevision globally
+                // or every visible ArtworkImageView across all tabs would bust NSCache and restart tasks!
                 self.applyOverrideToState(trackId: trackId, retriggerLyricsIfCurrent: true)
             }
         }
@@ -275,7 +301,15 @@ public final class PrismAppState: ObservableObject {
                     OnlineMaterialsPolicy.setEnabled(updated.onlineMaterialsEnabled)
                 }
                 if cacheLimitChanged {
-                    self.audioCache.limitBytes = Int64(updated.audioCacheLimitGB * 1024 * 1024 * 1024)
+                    let bytes = Int64(updated.audioCacheLimitGB * 1024 * 1024 * 1024)
+                    let cache = self.audioCache
+                    Task.detached(priority: .utility) { [weak self] in
+                        cache.limitBytes = bytes
+                        let usage = cache.formattedUsageText()
+                        await MainActor.run { [weak self] in
+                            self?.cacheUsageText = usage
+                        }
+                    }
                 }
                 if onlineChanged && updated.onlineMaterialsEnabled {
                     Task { await self.refreshHome(explicitRetry: false) }
@@ -336,8 +370,15 @@ public final class PrismAppState: ObservableObject {
         guard !didBootstrap else { return }
         didBootstrap = true
         diagnosticsStore.record(.started)
-        audioCache.limitBytes = Int64(settings.audioCacheLimitGB * 1024 * 1024 * 1024)
-        cacheUsageText = audioCache.formattedUsageText()
+        let initialLimitBytes = Int64(settings.audioCacheLimitGB * 1024 * 1024 * 1024)
+        let cache = audioCache
+        Task.detached(priority: .utility) { [weak self] in
+            cache.limitBytes = initialLimitBytes
+            let usage = cache.formattedUsageText()
+            await MainActor.run { [weak self] in
+                self?.cacheUsageText = usage
+            }
+        }
 
         let loaded = await catalogRepository.loadSnapshot()
         snapshot = applyOverrides(to: loaded)
@@ -356,9 +397,11 @@ public final class PrismAppState: ObservableObject {
         if settings.onlineMaterialsEnabled {
             selectedPage = .home
             let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
-            if let cachedFeed = PublicHomeRepository.shared.cachedHomeFeedSync(language: lang) {
-                homeFeed = cachedFeed
-                rebuildRecommendations(from: cachedFeed)
+            let cachedFeed = await Task.detached(priority: .userInitiated) {
+                PublicHomeRepository.shared.cachedHomeFeedSync(language: lang)
+            }.value
+            if let cachedFeed {
+                applyHomeFeed(cachedFeed)
             }
             await refreshHome(explicitRetry: false)
         } else {
@@ -378,60 +421,59 @@ public final class PrismAppState: ObservableObject {
         return collectionsStore.isFavorite(trackId)
     }
 
-    public var artistGroups: [ArtistGroup] {
-        var bucket: [String: (name: String, tracks: [CatalogTrack], seenIds: Set<String>)] = [:]
+    private func rebuildDerivedGroups() {
+        let tracks = snapshot.tracks
+        let portraits = artistPortraits
         let separators = CharacterSet(charactersIn: ",，、/;；&＆")
-        let ignored: Set<String> = ["", "unknown", "unknown artist", "未知", "未知艺人", "未知艺术家"]
+        let ignoredArtists: Set<String> = ["", "unknown", "unknown artist", "未知", "未知艺人", "未知艺术家"]
 
-        for track in snapshot.tracks {
+        var artistBucket: [String: (name: String, tracks: [CatalogTrack], seenIds: Set<String>)] = [:]
+        for track in tracks {
             let names = track.artist
                 .components(separatedBy: separators)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !ignored.contains($0.lowercased()) }
+                .filter { !ignoredArtists.contains($0.lowercased()) }
             for name in names {
                 let key = Self.artistKey(name)
-                if var existing = bucket[key] {
+                if var existing = artistBucket[key] {
                     if existing.seenIds.insert(track.id).inserted {
                         existing.tracks.append(track)
-                        bucket[key] = existing
+                        artistBucket[key] = existing
                     }
                 } else {
-                    bucket[key] = (name: name, tracks: [track], seenIds: [track.id])
+                    artistBucket[key] = (name: name, tracks: [track], seenIds: [track.id])
                 }
             }
         }
 
-        return bucket.map { key, entry in
+        artistGroups = artistBucket.map { key, entry in
             ArtistGroup(
                 id: key,
                 name: entry.name,
                 tracks: entry.tracks,
-                portraitUri: artistPortraits[key] ?? ArtistPortraitRepository.shared.cachedPortraitURIStringSync(for: entry.name),
+                portraitUri: portraits[key] ?? ArtistPortraitRepository.shared.cachedPortraitURIStringSync(for: entry.name),
                 fallbackArtworkUri: entry.tracks.first(where: { $0.artworkUri?.isEmpty == false })?.artworkUri
             )
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
 
-    public var albumGroups: [AlbumGroup] {
-        let ignored: Set<String> = ["", "unknown", "unknown album", "未知专辑", "未知專輯"]
-        var grouped: [String: [CatalogTrack]] = [:]
-
-        for track in snapshot.tracks {
+        let ignoredAlbums: Set<String> = ["", "unknown", "unknown album", "未知专辑", "未知專輯"]
+        var albumBucket: [String: [CatalogTrack]] = [:]
+        for track in tracks {
             let trimmedAlbum = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !ignored.contains(trimmedAlbum.lowercased()) else { continue }
+            guard !ignoredAlbums.contains(trimmedAlbum.lowercased()) else { continue }
             let key = "\(trimmedAlbum.lowercased())\u{001F}\(track.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
-            grouped[key, default: []].append(track)
+            albumBucket[key, default: []].append(track)
         }
 
-        return grouped.compactMap { key, tracks -> AlbumGroup? in
-            guard let first = tracks.first else { return nil }
-            let cover = tracks.first(where: { $0.artworkUri?.isEmpty == false })?.artworkUri
+        albumGroups = albumBucket.compactMap { key, list -> AlbumGroup? in
+            guard let first = list.first else { return nil }
+            let cover = list.first(where: { $0.artworkUri?.isEmpty == false })?.artworkUri
             return AlbumGroup(
                 id: key,
                 title: first.album.trimmingCharacters(in: .whitespacesAndNewlines),
                 artist: first.artist.trimmingCharacters(in: .whitespacesAndNewlines),
-                tracks: tracks,
+                tracks: list,
                 artworkUri: cover
             )
         }
@@ -482,15 +524,28 @@ public final class PrismAppState: ObservableObject {
     public func setCacheLimit(gb: Double) {
         let clamped = min(max(gb, 0.25), 16.0)
         settingsStore.update { $0.audioCacheLimitGB = clamped }
-        audioCache.limitBytes = Int64(clamped * 1024 * 1024 * 1024)
-        audioCache.pruneToBudget()
-        cacheUsageText = audioCache.formattedUsageText()
+        let bytes = Int64(clamped * 1024 * 1024 * 1024)
+        let cache = audioCache
+        Task.detached(priority: .utility) { [weak self] in
+            cache.limitBytes = bytes
+            cache.pruneToBudget()
+            let usage = cache.formattedUsageText()
+            await MainActor.run { [weak self] in
+                self?.cacheUsageText = usage
+            }
+        }
         showNotice(PrismL10n.tr("缓存上限已更新", "Cache limit updated"))
     }
 
     public func clearAudioCache() {
-        audioCache.clearAll()
-        cacheUsageText = audioCache.formattedUsageText()
+        let cache = audioCache
+        Task.detached(priority: .utility) { [weak self] in
+            cache.clearAll()
+            let usage = cache.formattedUsageText()
+            await MainActor.run { [weak self] in
+                self?.cacheUsageText = usage
+            }
+        }
         diagnosticsStore.record(.cacheCleared)
         showNotice(PrismL10n.tr("已清除在线歌曲缓存", "Online song cache cleared"))
     }
@@ -667,22 +722,7 @@ public final class PrismAppState: ObservableObject {
             }
         }
 
-        // 2. Fallback to provider-level playback resolution.
-        switch await searchService.resolvePlayback(for: track) {
-        case .ready(let mediaUri, let headers):
-            var readyTrack = track
-            readyTrack.playbackUri = mediaUri
-            if var playable = PlaybackTrack(catalogTrack: readyTrack) {
-                playable.headers = headers
-                stopRadioIfActive()
-                playbackEngine.play(track: playable)
-                return
-            }
-        case .failed:
-            break
-        }
-
-        // 3. Local library fallback if track already exists locally.
+        // 2. Local library fallback if track already exists locally (avoid re-invoking OnlinePlaybackResolver twice).
         if let localMatch = findMatchingLocalTrack(for: track) {
             playTrack(localMatch)
             return
@@ -866,14 +906,7 @@ public final class PrismAppState: ObservableObject {
 
         switch result {
         case .loaded(let feed, let fromCache, let issue):
-            homeFeed = feed
-            rebuildRecommendations(from: feed)
-            if let trendingTracks = feed.trending?.tracks {
-                prefetchOnlineTracks(Array(trendingTracks.prefix(4)))
-            }
-            if !recommendations.isEmpty {
-                prefetchOnlineTracks(Array(recommendations.prefix(3)))
-            }
+            applyHomeFeed(feed)
             if fromCache && issue != nil {
                 homeMessage = PrismL10n.tr("网络较慢，正在显示缓存内容", "Weak network — showing cached discovery")
             }
@@ -881,6 +914,9 @@ public final class PrismAppState: ObservableObject {
             if !feed.albums.isEmpty {
                 let edition = await homeService.loadDailyAlbum(candidates: feed.albums, online: true)
                 dailyAlbum = edition
+                if let edition {
+                    warmDailyAlbumCover(edition)
+                }
             }
         case .offline:
             diagnosticsStore.record(.homeOffline)
@@ -904,10 +940,10 @@ public final class PrismAppState: ObservableObject {
             Task { await refreshHome(explicitRetry: true) }
             return
         }
-        rebuildRecommendations(from: feed, shuffle: true)
+        rebuildRecommendations(from: feed, shuffle: true, warmCovers: true)
     }
 
-    private func rebuildRecommendations(from feed: PublicHomeFeed, shuffle: Bool = false) {
+    private func rebuildRecommendations(from feed: PublicHomeFeed, shuffle: Bool = false, warmCovers: Bool = false) {
         let seeds = recentTracks + favoriteTracks + Array(snapshot.tracks.prefix(40))
         var picks = feed.recommendFrom(seeds: seeds, limit: 20)
         if !picks.isEmpty {
@@ -923,6 +959,207 @@ public final class PrismAppState: ObservableObject {
         }
         if shuffle { picks.shuffle() }
         recommendations = Array(picks.prefix(10))
+        if warmCovers {
+            warmRecommendationCovers()
+        }
+    }
+
+    private func applyHomeFeed(_ feed: PublicHomeFeed) {
+        homeFeed = feed
+        rebuildRecommendations(from: feed, shuffle: false, warmCovers: false)
+        if let trendingTracks = feed.trending?.tracks {
+            prefetchOnlineTracks(Array(trendingTracks.prefix(4)))
+        }
+        if !recommendations.isEmpty {
+            prefetchOnlineTracks(Array(recommendations.prefix(3)))
+        }
+        warmHomeCovers(for: feed, dailyAlbum: dailyAlbum)
+    }
+
+    private func warmRecommendationCovers() {
+        guard settings.onlineMaterialsEnabled else { return }
+        for track in recommendations.prefix(10) {
+            if !prismIsChinaFastArtworkURL(resolvedOnlineCover(for: track)) {
+                requestOnlineCoverFallback(for: track)
+            }
+        }
+    }
+
+    /// Warms Daily Album cover independently WITHOUT cancelling `homeCoverWarmTask` for Channels/Genres.
+    private func warmDailyAlbumCover(_ edition: DailyAlbumEdition) {
+        guard settings.onlineMaterialsEnabled else { return }
+        let candidates = ([edition.album.coverUri].compactMap { $0 })
+            + edition.tracks.prefix(6).compactMap { resolvedOnlineCover(for: $0) }
+        if let fastUrl = candidates.first(where: { prismIsChinaFastArtworkURL($0) }) {
+            dailyAlbumWarmTask?.cancel()
+            dailyAlbumWarmTask = Task {
+                _ = await PrismArtworkLoader.shared.loadImage(
+                    uri: fastUrl,
+                    targetPixelSize: 640,
+                    revision: 0,
+                    onlineAllowed: true,
+                    timeoutSeconds: 2.2
+                )
+            }
+            return
+        }
+        requestSectionCoverFallback(for: edition.tracks)
+    }
+
+    /// Proactively warms China-fast covers for Trends, Daily Album, ALL Channels, ALL Explore Genres,
+    /// and Recommendations in bounded background concurrency so Home cards populate with zero swiping.
+    private func warmHomeCovers(for feed: PublicHomeFeed, dailyAlbum: DailyAlbumEdition?) {
+        guard settings.onlineMaterialsEnabled else { return }
+        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+        let rails = feed.distinctRails(language: lang)
+
+        var needsFallback: [(key: String, tracks: [CatalogTrack])] = []
+        var seenFallbackKeys = Set<String>()
+        var fastRemoteToPreload: [String] = []
+        var seenPreloadUrls = Set<String>()
+
+        func inspectSection(_ tracks: [CatalogTrack], explicitCover: String? = nil) {
+            let candidates = ([explicitCover].compactMap { $0 }) + tracks.prefix(6).compactMap { resolvedOnlineCover(for: $0) }
+            if let fastUrl = candidates.first(where: { prismIsChinaFastArtworkURL($0) }) {
+                if seenPreloadUrls.insert(fastUrl).inserted {
+                    fastRemoteToPreload.append(fastUrl)
+                }
+                return
+            }
+            let group = Array(tracks.filter { !$0.isLocal }.prefix(3))
+            guard !group.isEmpty else { return }
+            if group.contains(where: { resolvedOnlineCovers[$0.id] != nil }) { return }
+            let key = "section:\(group.map(\.id).joined(separator: "|"))"
+            guard !coverFallbackInFlight.contains(key), seenFallbackKeys.insert(key).inserted else { return }
+            needsFallback.append((key: key, tracks: group))
+        }
+
+        if let trending = feed.trending {
+            inspectSection(trending.tracks)
+        }
+        if let dailyAlbum {
+            inspectSection(dailyAlbum.tracks, explicitCover: dailyAlbum.album.coverUri)
+        }
+        for section in rails.channels {
+            inspectSection(section.tracks)
+        }
+        for section in rails.explore {
+            inspectSection(section.tracks)
+        }
+        for track in recommendations.prefix(10) where !track.isLocal {
+            let current = resolvedOnlineCover(for: track)
+            if prismIsChinaFastArtworkURL(current), let url = current {
+                if seenPreloadUrls.insert(url).inserted {
+                    fastRemoteToPreload.append(url)
+                }
+            } else if resolvedOnlineCovers[track.id] == nil,
+                      !coverFallbackInFlight.contains(track.id),
+                      seenFallbackKeys.insert(track.id).inserted {
+                needsFallback.append((key: track.id, tracks: [track]))
+            }
+        }
+
+        guard !needsFallback.isEmpty || !fastRemoteToPreload.isEmpty else { return }
+
+        for item in needsFallback {
+            coverFallbackInFlight.insert(item.key)
+        }
+        let reservedKeys = needsFallback.map(\.key)
+
+        homeCoverWarmTask?.cancel()
+        homeCoverWarmTask = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    for key in reservedKeys {
+                        self.coverFallbackInFlight.remove(key)
+                    }
+                }
+            }
+
+            // 1. Pre-decode already-China-fast remote/local covers into NSCache (max 4 concurrent).
+            if !fastRemoteToPreload.isEmpty {
+                await withTaskGroup(of: Void.self) { group in
+                    var idx = 0
+                    let limit = min(4, fastRemoteToPreload.count)
+                    for _ in 0..<limit {
+                        let uri = fastRemoteToPreload[idx]
+                        idx += 1
+                        group.addTask {
+                            _ = await PrismArtworkLoader.shared.loadImage(
+                                uri: uri,
+                                targetPixelSize: 640,
+                                revision: 0,
+                                onlineAllowed: true,
+                                timeoutSeconds: 2.2
+                            )
+                        }
+                    }
+                    while await group.next() != nil {
+                        if Task.isCancelled { group.cancelAll(); return }
+                        if idx < fastRemoteToPreload.count {
+                            let uri = fastRemoteToPreload[idx]
+                            idx += 1
+                            group.addTask {
+                                _ = await PrismArtworkLoader.shared.loadImage(
+                                    uri: uri,
+                                    targetPixelSize: 640,
+                                    revision: 0,
+                                    onlineAllowed: true,
+                                    timeoutSeconds: 2.2
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, !needsFallback.isEmpty else { return }
+
+            await withTaskGroup(of: (String, String)?.self) { group in
+                var idx = 0
+                let concurrency = min(4, needsFallback.count)
+                for _ in 0..<concurrency {
+                    let candidates = needsFallback[idx].tracks
+                    idx += 1
+                    group.addTask {
+                        await Self.resolveFirstMatchingCover(candidates)
+                    }
+                }
+
+                for await match in group {
+                    if Task.isCancelled { group.cancelAll(); return }
+                    if let (trackId, resolved) = match {
+                        self?.resolvedOnlineCovers[trackId] = resolved
+                    }
+                    if idx < needsFallback.count {
+                        let candidates = needsFallback[idx].tracks
+                        idx += 1
+                        group.addTask {
+                            await Self.resolveFirstMatchingCover(candidates)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func resolveFirstMatchingCover(_ candidates: [CatalogTrack]) async -> (String, String)? {
+        for track in candidates {
+            if Task.isCancelled { return nil }
+            if let resolved = await TitleMetadataRepository.shared.resolveOnlineCoverFallback(for: track),
+               !resolved.isEmpty {
+                _ = await PrismArtworkLoader.shared.loadImage(
+                    uri: resolved,
+                    targetPixelSize: 640,
+                    revision: 0,
+                    onlineAllowed: true,
+                    timeoutSeconds: 2.2
+                )
+                return (track.id, resolved)
+            }
+        }
+        return nil
     }
 
     public func searchOnline(query: String) async {
@@ -985,7 +1222,44 @@ public final class PrismAppState: ObservableObject {
             defer { self.coverFallbackInFlight.remove(track.id) }
             if let resolved = await TitleMetadataRepository.shared.resolveOnlineCoverFallback(for: track),
                !resolved.isEmpty {
+                _ = await PrismArtworkLoader.shared.loadImage(
+                    uri: resolved,
+                    targetPixelSize: 640,
+                    revision: 0,
+                    onlineAllowed: true,
+                    timeoutSeconds: 2.2
+                )
                 self.resolvedOnlineCovers[track.id] = resolved
+            }
+        }
+    }
+
+    public func requestSectionCoverFallback(for tracks: [CatalogTrack]) {
+        guard settings.onlineMaterialsEnabled else { return }
+        let candidates = Array(tracks.filter { !$0.isLocal }.prefix(3))
+        guard !candidates.isEmpty else { return }
+        // If any of the first 3 tracks already resolved to a usable cover, nothing left to do.
+        if candidates.contains(where: { resolvedOnlineCovers[$0.id] != nil }) { return }
+        let sectionKey = "section:\(candidates.map(\.id).joined(separator: "|"))"
+        guard coverFallbackInFlight.insert(sectionKey).inserted else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.coverFallbackInFlight.remove(sectionKey) }
+            for track in candidates {
+                if Task.isCancelled { return }
+                if self.resolvedOnlineCovers[track.id] != nil { return }
+                if let resolved = await TitleMetadataRepository.shared.resolveOnlineCoverFallback(for: track),
+                   !resolved.isEmpty {
+                    _ = await PrismArtworkLoader.shared.loadImage(
+                        uri: resolved,
+                        targetPixelSize: 640,
+                        revision: 0,
+                        onlineAllowed: true,
+                        timeoutSeconds: 2.2
+                    )
+                    self.resolvedOnlineCovers[track.id] = resolved
+                    return
+                }
             }
         }
     }
@@ -1002,21 +1276,34 @@ public final class PrismAppState: ObservableObject {
 
     public func preloadCachedArtistPortraitsSync() {
         let names = artistGroups.map(\.name)
+        let rev = portraitRevision
         guard !names.isEmpty else { return }
-        let preloaded = ArtistPortraitRepository.shared.preloadCachedPortraits(for: names)
-        var uris: [String] = []
-        uris.reserveCapacity(preloaded.count)
-        for (artistName, url) in preloaded {
-            let uriString = url.absoluteString
-            artistPortraits[Self.artistKey(artistName)] = uriString
-            uris.append(uriString)
+        Task.detached(priority: .utility) { [weak self] in
+            let preloaded = ArtistPortraitRepository.shared.preloadCachedPortraits(for: names)
+            guard !preloaded.isEmpty else { return }
+            var mapped: [String: String] = [:]
+            var uris: [String] = []
+            uris.reserveCapacity(preloaded.count)
+            for (artistName, url) in preloaded {
+                let uriString = url.absoluteString
+                let key = artistName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                mapped[key] = uriString
+                uris.append(uriString)
+            }
+            PrismArtworkLoader.shared.preloadLocalFilesIntoMemory(
+                uris: uris,
+                targetPixelSize: 280,
+                revision: rev
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                var next = self.artistPortraits
+                for (key, uri) in mapped {
+                    next[key] = uri
+                }
+                self.artistPortraits = next
+            }
         }
-        // Pre-warm NSCache on a background utility thread so Artists renders with zero flash AND zero main-thread I/O.
-        PrismArtworkLoader.shared.preloadLocalFilesIntoMemory(
-            uris: uris,
-            targetPixelSize: 280,
-            revision: portraitRevision
-        )
     }
 
     // MARK: - Persistent 5-Worker Priority Metadata Enrichment Queue (Never Cancels on Scroll!)
@@ -1366,20 +1653,28 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func importLocalLyricFile(url: URL, for track: CatalogTrack) {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            showNotice(PrismL10n.tr("无法读取歌词文件", "Couldn't read lyrics file"))
-            return
+        Task { [weak self] in
+            let readResult: (Data, String)? = await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else { return nil }
+                return (data, url.lastPathComponent)
+            }.value
+
+            guard let self else { return }
+            guard let (data, fileName) = readResult else {
+                self.showNotice(PrismL10n.tr("无法读取歌词文件", "Couldn't read lyrics file"))
+                return
+            }
+            let parsed = decodeLocalLyricText(data)
+            let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) ?? Self.serializeTimedLyrics(lines: parsed.lines, plain: parsed.plainLines)
+            self.overridesStore.setManualLyrics(trackId: track.id, content: content, sourceName: fileName)
+            self.lyrics = parsed.lines
+            self.plainLyrics = parsed.plainLines
+            self.lyricCredit = nil
+            self.lyricAvailability = .idle
+            self.showNotice(PrismL10n.tr("已导入本地歌词", "Imported local lyrics"))
         }
-        let parsed = decodeLocalLyricText(data)
-        let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) ?? Self.serializeTimedLyrics(lines: parsed.lines, plain: parsed.plainLines)
-        overridesStore.setManualLyrics(trackId: track.id, content: content, sourceName: url.lastPathComponent)
-        lyrics = parsed.lines
-        plainLyrics = parsed.plainLines
-        lyricCredit = nil
-        lyricAvailability = .idle
-        showNotice(PrismL10n.tr("已导入本地歌词", "Imported local lyrics"))
     }
 
     public func clearManualLyrics(for track: CatalogTrack) {
@@ -1416,6 +1711,11 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: - HITS Radio
 
+    public func setRadioViewVisible(_ visible: Bool) {
+        isRadioViewVisible = visible
+        syncRadioTickerState()
+    }
+
     public func refreshRadioSchedule(forceRefresh: Bool) async {
         guard settings.onlineMaterialsEnabled else {
             radioState.phase = .offline
@@ -1426,7 +1726,7 @@ public final class PrismAppState: ObservableObject {
         if let schedule = await radioService.fetchSchedule(forceRefresh: forceRefresh) {
             radioState.schedule = schedule
             updateRadioPosition(now: Date())
-            startRadioTicker()
+            syncRadioTickerState()
         } else {
             radioState.phase = .error
             radioState.canStart = false
@@ -1516,6 +1816,7 @@ public final class PrismAppState: ObservableObject {
         guard radioState.active else { return }
         radioState.active = false
         radioState.buffering = false
+        syncRadioTickerState()
         playbackEngine.stop()
         diagnosticsStore.record(.radioStopped)
     }
@@ -1524,6 +1825,18 @@ public final class PrismAppState: ObservableObject {
         if radioState.active {
             radioState.active = false
             radioState.buffering = false
+            syncRadioTickerState()
+        }
+    }
+
+    private func syncRadioTickerState() {
+        if (isRadioViewVisible || radioState.active) && radioState.schedule != nil {
+            if radioTickerTask == nil {
+                startRadioTicker()
+            }
+        } else {
+            radioTickerTask?.cancel()
+            radioTickerTask = nil
         }
     }
 
@@ -1533,6 +1846,10 @@ public final class PrismAppState: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard !Task.isCancelled, let self else { break }
+                guard self.isRadioViewVisible || self.radioState.active else {
+                    self.radioTickerTask = nil
+                    break
+                }
                 self.updateRadioPosition(now: Date())
             }
         }
@@ -1541,23 +1858,46 @@ public final class PrismAppState: ObservableObject {
     private func updateRadioPosition(now: Date) {
         guard let schedule = radioState.schedule else { return }
         let pos = schedule.position(at: now)
+        let newPhase: RadioPhase
         switch pos.status {
-        case .live: radioState.phase = .live
-        case .sourceUnavailable: radioState.phase = .unavailable
-        case .standby: radioState.phase = .standby
-        case .offAir: radioState.phase = .offAir
-        case .scheduleExpired: radioState.phase = .expired
-        case .playbackFailed: radioState.phase = .playbackFailed
+        case .live: newPhase = .live
+        case .sourceUnavailable: newPhase = .unavailable
+        case .standby: newPhase = .standby
+        case .offAir: newPhase = .offAir
+        case .scheduleExpired: newPhase = .expired
+        case .playbackFailed: newPhase = .playbackFailed
         }
-        radioState.title = pos.current?.title
-        radioState.subtitle = pos.current?.artist
-        radioState.nextTitle = pos.next.map { "\($0.title) · \($0.artist)" }
-        radioState.artworkUri = pos.current?.coverUrl
-        radioState.elapsedMs = pos.elapsedMs
-        radioState.durationMs = pos.current?.durationMs ?? 0
-        radioState.canStart = (pos.status == .live && pos.current?.audioUrl != nil)
-        if radioState.active {
-            radioState.buffering = playbackState.isBuffering
+        let newTitle = pos.current?.title
+        let newSubtitle = pos.current?.artist
+        let newNextTitle = pos.next.map { "\($0.title) · \($0.artist)" }
+        let newArtwork = pos.current?.coverUrl
+        let newDuration = pos.current?.durationMs ?? 0
+        let newCanStart = (pos.status == .live && pos.current?.audioUrl != nil)
+        let newBuffering = radioState.active ? playbackState.isBuffering : false
+
+        // Tick elapsedMs exclusively on RadioProgressState so the 5 mounted tabs NEVER re-render every 1s!
+        if radioProgressState.elapsedMs != pos.elapsedMs { radioProgressState.elapsedMs = pos.elapsedMs }
+        if radioProgressState.durationMs != newDuration { radioProgressState.durationMs = newDuration }
+
+        // Only mutate PrismAppState.radioState when program metadata/phase actually changes!
+        if radioState.phase != newPhase
+            || radioState.title != newTitle
+            || radioState.subtitle != newSubtitle
+            || radioState.nextTitle != newNextTitle
+            || radioState.artworkUri != newArtwork
+            || radioState.durationMs != newDuration
+            || radioState.canStart != newCanStart
+            || radioState.buffering != newBuffering {
+            var next = radioState
+            next.phase = newPhase
+            next.title = newTitle
+            next.subtitle = newSubtitle
+            next.nextTitle = newNextTitle
+            next.artworkUri = newArtwork
+            next.durationMs = newDuration
+            next.canStart = newCanStart
+            next.buffering = newBuffering
+            radioState = next
         }
     }
 
@@ -1576,10 +1916,12 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func importSourceFile(url: URL) async {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: url)
+            let data = try await Task.detached(priority: .userInitiated) {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                return try Data(contentsOf: url)
+            }.value
             let group = try await playbackResolver.importSource(data: data, subscriptionUrl: nil)
             sourceGroups = musicSourcesStore.groups
             showNotice(PrismL10n.tr("已导入音源「\(group.name)」", "Imported source \"\(group.name)\""))

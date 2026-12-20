@@ -24,7 +24,7 @@ final class OnlineAndLxSourceTests: XCTestCase {
         XCTAssertTrue(hits[0].toCatalogTrack().isPlayable)
 
         let urlJSON = #"{"url":"http://m7.music.126.net/song.mp3?a=1&amp;b=2"}"#.data(using: .utf8)!
-        XCTAssertEqual(parseGDStudioURLResponse(data: urlJSON), "https://m7.music.126.net/song.mp3?a=1&b=2")
+        XCTAssertEqual(parseGDStudioURLResponse(data: urlJSON), "http://m7.music.126.net/song.mp3?a=1&b=2")
 
         let lyricJSON = #"{"lyric":"[00:01.00]Hello\n[00:05.00]World","tlyric":"[00:01.00]你好"}"#.data(using: .utf8)!
         let parsedLyric = parseGDStudioLyricResponse(data: lyricJSON)
@@ -316,6 +316,221 @@ final class OnlineAndLxSourceTests: XCTestCase {
         XCTAssertEqual(emitted.count, 1)
         XCTAssertTrue(emitted[0].isEmpty)
     }
+
+    func testDirectChinaProviderParsersAndNetEaseFreeTrialRejection() throws {
+        // 1. NetEase direct enhance/player/url: accept full track, reject 30s VIP freeTrialInfo snippet!
+        let netEaseFull = """
+        {"code":200,"data":[{"id":65528,"code":200,"url":"http://m701.music.126.net/2026/ten-years.mp3","freeTrialInfo":null}]}
+        """.data(using: .utf8)!
+        XCTAssertEqual(parseNetEaseDirectStreamURL(data: netEaseFull), "http://m701.music.126.net/2026/ten-years.mp3")
+
+        let netEaseVipTrial = """
+        {"code":200,"data":[{"id":186016,"code":200,"url":"http://m701.music.126.net/trial.mp3","freeTrialInfo":{"start":0,"end":30}}]}
+        """.data(using: .utf8)!
+        XCTAssertNil(parseNetEaseDirectStreamURL(data: netEaseVipTrial), "30s VIP freeTrialInfo snippet MUST be rejected")
+
+        // 2. Kuwo CSRF token, search, and playUrl
+        XCTAssertEqual(parseKuwoToken(fromSetCookie: "Path=/; kw_token=ABC123XYZ; HttpOnly"), "ABC123XYZ")
+        let kuwoSearch = """
+        {"data":{"list":[{"rid":324244,"name":"十年","artist":"陈奕迅","album":"黑白灰","duration":205,"pic":"http://img1.kuwo.cn/star/albumcover/{size}/12.jpg"}]}}
+        """.data(using: .utf8)!
+        let kuwoTracks = parseKuwoDirectSearchTracks(data: kuwoSearch)
+        XCTAssertEqual(kuwoTracks.count, 1)
+        XCTAssertEqual(kuwoTracks[0].id, "324244")
+        XCTAssertEqual(kuwoTracks[0].coverUrl, "https://img1.kuwo.cn/star/albumcover/500/12.jpg")
+        let kuwoPlay = #"{"code":200,"data":{"url":"http://sycdn.kuwo.cn/audio/324244.mp3"}}"#.data(using: .utf8)!
+        XCTAssertEqual(parseKuwoDirectPlayURL(data: kuwoPlay), "http://sycdn.kuwo.cn/audio/324244.mp3")
+
+        // 3. Migu PC array search, legacy search, and cms_audio_play
+        let miguPC = """
+        [{"copyrightId":"60054701923","songName":"十年","singerName":"陈奕迅","albumName":"黑白灰","duration":"03:25","img3":"/data/cover/10.jpg"}]
+        """.data(using: .utf8)!
+        let miguTracks = parseMiguDirectSearchTracks(data: miguPC)
+        XCTAssertEqual(miguTracks.count, 1)
+        XCTAssertEqual(miguTracks[0].durationMs, 205_000)
+        XCTAssertEqual(miguTracks[0].coverUrl, "https://d.musicapp.migu.cn/data/cover/10.jpg")
+        let miguPlay = #"{"data":{"playUrl":"http://freetyst.nf.migu.cn/public/10.mp3"}}"#.data(using: .utf8)!
+        XCTAssertEqual(parseMiguDirectPlayURL(data: miguPlay), "http://freetyst.nf.migu.cn/public/10.mp3")
+
+        // 4. Kugou song_search_v2 and getSongInfo playInfo
+        let kugouSearch = """
+        {"data":{"lists":[{"FileHash":"HASH123","SongName":"十年","SingerName":"陈奕迅","AlbumName":"黑白灰","Duration":205,"Image":"http://imge.kugou.com/stdmusic/{size}/a.jpg"}]}}
+        """.data(using: .utf8)!
+        let kugouTracks = parseKugouDirectSearchTracks(data: kugouSearch)
+        XCTAssertEqual(kugouTracks.count, 1)
+        XCTAssertEqual(kugouTracks[0].id, "HASH123")
+        XCTAssertEqual(kugouTracks[0].coverUrl, "https://imge.kugou.com/stdmusic/400/a.jpg")
+        let kugouPlay = #"{"url":"https://fs.open.kugou.com/song.mp3"}"#.data(using: .utf8)!
+        XCTAssertEqual(parseKugouDirectPlayURL(data: kugouPlay), "https://fs.open.kugou.com/song.mp3")
+
+        // 5. QQ smartbox_new search and musicu.fcg CgiGetVkey
+        let qqSearch = """
+        {"data":{"song":{"itemlist":[{"mid":"0042QMDR1VzSsx","name":"十年","singer":"陈奕迅","albumname":"黑白灰","album_mid":"001abc","interval":205}]}}}
+        """.data(using: .utf8)!
+        let qqTracks = parseQQDirectSearchTracks(data: qqSearch)
+        XCTAssertEqual(qqTracks.count, 1)
+        XCTAssertEqual(qqTracks[0].id, "0042QMDR1VzSsx")
+        XCTAssertEqual(qqTracks[0].coverUrl, "https://y.gtimg.cn/music/photo_new/T002R500x500M000001abc.jpg")
+        let qqPlay = #"{"req_0":{"data":{"midurlinfo":[{"purl":"C4000042QMDR1VzSsx.m4a?vkey=XYZ"}]}}}"#.data(using: .utf8)!
+        XCTAssertEqual(parseQQDirectPlayURL(data: qqPlay), "http://ws.stream.qqmusic.qq.com/C4000042QMDR1VzSsx.m4a?vkey=XYZ")
+
+        // 6. Media stream URL validation permits public HTTP/HTTPS CDNs and rejects loopback/private hosts
+        XCTAssertTrue(isPublicMediaStreamURL("http://sycdn.kuwo.cn/a.mp3"))
+        XCTAssertTrue(isPublicMediaStreamURL("https://freetyst.nf.migu.cn/a.mp3"))
+        XCTAssertFalse(isPublicMediaStreamURL("http://127.0.0.1/a.mp3"))
+        XCTAssertFalse(isPublicMediaStreamURL("http://192.168.1.5/a.mp3"))
+        XCTAssertFalse(isPublicMediaStreamURL("http://localhost/a.mp3"))
+    }
+
+    func testSpeculative300msCrossPlatformRaceBehavior() async {
+        // Case 1: Fast pinned hit (< delay) wins immediately and NEVER starts speculative fallback.
+        let speculativeCalledFast = OnlineTestFlag()
+        let fastWinner = await OnlinePlaybackResolver.racePinnedAndSpeculative(
+            delayMs: 120,
+            pinned: {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                return "pinned-direct"
+            },
+            speculative: {
+                speculativeCalledFast.set()
+                return "speculative-fallback"
+            }
+        )
+        XCTAssertEqual(fastWinner, "pinned-direct")
+        XCTAssertFalse(speculativeCalledFast.value)
+
+        // Case 2: Fast pinned VIP miss (< delay returning nil) launches speculative IMMEDIATELY without waiting full delay.
+        let startMiss = monotonicMillis()
+        let missWinner = await OnlinePlaybackResolver.racePinnedAndSpeculative(
+            delayMs: 500,
+            pinned: {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                return nil
+            },
+            speculative: {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+                return "kuwo-fallback"
+            }
+        )
+        XCTAssertEqual(missWinner, "kuwo-fallback")
+        XCTAssertLessThan(monotonicMillis() - startMiss, 300)
+
+        // Case 3: Stalled pinned (> delay) triggers parallel speculative at delay; fast speculative wins immediately!
+        let startStall = monotonicMillis()
+        let stallWinner = await OnlinePlaybackResolver.racePinnedAndSpeculative(
+            delayMs: 60,
+            pinned: {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                return "slow-pinned"
+            },
+            speculative: {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                return "migu-fast"
+            }
+        )
+        XCTAssertEqual(stallWinner, "migu-fast")
+        XCTAssertLessThan(monotonicMillis() - startStall, 500)
+    }
+
+    func testAuditFixesProbe206ErrorSniffProtocolRelativeUrlsRankingAndCredits() async throws {
+        // #2: HTTP 206 with Content-Range: bytes 0-127/* (unknown total) or omitted Content-Range MUST NOT reject valid full tracks.
+        XCTAssertTrue(OnlinePlaybackResolver.isValidProbedAudioSize(
+            status: 206,
+            contentRangeHeader: "bytes 0-127/*",
+            contentLengthHeader: "128",
+            durationMs: 240_000
+        ))
+        XCTAssertTrue(OnlinePlaybackResolver.isValidProbedAudioSize(
+            status: 206,
+            contentRangeHeader: nil,
+            contentLengthHeader: "128",
+            durationMs: 240_000
+        ))
+        // Short 30s VIP preview clip IS rejected when full total size is known.
+        XCTAssertFalse(OnlinePlaybackResolver.isValidProbedAudioSize(
+            status: 206,
+            contentRangeHeader: "bytes 0-127/480000",
+            contentLengthHeader: "128",
+            durationMs: 240_000
+        ))
+        // #2: HTML / JSON error pages disguised as application/octet-stream are caught by 16-byte sniff.
+        XCTAssertTrue(OnlinePlaybackResolver.isLikelyErrorBodyPayload(Array("<!DOCTYPE html>".utf8)))
+        XCTAssertTrue(OnlinePlaybackResolver.isLikelyErrorBodyPayload(Array(#"{"code":403,"msg":"denied"}"#.utf8)))
+        XCTAssertFalse(OnlinePlaybackResolver.isLikelyErrorBodyPayload([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x54, 0x49, 0x54, 0x32, 0x00, 0x00]))
+
+        // #7: Protocol-relative //... URLs and QQ HTTP SIP fallback.
+        XCTAssertEqual(normalizeOnlineMediaURL("//p1.music.126.net/cover.jpg"), "https://p1.music.126.net/cover.jpg")
+        XCTAssertEqual(normalizeAudioStreamURL("//freetyst.nf.migu.cn/song.mp3"), "https://freetyst.nf.migu.cn/song.mp3")
+        let qqHttpSip = #"{"req_0":{"data":{"sip":["http://isure.stream.qqmusic.qq.com/"],"midurlinfo":[{"purl":"M500abc.mp3?vkey=1"}]}}}"#.data(using: .utf8)!
+        XCTAssertEqual(parseQQDirectPlayURL(data: qqHttpSip), "http://isure.stream.qqmusic.qq.com/M500abc.mp3?vkey=1")
+
+        // #8: Cross-platform ranking strictly rejects wrong artists & Live/DJ/Remix mismatches.
+        let requested = CatalogTrack(id: "netease:65528", title: "十年", artist: "陈奕迅", album: "黑白灰", durationMs: 205_000, provider: "netease", providerTrackId: "65528")
+        XCTAssertNotNil(OnlinePlaybackResolver.scorePlaybackCandidate(
+            requested: requested, candidateTitle: "十年", candidateArtist: "陈奕迅", candidateDurationMs: 205_000, candidateProvider: "kuwo"
+        ))
+        XCTAssertNil(OnlinePlaybackResolver.scorePlaybackCandidate(
+            requested: requested, candidateTitle: "十年", candidateArtist: "无关歌手", candidateDurationMs: 205_000, candidateProvider: "kuwo"
+        ), "Unrelated artist must NEVER pass playback candidate ranking")
+        XCTAssertNil(OnlinePlaybackResolver.scorePlaybackCandidate(
+            requested: requested, candidateTitle: "十年 (Live)", candidateArtist: "陈奕迅", candidateDurationMs: 205_000, candidateProvider: "kuwo"
+        ), "Live/DJ/Remix mismatch must be rejected when studio version requested")
+        XCTAssertNil(OnlinePlaybackResolver.scorePlaybackCandidate(
+            requested: requested, candidateTitle: "十年 (DJ版)", candidateArtist: "陈奕迅", candidateDurationMs: 205_000, candidateProvider: "kuwo"
+        ))
+
+        // #11: GDStudio lyric parser strips NetEase JSON credit lines & PublicSearch QQ/NetEase improvements.
+        let gdJsonCreditLyric = """
+        {"lyric":"{\\"t\\":0,\\"c\\":[{\\"tx\\":\\"作词: 林夕\\"}]}\\n[00:01.00]如果那两个字没有颤抖","tlyric":""}
+        """.data(using: .utf8)!
+        let parsedGD = parseGDStudioLyricResponse(data: gdJsonCreditLyric)
+        XCTAssertEqual(parsedGD.lines.count, 1)
+        XCTAssertEqual(parsedGD.lines[0].text, "如果那两个字没有颤抖")
+
+        let qqSearchRaw = #"{"code":0,"data":{"song":{"itemlist":[{"mid":"001OyHbk2MSIi4","name":"十年","singer":"陈奕迅","albumname":"黑白灰","album_mid":"001abc","interval":205}]}}}"#.data(using: .utf8)!
+        let qqParsed = parsePublicSearchResponse(source: .qq, status: 200, data: qqSearchRaw)
+        XCTAssertEqual(qqParsed.tracks.first?.album, "黑白灰")
+        XCTAssertEqual(qqParsed.tracks.first?.durationMs, 205_000)
+        XCTAssertEqual(qqParsed.tracks.first?.artworkUri, "https://y.gtimg.cn/music/photo_new/T002R500x500M000001abc.jpg")
+
+        // #5: LX script queueing lx.request inside a Promise microtask must NOT be popped/discarded.
+        let microtaskScript = """
+        /**
+         * @name 微任务测试源
+         */
+        const { EVENT_NAMES, on, send, request } = globalThis.lx;
+        on(EVENT_NAMES.request, ({ info }) => {
+          return Promise.resolve().then(() => new Promise((resolve, reject) => {
+            request('https://api.example.com/micro?id=' + info.musicInfo.id, { method: 'GET' }, (err, resp, body) => {
+              if (err) return reject(err);
+              resolve(JSON.parse(body).url);
+            });
+          }));
+        });
+        send(EVENT_NAMES.inited, {
+          status: true,
+          sources: { wy: { type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } }
+        });
+        """
+        let microURL = try await LxSourceEngine.resolve(
+            script: microtaskScript,
+            sourceKey: "wy",
+            track: requested,
+            trackId: "65528",
+            quality: .high320,
+            transport: { _ in
+                LxHttpResponse(statusCode: 200, body: #"{"url":"https://cdn.example.com/micro.mp3"}"#)
+            }
+        )
+        XCTAssertEqual(microURL, "https://cdn.example.com/micro.mp3")
+    }
+}
+
+private final class OnlineTestFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.lock(); flag = true; lock.unlock() }
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
 }
 
 private final class OnlineTestClock: @unchecked Sendable {

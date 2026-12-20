@@ -100,7 +100,7 @@ public func parsePublicHome(raw: String, language: String = "zh-Hans") throws ->
                 playbackUri = "online://editorial/\(urlEncodeQueryComponent(id))"
             }
 
-            let coverUri = isValidHTTPSURL(jsonString(row["coverUrl"]))?.absoluteString
+            let coverUri = normalizeOnlineMediaURL(jsonString(row["coverUrl"]))
             let isrc = {
                 let s = jsonString(row["isrc"])
                 return s.isEmpty ? nil : s
@@ -153,7 +153,7 @@ public func parsePublicHome(raw: String, language: String = "zh-Hans") throws ->
             id: id,
             title: title,
             artist: jsonString(row["artist"]),
-            coverUri: isValidHTTPSURL(jsonString(row["coverUrl"]))?.absoluteString
+            coverUri: normalizeOnlineMediaURL(jsonString(row["coverUrl"]))
         )
     }
 

@@ -211,6 +211,7 @@ public struct LibraryView: View {
                             isResolving: appState.resolvingTrackId == track.id,
                             artworkRevision: appState.artworkRevision,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            enableLongPressMenu: false,
                             onPlay: { appState.playTrack(track, inContext: tracks) },
                             onMenu: { appState.activeSheet = .trackOptions(track: track, contextTracks: tracks) }
                         )

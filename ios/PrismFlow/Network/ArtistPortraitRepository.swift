@@ -741,6 +741,11 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
             for source in sources {
                 if Task.isCancelled || !OnlineMaterialsPolicy.isEnabled() { break }
                 if remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil { break }
+                if let host = Self.searchHost(for: source),
+                   isSlowOverseasHost(host),
+                   await client.circuitBreaker.isDegraded(host: host) {
+                    continue
+                }
 
                 let urls = (try? await queryPortraitURLs(
                     queries: queries,
@@ -959,10 +964,11 @@ public final class ArtistPortraitRepository: ArtistPortraitServiceProtocol, @unc
     private func fetchImageBytes(url: URL, source: PortraitSource, deadlineElapsedMs: Int64) async throws -> Data {
         var headers = ["Accept": "image/*"]
         if source == .qqMusic { headers["Referer"] = "https://y.qq.com/" }
+        if source == .netEase { headers["Referer"] = "https://music.163.com/" }
         let response = try await client.get(
             url: url,
             headers: headers,
-            timeout: .artistPortrait,
+            timeout: Self.portraitTimeoutBudget(for: source),
             maxBytes: Self.imageLimit,
             maxRetries: 0,
             followSafeRedirects: { _, target in

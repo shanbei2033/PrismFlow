@@ -348,6 +348,7 @@ public struct PlaylistDetailView: View {
                             isResolving: appState.resolvingTrackId == item.track.id,
                             artworkRevision: appState.artworkRevision,
                             onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            enableLongPressMenu: false,
                             onPlay: { appState.playTrack(item.track, inContext: tracks) },
                             onMenu: { appState.activeSheet = .trackOptions(track: item.track, contextTracks: tracks) }
                         )

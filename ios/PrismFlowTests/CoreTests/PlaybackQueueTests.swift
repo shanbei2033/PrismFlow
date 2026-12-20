@@ -45,10 +45,19 @@ final class PlaybackQueueTests: XCTestCase {
         XCTAssertEqual(mgr.advanceNext(manual: false)?.id, "track-1")
         XCTAssertEqual(mgr.previousIndex(), 2)
 
-        // Repeat one: repeats on natural end, advances on manual next
+        // Repeat one: repeats on natural end, advances on manual next; single-track manual next restarts at 0
         mgr.setMode(.repeatOne)
         XCTAssertEqual(mgr.nextIndex(manual: false), 0)
         XCTAssertEqual(mgr.nextIndex(manual: true), 1)
+
+        // Sequential previousIndex at index 0 returns nil (so engine seeks to 0 instead of reloading)
+        mgr.setMode(.sequential)
+        XCTAssertNil(mgr.previousIndex())
+
+        // Single-track Repeat One manual next returns 0 instead of pausing
+        mgr.setQueue([makeTrack(1)], startIndex: 0)
+        mgr.setMode(.repeatOne)
+        XCTAssertEqual(mgr.nextIndex(manual: true), 0)
     }
 
     func testPlayNextAddToQueueRemoveAndMove() {
@@ -167,6 +176,8 @@ final class PlaybackQueueTests: XCTestCase {
         let result = await repo.importURLs([externalM4A])
         XCTAssertEqual(result.imported, 1)
         let importedTrack = try XCTUnwrap(result.snapshot.tracks.first)
+        // Single-file untagged import must preserve the original filename stem, never `local-<hex>`
+        XCTAssertEqual(importedTrack.title, "周杰伦 - 晴天")
         let playbackURL = try XCTUnwrap(importedTrack.playbackUri.flatMap(URL.init(string:)))
         XCTAssertEqual(playbackURL.pathExtension.lowercased(), "m4a")
         XCTAssertTrue(playbackURL.path.contains("ImportedAudio"))
@@ -278,5 +289,46 @@ final class PlaybackQueueTests: XCTestCase {
         let unchanged = PlaybackEngine.resolveFormatCorrectedURL(for: realM4A, info: m4aInfo)
         XCTAssertNil(unchanged.correctedFrom)
         XCTAssertEqual(unchanged.url, realM4A)
+        XCTAssertEqual(PlaybackEngine.remotePreferredForwardBufferDuration, 1.5, accuracy: 0.001)
+
+        // 4. WAV `RIFF....WAVE` misnamed as `.m4a` -> detected as `.wav`
+        let wavMisnamed = tempDir.appendingPathComponent("wave_inside.m4a")
+        try Data("RIFF\u{24}\u{00}\u{00}\u{00}WAVEfmt ".utf8).write(to: wavMisnamed)
+        let wavInfo = PlaybackEngine.inspectLocalAudioContainer(at: wavMisnamed)
+        XCTAssertEqual(wavInfo.detectedExtension, "wav")
+        let wavFixed = PlaybackEngine.resolveFormatCorrectedURL(for: wavMisnamed, info: wavInfo)
+        XCTAssertEqual(wavFixed.correctedFrom, "m4a")
+        XCTAssertEqual(wavFixed.correctedTo, "wav")
+
+        // 5. ID3v2-prefixed FLAC misnamed as `.m4a` -> skips ID3v2 tag and detects `.flac` (NOT `.mp3`!)
+        let id3Flac = tempDir.appendingPathComponent("id3_prefixed_flac.m4a")
+        var id3FlacBytes = Data("ID3".utf8)
+        id3FlacBytes.append(contentsOf: [0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A]) // syncsafe size = 10
+        id3FlacBytes.append(Data(repeating: 0x00, count: 10))
+        id3FlacBytes.append(Data("fLaC\u{00}\u{00}\u{00}\u{22}".utf8))
+        try id3FlacBytes.write(to: id3Flac)
+        let id3FlacInfo = PlaybackEngine.inspectLocalAudioContainer(at: id3Flac)
+        XCTAssertEqual(id3FlacInfo.detectedExtension, "flac")
+    }
+
+    func testSandboxContainerUUIDRotationRebasesCoversAndImportedAudio() throws {
+        let liveStorage = tempDir.appendingPathComponent("LiveSandbox", isDirectory: true)
+        let coversDir = liveStorage.appendingPathComponent("Covers", isDirectory: true)
+        let audioDir = liveStorage.appendingPathComponent("ImportedAudio", isDirectory: true)
+        try FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: audioDir, withIntermediateDirectories: true)
+
+        let liveCover = coversDir.appendingPathComponent("local-abc.jpg")
+        let liveAudio = audioDir.appendingPathComponent("local-abc.m4a")
+        try Data([0xFF, 0xD8, 0xFF, 0xE0]).write(to: liveCover)
+        try Data("ftypM4A ".utf8).write(to: liveAudio)
+
+        let oldCoverURI = "file:///var/mobile/Containers/Data/Application/OLD-UUID-1111/Library/Application%20Support/PrismFlow/Covers/local-abc.jpg"
+        let oldAudioURI = "file:///var/mobile/Containers/Data/Application/OLD-UUID-1111/Library/Application%20Support/PrismFlow/ImportedAudio/local-abc.m4a"
+
+        let rebasedCover = SandboxPathRebaser.rebaseManagedFileURI(oldCoverURI, storageDirectory: liveStorage)
+        let rebasedAudio = SandboxPathRebaser.rebaseManagedFileURI(oldAudioURI, storageDirectory: liveStorage)
+        XCTAssertEqual(rebasedCover, liveCover.absoluteString)
+        XCTAssertEqual(rebasedAudio, liveAudio.absoluteString)
     }
 }

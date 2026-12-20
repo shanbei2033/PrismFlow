@@ -2,17 +2,19 @@ import Combine
 import Foundation
 
 /// Reactive settings persistence store covering all PrismFlow Android + iOS settings.
+/// Releases its internal lock BEFORE publishing on Combine so re-entrant subscribers never deadlock.
 public final class AppSettingsStore: AppSettingsStoreProtocol, @unchecked Sendable {
     private static let storageKey = "io.prismflow.app-settings-v1"
 
     private let defaults: UserDefaults
     private let lock = NSLock()
+    private var _settings: AppSettings
     private let subject: CurrentValueSubject<AppSettings, Never>
 
     public var settings: AppSettings {
         lock.lock()
         defer { lock.unlock() }
-        return subject.value
+        return _settings
     }
 
     public var settingsPublisher: AnyPublisher<AppSettings, Never> {
@@ -22,25 +24,30 @@ public final class AppSettingsStore: AppSettingsStoreProtocol, @unchecked Sendab
     public init(userDefaults: UserDefaults = .standard) {
         self.defaults = userDefaults
         let loaded = Self.load(from: userDefaults) ?? AppSettings()
+        self._settings = loaded
         self.subject = CurrentValueSubject(loaded)
     }
 
     public func update(_ transform: (inout AppSettings) -> Void) {
         lock.lock()
-        var next = subject.value
+        var next = _settings
         transform(&next)
         next = Self.sanitized(next)
+        _settings = next
         Self.save(next, to: defaults)
-        subject.send(next)
         lock.unlock()
+
+        subject.send(next)
     }
 
     public func resetToDefaults() {
         lock.lock()
         let defaultsValue = AppSettings()
+        _settings = defaultsValue
         Self.save(defaultsValue, to: defaults)
-        subject.send(defaultsValue)
         lock.unlock()
+
+        subject.send(defaultsValue)
     }
 
     // MARK: - Helpers

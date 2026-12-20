@@ -120,6 +120,11 @@ final class CollectionsAndStorageTests: XCTestCase {
         let reloaded = CollectionsStore(storageDirectory: tempDir)
         let favorites = reloaded.resolvedFavoriteTracks(library: [localTrack], online: [])
         XCTAssertEqual(favorites.map(\.id), ["netease:65528", "local-1"])
+
+        // When localTrack is deleted from the catalog, it must NOT reappear as an unplayable ghost favorite
+        let afterLocalDeleted = reloaded.resolvedFavoriteTracks(library: [], online: [])
+        XCTAssertEqual(afterLocalDeleted.map(\.id), ["netease:65528"])
+
         let favOnline = try XCTUnwrap(favorites.first(where: { $0.id == "netease:65528" }))
         XCTAssertEqual(favOnline.title, "十年")
         XCTAssertEqual(favOnline.artist, "陈奕迅")
@@ -128,13 +133,28 @@ final class CollectionsAndStorageTests: XCTestCase {
         XCTAssertEqual(favOnline.playbackUri, "online://netease/65528")
         XCTAssertTrue(favOnline.isPlayable)
 
-        // Playlist online entry also restores cover art & playable online:// URI after restart
+        // Playlist online entry also restores http:// cover art & playable online:// URI after restart
+        let httpOnline = CatalogTrack(
+            id: "kuwo:999",
+            title: "Http Cover Song",
+            artist: "Singer",
+            album: "Album",
+            durationMs: 180_000,
+            artworkUri: "http://img1.kuwo.cn/star/albumcover/300/12.jpg",
+            provider: "kuwo",
+            providerTrackId: "999",
+            isLocal: false
+        )
+        XCTAssertTrue(reloaded.append(track: httpOnline, to: playlist.id))
         let savedPlaylist = try XCTUnwrap(reloaded.playlists.first { $0.id == playlist.id })
         let resolvedEntries = reloaded.resolveEntries(for: savedPlaylist, local: [localTrack], online: [])
-        XCTAssertEqual(resolvedEntries.count, 1)
+        XCTAssertEqual(resolvedEntries.count, 2)
         XCTAssertEqual(resolvedEntries[0].track.artworkUri, "https://p1.music.126.net/abc/123.jpg")
         XCTAssertEqual(resolvedEntries[0].track.playbackUri, "online://netease/65528")
+        XCTAssertEqual(resolvedEntries[1].track.artworkUri, "http://img1.kuwo.cn/star/albumcover/300/12.jpg")
         XCTAssertTrue(resolvedEntries[0].isInCurrentCatalog)
+        // Removing non-existent track returns false
+        XCTAssertFalse(reloaded.remove(trackId: "non-existent", from: playlist.id))
     }
 
     // MARK: - AppSettingsStore
@@ -172,8 +192,10 @@ final class CollectionsAndStorageTests: XCTestCase {
     func testOverridesPreserveManualChoicesAcrossAutoCacheClear() {
         let store = MetadataOverridesStore(storageDirectory: tempDir)
 
-        // Track 1: manual cover + manual metadata + manual lyrics
-        store.setManualCover(trackId: "t1", coverUri: "file:///manual/cover1.jpg")
+        // Track 1: manual cover (real file on disk) + manual metadata + manual lyrics
+        let manualCoverURL = tempDir.appendingPathComponent("manual-cover1.jpg")
+        try? Data([0xFF, 0xD8, 0xFF, 0xE0]).write(to: manualCoverURL)
+        store.setManualCover(trackId: "t1", coverUri: manualCoverURL.absoluteString)
         store.setManualMetadata(trackId: "t1", title: "Custom Title", artist: "Avicii", album: "True")
         store.setManualLyrics(trackId: "t1", content: "[00:01.00]Manual lyric", sourceName: "Manual")
 
@@ -191,7 +213,7 @@ final class CollectionsAndStorageTests: XCTestCase {
 
         // t1 manual picks survive; t2 auto picks cleared
         let ov1 = store.override(for: "t1")
-        XCTAssertEqual(ov1?.coverUri, "file:///manual/cover1.jpg")
+        XCTAssertEqual(ov1?.coverUri, manualCoverURL.absoluteString)
         XCTAssertEqual(ov1?.artist, "Avicii")
         XCTAssertEqual(ov1?.manualLyricContent, "[00:01.00]Manual lyric")
         XCTAssertNil(store.override(for: "t2"))
@@ -201,7 +223,12 @@ final class CollectionsAndStorageTests: XCTestCase {
         let applied = store.apply(to: rescanned)
         XCTAssertEqual(applied.title, "Custom Title")
         XCTAssertEqual(applied.artist, "Avicii")
-        XCTAssertEqual(applied.artworkUri, "file:///manual/cover1.jpg")
+        XCTAssertEqual(applied.artworkUri, manualCoverURL.absoluteString)
+
+        // Stale non-existent file:// override cover must NOT mask a valid local cover
+        store.setManualCover(trackId: "t3", coverUri: "file:///nonexistent/stale-cover.jpg")
+        let validLocal = CatalogTrack(id: "t3", title: "Song", artworkUri: manualCoverURL.absoluteString)
+        XCTAssertEqual(store.apply(to: validLocal).artworkUri, manualCoverURL.absoluteString)
     }
 
     // MARK: - MusicSourcesStore
@@ -300,18 +327,22 @@ final class CollectionsAndStorageTests: XCTestCase {
         XCTAssertFalse(AudioCacheManager.responseAllowsPrivateReplay(headers: ["Cache-Control": "private, no-store"]))
         XCTAssertTrue(AudioCacheManager.responseAllowsPrivateReplay(headers: ["Cache-Control": "max-age=3600"]))
 
-        _ = try cache.store(data: Data(repeating: 0xAA, count: 4096), for: url1, fileExtension: "mp3")
-        _ = try cache.store(data: Data(repeating: 0xBB, count: 4096), for: url2, fileExtension: "mp3")
+        let storedURL1 = try cache.store(data: Data(repeating: 0xAA, count: 4096), for: url1, fileExtension: "mp3")
+        let storedURL2 = try cache.store(data: Data(repeating: 0xBB, count: 4096), for: url2, fileExtension: "mp3")
         XCTAssertEqual(cache.currentUsageBytes(), 8192)
         XCTAssertNotNil(cache.cachedURL(for: url1))
 
-        // Leased url1 survives clearAll until released
+        // Leased url1 stays on disk during clearAll (for active AVPlayer) while not handed out as a new hit;
+        // unleased url2 is deleted immediately; url1 is deleted once its lease is released.
         cache.acquireLease(for: url1)
         cache.clearAll()
-        XCTAssertNotNil(cache.cachedURL(for: url1))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: storedURL1.path))
+        XCTAssertNil(cache.cachedURL(for: url1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storedURL2.path))
         XCTAssertNil(cache.cachedURL(for: url2))
 
         cache.releaseLease(for: url1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: storedURL1.path))
         XCTAssertNil(cache.cachedURL(for: url1))
     }
 
@@ -326,5 +357,45 @@ final class CollectionsAndStorageTests: XCTestCase {
         let exported = try diag.exportLogToTempFile()
         XCTAssertTrue(FileManager.default.fileExists(atPath: exported.path))
         try? FileManager.default.removeItem(at: exported)
+    }
+
+    func testReentrantSubscribersDoNotDeadlockAndCodableDecodeIfPresentBackwardsCompatibility() throws {
+        // 1. Re-entrant AppSettingsStore subscriber reading `.settings` synchronously must not deadlock
+        let suiteName = "PrismFlowReentrant-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let settingsStore = AppSettingsStore(userDefaults: defaults)
+        var reentrantReads = 0
+        settingsStore.settingsPublisher.sink { _ in
+            _ = settingsStore.settings.lyricFontSizePt
+            reentrantReads += 1
+        }.store(in: &cancellables)
+        settingsStore.update { $0.lyricFontSizePt = 36 }
+        XCTAssertEqual(reentrantReads, 2)
+
+        // 2. Re-entrant MusicSourcesStore subscriber reading `.groups` synchronously must not deadlock
+        let sourcesStore = MusicSourcesStore(storageDirectory: tempDir)
+        var groupReads = 0
+        sourcesStore.groupsPublisher.sink { _ in
+            _ = sourcesStore.groups.count
+            groupReads += 1
+        }.store(in: &cancellables)
+        sourcesStore.toggleGroup(id: "builtin-gdstudio")
+        XCTAssertEqual(groupReads, 2)
+
+        // 3. Codable decodeIfPresent backwards compatibility on legacy minimal JSON + provider lowercasing
+        let legacySettings = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacySettings.lyricFontSizePt, LyricSizeConstraints.defaultPt)
+        XCTAssertEqual(legacySettings.onlineQuality, .high320)
+
+        let legacyTrack = try JSONDecoder().decode(CatalogTrack.self, from: Data(#"{"id":"old-1"}"#.utf8))
+        XCTAssertEqual(legacyTrack.id, "old-1")
+        XCTAssertEqual(legacyTrack.title, "")
+
+        let mixedCaseSource = try JSONDecoder().decode(
+            MusicSource.self,
+            from: Data(#"{"name":"Test","provider":"NetEase","url":"https://example.com/{id}"}"#.utf8)
+        )
+        XCTAssertEqual(mixedCaseSource.provider, "netease")
     }
 }

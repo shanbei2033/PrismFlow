@@ -1,5 +1,91 @@
 import Foundation
 
+// MARK: - Sandbox Path Rebasing & Canonical File URL Helpers
+
+/// Handles iOS container UUID rotation (`/var/mobile/Containers/Data/Application/<OLD-UUID>/...`)
+/// across IPA reinstalls/updates, plus `/private/var/` symlink canonicalization and raw file path parsing.
+public enum SandboxPathRebaser {
+    private static let managedSubpathMarkers: [String] = [
+        "/Library/Application Support/PrismFlow/",
+        "/Application Support/PrismFlow/"
+    ]
+
+    public static func defaultStorageDirectory() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base.appendingPathComponent("PrismFlow", isDirectory: true)
+    }
+
+    public static func parseFileURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed)
+        }
+        if let parsed = URL(string: trimmed) {
+            return parsed
+        }
+        if trimmed.lowercased().hasPrefix("file://") {
+            let stripped = String(trimmed.dropFirst("file://".count))
+            let decoded = stripped.removingPercentEncoding ?? stripped
+            return URL(fileURLWithPath: decoded)
+        }
+        return nil
+    }
+
+    public static func canonicalFilePath(for url: URL) -> String {
+        let standardized = url.standardizedFileURL.resolvingSymlinksInPath().path
+        if standardized.hasPrefix("/private/var/") {
+            return String(standardized.dropFirst("/private".count))
+        }
+        return standardized
+    }
+
+    /// If `uriString` is a `file://` URL pointing into a rotated app sandbox's `PrismFlow/` storage
+    /// (e.g. `Covers/...`, `ImportedAudio/...`, `ArtworkCache/...`), rebases it to `storageDirectory`.
+    public static func rebaseManagedFileURI(_ uriString: String, storageDirectory: URL? = nil) -> String {
+        guard let url = parseFileURL(uriString), url.isFileURL else { return uriString }
+        return rebaseManagedFileURL(url, storageDirectory: storageDirectory).absoluteString
+    }
+
+    public static func rebaseManagedFileURL(_ url: URL, storageDirectory: URL? = nil) -> URL {
+        guard url.isFileURL else { return url }
+        if FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        let targetBase = storageDirectory ?? defaultStorageDirectory()
+        let path = url.path
+
+        // 1. Standard iOS sandbox marker `/Library/Application Support/PrismFlow/<relative>`
+        for marker in managedSubpathMarkers {
+            if let range = path.range(of: marker) {
+                let relative = String(path[range.upperBound...])
+                if !relative.isEmpty {
+                    let rebased = targetBase.appendingPathComponent(relative, isDirectory: false)
+                    if FileManager.default.fileExists(atPath: rebased.path) {
+                        return rebased
+                    }
+                }
+            }
+        }
+
+        // 2. Direct subfolder markers for custom/test storage directories (`Covers/`, `ImportedAudio/`, `ArtworkCache/`)
+        for folder in ["Covers/", "ImportedAudio/", "ArtworkCache/"] {
+            if let range = path.range(of: "/" + folder) {
+                let relative = String(path[range.lowerBound...].dropFirst())
+                if !relative.isEmpty {
+                    let rebased = targetBase.appendingPathComponent(relative, isDirectory: false)
+                    if FileManager.default.fileExists(atPath: rebased.path) {
+                        return rebased
+                    }
+                }
+            }
+        }
+
+        return url
+    }
+}
+
 // MARK: - Catalog Track & Snapshot
 
 public struct CatalogTrack: Identifiable, Codable, Hashable, Sendable {
@@ -68,6 +154,29 @@ public struct CatalogTrack: Identifiable, Codable, Hashable, Sendable {
     public var displayAlbum: String {
         let trimmed = album.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "未知专辑" : trimmed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, artist, album, durationMs, artworkUri, playbackUri, provider, providerTrackId, isrc, isLocal, embeddedArtSource, fileSize, modifiedAtMs, sourceLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.artist = try c.decodeIfPresent(String.self, forKey: .artist) ?? ""
+        self.album = try c.decodeIfPresent(String.self, forKey: .album) ?? ""
+        self.durationMs = max(0, try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0)
+        self.artworkUri = try c.decodeIfPresent(String.self, forKey: .artworkUri)
+        self.playbackUri = try c.decodeIfPresent(String.self, forKey: .playbackUri)
+        self.provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        self.providerTrackId = try c.decodeIfPresent(String.self, forKey: .providerTrackId)
+        self.isrc = try c.decodeIfPresent(String.self, forKey: .isrc)
+        self.isLocal = try c.decodeIfPresent(Bool.self, forKey: .isLocal) ?? false
+        self.embeddedArtSource = try c.decodeIfPresent(String.self, forKey: .embeddedArtSource)
+        self.fileSize = try c.decodeIfPresent(Int64.self, forKey: .fileSize)
+        self.modifiedAtMs = try c.decodeIfPresent(Int64.self, forKey: .modifiedAtMs)
+        self.sourceLabel = try c.decodeIfPresent(String.self, forKey: .sourceLabel)
     }
 }
 
@@ -281,6 +390,22 @@ public struct SavedPlaylistEntry: Identifiable, Codable, Hashable, Sendable {
             providerTrackId: providerTrackId
         )
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case entryId, trackId, title, artist, album, durationMs, provider, providerTrackId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.entryId = try c.decodeIfPresent(String.self, forKey: .entryId) ?? UUID().uuidString
+        self.trackId = try c.decode(String.self, forKey: .trackId)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.artist = try c.decodeIfPresent(String.self, forKey: .artist) ?? ""
+        self.album = try c.decodeIfPresent(String.self, forKey: .album) ?? ""
+        self.durationMs = max(0, try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0)
+        self.provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        self.providerTrackId = try c.decodeIfPresent(String.self, forKey: .providerTrackId)
+    }
 }
 
 public struct SavedPlaylist: Identifiable, Codable, Hashable, Sendable {
@@ -302,6 +427,19 @@ public struct SavedPlaylist: Identifiable, Codable, Hashable, Sendable {
         self.entries = entries
         self.collageEntryIds = collageEntryIds
         self.customCoverUri = customCoverUri
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, entries, collageEntryIds, customCoverUri
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        self.entries = try c.decodeIfPresent([SavedPlaylistEntry].self, forKey: .entries) ?? []
+        self.collageEntryIds = try c.decodeIfPresent([String].self, forKey: .collageEntryIds) ?? []
+        self.customCoverUri = try c.decodeIfPresent(String.self, forKey: .customCoverUri)
     }
 
     public var tracks: [String] {
@@ -370,6 +508,24 @@ public struct TrackMetadataOverride: Codable, Equatable, Sendable {
 
     public var hasManualSelection: Bool {
         isManualCover || isManualMetadata || (manualLyricContent?.isEmpty == false)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case trackId, title, artist, album, coverUri, isManualCover, isManualMetadata, manualLyricContent, manualLyricSourceName, updatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.trackId = try c.decode(String.self, forKey: .trackId)
+        self.title = try c.decodeIfPresent(String.self, forKey: .title)
+        self.artist = try c.decodeIfPresent(String.self, forKey: .artist)
+        self.album = try c.decodeIfPresent(String.self, forKey: .album)
+        self.coverUri = try c.decodeIfPresent(String.self, forKey: .coverUri)
+        self.isManualCover = try c.decodeIfPresent(Bool.self, forKey: .isManualCover) ?? false
+        self.isManualMetadata = try c.decodeIfPresent(Bool.self, forKey: .isManualMetadata) ?? false
+        self.manualLyricContent = try c.decodeIfPresent(String.self, forKey: .manualLyricContent)
+        self.manualLyricSourceName = try c.decodeIfPresent(String.self, forKey: .manualLyricSourceName)
+        self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
     }
 }
 

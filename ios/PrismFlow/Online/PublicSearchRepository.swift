@@ -75,13 +75,20 @@ public func parsePublicSearchResponse(
             let name = jsonString(row["name"])
             guard mid.range(of: #"^[A-Za-z0-9]{1,32}$"#, options: .regularExpression) != nil,
                   !name.isEmpty else { continue }
+            let albumRaw = jsonString(row["albumname"])
+            let albumName = !albumRaw.isEmpty ? albumRaw : jsonString(row["album"])
+            let albumMid = [row["album_mid"], row["albummid"], row["albumMid"]]
+                .map(jsonString)
+                .first(where: { !$0.isEmpty })
+            let artwork = albumMid.map { "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(urlEncodeQueryComponent($0)).jpg" }
+            let intervalSec = jsonDouble(row["interval"]) ?? 0
             tracks.append(CatalogTrack(
                 id: "qq:\(mid)",
                 title: name,
                 artist: jsonString(row["singer"]),
-                album: "",
-                durationMs: 0,
-                artworkUri: nil,
+                album: albumName,
+                durationMs: intervalSec > 0 ? Int64(intervalSec * 1000.0) : 0,
+                artworkUri: artwork,
                 playbackUri: "online://qq/\(mid)",
                 provider: "qq",
                 providerTrackId: mid,
@@ -97,8 +104,14 @@ public func parsePublicSearchResponse(
             let artistName = artists.map { jsonString($0["name"]) }.filter { !$0.isEmpty }.joined(separator: ", ")
             let albumObj = (row["al"] as? [String: Any]) ?? (row["album"] as? [String: Any])
             let albumName = jsonString(albumObj?["name"])
-            let rawArt = jsonString(albumObj?["picUrl"]).replacingOccurrences(of: "http://", with: "https://")
-            let artwork = isValidHTTPSURL(rawArt)?.absoluteString
+            let rawArt = jsonString(albumObj?["picUrl"])
+            let artwork: String? = {
+                guard let normalized = normalizeOnlineMediaURL(rawArt) else { return nil }
+                if normalized.hasSuffix("/18686200114669622.jpg") || normalized.hasSuffix("/5639395138885805.jpg") {
+                    return nil
+                }
+                return normalized
+            }()
             let durationMs = max(0, jsonInt64(row["dt"], default: jsonInt64(row["duration"])))
 
             tracks.append(CatalogTrack(
@@ -244,9 +257,11 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                         }
                     }
 
-                    group.addTask { [gdStudio] in
-                        let hits = await gdStudio.search(query: trimmed, sources: ["netease", "kuwo", "joox"], count: 8)
-                        return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+                    for gdSrc in ["netease", "kuwo", "joox"] {
+                        group.addTask { [gdStudio] in
+                            let hits = await gdStudio.searchSingleSource(source: gdSrc, query: trimmed, count: 8, lane: .playback)
+                            return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+                        }
                     }
 
                     var allTracks: [CatalogTrack] = []
@@ -318,10 +333,12 @@ public final class PublicSearchRepository: OnlineSearchServiceProtocol, @uncheck
                 }
             }
 
-            // Also search GDStudio concurrently (netease + kuwo + joox) so Mainland China queries return rich playable hits.
-            group.addTask { [gdStudio] in
-                let hits = await gdStudio.search(query: trimmed, sources: ["netease", "kuwo", "joox"], count: 8)
-                return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+            // Stream each GDStudio search source independently on the playback lane so user search never queues behind Home covers.
+            for gdSrc in ["netease", "kuwo", "joox"] {
+                group.addTask { [gdStudio] in
+                    let hits = await gdStudio.searchSingleSource(source: gdSrc, query: trimmed, count: 8, lane: .playback)
+                    return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+                }
             }
 
             var allTracks: [CatalogTrack] = []

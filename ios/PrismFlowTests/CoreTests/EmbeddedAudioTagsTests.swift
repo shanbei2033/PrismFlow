@@ -102,6 +102,71 @@ final class EmbeddedAudioTagsTests: XCTestCase {
         XCTAssertEqual(parsed.artworkMimeType, "image/jpeg")
     }
 
+    func testFlacOver512KBVorbisCommentPictureAndEmptyMime() {
+        // Build a FLAC PICTURE block with empty MIME (mimeLen == 0) & >400KB raw JPEG -> base64 >530KB (>512KB!)
+        let rawJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0]) + Data(repeating: 0x5A, count: 400_000)
+        var pic = Data()
+        appendUInt32BE(&pic, 3) // Front cover
+        appendUInt32BE(&pic, 0) // Empty MIME per FLAC RFC 9639
+        appendUInt32BE(&pic, 0) // Empty description
+        pic.append(Data(count: 16))
+        appendUInt32BE(&pic, UInt32(rawJpeg.count))
+        pic.append(rawJpeg)
+
+        let b64Entry = "METADATA_BLOCK_PICTURE=" + pic.base64EncodedString()
+        var comments = Data()
+        let vendor = Data("PrismFlow".utf8)
+        appendUInt32LE(&comments, UInt32(vendor.count))
+        comments.append(vendor)
+        let entries = ["TITLE=Big Cover FLAC", "ARTIST=HiRes Artist", b64Entry]
+        appendUInt32LE(&comments, UInt32(entries.count))
+        for entry in entries {
+            let bytes = Data(entry.utf8)
+            appendUInt32LE(&comments, UInt32(bytes.count))
+            comments.append(bytes)
+        }
+        XCTAssertGreaterThan(comments.count, 512 * 1024)
+
+        var flac = Data("fLaC".utf8)
+        flac.append(makeFlacBlock(type: 4, isLast: true, payload: comments))
+
+        let parsed = EmbeddedAudioTagParser.parse(data: flac)
+        XCTAssertEqual(parsed.title, "Big Cover FLAC")
+        XCTAssertEqual(parsed.artist, "HiRes Artist")
+        XCTAssertEqual(parsed.artworkData, rawJpeg)
+        XCTAssertEqual(parsed.artworkMimeType, "image/jpeg")
+    }
+
+    func testID3Utf16SingleNullApicAndMp4ShortChildAtomBeforeData() {
+        // 1. UTF-16 APIC with single 0x00 empty description directly followed by JPEG magic bytes
+        let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x12, 0x34, 0x56])
+        var apicPayload = Data([0x01]) // UTF-16
+        apicPayload.append(Data("image/jpeg".utf8))
+        apicPayload.append(0x00)
+        apicPayload.append(0x03) // Front cover
+        apicPayload.append(0x00) // Single null byte (non-compliant real-world tagger)
+        apicPayload.append(jpegBytes)
+
+        let id3Data = wrapID3Header(version: 3, body: makeID3v23Frame(id: "APIC", payload: apicPayload))
+        let id3Parsed = EmbeddedAudioTagParser.parse(data: id3Data)
+        XCTAssertEqual(id3Parsed.artworkData, jpegBytes)
+
+        // 2. MP4 ilst item with an 8-byte `free` atom preceding the `data` atom + UTF-16BE text (dataType == 2)
+        let ftyp = makeMp4Atom(type: "ftyp", payload: Data("M4A \0\0\0\0isom".utf8))
+        let shortFreeAtom = makeMp4Atom(type: "free", payload: Data()) // 8 bytes total (< 16!)
+        var dataPayload = Data()
+        appendUInt32BE(&dataPayload, 2) // UTF-16BE
+        appendUInt32BE(&dataPayload, 0)
+        dataPayload.append("海阔天空".data(using: .utf16BigEndian)!)
+        let titleItem = makeMp4Atom(type: "\u{00A9}nam", payload: shortFreeAtom + makeMp4Atom(type: "data", payload: dataPayload))
+        let ilst = makeMp4Atom(type: "ilst", payload: titleItem)
+        let meta = makeMp4Atom(type: "meta", payload: Data(count: 4) + ilst)
+        let moov = makeMp4Atom(type: "moov", payload: makeMp4Atom(type: "udta", payload: meta))
+
+        let mp4Parsed = EmbeddedAudioTagParser.parse(data: ftyp + moov)
+        XCTAssertEqual(mp4Parsed.title, "海阔天空")
+    }
+
     func testParsesID3v22ShortFrames() {
         var frames = Data()
         let titlePayload = Data([0x00]) + Data("Classic Song".utf8)

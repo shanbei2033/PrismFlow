@@ -14,6 +14,7 @@ public struct PrismFlowApp: App {
             PrismThemeHostView()
                 .environmentObject(appState)
                 .environmentObject(appState.progressState)
+                .environmentObject(appState.radioProgressState)
                 .task {
                     await appState.bootstrapIfNeeded()
                 }
@@ -166,6 +167,11 @@ private struct PrismThemeHostView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @EnvironmentObject private var appState: PrismAppState
 
+    /// Captures the true system color scheme when FullPlay is NOT overriding `.preferredColorScheme(.dark)`
+    /// so the 5 background tabs & Dock stay in Light Mode even while pulling down FullPlay!
+    @State private var baseSystemScheme: ColorScheme = .dark
+    @State private var didCaptureBaseScheme = false
+
     private var preferredScheme: ColorScheme? {
         switch appState.settings.themeMode {
         case .system: return nil
@@ -174,18 +180,32 @@ private struct PrismThemeHostView: View {
         }
     }
 
-    private var effectiveScheme: ColorScheme {
-        preferredScheme ?? systemColorScheme
+    private var effectiveAppScheme: ColorScheme {
+        if let preferredScheme { return preferredScheme }
+        return didCaptureBaseScheme ? baseSystemScheme : systemColorScheme
     }
 
     var body: some View {
-        let palette = PrismPaletteColors.forScheme(effectiveScheme)
+        let palette = PrismPaletteColors.forScheme(effectiveAppScheme)
         PrismRootShellView()
-            .preferredColorScheme(preferredScheme)
+            .environment(\.colorScheme, effectiveAppScheme)
+            .preferredColorScheme(appState.isFullPlayPresented ? .dark : preferredScheme)
             .tint(palette.primary)
             .environment(\.prismColors, palette)
             .environment(\.prismLiquidGlassEnabled, appState.settings.liquidGlassEnabled)
             .environment(\.prismAnimationsEnabled, !appState.settings.reduceAnimations)
+            .onAppear {
+                if !appState.isFullPlayPresented {
+                    baseSystemScheme = systemColorScheme
+                    didCaptureBaseScheme = true
+                }
+            }
+            .onChange(of: systemColorScheme) { _, newScheme in
+                if !appState.isFullPlayPresented {
+                    baseSystemScheme = newScheme
+                    didCaptureBaseScheme = true
+                }
+            }
     }
 }
 
@@ -209,6 +229,7 @@ public struct PrismRootShellView: View {
     @State private var heroCoverRect: CGRect = .zero
     @State private var heroCornerRadius: CGFloat = 10
     @State private var fullPlayChromeOpacity: Double = 0
+    @State private var fullPlayControlsOpacity: Double = 0
     @State private var hasStartedHeroFlight: Bool = false
     @State private var flightToken: Int = 0
     @State private var flightCompletionTask: Task<Void, Never>?
@@ -271,25 +292,27 @@ public struct PrismRootShellView: View {
                         .tabVisibility(isSelected: activeTabIndex == 4, index: 4, activeIndex: activeTabIndex, animate: animate)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Clean status-bar safe-area protection gradient (never lets scrolled text collide with Dynamic Island/clock)
+                // Always-mounted status-bar safe-area protection gradient (never unmounted so the 5
+                // background ScrollViews never shift by 2pt on FullPlay open/close; holds opaque coverage
+                // through the full status bar height and fades cleanly over 10pt below!).
                 .safeAreaInset(edge: .top, spacing: 0) {
-                    if !isFullPlayMounted {
-                        Color.clear
-                            .frame(height: 2)
-                            .background(
+                    Color.clear
+                        .frame(height: 2)
+                        .background(
+                            VStack(spacing: 0) {
+                                colors.background
+                                    .frame(maxWidth: .infinity)
                                 LinearGradient(
-                                    stops: [
-                                        .init(color: colors.background.opacity(0.98), location: 0.0),
-                                        .init(color: colors.background.opacity(0.88), location: 0.80),
-                                        .init(color: colors.background.opacity(0.0), location: 1.0),
-                                    ],
+                                    colors: [colors.background, colors.background.opacity(0.0)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 )
-                                .ignoresSafeArea(edges: .top)
-                            )
-                            .allowsHitTesting(false)
-                    }
+                                .frame(height: 10)
+                            }
+                            .ignoresSafeArea(edges: .top)
+                        )
+                        .opacity(isFullPlayMounted ? 0 : 1)
+                        .allowsHitTesting(false)
                 }
 
                 // Floating Functional Layer: Liquid Glass Dock + Draggable Sliding 5-Tab Bar
@@ -318,15 +341,15 @@ public struct PrismRootShellView: View {
                 .opacity(max(0.0, min(1.0, 1.0 - fullPlayChromeOpacity)))
                 .allowsHitTesting(flightPhase == .closed)
 
-                // Full Play Overlay: 100% edge-to-edge (.ignoresSafeArea())
+                // Full Play Overlay: shares exact PrismRootSpace safe-area origin (only backdrop ignores safe area)
                 if isFullPlayMounted {
                     FullPlayView(
                         hideArtwork: isHeroCoverFlying,
-                        chromeOpacity: fullPlayChromeOpacity
+                        chromeOpacity: fullPlayChromeOpacity,
+                        controlsOpacity: fullPlayControlsOpacity
                     ) { pullOffsetY, activePage in
                         dismissFullPlay(pullOffsetY: pullOffsetY, activePage: activePage, in: rootProxy)
                     }
-                    .ignoresSafeArea()
                     .zIndex(10)
                 }
 
@@ -346,7 +369,7 @@ public struct PrismRootShellView: View {
                             ArtworkImageView(
                                 uri: track.artworkUri,
                                 cornerRadius: heroCornerRadius,
-                                variantSeed: track.title,
+                                variantSeed: track.id,
                                 revision: appState.artworkRevision,
                                 targetPixelSize: 512,
                                 onlineAllowed: appState.settings.onlineMaterialsEnabled
@@ -355,7 +378,12 @@ public struct PrismRootShellView: View {
                     }
                     .frame(width: heroCoverRect.width, height: heroCoverRect.height)
                     .clipShape(RoundedRectangle(cornerRadius: heroCornerRadius, style: .continuous))
-                    .shadow(color: Color.black.opacity(0.38), radius: heroCornerRadius > 14 ? 24 : 8, x: 0, y: heroCornerRadius > 14 ? 12 : 4)
+                    .shadow(
+                        color: Color.black.opacity(heroCornerRadius > 14 ? 0.40 : 0.24),
+                        radius: heroCornerRadius > 14 ? 26 : 8,
+                        x: 0,
+                        y: heroCornerRadius > 14 ? 14 : 4
+                    )
                     .position(x: heroCoverRect.midX, y: heroCoverRect.midY)
                     .allowsHitTesting(false)
                     .zIndex(15)
@@ -376,19 +404,12 @@ public struct PrismRootShellView: View {
                 if changed {
                     fullPlayCoverFrame = frame
                 }
-                if flightPhase == .opening && hasStartedHeroFlight {
-                    let differsFromHero = abs(frame.origin.x - heroCoverRect.origin.x) > 1.0
-                        || abs(frame.origin.y - heroCoverRect.origin.y) > 1.0
-                        || abs(frame.width - heroCoverRect.width) > 1.0
-                        || abs(frame.height - heroCoverRect.height) > 1.0
-                    if differsFromHero {
-                        if animate {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                                heroCoverRect = frame
-                            }
-                        } else {
-                            heroCoverRect = frame
-                        }
+                if flightPhase == .opening && !hasStartedHeroFlight {
+                    // Defer by 1 main-queue tick so Frame 0 (heroCoverRect = dockCoverFrame) commits
+                    // before the spring launches to the exact measured resting frame!
+                    let token = flightToken
+                    DispatchQueue.main.async {
+                        launchOpenHeroSpring(to: frame, token: token)
                     }
                 }
             }
@@ -438,6 +459,7 @@ public struct PrismRootShellView: View {
                 hasStartedHeroFlight = false
                 flightPhase = .closed
                 fullPlayChromeOpacity = 0
+                fullPlayControlsOpacity = 0
                 appState.isFullPlayPresented = false
             }
         }
@@ -500,6 +522,11 @@ public struct PrismRootShellView: View {
                         if !artistsPath.isEmpty { artistsPath.removeLast() }
                     }
                     .prismPushedScreen()
+                } else {
+                    PrismMissingDestinationView {
+                        if !artistsPath.isEmpty { artistsPath.removeLast() }
+                    }
+                    .prismPushedScreen()
                 }
             }
         }
@@ -549,6 +576,11 @@ public struct PrismRootShellView: View {
                             if !playlistsPath.isEmpty { playlistsPath.removeLast() }
                         }
                         .prismPushedScreen()
+                    } else {
+                        PrismMissingDestinationView {
+                            if !playlistsPath.isEmpty { playlistsPath.removeLast() }
+                        }
+                        .prismPushedScreen()
                     }
                 }
             }
@@ -578,6 +610,11 @@ public struct PrismRootShellView: View {
                 case .album(let albumId):
                     if let album = appState.albumGroups.first(where: { $0.id == albumId }) {
                         AlbumDetailView(album: album) {
+                            if !morePath.isEmpty { morePath.removeLast() }
+                        }
+                        .prismPushedScreen()
+                    } else {
+                        PrismMissingDestinationView {
                             if !morePath.isEmpty { morePath.removeLast() }
                         }
                         .prismPushedScreen()
@@ -631,13 +668,32 @@ public struct PrismRootShellView: View {
         if fullPlayCoverFrame.width > 80 && fullPlayCoverFrame.height > 80 {
             return fullPlayCoverFrame
         }
-        let size = rootProxy.size
-        // In PrismRootSpace (safe-area GeometryReader), y = 0 is already below the top safe area.
-        let availableHeight = max(size.height - 54, 300)
-        let artSize = min(max(min(availableHeight - 270, size.width - 48), 160), 368)
-        let x = (size.width - artSize) * 0.5
-        let y = 54 + max(18, (availableHeight - artSize - 240) * 0.35)
-        return CGRect(x: x, y: y, width: artSize, height: artSize)
+        return FullPlayLayoutMetrics.estimatedCoverRect(in: rootProxy.size)
+    }
+
+    private func launchOpenHeroSpring(to destination: CGRect, token: Int) {
+        guard flightToken == token, flightPhase == .opening, !hasStartedHeroFlight else { return }
+        hasStartedHeroFlight = true
+
+        withAnimation(.spring(response: 0.40, dampingFraction: 0.88)) {
+            heroCoverRect = destination
+            heroCornerRadius = 18
+            fullPlayChromeOpacity = 1.0
+        } completion: {
+            guard flightToken == token, flightPhase == .opening else { return }
+            hasStartedHeroFlight = false
+            fullPlayControlsOpacity = 1.0
+            flightPhase = .open
+        }
+
+        // Fade title & transport controls in AFTER the rising cover clears the lower/middle area
+        // so the flying cover never visually overlaps song title text.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) {
+            guard flightToken == token, flightPhase == .opening || flightPhase == .open else { return }
+            withAnimation(.easeOut(duration: 0.24)) {
+                fullPlayControlsOpacity = 1.0
+            }
+        }
     }
 
     private func openFullPlay(in rootProxy: GeometryProxy) {
@@ -655,50 +711,43 @@ public struct PrismRootShellView: View {
         if !animate || dockCoverFrame.width <= 10 {
             hasStartedHeroFlight = false
             fullPlayChromeOpacity = 1.0
+            fullPlayControlsOpacity = 1.0
             flightPhase = .open
             appState.isFullPlayPresented = true
             return
         }
 
         let startRect = dockCoverFrame
-        let fallbackTargetRect = estimatedFullPlayCoverRect(in: rootProxy)
+        // Always invalidate cached fullPlayCoverFrame before open so Frame 0 measures the exact
+        // resting rect for the CURRENT track (handles 1-line vs 2-line title, buffering, rotation).
+        let fallbackTargetRect = FullPlayLayoutMetrics.estimatedCoverRect(in: rootProxy.size)
 
-        // Commit Frame 0 strictly without animation so the floating hero mounts at dockCoverFrame first
-        // instead of SwiftUI coalescing startRect -> targetRect in the same transaction.
         var initTx = Transaction()
         initTx.disablesAnimations = true
         withTransaction(initTx) {
+            fullPlayCoverFrame = .zero
             hasStartedHeroFlight = false
             heroCoverRect = startRect
             heroCornerRadius = 10
             fullPlayChromeOpacity = 0.0
+            fullPlayControlsOpacity = 0.0
             flightPhase = .opening
             appState.isFullPlayPresented = true
         }
 
-        DispatchQueue.main.async {
-            guard flightToken == token, flightPhase == .opening else { return }
-            let destination = (fullPlayCoverFrame.width > 80 && fullPlayCoverFrame.height > 80)
+        // Fallback safety trigger if preference emission is delayed beyond ~2 frames (32ms)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.032) {
+            guard flightToken == token, flightPhase == .opening, !hasStartedHeroFlight else { return }
+            let dest = (fullPlayCoverFrame.width > 80 && fullPlayCoverFrame.height > 80)
                 ? fullPlayCoverFrame
                 : fallbackTargetRect
-            hasStartedHeroFlight = true
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                heroCoverRect = destination
-                heroCornerRadius = 18
-                fullPlayChromeOpacity = 1.0
-            }
-        }
-
-        flightCompletionTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            guard !Task.isCancelled, flightToken == token, flightPhase == .opening else { return }
-            hasStartedHeroFlight = false
-            flightPhase = .open
+            launchOpenHeroSpring(to: dest, token: token)
         }
     }
 
     private func dismissFullPlay(pullOffsetY: CGFloat, activePage: Int, in rootProxy: GeometryProxy) {
         guard flightPhase == .open || flightPhase == .opening else { return }
+        let wasOpeningInFlight = (flightPhase == .opening && hasStartedHeroFlight && heroCoverRect.width > 10)
         flightCompletionTask?.cancel()
         flightToken &+= 1
         let token = flightToken
@@ -707,16 +756,21 @@ public struct PrismRootShellView: View {
             hasStartedHeroFlight = false
             flightPhase = .closed
             fullPlayChromeOpacity = 0.0
+            fullPlayControlsOpacity = 0.0
             appState.isFullPlayPresented = false
             return
         }
 
         let canFlyCover = activePage == 1 && dockCoverFrame.width > 10
         if canFlyCover {
-            // fullPlayCoverFrame is strictly resting (zero-pull) because FullPlayView suppresses
-            // PrismFullPlayCoverFrameKey while pulling, so pullOffsetY is applied exactly once.
-            let baseFullRect = estimatedFullPlayCoverRect(in: rootProxy)
-            let startRect = baseFullRect.offsetBy(dx: 0, dy: max(0, pullOffsetY))
+            // If dismissed mid-open, continue from current heroCoverRect instead of teleporting!
+            let startRect: CGRect
+            if wasOpeningInFlight {
+                startRect = heroCoverRect
+            } else {
+                let baseFullRect = estimatedFullPlayCoverRect(in: rootProxy)
+                startRect = baseFullRect.offsetBy(dx: 0, dy: max(0, pullOffsetY))
+            }
 
             var initTx = Transaction()
             initTx.disablesAnimations = true
@@ -730,19 +784,20 @@ public struct PrismRootShellView: View {
             DispatchQueue.main.async {
                 guard flightToken == token, flightPhase == .closing else { return }
                 hasStartedHeroFlight = true
+                withAnimation(.easeOut(duration: 0.14)) {
+                    fullPlayControlsOpacity = 0.0
+                }
                 withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
                     heroCoverRect = dockCoverFrame
                     heroCornerRadius = 10
                     fullPlayChromeOpacity = 0.0
+                } completion: {
+                    guard flightToken == token, flightPhase == .closing else { return }
+                    hasStartedHeroFlight = false
+                    fullPlayControlsOpacity = 0.0
+                    flightPhase = .closed
+                    appState.isFullPlayPresented = false
                 }
-            }
-
-            flightCompletionTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 390_000_000)
-                guard !Task.isCancelled, flightToken == token, flightPhase == .closing else { return }
-                hasStartedHeroFlight = false
-                flightPhase = .closed
-                appState.isFullPlayPresented = false
             }
         } else {
             var initTx = Transaction()
@@ -756,15 +811,34 @@ public struct PrismRootShellView: View {
             DispatchQueue.main.async {
                 guard flightToken == token, flightPhase == .closing else { return }
                 withAnimation(.easeInOut(duration: 0.24)) {
+                    fullPlayControlsOpacity = 0.0
                     fullPlayChromeOpacity = 0.0
+                } completion: {
+                    guard flightToken == token, flightPhase == .closing else { return }
+                    fullPlayControlsOpacity = 0.0
+                    flightPhase = .closed
+                    appState.isFullPlayPresented = false
                 }
             }
+        }
+    }
+}
 
-            flightCompletionTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 270_000_000)
-                guard !Task.isCancelled, flightToken == token, flightPhase == .closing else { return }
-                flightPhase = .closed
-                appState.isFullPlayPresented = false
+private struct PrismMissingDestinationView: View {
+    @Environment(\.prismColors) private var colors
+    let onAutoPop: () -> Void
+
+    var body: some View {
+        PrismEmptyStateView(
+            title: PrismL10n.tr("内容已不存在", "Item unavailable"),
+            detail: PrismL10n.tr("正在返回上一页。", "Returning to the previous page."),
+            systemName: "arrow.uturn.backward"
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(colors.background)
+        .onAppear {
+            DispatchQueue.main.async {
+                onAutoPop()
             }
         }
     }

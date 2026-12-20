@@ -148,20 +148,7 @@ public struct RadioView: View {
                         .font(.system(size: 14))
                         .foregroundStyle(colors.onSurfaceVariant)
 
-                    if let progress = radio.progress {
-                        VStack(spacing: 4) {
-                            ProgressView(value: progress)
-                                .tint(colors.primary)
-                            HStack {
-                                Text(prismFormatDuration(min(radio.elapsedMs, radio.durationMs)))
-                                Spacer()
-                                Text(prismFormatDuration(radio.durationMs))
-                            }
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(colors.onSurfaceVariant)
-                        }
-                        .padding(.top, 4)
-                    }
+                    RadioLiveProgressBarView(isActiveOrShowing: radio.showSchedule)
                 }
                 .padding(.horizontal, 22)
 
@@ -275,7 +262,7 @@ public struct RadioView: View {
                                     Spacer()
                                     if isLiveNow {
                                         Text(PrismL10n.tr("直播中", "LIVE"))
-                                            .font(.system(size: 10, weight: .bold))
+                                            .font(.system(size: 11, weight: .bold))
                                             .foregroundStyle(colors.primary)
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
@@ -297,6 +284,12 @@ public struct RadioView: View {
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
         .background(colors.background)
+        .onAppear {
+            appState.setRadioViewVisible(true)
+        }
+        .onDisappear {
+            appState.setRadioViewVisible(false)
+        }
         .task {
             await appState.refreshRadioSchedule(forceRefresh: false)
         }
@@ -336,10 +329,38 @@ public struct RadioView: View {
         }
     }
 
-    private func formatTimeWindow(_ date: Date) -> String {
+    private static let timeWindowFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private func formatTimeWindow(_ date: Date) -> String {
+        Self.timeWindowFormatter.string(from: date)
+    }
+}
+
+private struct RadioLiveProgressBarView: View {
+    @Environment(\.prismColors) private var colors
+    @EnvironmentObject private var radioProgress: RadioProgressState
+
+    let isActiveOrShowing: Bool
+
+    var body: some View {
+        if isActiveOrShowing, let progress = radioProgress.progress {
+            VStack(spacing: 4) {
+                ProgressView(value: progress)
+                    .tint(colors.primary)
+                HStack {
+                    Text(prismFormatDuration(min(radioProgress.elapsedMs, radioProgress.durationMs)))
+                    Spacer()
+                    Text(prismFormatDuration(radioProgress.durationMs))
+                }
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(colors.onSurfaceVariant)
+            }
+            .padding(.top, 4)
+        }
     }
 }
 

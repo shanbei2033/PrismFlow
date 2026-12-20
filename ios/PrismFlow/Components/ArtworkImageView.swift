@@ -84,6 +84,8 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     }
 
     /// Pure O(1) in-memory NSCache lookup (0.01ms, ZERO disk I/O on Main Thread!).
+    /// Falls back to larger cached buckets (512, 1024) on a smaller-bucket miss so dismissing
+    /// FullPlay back to the 44x44 Dock never flashes a placeholder for 1-3 frames.
     public func cachedImageInMemory(
         uri: String?,
         targetPixelSize: Int = 256,
@@ -92,8 +94,19 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
-        let key = Self.memoryKey(raw: raw, targetPixelSize: targetPixelSize, revision: revision)
-        return memoryCache.object(forKey: key)
+        let requestedBucket = Self.bucketedPixelSize(targetPixelSize)
+        if let exact = memoryCache.object(forKey: Self.memoryKey(raw: raw, targetPixelSize: requestedBucket, revision: revision)) {
+            return exact
+        }
+        if requestedBucket < 512,
+           let medium = memoryCache.object(forKey: Self.memoryKey(raw: raw, targetPixelSize: 512, revision: revision)) {
+            return medium
+        }
+        if requestedBucket < 1024,
+           let large = memoryCache.object(forKey: Self.memoryKey(raw: raw, targetPixelSize: 1024, revision: revision)) {
+            return large
+        }
+        return nil
     }
 
     /// Background utility warmer for local file:// portraits/covers so Artists renders with zero flash AND zero main-thread I/O.
@@ -124,7 +137,8 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         uri: String?,
         targetPixelSize: Int = 256,
         revision: Int = 0,
-        onlineAllowed: Bool = true
+        onlineAllowed: Bool = true,
+        timeoutSeconds: TimeInterval = 4.0
     ) async -> UIImage? {
         guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
@@ -140,7 +154,7 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
             let sized = sizedArtworkURL(raw, targetPixels: bucket)
             guard onlineAllowed, let url = URL(string: sized) ?? URL(string: raw) else { return nil }
-            decoded = await fetchRemoteImage(url: url, maxPixelSize: bucket)
+            decoded = await fetchRemoteImage(url: url, maxPixelSize: bucket, timeoutSeconds: timeoutSeconds)
         } else {
             guard let fileURL = Self.resolveLocalFileURL(raw) else { return nil }
             decoded = await Task.detached(priority: .userInitiated) { [self] in
@@ -170,14 +184,23 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         return mesh
     }
 
-    private func fetchRemoteImage(url: URL, maxPixelSize: Int) async -> UIImage? {
+    private func fetchRemoteImage(url: URL, maxPixelSize: Int, timeoutSeconds: TimeInterval = 4.0) async -> UIImage? {
         var request = URLRequest(url: url)
         request.cachePolicy = .returnCacheDataElseLoad
-        request.timeoutInterval = 4.0
+        request.timeoutInterval = max(1.0, min(timeoutSeconds, 8.0))
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent"
         )
+        if let host = url.host?.lowercased() {
+            if host == "music.126.net" || host.hasSuffix(".126.net") {
+                request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+            } else if host == "y.gtimg.cn" || host.hasSuffix(".gtimg.cn") {
+                request.setValue("https://y.qq.com/", forHTTPHeaderField: "Referer")
+            } else if host == "kuwo.cn" || host.hasSuffix(".kuwo.cn") {
+                request.setValue("https://www.kuwo.cn/", forHTTPHeaderField: "Referer")
+            }
+        }
         do {
             let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
@@ -231,7 +254,62 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     }
 }
 
-// MARK: - Editorial Multi-Origin Candidate Ordering
+// MARK: - Editorial Multi-Origin Candidate Ordering (Local file:// FIRST -> China-Fast CDN -> Slow Overseas)
+
+private func prismArtworkHostTier(_ host: String) -> (tier: Int, provider: String) {
+    if host == "music.126.net" || host.hasSuffix(".126.net") {
+        return (0, "netease")
+    }
+    if host == "y.gtimg.cn" || host.hasSuffix(".gtimg.cn") {
+        return (0, "qq")
+    }
+    if host == "mzstatic.com" || host.hasSuffix(".mzstatic.com") {
+        return (0, "itunes")
+    }
+    if host == "gdstudio.xyz" || host.hasSuffix(".gdstudio.xyz") || host == "gdstudio.org" || host.hasSuffix(".gdstudio.org") {
+        return (0, "gdstudio")
+    }
+    if host == "kuwo.cn" || host.hasSuffix(".kuwo.cn") {
+        return (0, "kuwo")
+    }
+    if host == "kugou.com" || host.hasSuffix(".kugou.com") {
+        return (0, "kugou")
+    }
+    if host == "migu.cn" || host.hasSuffix(".migu.cn") {
+        return (0, "migu")
+    }
+    if host == "joox.com" || host.hasSuffix(".joox.com") {
+        return (0, "joox")
+    }
+    if host == "deezer.com" || host.hasSuffix(".deezer.com") || host == "dzcdn.net" || host.hasSuffix(".dzcdn.net") {
+        return (2, "deezer")
+    }
+    if host == "audius.co" || host.hasSuffix(".audius.co") || host.contains("audius") {
+        return (2, "audius")
+    }
+    if host == "scdn.co" || host.hasSuffix(".scdn.co") || host == "spotify.com" || host.hasSuffix(".spotify.com") {
+        return (2, "spotify")
+    }
+    return (1, host)
+}
+
+/// Returns `true` for local `file://` cached covers AND China-fast CDN hosts (`music.126.net`, `y.gtimg.cn`, `mzstatic.com`, `gdstudio`, `kuwo`, `kugou`, `migu`, `joox`).
+public func prismIsChinaFastArtworkURL(_ raw: String?) -> Bool {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return false
+    }
+    let lower = trimmed.lowercased()
+    if lower.hasPrefix("file://") || trimmed.hasPrefix("/") {
+        return true
+    }
+    guard let url = URL(string: trimmed),
+          let scheme = url.scheme?.lowercased(),
+          (scheme == "https" || scheme == "http"),
+          let host = url.host?.lowercased(), !host.isEmpty else {
+        return false
+    }
+    return prismArtworkHostTier(host).tier == 0
+}
 
 public func prismVariedArtworkCandidates(primary: String?, candidates: [String], limit: Int = 6) -> [String] {
     let cap = min(max(limit, 0), 8)
@@ -241,37 +319,68 @@ public func prismVariedArtworkCandidates(primary: String?, candidates: [String],
     orderedInput.append(contentsOf: candidates)
 
     var seen = Set<String>()
-    var grouped: [String: [String]] = [:]
-    var providerOrder: [String] = []
+    var localCandidates: [String] = []
+    var tierGrouped: [Int: [String: [String]]] = [:]
+    var tierProviderOrder: [Int: [String]] = [:]
 
     for raw in orderedInput.prefix(96) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
-        guard let url = URL(string: trimmed),
+        guard !trimmed.isEmpty else { continue }
+        let lower = trimmed.lowercased()
+
+        // 1. ALWAYS preserve local file:// cached fallback covers at highest priority!
+        if lower.hasPrefix("file://") || trimmed.hasPrefix("/") {
+            if seen.insert(trimmed).inserted {
+                localCandidates.append(trimmed)
+            }
+            continue
+        }
+
+        // 2. Upgrade http:// -> https:// for known China-fast CDN hosts if any feed returns http://.
+        let normalized: String
+        if lower.hasPrefix("http://") {
+            let upgraded = "https://" + trimmed.dropFirst("http://".count)
+            if let u = URL(string: upgraded), let h = u.host?.lowercased(), prismArtworkHostTier(h).tier == 0 {
+                normalized = upgraded
+            } else {
+                continue
+            }
+        } else {
+            normalized = trimmed
+        }
+
+        guard seen.insert(normalized).inserted else { continue }
+        guard let url = URL(string: normalized),
               url.scheme?.lowercased() == "https",
               url.user == nil,
               let host = url.host?.lowercased(), !host.isEmpty else { continue }
-        let provider: String
-        if host == "deezer.com" || host.hasSuffix(".deezer.com") || host == "dzcdn.net" || host.hasSuffix(".dzcdn.net") {
-            provider = "deezer"
-        } else if host == "audius.co" || host.hasSuffix(".audius.co") {
-            provider = "audius"
-        } else if host == "mzstatic.com" || host.hasSuffix(".mzstatic.com") {
-            provider = "itunes"
-        } else {
-            provider = host
+
+        let (tier, provider) = prismArtworkHostTier(host)
+        if tierGrouped[tier, default: [:]][provider] == nil {
+            tierProviderOrder[tier, default: []].append(provider)
         }
-        if grouped[provider] == nil { providerOrder.append(provider) }
-        grouped[provider, default: []].append(trimmed)
+        tierGrouped[tier, default: [:]][provider, default: []].append(normalized)
     }
 
     var result: [String] = []
     result.reserveCapacity(cap)
-    for i in 0..<cap {
-        for provider in providerOrder {
-            if let urls = grouped[provider], i < urls.count {
-                result.append(urls[i])
-                if result.count == cap { return result }
+
+    // Prepend local file:// cached covers FIRST
+    for local in localCandidates {
+        result.append(local)
+        if result.count == cap { return result }
+    }
+
+    // Then Tier 0 (China-fast) -> Tier 1 (general) -> Tier 2 (slow overseas Deezer/Audius)
+    for tier in [0, 1, 2] {
+        guard let providers = tierProviderOrder[tier], !providers.isEmpty,
+              let grouped = tierGrouped[tier] else { continue }
+        for i in 0..<cap {
+            for provider in providers {
+                if let urls = grouped[provider], i < urls.count {
+                    result.append(urls[i])
+                    if result.count == cap { return result }
+                }
             }
         }
     }
@@ -292,6 +401,11 @@ public struct ArtworkImageView: View {
     public let onLoadFailed: (() -> Void)?
 
     @State private var image: UIImage?
+    @State private var loadedKey: String = ""
+
+    private var currentKey: String {
+        "\(uri ?? "")|\(revision)|\(targetPixelSize)"
+    }
 
     public init(
         uri: String?,
@@ -314,18 +428,20 @@ public struct ArtworkImageView: View {
         self.subduedPlaceholder = subduedPlaceholder
         self.onLoadFailed = onLoadFailed
         // O(1) pure in-memory NSCache hit only — zero disk I/O on Main Thread!
-        _image = State(
-            initialValue: PrismArtworkLoader.shared.cachedImageInMemory(
-                uri: uri,
-                targetPixelSize: targetPixelSize,
-                revision: revision
-            )
+        let initialKey = "\(uri ?? "")|\(revision)|\(targetPixelSize)"
+        let memHit = PrismArtworkLoader.shared.cachedImageInMemory(
+            uri: uri,
+            targetPixelSize: targetPixelSize,
+            revision: revision
         )
+        _image = State(initialValue: memHit)
+        _loadedKey = State(initialValue: memHit != nil ? initialKey : "")
     }
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        let displayedImage = image ?? PrismArtworkLoader.shared.cachedImageInMemory(
+        let key = currentKey
+        let displayedImage = (loadedKey == key ? image : nil) ?? PrismArtworkLoader.shared.cachedImageInMemory(
             uri: uri,
             targetPixelSize: targetPixelSize,
             revision: revision
@@ -346,9 +462,10 @@ public struct ArtworkImageView: View {
             .clipped()
             .clipShape(shape)
             .contentShape(shape)
-            .task(id: "\(uri ?? "")|\(revision)|\(targetPixelSize)|\(onlineAllowed)") {
+            .task(id: "\(key)|\(onlineAllowed)") {
                 guard let uri, !uri.isEmpty else {
                     image = nil
+                    loadedKey = key
                     onLoadFailed?()
                     return
                 }
@@ -358,6 +475,7 @@ public struct ArtworkImageView: View {
                     revision: revision
                 ) {
                     image = memHit
+                    loadedKey = key
                     return
                 }
                 let loaded = await PrismArtworkLoader.shared.loadImage(
@@ -368,6 +486,7 @@ public struct ArtworkImageView: View {
                 )
                 if !Task.isCancelled {
                     image = loaded
+                    loadedKey = key
                     if loaded == nil {
                         onLoadFailed?()
                     }
@@ -386,6 +505,11 @@ public struct EditorialArtworkView: View {
     public let onExhausted: (() -> Void)?
 
     @State private var image: UIImage?
+    @State private var loadedKey: String = ""
+
+    private var currentKey: String {
+        "\(id)|\(candidates.joined(separator: ","))"
+    }
 
     public init(
         id: String,
@@ -399,17 +523,24 @@ public struct EditorialArtworkView: View {
         self.variant = variant
         self.onlineAllowed = onlineAllowed
         self.onExhausted = onExhausted
+        let initialKey = "\(id)|\(candidates.joined(separator: ","))"
         let memHit = candidates.lazy.compactMap {
             PrismArtworkLoader.shared.cachedImageInMemory(uri: $0, targetPixelSize: 640, revision: 0)
         }.first
         _image = State(initialValue: memHit)
+        _loadedKey = State(initialValue: memHit != nil ? initialKey : "")
     }
 
     public var body: some View {
+        let key = currentKey
+        let displayedImage = (loadedKey == key ? image : nil) ?? candidates.lazy.compactMap {
+            PrismArtworkLoader.shared.cachedImageInMemory(uri: $0, targetPixelSize: 640, revision: 0)
+        }.first
+
         Color.clear
             .overlay {
-                if let image {
-                    Image(uiImage: image)
+                if let displayedImage {
+                    Image(uiImage: displayedImage)
                         .resizable()
                         .scaledToFill()
                 } else {
@@ -417,26 +548,75 @@ public struct EditorialArtworkView: View {
                 }
             }
             .clipped()
-            .task(id: "\(id)|\(candidates.joined(separator: ","))|\(onlineAllowed)") {
+            .task(id: "\(key)|\(onlineAllowed)") {
                 guard !candidates.isEmpty else {
                     image = nil
+                    loadedKey = key
                     onExhausted?()
                     return
                 }
-                for url in candidates {
+                if let memHit = candidates.lazy.compactMap({
+                    PrismArtworkLoader.shared.cachedImageInMemory(uri: $0, targetPixelSize: 640, revision: 0)
+                }).first {
+                    if !Task.isCancelled {
+                        image = memHit
+                        loadedKey = key
+                    }
+                    return
+                }
+
+                // 1. Try local file:// cached covers first (instant local disk decode).
+                let localUrls = candidates.filter { !$0.lowercased().hasPrefix("http") }
+                for localUrl in localUrls {
                     if Task.isCancelled { return }
-                    let isLocal = !url.lowercased().hasPrefix("http")
-                    if !isLocal && !onlineAllowed { continue }
                     if let loaded = await PrismArtworkLoader.shared.loadImage(
-                        uri: url,
+                        uri: localUrl,
                         targetPixelSize: 640,
                         revision: 0,
-                        onlineAllowed: onlineAllowed
+                        onlineAllowed: false
                     ) {
-                        if !Task.isCancelled { image = loaded }
+                        if !Task.isCancelled {
+                            image = loaded
+                            loadedKey = key
+                        }
                         return
                     }
                 }
+
+                // 2. Race top 3 remote candidates concurrently with a tight 2.2s timeout (never 6x4s serial stall!).
+                if onlineAllowed {
+                    let remoteTop = Array(candidates.filter { $0.lowercased().hasPrefix("http") }.prefix(3))
+                    if !remoteTop.isEmpty {
+                        let winner: UIImage? = await withTaskGroup(of: UIImage?.self) { group in
+                            for remoteUrl in remoteTop {
+                                group.addTask {
+                                    await PrismArtworkLoader.shared.loadImage(
+                                        uri: remoteUrl,
+                                        targetPixelSize: 640,
+                                        revision: 0,
+                                        onlineAllowed: true,
+                                        timeoutSeconds: 2.2
+                                    )
+                                }
+                            }
+                            for await result in group {
+                                if let loaded = result {
+                                    group.cancelAll()
+                                    return loaded
+                                }
+                            }
+                            return nil
+                        }
+                        if let winner {
+                            if !Task.isCancelled {
+                                image = winner
+                                loadedKey = key
+                            }
+                            return
+                        }
+                    }
+                }
+
                 if !Task.isCancelled {
                     onExhausted?()
                 }

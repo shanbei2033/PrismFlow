@@ -5,9 +5,11 @@ import SwiftUI
 public struct WordLyricView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var appState: PrismAppState
     @EnvironmentObject private var progressState: PlaybackProgressState
 
+    public let isActivePage: Bool
     public let onOpenTools: () -> Void
 
     @State private var isDragging = false
@@ -15,12 +17,16 @@ public struct WordLyricView: View {
     @State private var resumeAutoScrollAt: Date = .distantPast
     @State private var sharpenClearTask: Task<Void, Never>?
 
+    // Cached sorted lyrics (rebuilt only when appState.lyrics changes, never every 200ms)
+    @State private var cachedLines: [TimedLyric] = []
+
     // Extrapolated clock anchors bounded to playback engine position ticks
     @State private var anchorPositionMs: Int64 = 0
     @State private var anchorDate: Date = Date()
     @State private var lastTrackId: String?
 
-    public init(onOpenTools: @escaping () -> Void) {
+    public init(isActivePage: Bool = true, onOpenTools: @escaping () -> Void) {
+        self.isActivePage = isActivePage
         self.onOpenTools = onOpenTools
     }
 
@@ -28,29 +34,20 @@ public struct WordLyricView: View {
         animationsEnabled && !reduceMotion
     }
 
-    private var sortedLines: [TimedLyric] {
-        appState.lyrics.sorted { $0.startMs < $1.startMs }
-    }
-
     private var hasWordTiming: Bool {
-        sortedLines.hasWordTiming
+        cachedLines.hasWordTiming
     }
 
     private var isTimed: Bool {
-        hasWordTiming || sortedLines.contains { $0.startMs > 0 }
+        hasWordTiming || cachedLines.contains { $0.startMs > 0 }
     }
 
-    private var isClockRunning: Bool {
-        hasWordTiming && appState.playbackState.isPlaying && !appState.playbackState.isBuffering
-    }
-
-    private func currentClockMs(at date: Date) -> Int64 {
-        let offset = appState.settings.lyricOffsetMs
-        guard isClockRunning else {
-            return progressState.positionMs - offset
-        }
-        let elapsed = Int64(min(max(date.timeIntervalSince(anchorDate) * 1000.0, 0), 500))
-        return anchorPositionMs + elapsed - offset
+    private var isKaraokeClockRunning: Bool {
+        isActivePage
+            && scenePhase == .active
+            && hasWordTiming
+            && appState.playbackState.isPlaying
+            && !appState.playbackState.isBuffering
     }
 
     private static func activeLineIndex(in lines: [TimedLyric], at playbackMs: Int64) -> Int {
@@ -68,8 +65,10 @@ public struct WordLyricView: View {
     }
 
     public var body: some View {
-        let lines = sortedLines
+        let lines = cachedLines
         let fontSize = CGFloat(LyricSizeConstraints.clamp(appState.settings.lyricFontSizePt))
+        let adjustedMs = progressState.positionMs - appState.settings.lyricOffsetMs
+        let activeIndex = Self.activeLineIndex(in: lines, at: adjustedMs)
 
         GeometryReader { proxy in
             ZStack(alignment: .top) {
@@ -78,90 +77,86 @@ public struct WordLyricView: View {
                 } else if lines.isEmpty {
                     emptyLyricsView
                 } else {
-                    TimelineView(.animation(minimumInterval: isClockRunning ? (1.0 / 60.0) : 0.25, paused: !isClockRunning)) { timeline in
-                        let clockMs = currentClockMs(at: timeline.date)
-                        let activeIndex = Self.activeLineIndex(in: lines, at: clockMs)
+                    // Outer ScrollView NEVER runs a 60Hz TimelineView — only the single active
+                    // word-timed row sweeps at 60Hz inside WordKaraokeLineView!
+                    ScrollViewReader { scrollProxy in
+                        ScrollView(.vertical, showsIndicators: false) {
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                Color.clear.frame(height: proxy.size.height * 0.26)
 
-                        ScrollViewReader { scrollProxy in
-                            ScrollView(.vertical, showsIndicators: false) {
-                                LazyVStack(alignment: .leading, spacing: 18) {
-                                    Color.clear.frame(height: proxy.size.height * 0.26)
+                                ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                                    let emphasize = !isTimed || index == activeIndex || (activeIndex < 0 && index == 0)
+                                    let distance = activeIndex >= 0 ? abs(index - activeIndex) : index
+                                    let blurRadius: CGFloat = {
+                                        if emphasize || isBrowsing || isDragging || reduceMotion { return 0 }
+                                        return distance <= 1 ? 2.1 : 3.0
+                                    }()
+                                    let minAlpha = (isBrowsing && !emphasize) ? 0.68 : PrismFullPlayContrast.lyricMinAlpha
+                                    let lineAlpha = emphasize ? PrismFullPlayContrast.lyricActiveAlpha : minAlpha
 
-                                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                                        let emphasize = !isTimed || index == activeIndex || (activeIndex < 0 && index == 0)
-                                        let distance = activeIndex >= 0 ? abs(index - activeIndex) : index
-                                        let blurRadius: CGFloat = {
-                                            if emphasize || isBrowsing { return 0 }
-                                            return distance <= 1 ? 2.1 : 3.0
-                                        }()
-                                        let minAlpha = (isBrowsing && !emphasize) ? 0.68 : PrismFullPlayContrast.lyricMinAlpha
-                                        let lineAlpha = emphasize ? PrismFullPlayContrast.lyricActiveAlpha : minAlpha
-
-                                        lyricLineRow(
-                                            line: line,
-                                            clockMs: clockMs,
-                                            emphasize: emphasize,
-                                            alpha: lineAlpha,
-                                            blurRadius: blurRadius,
-                                            fontSize: fontSize
-                                        )
-                                        .id(index)
-                                    }
-
-                                    if let credit = appState.lyricCredit {
-                                        lyricCreditFooter(credit)
-                                    }
-
-                                    Color.clear.frame(height: proxy.size.height * 0.52)
+                                    lyricLineRow(
+                                        line: line,
+                                        emphasize: emphasize,
+                                        alpha: lineAlpha,
+                                        blurRadius: blurRadius,
+                                        fontSize: fontSize
+                                    )
+                                    .id(index)
                                 }
-                                .padding(.horizontal, 24)
+
+                                if let credit = appState.lyricCredit {
+                                    lyricCreditFooter(credit)
+                                }
+
+                                Color.clear.frame(height: proxy.size.height * 0.52)
                             }
-                            .modifier(
-                                LyricScrollPhaseObserver(
-                                    onDragBegan: {
-                                        isDragging = true
-                                        isBrowsing = true
-                                        sharpenClearTask?.cancel()
-                                    },
-                                    onDragEnded: {
-                                        isDragging = false
-                                        resumeAutoScrollAt = Date().addingTimeInterval(6.5)
-                                        sharpenClearTask?.cancel()
-                                        sharpenClearTask = Task {
-                                            try? await Task.sleep(nanoseconds: 2_200_000_000)
-                                            guard !Task.isCancelled else { return }
-                                            await MainActor.run {
-                                                withAnimation(animate ? .easeOut(duration: 0.28) : nil) {
-                                                    isBrowsing = false
-                                                }
+                            .padding(.horizontal, 24)
+                        }
+                        .modifier(
+                            LyricScrollPhaseObserver(
+                                onDragBegan: {
+                                    isDragging = true
+                                    isBrowsing = true
+                                    sharpenClearTask?.cancel()
+                                },
+                                onDragEnded: {
+                                    isDragging = false
+                                    resumeAutoScrollAt = Date().addingTimeInterval(6.5)
+                                    sharpenClearTask?.cancel()
+                                    sharpenClearTask = Task {
+                                        try? await Task.sleep(nanoseconds: 2_200_000_000)
+                                        guard !Task.isCancelled else { return }
+                                        await MainActor.run {
+                                            withAnimation(animate ? .easeOut(duration: 0.28) : nil) {
+                                                isBrowsing = false
                                             }
                                         }
                                     }
-                                )
+                                }
                             )
-                            .onChange(of: activeIndex) { _, newIndex in
-                                guard isTimed, newIndex >= 0, !isDragging, Date() >= resumeAutoScrollAt else { return }
-                                if animate {
-                                    withAnimation(.easeInOut(duration: 0.36)) {
-                                        scrollProxy.scrollTo(newIndex, anchor: UnitPoint(x: 0.5, y: 0.34))
-                                    }
-                                } else {
+                        )
+                        .onChange(of: activeIndex) { _, newIndex in
+                            guard isActivePage, isTimed, newIndex >= 0, !isDragging, Date() >= resumeAutoScrollAt else { return }
+                            if animate {
+                                withAnimation(.easeInOut(duration: 0.36)) {
                                     scrollProxy.scrollTo(newIndex, anchor: UnitPoint(x: 0.5, y: 0.34))
                                 }
+                            } else {
+                                scrollProxy.scrollTo(newIndex, anchor: UnitPoint(x: 0.5, y: 0.34))
                             }
-                            .mask(
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .clear, location: 0.0),
-                                        .init(color: .black, location: 0.075),
-                                        .init(color: .black, location: 0.88),
-                                        .init(color: .clear, location: 1.0),
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
                         }
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .black, location: 0.075),
+                                    .init(color: .black, location: 0.88),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
                     }
 
                     if appState.onlineLyricsLoading && appState.lyricAvailability == .searching && !hasWordTiming {
@@ -177,7 +172,11 @@ public struct WordLyricView: View {
             }
         }
         .onAppear {
+            cachedLines = appState.lyrics.sorted { $0.startMs < $1.startMs }
             syncClockAnchor()
+        }
+        .onChange(of: appState.lyrics) { _, newLyrics in
+            cachedLines = newLyrics.sorted { $0.startMs < $1.startMs }
         }
         .onChange(of: progressState.positionMs) { _, _ in
             syncClockAnchor()
@@ -200,7 +199,6 @@ public struct WordLyricView: View {
 
     private func lyricLineRow(
         line: TimedLyric,
-        clockMs: Int64,
         emphasize: Bool,
         alpha: Double,
         blurRadius: CGFloat,
@@ -214,7 +212,10 @@ public struct WordLyricView: View {
             if emphasize && line.hasWordTiming {
                 WordKaraokeLineView(
                     line: line,
-                    clockMs: clockMs,
+                    anchorPositionMs: anchorPositionMs,
+                    anchorDate: anchorDate,
+                    lyricOffsetMs: appState.settings.lyricOffsetMs,
+                    isClockRunning: isKaraokeClockRunning,
                     fontSize: fontSize
                 )
             } else {
@@ -412,14 +413,25 @@ private struct LyricScrollPhaseObserver: ViewModifier {
     }
 }
 
-// MARK: - Word-by-Word Karaoke Sweep Text Renderer
+// MARK: - Isolated 60Hz Word-by-Word Karaoke Sweep Text Renderer (Only Active Line Ticks!)
 
 private struct WordKaraokeLineView: View {
     let line: TimedLyric
-    let clockMs: Int64
+    let anchorPositionMs: Int64
+    let anchorDate: Date
+    let lyricOffsetMs: Int64
+    let isClockRunning: Bool
     let fontSize: CGFloat
 
-    private var attributedLine: AttributedString {
+    private func clockMs(at date: Date) -> Int64 {
+        guard isClockRunning else {
+            return anchorPositionMs - lyricOffsetMs
+        }
+        let elapsed = Int64(min(max(date.timeIntervalSince(anchorDate) * 1000.0, 0), 500))
+        return anchorPositionMs + elapsed - lyricOffsetMs
+    }
+
+    private func attributedLine(at clockMs: Int64) -> AttributedString {
         var result = AttributedString()
         let dimColor = Color(prismHex: 0xC4CAD4).opacity(0.44)
 
@@ -443,8 +455,6 @@ private struct WordKaraokeLineView: View {
                 seg.foregroundColor = .white
                 result.append(seg)
             } else {
-                // Smooth character-level progressive sweep within multi-character words,
-                // plus luminance interpolation on the leading active character!
                 let chars = Array(word.text)
                 let exact = progress * Double(chars.count)
                 let fullCount = Int(floor(exact))
@@ -472,9 +482,18 @@ private struct WordKaraokeLineView: View {
     }
 
     var body: some View {
-        Text(attributedLine)
-            .font(.system(size: fontSize, weight: .bold))
-            .lineSpacing(6)
-            .shadow(color: Color.black.opacity(0.42), radius: 3.5, x: 0, y: 1.5)
+        if isClockRunning {
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { timeline in
+                Text(attributedLine(at: clockMs(at: timeline.date)))
+                    .font(.system(size: fontSize, weight: .bold))
+                    .lineSpacing(6)
+                    .shadow(color: Color.black.opacity(0.42), radius: 3.5, x: 0, y: 1.5)
+            }
+        } else {
+            Text(attributedLine(at: anchorPositionMs - lyricOffsetMs))
+                .font(.system(size: fontSize, weight: .bold))
+                .lineSpacing(6)
+                .shadow(color: Color.black.opacity(0.42), radius: 3.5, x: 0, y: 1.5)
+        }
     }
 }

@@ -240,6 +240,19 @@ public struct PlaybackSnapshot: Codable, Equatable, Sendable {
         self.shuffle = shuffle
         self.repeatMode = repeatMode
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case tracks, index, positionMs, shuffle, repeatMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tracks = try c.decodeIfPresent([PlaybackTrack].self, forKey: .tracks) ?? []
+        self.index = max(0, try c.decodeIfPresent(Int.self, forKey: .index) ?? 0)
+        self.positionMs = max(0, try c.decodeIfPresent(Int64.self, forKey: .positionMs) ?? 0)
+        self.shuffle = try c.decodeIfPresent(Bool.self, forKey: .shuffle) ?? false
+        self.repeatMode = try c.decodeIfPresent(PlaybackRepeatMode.self, forKey: .repeatMode) ?? .off
+    }
 }
 
 public struct PlaybackContextEntry: Equatable, Sendable {

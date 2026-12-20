@@ -12,7 +12,11 @@ public final class PlaybackQueueManager {
 
     /// Holds indices into `queue` representing the active shuffle traversal order.
     private var shuffleOrder: [Int] = []
+    private let storageDirectory: URL
     private let snapshotFileURL: URL
+    private let snapshotWriteQueue = DispatchQueue(label: "io.prismflow.playback.snapshot", qos: .utility)
+
+    internal var snapshotFileLocation: URL { snapshotFileURL }
 
     public var currentTrack: PlaybackTrack? {
         guard currentIndex >= 0 && currentIndex < queue.count else { return nil }
@@ -25,6 +29,7 @@ public final class PlaybackQueueManager {
 
     public init(storageDirectory: URL? = nil) {
         let dir = storageDirectory ?? Self.defaultDirectory()
+        self.storageDirectory = dir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.snapshotFileURL = dir.appendingPathComponent("playback-snapshot-v1.json")
     }
@@ -201,11 +206,14 @@ public final class PlaybackQueueManager {
     }
 
     /// Computes the next track index. When `manual == false` (track ended naturally),
-    /// `.one` repeats the same track; when `manual == true`, `.one` advances if possible.
+    /// `.one` repeats the same track; when `manual == true`, `.one` advances if possible (or restarts when single-track).
     public func nextIndex(manual: Bool) -> Int? {
         guard !queue.isEmpty, currentIndex >= 0 else { return nil }
         if !manual && repeatMode == .one {
             return currentIndex
+        }
+        if queue.count == 1 && repeatMode == .one {
+            return 0
         }
 
         if shuffleEnabled {
@@ -240,13 +248,13 @@ public final class PlaybackQueueManager {
             if pos > 0 {
                 return shuffleOrder[pos - 1]
             }
-            return (repeatMode == .all) ? shuffleOrder.last : shuffleOrder.first
+            return (repeatMode == .all) ? shuffleOrder.last : nil
         }
 
         if currentIndex > 0 {
             return currentIndex - 1
         }
-        return (repeatMode == .all) ? (queue.count - 1) : 0
+        return (repeatMode == .all) ? (queue.count - 1) : nil
     }
 
     @discardableResult
@@ -361,17 +369,55 @@ public final class PlaybackQueueManager {
             shuffle: shuffleEnabled,
             repeatMode: repeatMode
         )
-        guard let data = try? JSONEncoder().encode(snap) else { return }
-        try? data.write(to: snapshotFileURL, options: .atomic)
+        let targetURL = snapshotFileURL
+        snapshotWriteQueue.sync {
+            guard let data = try? JSONEncoder().encode(snap) else { return }
+            try? data.write(to: targetURL, options: .atomic)
+        }
+    }
+
+    public func saveSnapshotAsync(positionMs: Int64) {
+        let snap = Self.makeLocalSnapshot(
+            queue: queue,
+            currentIndex: currentIndex,
+            positionMs: positionMs,
+            shuffle: shuffleEnabled,
+            repeatMode: repeatMode
+        )
+        let targetURL = snapshotFileURL
+        snapshotWriteQueue.async {
+            guard let data = try? JSONEncoder().encode(snap) else { return }
+            try? data.write(to: targetURL, options: .atomic)
+        }
     }
 
     public func loadSnapshot() -> PlaybackSnapshot? {
-        guard let data = try? Data(contentsOf: snapshotFileURL),
+        let targetURL = snapshotFileURL
+        let rawData: Data? = snapshotWriteQueue.sync {
+            try? Data(contentsOf: targetURL)
+        }
+        guard let data = rawData,
               let snap = try? JSONDecoder().decode(PlaybackSnapshot.self, from: data),
               !snap.tracks.isEmpty else {
             return nil
         }
-        return snap
+        let rebasedTracks = snap.tracks.map { track -> PlaybackTrack in
+            var copy = track
+            if copy.uri.lowercased().hasPrefix("file://") {
+                copy.uri = SandboxPathRebaser.rebaseManagedFileURI(copy.uri, storageDirectory: storageDirectory)
+            }
+            if let art = copy.artworkUri, art.lowercased().hasPrefix("file://") {
+                copy.artworkUri = SandboxPathRebaser.rebaseManagedFileURI(art, storageDirectory: storageDirectory)
+            }
+            return copy
+        }
+        return PlaybackSnapshot(
+            tracks: rebasedTracks,
+            index: snap.index,
+            positionMs: snap.positionMs,
+            shuffle: snap.shuffle,
+            repeatMode: snap.repeatMode
+        )
     }
 
     public func restore(from snapshot: PlaybackSnapshot) {
