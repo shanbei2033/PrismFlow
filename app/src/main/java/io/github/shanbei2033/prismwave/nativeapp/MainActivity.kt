@@ -152,6 +152,11 @@ class MainActivity : ComponentActivity() {
     }
     private var playbackResolveJob: Job? = null
     private var onlineQueuePrefetchJob: Job? = null
+    private var onlinePrefetchJob: Job? = null
+    private var onlineCoverFallbackJob: Job? = null
+    private var testAllSourcesJob: Job? = null
+    private var portraitWarmJob: Job? = null
+    private var portraitWarmedCount = -1
     private val sourceTestStatus = LinkedHashMap<String, String>()
     private val sourceTesting = LinkedHashSet<String>()
     private val remote = LinkedHashMap<String, CatalogTrack>()
@@ -462,6 +467,14 @@ class MainActivity : ComponentActivity() {
         }) }
         publishRecommendations()
         requestOnlineLyricsForCurrent()
+        if (snapshot.tracks.size != portraitWarmedCount) {
+            portraitWarmedCount = snapshot.tracks.size
+            val names = snapshot.tracks.flatMap { prismArtistNames(it.artist) }.distinct()
+            portraitWarmJob?.cancel()
+            portraitWarmJob = lifecycleScope.launch {
+                ArtistPortraitRepository(applicationContext).warmIndex(names)
+            }
+        }
     }
 
     private fun refreshHome(explicitlyRetried: Boolean = false) {
@@ -481,8 +494,10 @@ class MainActivity : ComponentActivity() {
                     })
                     homeFeed = result.data
                     remote.clear()
-                    listOfNotNull(result.data.trending).plus(result.data.channels).plus(result.data.explore)
-                        .flatMap(PublicHomeSection::tracks).forEach { track -> remote[track.id] = track }
+                    val homeTracks = listOfNotNull(result.data.trending).plus(result.data.channels).plus(result.data.explore)
+                        .flatMap(PublicHomeSection::tracks)
+                    homeTracks.forEach { track -> remote[track.id] = track }
+                    PublicArtworkSeeds.rememberTracks(homeTracks)
                     val rails = result.data.distinctRails(language)
                     ui.update { it.copy(home = it.home.copy(
                         today = result.data.trending?.let(::feature),
@@ -495,12 +510,16 @@ class MainActivity : ComponentActivity() {
                         }
                     )) }
                     publishRecommendations()
+                    val trendingTracks = result.data.trending?.tracks.orEmpty()
+                    fillMissingOnlineCovers(trendingTracks + homeTracks.take(12), isSearch = false)
+                    prefetchOnlineTracks(trendingTracks, limit = 3)
                     albumRequest?.cancel()
                     if (ui.value.onlineEnabled) albumRequest = lifecycleScope.launch {
                         dayAlbum = DailyAlbumRepository(applicationContext).load(result.data.albums, true)
                         val edition = dayAlbum
                         if (edition != null) {
                             edition.tracks.forEach { remote[it.id] = it }
+                            PublicArtworkSeeds.rememberTracks(edition.tracks)
                             val model = PrismFeature(edition.album.id, edition.album.title, edition.album.artist,
                                 edition.album.coverUri, edition.tracks.map(::uiTrack))
                             ui.update { it.copy(home = it.home.copy(dailyAlbum = model)) }
@@ -578,6 +597,13 @@ class MainActivity : ComponentActivity() {
             val suggestions = mix.tracks.map(::uiTrack)
             ui.update { it.copy(home = it.home.copy(recommended = suggestions,
                 recommendationsFromLibrary = mix.fromLibrary)) }
+            if (online) {
+                val onlineRecommended = mix.tracks.filter { it.playbackUri?.startsWith("content:") != true }
+                if (onlineRecommended.isNotEmpty()) {
+                    PublicArtworkSeeds.rememberTracks(onlineRecommended)
+                    prefetchOnlineTracks(onlineRecommended, limit = 3)
+                }
+            }
         }
     }
 
@@ -623,9 +649,13 @@ class MainActivity : ComponentActivity() {
         val requested = lastSearch
         searchJob = lifecycleScope.launch {
             val result = publicSearch.search(requested)
-            result.items.forEach { searchRemote[it.track.id] = it.track }
+            val searchTracks = result.items.map { it.track }
+            searchTracks.forEach { searchRemote[it.id] = it }
             while (searchRemote.size > 180) searchRemote.remove(searchRemote.keys.first())
-            ui.update { it.copy(onlineSearch = result.items.map { item -> uiTrack(item.track) }, isSearching = false) }
+            PublicArtworkSeeds.rememberTracks(searchTracks)
+            ui.update { it.copy(onlineSearch = searchTracks.map(::uiTrack), isSearching = false) }
+            fillMissingOnlineCovers(searchTracks, isSearch = true)
+            prefetchOnlineTracks(searchTracks, limit = 3)
             if (result.failures.isNotEmpty()) {
                 val reason = result.failures.entries.joinToString("；") { (source, why) ->
                     val name = when (source) {
@@ -702,6 +732,110 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun prefetchOnlineTracks(tracks: List<CatalogTrack>, limit: Int = 3) {
+        if (!ui.value.onlineEnabled) return
+        val candidates = tracks.filter {
+            it.playbackUri.isNullOrBlank() && (it.provider != null || it.id.startsWith("editorial:"))
+        }.take(limit)
+        if (candidates.isEmpty()) return
+        onlinePrefetchJob?.cancel()
+        onlinePrefetchJob = lifecycleScope.launch {
+            try {
+                onlinePlaybackResolver.prefetch(candidates, limit)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Prefetch is best-effort; never surface errors.
+            }
+        }
+    }
+
+    private fun fillMissingOnlineCovers(tracks: List<CatalogTrack>, isSearch: Boolean) {
+        if (!ui.value.onlineEnabled) return
+        val missing = tracks.filter { it.artworkUri.isNullOrBlank() && it.title.isNotBlank() }
+            .distinctBy { it.id }
+            .take(10)
+        if (missing.isEmpty()) return
+        onlineCoverFallbackJob?.cancel()
+        onlineCoverFallbackJob = lifecycleScope.launch {
+            val sem = kotlinx.coroutines.sync.Semaphore(3)
+            var changed = false
+            kotlinx.coroutines.coroutineScope {
+                missing.map { track ->
+                    launch {
+                        sem.acquire()
+                        try {
+                            if (!ui.value.onlineEnabled) return@launch
+                            val cover = OnlineCoverFallback.resolve(
+                                applicationContext, track.title, track.artist, track.album, track.durationMs,
+                            ) ?: return@launch
+                            val updated = track.copy(artworkUri = cover)
+                            if (track.id in searchRemote) searchRemote[track.id] = updated
+                            if (track.id in remote) remote[track.id] = updated
+                            changed = true
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                        } finally {
+                            sem.release()
+                        }
+                    }
+                }.forEach { it.join() }
+            }
+            if (changed && !isDestroyed) {
+                if (isSearch) {
+                    ui.update { state ->
+                        state.copy(onlineSearch = state.onlineSearch.map { row ->
+                            searchRemote[row.id]?.let(::uiTrack) ?: row
+                        })
+                    }
+                } else {
+                    val feed = homeFeed
+                    if (feed != null) {
+                        fun refreshSection(sec: PublicHomeSection) = sec.copy(
+                            tracks = sec.tracks.map { remote[it.id] ?: it },
+                        )
+                        val refreshedFeed = feed.copy(
+                            trending = feed.trending?.let(::refreshSection),
+                            channels = feed.channels.map(::refreshSection),
+                            explore = feed.explore.map(::refreshSection),
+                        )
+                        homeFeed = refreshedFeed
+                        val language = resources.configuration.locales[0]?.toLanguageTag().orEmpty().let {
+                            when {
+                                it.startsWith("zh-Hant") || it in setOf("zh-TW", "zh-HK", "zh-MO") -> "zh-Hant"
+                                it.startsWith("zh") -> "zh-Hans"
+                                else -> "en-US"
+                            }
+                        }
+                        val rails = refreshedFeed.distinctRails(language)
+                        ui.update { state ->
+                            state.copy(home = state.home.copy(
+                                today = refreshedFeed.trending?.let(::feature),
+                                channels = rails.channels.map(::feature),
+                                explore = rails.explore.map(::feature),
+                                recommended = state.home.recommended.map { row -> remote[row.id]?.let(::uiTrack) ?: row },
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun formatSourceCheck(result: SourceCheckResult): String = when (result.outcome) {
+        "ready" -> buildString {
+            append("可用 · ")
+            append(result.provider)
+            result.title.takeIf(String::isNotBlank)?.let { append(" · "); append(it) }
+            append(" · ")
+            append(result.milliseconds)
+            append(" ms")
+        }
+        "need-track" -> "请先播放或搜索匹配平台歌曲 (${result.provider})"
+        else -> "不可用 (${result.outcome}${result.httpStatus?.let { " · HTTP $it" }.orEmpty()}) · ${result.milliseconds} ms"
+    }
+
     private fun publishMusicSources() {
         val currentQuality = musicSources.quality.code
         val items = musicSources.groups.map { group ->
@@ -742,6 +876,7 @@ class MainActivity : ComponentActivity() {
         if (direct != null) {
             playbackResolveJob?.cancel()
             onlineQueuePrefetchJob?.cancel()
+            ui.update { it.copy(resolvingPlayback = false, resolvingTrackId = null) }
             if (upcoming.isEmpty()) {
                 playback.play(direct)
             } else {
@@ -758,7 +893,7 @@ class MainActivity : ComponentActivity() {
         }
         playbackResolveJob?.cancel()
         onlineQueuePrefetchJob?.cancel()
-        ui.update { it.copy(resolvingPlayback = true) }
+        ui.update { it.copy(resolvingPlayback = true, resolvingTrackId = primary.id) }
         playbackResolveJob = lifecycleScope.launch {
             try {
                 val resolved = onlinePlaybackResolver.resolve(primary)
@@ -776,7 +911,11 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {
                 unavailable()
             } finally {
-                ui.update { it.copy(resolvingPlayback = false) }
+                ui.update { state ->
+                    if (state.resolvingTrackId == primary.id) {
+                        state.copy(resolvingPlayback = false, resolvingTrackId = null)
+                    } else state
+                }
             }
         }
     }
@@ -980,6 +1119,7 @@ class MainActivity : ComponentActivity() {
                 val freed = ArtworkCache.clear(applicationContext)
                 titleMetadata.clearAlbumCoverCache()
                 resetPortraitBackoff()
+                portraitWarmedCount = -1
                 val missing = titleMetadata.missingArtwork(enriched.values.mapNotNull { it.cover }.distinct())
                 if (dropEnrichedArtwork(missing)) {
                     persistEnrichedArtwork()
@@ -1029,24 +1169,53 @@ class MainActivity : ComponentActivity() {
             is PrismAction.TestMusicSource -> {
                 if (action.name in sourceTesting) return
                 sourceTesting.add(action.name)
-                sourceTestStatus[action.name] = "正在测试…"
+                sourceTestStatus[action.name] = "正在测速…"
                 publishMusicSources()
                 lifecycleScope.launch {
                     try {
                         val currentTrack = activeLyricTrack?.let(::lookup)
                         val result = musicSources.check(action.name, currentTrack)
-                        val label = when (result.outcome) {
-                            "ready" -> "可用 · ${result.provider} · ${result.milliseconds} ms"
-                            "need-track" -> "请先播放或搜索匹配平台歌曲 (${result.provider})"
-                            else -> "不可用 (${result.outcome}${result.httpStatus?.let { " · HTTP $it" }.orEmpty()}) · ${result.milliseconds} ms"
-                        }
-                        sourceTestStatus[action.name] = label
+                        sourceTestStatus[action.name] = formatSourceCheck(result)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
                         sourceTestStatus[action.name] = "测试失败"
                     } finally {
                         sourceTesting.remove(action.name)
+                        publishMusicSources()
+                    }
+                }
+            }
+            PrismAction.TestAllMusicSources -> {
+                if (testAllSourcesJob?.isActive == true || !ui.value.onlineEnabled) return
+                val allNames = musicSources.groups.map { it.name }
+                if (allNames.isEmpty()) return
+                sourceTesting.addAll(allNames)
+                allNames.forEach { sourceTestStatus[it] = "测速中…" }
+                ui.update { it.copy(testingAllSources = true) }
+                publishMusicSources()
+                testAllSourcesJob = lifecycleScope.launch {
+                    try {
+                        val currentTrack = activeLyricTrack?.let(::lookup)
+                        val results = musicSources.checkAll(currentTrack) { name, result ->
+                            lifecycleScope.launch {
+                                sourceTestStatus[name] = formatSourceCheck(result)
+                                sourceTesting.remove(name)
+                                publishMusicSources()
+                            }
+                        }
+                        results.forEach { (name, result) ->
+                            sourceTestStatus[name] = formatSourceCheck(result)
+                        }
+                        val readyCount = results.values.count { it.outcome == "ready" }
+                        notice("测速完成：$readyCount/${results.size} 个音源可用")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        notice("批量测速未完成，请重试。")
+                    } finally {
+                        sourceTesting.clear()
+                        ui.update { it.copy(testingAllSources = false) }
                         publishMusicSources()
                     }
                 }

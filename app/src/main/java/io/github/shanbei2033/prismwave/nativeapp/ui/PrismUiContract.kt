@@ -7,7 +7,7 @@ enum class PrismLyricAvailability {
     Idle, CheckingLocal, Searching, Offline, Retryable, PermissionDenied, RateLimited,
     ParseFailure, Ambiguous, NotFound
 }
-enum class PrismPage { Home, Search, Library, Playlists, More, Settings, Radio, Favorites, Albums, Artists }
+enum class PrismPage { Home, Search, Library, Playlists, More, Settings, OnlineSources, Radio, Favorites, Albums, Artists }
 
 data class PrismLyricCredit(val sourceUrl: String, val contributor: String, val contributorUrl: String, val sourceName: String = "Unison")
 data class PrismLyricWord(val startMs: Long, val endMs: Long, val text: String)
@@ -109,7 +109,9 @@ data class PrismUiState(
     val radio: PrismRadioState = PrismRadioState(),
     val onlineQuality: String = "320k",
     val musicSources: List<PrismMusicSourceUi> = emptyList(),
+    val testingAllSources: Boolean = false,
     val resolvingPlayback: Boolean = false,
+    val resolvingTrackId: String? = null,
 )
 
 sealed interface PrismAction {
@@ -173,6 +175,7 @@ sealed interface PrismAction {
     data class ToggleMusicSource(val name: String) : PrismAction
     data class RemoveMusicSource(val name: String) : PrismAction
     data class TestMusicSource(val name: String) : PrismAction
+    data object TestAllMusicSources : PrismAction
     data object ImportMusicSource : PrismAction
     data class SubscribeMusicSource(val url: String) : PrismAction
 }

@@ -23,6 +23,7 @@ class ArtworkStoragePolicyTest {
             fun make(bucket: String, name: String = key) =
                 File(File(root,bucket).apply{mkdirs()},name).apply { writeText("sample") }
             val allowed = setOf(make("artist-portraits-v1"),make("album-art-enrichment-v1"),
+                make("online-cover-fallback-v1"),
                 make("album-art-enrichment-v1","$key.bak"),make("artist-portraits-v1","$key.new"))
             make("artist-portraits-manual"); make("metadata-overrides"); make("catalog-cover-v1")
             make("lyrics"); make("audio-cache"); make("artist-portraits-v1","untouched.jpg")

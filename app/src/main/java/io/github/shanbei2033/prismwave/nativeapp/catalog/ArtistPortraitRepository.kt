@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.AtomicFile
+import android.util.LruCache
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -279,9 +280,91 @@ internal class ArtistPortraitRepository(context: Context) {
     // memory cache has the same lifetime; disk contains the atomically replaced JPEG.
     fun imageVersion(uri: String?): Int = uri?.let { versions[it] } ?: 0
 
+    /** Fast non-suspending Frame-0 lookup from the process-level index & file stat (no BitmapFactory). */
+    fun cachedLocalUriSync(name: String): String? {
+        val key = artistPortraitKey(name)
+        if (key.isBlank()) return null
+        portraitIndex[key]?.let { indexed ->
+            val path = Uri.parse(indexed).path
+            if (path != null && File(path).run { isFile && length() in 10L..4_194_304L }) {
+                return indexed
+            }
+            portraitIndex.remove(key, indexed)
+        }
+        val fileName = sha256(key) + ".jpg"
+        val manualFile = File(manual, fileName)
+        if (manualFile.isFile && manualFile.length() in 10L..4_194_304L) {
+            return Uri.fromFile(manualFile).toString().also { portraitIndex[key] = it }
+        }
+        val cacheFile = File(cache, fileName)
+        if (cacheFile.isFile && cacheFile.length() in 10L..4_194_304L) {
+            return Uri.fromFile(cacheFile).toString().also { portraitIndex[key] = it }
+        }
+        return null
+    }
+
+    fun cachedBitmapSync(uri: String?): Bitmap? = uri?.let {
+        portraitBitmaps.get(bitmapCacheKey(it, imageVersion(it)))?.takeIf { bmp -> !bmp.isRecycled }
+    }
+
+    fun rememberDecodedBitmap(uri: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) {
+            portraitBitmaps.put(bitmapCacheKey(uri, imageVersion(uri)), bitmap)
+        }
+    }
+
+    fun preloadCachedPortraits(names: Iterable<String>): Map<String, Pair<String, Int>> {
+        val result = LinkedHashMap<String, Pair<String, Int>>()
+        for (name in names) {
+            val key = artistPortraitKey(name)
+            if (key.isBlank() || key in result) continue
+            val uri = cachedLocalUriSync(name) ?: continue
+            result[key] = uri to imageVersion(uri)
+        }
+        return result
+    }
+
+    suspend fun warmIndex(names: Collection<String> = emptyList()) = withContext(Dispatchers.IO) {
+        val filesByHash = LinkedHashMap<String, File>()
+        cache.listFiles { f -> f.isFile && f.extension == "jpg" && f.length() in 10L..4_194_304L }
+            ?.forEach { filesByHash[it.name] = it }
+        manual.listFiles { f -> f.isFile && f.extension == "jpg" && f.length() in 10L..4_194_304L }
+            ?.forEach { filesByHash[it.name] = it }
+        var decoded = 0
+        for (name in names) {
+            currentCoroutineContext().ensureActive()
+            val key = artistPortraitKey(name)
+            if (key.isBlank()) continue
+            val file = filesByHash[sha256(key) + ".jpg"] ?: continue
+            val uri = Uri.fromFile(file).toString()
+            portraitIndex[key] = uri
+            if (decoded < 36 && cachedBitmapSync(uri) == null) {
+                decodePortraitThumbnail(file)?.let { bmp ->
+                    rememberDecodedBitmap(uri, bmp)
+                    decoded++
+                }
+            }
+        }
+    }
+
+    private fun decodePortraitThumbnail(file: File): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.path, bounds)
+        val edge = maxOf(bounds.outWidth, bounds.outHeight)
+        if (bounds.outWidth < 32 || bounds.outHeight < 32 || edge > 8_192) return null
+        var sample = 1
+        while (edge / sample > 360) sample *= 2
+        return BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
     suspend fun manualUri(name: String): String? = withContext(Dispatchers.IO) { usable(File(manual, portraitName(name))) }
     suspend fun cachedLocalUri(name: String): String? = withContext(Dispatchers.IO) {
-        usable(File(manual, portraitName(name))) ?: usable(File(cache, portraitName(name)))
+        (usable(File(manual, portraitName(name))) ?: usable(File(cache, portraitName(name)))).also { uri ->
+            val key = artistPortraitKey(name)
+            if (key.isNotBlank()) {
+                if (uri != null) portraitIndex[key] = uri else portraitIndex.remove(key)
+            }
+        }
     }
     suspend fun replaceFromPhone(name: String, photo: Uri) = withContext(Dispatchers.IO) {
         saveManual(name, AndroidMetadataCover.decode(app.contentResolver,photo))
@@ -296,8 +379,11 @@ internal class ArtistPortraitRepository(context: Context) {
     suspend fun discardManual(name: String) = withContext(Dispatchers.IO) {
         synchronized(diskGate) {
             val file = File(manual,portraitName(name))
+            val uri = Uri.fromFile(file).toString()
             AtomicFile(file).delete()
-            versions.remove(Uri.fromFile(file).toString())
+            versions.remove(uri)
+            portraitIndex.remove(artistPortraitKey(name))
+            portraitBitmaps.evictAll()
         }
     }
     private fun saveManual(name: String, bytes: ByteArray): String = synchronized(diskGate) {
@@ -309,7 +395,12 @@ internal class ArtistPortraitRepository(context: Context) {
         try { stream.write(bytes); output.finishWrite(stream) }
         catch (failure: Throwable) { output.failWrite(stream); throw failure }
         if (!file.isFile || file.length() != bytes.size.toLong()) throw IOException("头像保存失败。")
-        Uri.fromFile(file).toString().also { versions[it] = generation.incrementAndGet() }
+        Uri.fromFile(file).toString().also { uri ->
+            val ver = generation.incrementAndGet()
+            versions[uri] = ver
+            portraitIndex[artistPortraitKey(name)] = uri
+            decodePortraitThumbnail(file)?.let { bmp -> portraitBitmaps.put(bitmapCacheKey(uri, ver), bmp) }
+        }
     }
 
     fun hasOptIn() = OnlineMaterials.enabled(app)
@@ -382,8 +473,9 @@ internal class ArtistPortraitRepository(context: Context) {
                     }
                     throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.PARSE)
                 }
-                if (stored) hit()?.let {
-                    return@withPermit it
+                if (stored) hit()?.let { uri ->
+                    portraitIndex[key] = uri
+                    return@withPermit uri
                 }
             }
             hit()
@@ -465,7 +557,10 @@ internal class ArtistPortraitRepository(context: Context) {
                     atomic.failWrite(out)
                     throw error
                 }
-                versions[Uri.fromFile(file).toString()] = generation.incrementAndGet()
+                val uri = Uri.fromFile(file).toString()
+                val ver = generation.incrementAndGet()
+                versions[uri] = ver
+                decodePortraitThumbnail(file)?.let { bmp -> portraitBitmaps.put(bitmapCacheKey(uri, ver), bmp) }
                 val rows = cache.listFiles { child -> child.isFile && child.extension == "jpg" }.orEmpty()
                 var size = rows.sumOf(File::length)
                 var count = rows.size
@@ -473,7 +568,9 @@ internal class ArtistPortraitRepository(context: Context) {
                     if (size <= 24 * 1024 * 1024L && count <= 256) break
                     val length = old.length()
                     if (old.delete()) {
-                        versions.remove(Uri.fromFile(old).toString())
+                        val oldUri = Uri.fromFile(old).toString()
+                        versions.remove(oldUri)
+                        portraitIndex.entries.removeAll { it.value == oldUri }
                         size -= length; count--
                     }
                 }
@@ -482,16 +579,29 @@ internal class ArtistPortraitRepository(context: Context) {
         } finally { bitmap.recycle() }
     }
 
-    private companion object {
+    internal companion object {
         const val JSON_LIMIT = 512 * 1024
         const val IMAGE_LIMIT = 4 * 1024 * 1024
         val permits = Semaphore(6)
         val diskGate = Any()
         val versions = ConcurrentHashMap<String,Int>()
+        val portraitIndex = ConcurrentHashMap<String, String>()
+        val portraitBitmaps = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
+        }
         val generation = AtomicInteger()
+        fun bitmapCacheKey(uri: String, version: Int) = "$uri#$version"
+        fun clearMemoryIndex() {
+            portraitIndex.clear()
+            portraitBitmaps.evictAll()
+        }
         fun sha256(value: String) = MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
             .joinToString("") { "%02x".format(Locale.ROOT,it.toInt() and 255) }
     }
+}
+
+internal fun clearPortraitMemoryCache() {
+    ArtistPortraitRepository.clearMemoryIndex()
 }
 
 private val portraitBackoff = PortraitBackoffCoordinator(clock = { android.os.SystemClock.elapsedRealtime() })

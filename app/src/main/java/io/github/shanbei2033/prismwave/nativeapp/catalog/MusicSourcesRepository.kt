@@ -108,15 +108,25 @@ internal fun isValidSourceGroup(group: SourceGroup): Boolean {
 }
 
 internal const val GDSTUDIO_SENTINEL_URL = "builtin://gdstudio"
-internal const val GDSTUDIO_GROUP_NAME = "GDStudio · 在线音源"
+internal const val LEGACY_GDSTUDIO_GROUP_NAME = "GDStudio · 在线音源"
+internal const val GDSTUDIO_CN_GROUP_NAME = "GDStudio · 网易云 & 酷我"
+internal const val GDSTUDIO_GLOBAL_GROUP_NAME = "GDStudio · JOOX & QQ"
+internal const val GDSTUDIO_FALLBACK_GROUP_NAME = "GDStudio · 咪咕 & 全网兜底"
 
 internal val BuiltInSourceGroups: List<SourceGroup> = listOf(
     SourceGroup(
-        name = GDSTUDIO_GROUP_NAME,
+        name = GDSTUDIO_CN_GROUP_NAME,
         sources = listOf(
             MusicSource("GDStudio NetEase", "netease", GDSTUDIO_SENTINEL_URL),
             MusicSource("GDStudio Kuwo", "kuwo", GDSTUDIO_SENTINEL_URL),
-            MusicSource("GDStudio Joox", "joox", GDSTUDIO_SENTINEL_URL),
+        ),
+        enabled = true,
+        builtIn = true,
+    ),
+    SourceGroup(
+        name = GDSTUDIO_GLOBAL_GROUP_NAME,
+        sources = listOf(
+            MusicSource("GDStudio JOOX", "joox", GDSTUDIO_SENTINEL_URL),
             MusicSource("GDStudio QQ", "qq", GDSTUDIO_SENTINEL_URL),
             MusicSource("GDStudio Kugou", "kugou", GDSTUDIO_SENTINEL_URL),
         ),
@@ -148,6 +158,17 @@ internal val BuiltInSourceGroups: List<SourceGroup> = listOf(
                 urlPath = "music_url",
                 titlePath = "title",
             ),
+        ),
+        enabled = true,
+        builtIn = true,
+    ),
+    SourceGroup(
+        name = GDSTUDIO_FALLBACK_GROUP_NAME,
+        sources = listOf(
+            MusicSource("GDStudio Migu", "migu", GDSTUDIO_SENTINEL_URL),
+            MusicSource("GDStudio NetEase Fallback", "netease", GDSTUDIO_SENTINEL_URL),
+            MusicSource("GDStudio Kuwo Fallback", "kuwo", GDSTUDIO_SENTINEL_URL),
+            MusicSource("GDStudio JOOX Fallback", "joox", GDSTUDIO_SENTINEL_URL),
         ),
         enabled = true,
         builtIn = true,
@@ -198,9 +219,15 @@ internal class MusicSourcesRepository(
             val saved = (0 until minOf(array.length(), 64)).mapNotNull { i ->
                 array.optJSONObject(i)?.toString()?.let(::parseSourceGroupJson)
             }
+            val legacyGd = saved.firstOrNull { it.builtIn && it.name == LEGACY_GDSTUDIO_GROUP_NAME }
             val builtIns = BuiltInSourceGroups.map { defaultGroup ->
                 val savedMatch = saved.firstOrNull { it.builtIn && it.name == defaultGroup.name }
-                if (savedMatch != null) defaultGroup.copy(enabled = savedMatch.enabled) else defaultGroup
+                when {
+                    savedMatch != null -> defaultGroup.copy(enabled = savedMatch.enabled)
+                    legacyGd != null && defaultGroup.sources.any { it.url == GDSTUDIO_SENTINEL_URL } ->
+                        defaultGroup.copy(enabled = legacyGd.enabled)
+                    else -> defaultGroup
+                }
             }
             val custom = saved.filter { !it.builtIn && isValidSourceGroup(it) }
             builtIns + custom
@@ -292,39 +319,130 @@ internal class MusicSourcesRepository(
         val group = _groups.firstOrNull { it.name == groupName }
             ?: return@withContext SourceCheckResult("", "", "not-found", null, 0L)
         val supported = group.providers.toSet()
-        val testTrack = track?.takeIf {
-            val p = it.provider?.lowercase(Locale.ROOT)
-            p != null && p in supported && !it.providerTrackId.isNullOrBlank()
-        } ?: defaultCheckTrack(supported)
-            ?: return@withContext SourceCheckResult("", supported.joinToString(" / "), "need-track", null, 0L)
-        val provider = testTrack.provider!!.lowercase(Locale.ROOT)
-        val trackId = testTrack.providerTrackId!!
-        val startMs = clockMs()
-        var outcome = "timeout"
-        var httpStatus: Int? = null
-        resolveWithGroup(testTrack, provider, trackId, group) { reason, code ->
-            outcome = reason
-            httpStatus = code
+        val probes = buildProbeTracks(track, supported)
+        val hasGdStudio = group.sources.any { it.url == GDSTUDIO_SENTINEL_URL }
+        if (probes.isEmpty() && !hasGdStudio) {
+            return@withContext SourceCheckResult("", supported.joinToString(" / "), "need-track", null, 0L)
         }
+        val startMs = clockMs()
+        var lastOutcome = "timeout"
+        var lastStatus: Int? = null
+        var lastTitle = probes.firstOrNull()?.title.orEmpty()
+        var lastProvider = probes.firstOrNull()?.provider ?: supported.firstOrNull().orEmpty()
+
+        for (candidate in probes) {
+            currentCoroutineContext().ensureActive()
+            val provider = candidate.provider!!.lowercase(Locale.ROOT)
+            val trackId = candidate.providerTrackId!!
+            var outcome = "timeout"
+            var httpStatus: Int? = null
+            val hit = resolveWithGroup(candidate, provider, trackId, group) { reason, code ->
+                outcome = reason
+                httpStatus = code
+            }
+            val elapsed = (clockMs() - startMs).coerceAtLeast(0L)
+            if (hit != null && outcome == "ready") {
+                return@withContext SourceCheckResult(
+                    title = candidate.title,
+                    provider = provider,
+                    outcome = "ready",
+                    httpStatus = httpStatus,
+                    milliseconds = elapsed,
+                )
+            }
+            lastOutcome = outcome
+            lastStatus = httpStatus
+            lastTitle = candidate.title
+            lastProvider = provider
+        }
+
+        // For multi-platform GDStudio groups, search broadly playable tracks across supported providers
+        // when direct IDs miss (e.g. kuwo / joox / kugou / migu or regional NetEase changes).
+        if (hasGdStudio) {
+            for (provider in group.providers) {
+                currentCoroutineContext().ensureActive()
+                val gdSource = providerToGdStudioSource(provider)
+                for (query in GDSTUDIO_CHECK_QUERIES) {
+                    currentCoroutineContext().ensureActive()
+                    val found = try {
+                        gdStudio.search(gdSource, query, count = 4)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    for (item in found.take(2)) {
+                        val candidate = item.toCatalogTrack()
+                        var outcome = "timeout"
+                        var httpStatus: Int? = null
+                        val hit = resolveWithGroup(candidate, provider, item.urlId, group) { reason, code ->
+                            outcome = reason
+                            httpStatus = code
+                        }
+                        val elapsed = (clockMs() - startMs).coerceAtLeast(0L)
+                        if (hit != null && outcome == "ready") {
+                            return@withContext SourceCheckResult(
+                                title = item.title,
+                                provider = provider,
+                                outcome = "ready",
+                                httpStatus = httpStatus,
+                                milliseconds = elapsed,
+                            )
+                        }
+                        lastOutcome = outcome
+                        lastStatus = httpStatus
+                        lastTitle = item.title
+                        lastProvider = provider
+                    }
+                }
+            }
+        }
+
         SourceCheckResult(
-            title = testTrack.title,
-            provider = provider,
-            outcome = outcome,
-            httpStatus = httpStatus,
+            title = lastTitle,
+            provider = lastProvider,
+            outcome = lastOutcome,
+            httpStatus = lastStatus,
             milliseconds = (clockMs() - startMs).coerceAtLeast(0L),
         )
     }
 
-    private fun defaultCheckTrack(providers: Set<String>): CatalogTrack? = when {
-        "netease" in providers -> CatalogTrack(
-            id = "netease:186016", title = "晴天", artist = "周杰伦", album = "叶惠美",
-            durationMs = 269_000L, provider = "netease", providerTrackId = "186016",
-        )
-        "qq" in providers -> CatalogTrack(
-            id = "qq:0039MnYb0qxYhV", title = "晴天", artist = "周杰伦", album = "叶惠美",
-            durationMs = 269_000L, provider = "qq", providerTrackId = "0039MnYb0qxYhV",
-        )
-        else -> null
+    suspend fun checkAll(
+        track: CatalogTrack?,
+        onEach: (String, SourceCheckResult) -> Unit = { _, _ -> },
+    ): Map<String, SourceCheckResult> = withContext(Dispatchers.IO) {
+        val currentGroups = _groups
+        coroutineScope {
+            val jobs = currentGroups.map { group ->
+                async {
+                    val result = try {
+                        check(group.name, track)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        SourceCheckResult("", group.providers.firstOrNull().orEmpty(), "network-error", null, 0L)
+                    }
+                    onEach(group.name, result)
+                    group.name to result
+                }
+            }
+            jobs.associate { it.await() }
+        }
+    }
+
+    internal fun buildProbeTracks(current: CatalogTrack?, supportedProviders: Set<String>): List<CatalogTrack> {
+        val list = mutableListOf<CatalogTrack>()
+        current?.takeIf {
+            val p = it.provider?.lowercase(Locale.ROOT)
+            p != null && p in supportedProviders && !it.providerTrackId.isNullOrBlank()
+        }?.let { list += it }
+        if ("netease" in supportedProviders) {
+            list += WELL_KNOWN_NETEASE_PROBES
+        }
+        if ("qq" in supportedProviders) {
+            list += WELL_KNOWN_QQ_PROBES
+        }
+        return list.distinctBy { "${it.provider}:${it.providerTrackId}" }
     }
 
     suspend fun resolve(
@@ -347,7 +465,7 @@ internal class MusicSourcesRepository(
                 val jobs = ranked.mapIndexed { index, (group, rank) ->
                     launch {
                         if (index > 0) {
-                            val stagger = if (rank >= 15_000.0) 1L else 350L * index
+                            val stagger = if (rank >= 15_000.0) 1L else 180L * index
                             delay(stagger)
                         }
                         val resolved = try {
@@ -521,6 +639,17 @@ internal class MusicSourcesRepository(
     companion object {
         private const val PREFS_NAME = "native-music-sources-prefs-v1"
         private const val QUALITY_KEY = "online-quality-v1"
+        private val GDSTUDIO_CHECK_QUERIES = listOf("陈奕迅 十年", "薛之谦 演员")
+        private val WELL_KNOWN_NETEASE_PROBES = listOf(
+            CatalogTrack("netease:65528", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "netease", providerTrackId = "65528"),
+            CatalogTrack("netease:65766", "富士山下", "陈奕迅", "What's Going On...?", 259_000L, provider = "netease", providerTrackId = "65766"),
+            CatalogTrack("netease:32507038", "演员", "薛之谦", "绅士", 261_000L, provider = "netease", providerTrackId = "32507038"),
+            CatalogTrack("netease:569200213", "消愁", "毛不易", "平凡的一天", 261_000L, provider = "netease", providerTrackId = "569200213"),
+        )
+        private val WELL_KNOWN_QQ_PROBES = listOf(
+            CatalogTrack("qq:001OyHbk2MSIi4", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "qq", providerTrackId = "001OyHbk2MSIi4"),
+            CatalogTrack("qq:0039MnYb0qxYhV", "晴天", "周杰伦", "叶惠美", 269_000L, provider = "qq", providerTrackId = "0039MnYb0qxYhV"),
+        )
     }
 }
 

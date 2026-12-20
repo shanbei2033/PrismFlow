@@ -173,7 +173,9 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                         else tr("暂未找到可播放的推荐，稍后可换一批。", "No playable picks yet. Try refreshing later."),
                         Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                } else items(recommended.take(7), key = { "recommended:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=recommendedOrder) }
+                } else items(recommended.take(7), key = { "recommended:" + it.id }) {
+                    PrismTrackRow(it, state.current?.id == it.id, action, menu, order = recommendedOrder, resolving = state.resolvingTrackId == it.id)
+                }
             }
             if (daily != null) {
                 item("daily-label") { SectionTitle(album) }
@@ -254,7 +256,7 @@ private fun PrismTrackMenuRequest.playAction(): PrismAction =
 
 @Composable
 internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit,
-    order: List<String> = emptyList(), relatedCover: String? = null, showInformationBadge: Boolean = true) {
+    order: List<String> = emptyList(), relatedCover: String? = null, showInformationBadge: Boolean = true, resolving: Boolean = false) {
     val rowShape = RoundedCornerShape(14.dp)
     val accent = MaterialTheme.colorScheme.primary
     val safeTitle=track.title.ifBlank { tr("未知曲目","Unknown track") }
@@ -291,6 +293,10 @@ internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismA
             if(detail.isNotBlank()) Text(detail,fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
             if(showInformationBadge && !track.isPlayable)Text(tr("仅曲目信息","Track information only"),style=MaterialTheme.typography.labelSmall,
                 color=MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (resolving) {
+            Spacer(Modifier.width(8.dp))
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = accent)
         }
     }
 }
@@ -366,10 +372,16 @@ internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction)
 internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var submitted by rememberSaveable { mutableStateOf("") }
+    var userLocalExpanded by rememberSaveable(query.trim()) { mutableStateOf<Boolean?>(null) }
     val local = remember(state.library,query) { if (query.isBlank()) emptyList() else state.library.filter { it.matches(query.trim()) } }
-    val online = if (state.onlineEnabled && submitted.isNotBlank() && submitted == query.trim()) state.onlineSearch else emptyList()
+    val showingOnline = state.onlineEnabled && submitted.isNotBlank() && submitted == query.trim()
+    val online = if (showingOnline) state.onlineSearch else emptyList()
     val localOrder=remember(local){local.playContextIds()}; val onlineOrder=remember(online){online.playContextIds()}
-    PrismVisibleEnrichment(remember(local) { local.take(12).map(PrismTrack::id) }, action)
+    val autoCollapseLocal = local.size > 3 && showingOnline && (online.isNotEmpty() || state.isSearching)
+    val localCollapsed = userLocalExpanded?.let { !it } ?: autoCollapseLocal
+    PrismVisibleEnrichment(remember(local, localCollapsed) {
+        if (localCollapsed) emptyList() else local.take(12).map(PrismTrack::id)
+    }, action)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item("search-title") { PageTitle(tr("搜索","Search"),back=back) }
         item("search-field") { PrismSearchField(query, { query = it; submitted = "" }, tr("歌曲、艺人或专辑", "Songs, artists, or albums")) {
@@ -380,10 +392,41 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
             InlineState(tr("从一首歌开始", "Find a song"), tr("查找歌曲、艺人和专辑。", "Search songs, artists, and albums."), Glyph.Search)
         }
         if (local.isNotEmpty()) {
-            item("search-local-label") { SectionTitle(tr("本地歌曲", "On this device")) }
-            items(local, key = { "local:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=localOrder) }
+            item("search-local-label") {
+                SectionTitle(
+                    tr("本地歌曲 (${local.size})", "On this device (${local.size})"),
+                    if (localCollapsed) tr("展开 ▾", "Expand ▾") else tr("收起 ▴", "Collapse ▴"),
+                ) { userLocalExpanded = localCollapsed }
+            }
+            if (localCollapsed) {
+                item("search-local-collapsed") {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                            .clickable(role = Role.Button) { userLocalExpanded = true }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            tr("已收起 ${local.size} 首本地匹配歌曲，轻触展开", "${local.size} local matches collapsed — tap to expand"),
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            tr("展开 ▾", "Expand ▾"),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            } else {
+                items(local, key = { "local:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=localOrder) }
+            }
         }
-        if (state.onlineEnabled && submitted.isNotBlank() && submitted == query.trim()) {
+        if (showingOnline) {
             item("search-online-label") { SectionTitle(tr("在线歌曲", "Online music")) }
             if (state.isSearching) item("search-loading") {
                 Box(Modifier.fillMaxWidth().padding(18.dp), contentAlignment = Alignment.Center) {
@@ -391,7 +434,9 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
                 }
             } else if (online.isEmpty()) item("search-empty-online") {
                 Text(tr("没有找到在线歌曲", "No online tracks found"), Modifier.padding(horizontal = 22.dp, vertical = 10.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else items(online, key = { "online:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=onlineOrder) }
+            } else items(online, key = { "online:" + it.id }) {
+                PrismTrackRow(it, state.current?.id == it.id, action, menu, order=onlineOrder, resolving = state.resolvingTrackId == it.id)
+            }
         } else if (query.isNotBlank() && local.isEmpty()) item("search-empty-local") {
             Text(tr("没有匹配的本地歌曲", "No local tracks found"), Modifier.padding(horizontal = 22.dp, vertical = 14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -425,7 +470,7 @@ internal fun InlineState(title: String, detail: String, glyph: Glyph, button: St
 @Composable
 internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp, action: (PrismAction) -> Unit,
     menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit, playlist: PrismPlaylist? = null, showInformationBadge: Boolean = true,
-    currentTrackId: String? = null, enrichThisViewport: Boolean = true) {
+    currentTrackId: String? = null, resolvingTrackId: String? = null, enrichThisViewport: Boolean = true) {
     var options by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
     var delete by remember { mutableStateOf(false) }
@@ -460,8 +505,9 @@ internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp,
         }
         itemsIndexed(tracks, key = { _, track -> "track:" + track.id }) { index, track ->
             val selected = currentTrackId != null && track.id == currentTrackId
-            if (playlist == null || playlist.isSystem) PrismTrackRow(track, selected, action, menu, order, relatedCover, showInformationBadge)
-            else PrismTrackRow(track, selected, action, { trackOptionsTarget = index to track }, order, relatedCover, showInformationBadge)
+            val isResolving = resolvingTrackId != null && track.id == resolvingTrackId
+            if (playlist == null || playlist.isSystem) PrismTrackRow(track, selected, action, menu, order, relatedCover, showInformationBadge, resolving = isResolving)
+            else PrismTrackRow(track, selected, action, { trackOptionsTarget = index to track }, order, relatedCover, showInformationBadge, resolving = isResolving)
         }
     }
     trackOptionsTarget?.let { (index, track) ->
@@ -720,7 +766,7 @@ internal fun PrismMore(bottom: Dp, nav: (PrismPage) -> Unit) {
 
 @Composable
 internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit,
-    glassRenderer: PrismGlassRenderer) {
+    onOpenSources: () -> Unit, glassRenderer: PrismGlassRenderer) {
     val formattedLimit = remember(state.cacheLimitGb) {
         val rounded = kotlin.math.round(state.cacheLimitGb * 10.0) / 10.0
         if (rounded % 1.0 == 0.0) rounded.toLong().toString()
@@ -728,8 +774,6 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
     }
     var entry by rememberSaveable(formattedLimit) { mutableStateOf(formattedLimit) }
     var clear by remember { mutableStateOf(false) }
-    var subscribeDialog by remember { mutableStateOf(false) }
-    var removeSourceTarget by remember { mutableStateOf<String?>(null) }
     val number = entry.trim().map { ch -> when(ch){in '０'..'９'->'0'+(ch-'０');'．',',','，'->'.';else->ch} }.joinToString("").toDoubleOrNull()
     val valid = number != null && number.isFinite() && number in 0.5..1024.0
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -782,77 +826,23 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
             }
         }
         item("settings-lyrics-size") { LyricSizeSetting() }
-        item("settings-online-sources-title") { SectionTitle(tr("在线音源管理", "Online music sources")) }
-        item("settings-online-quality") {
-            Row(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    "128k" to tr("128k 标准", "128k"),
-                    "320k" to tr("320k 高品质", "320k"),
-                    "flac" to tr("FLAC 无损", "FLAC"),
-                ).forEach { (code, label) ->
-                    FilterChip(
-                        selected = state.onlineQuality.equals(code, ignoreCase = true),
-                        onClick = { action(PrismAction.SetOnlineQuality(code)) },
-                        label = { Text(label) },
-                    )
-                }
+        item("settings-online-sources-title") { SectionTitle(tr("在线播放与音源", "Online playback")) }
+        item("settings-online-sources-entry") {
+            val enabledCount = state.musicSources.count { it.enabled }
+            val totalCount = state.musicSources.size
+            val qualityLabel = when (state.onlineQuality.lowercase(Locale.ROOT)) {
+                "flac" -> "FLAC"
+                "128k" -> "128k"
+                else -> "320k"
             }
-        }
-        items(state.musicSources, key = { "source:" + it.name }) { source ->
-            val kind = when {
-                source.isLxScript -> "LX JS"
-                source.builtIn -> tr("内置", "Built-in")
-                else -> "JSON"
-            }
-            val meta = "$kind · ${source.providers.joinToString(" / ")}"
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-                .padding(horizontal = 14.dp, vertical = 10.dp)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(source.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Switch(
-                        checked = source.enabled,
-                        onCheckedChange = { action(PrismAction.ToggleMusicSource(source.name)) },
-                    )
-                }
-                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(
-                        onClick = { action(PrismAction.TestMusicSource(source.name)) },
-                        enabled = !source.testing && state.onlineEnabled,
-                    ) {
-                        Text(if (source.testing) tr("测试中…", "Testing…") else tr("测试音源", "Test"))
-                    }
-                    if (!source.subscription.isNullOrBlank()) {
-                        TextButton(onClick = { action(PrismAction.SubscribeMusicSource(source.subscription)) }) {
-                            Text(tr("刷新订阅", "Refresh"))
-                        }
-                    }
-                    if (!source.builtIn) {
-                        TextButton(onClick = { removeSourceTarget = source.name }) {
-                            Text(tr("删除", "Remove"), color = MaterialTheme.colorScheme.error)
-                        }
-                    }
-                }
-                if (!source.testStatus.isNullOrBlank()) {
-                    Text(source.testStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-            }
-        }
-        item("settings-import-source") {
-            OptionRow(Glyph.Folder, tr("导入本地音源 (.js / .json)", "Import local source (.js / .json)"),
-                subtitle = tr("支持落雪 (LX Music) 脚本与 JSON 音源", "Supports LX Music scripts and JSON sources")) {
-                action(PrismAction.ImportMusicSource)
-            }
-        }
-        item("settings-subscribe-source") {
-            OptionRow(Glyph.Add, tr("通过 HTTPS 链接订阅音源", "Subscribe to source via HTTPS"),
-                subtitle = tr("导入公开 HTTPS 地址的 .js 或 .json 音源", "Import a .js or .json source from a public HTTPS URL")) {
-                subscribeDialog = true
-            }
+            OptionRow(
+                Glyph.Radio,
+                tr("在线音源管理", "Online music sources"),
+                subtitle = tr(
+                    "已启用 $enabledCount/$totalCount 个音源 · $qualityLabel 音质",
+                    "$enabledCount/$totalCount sources active · $qualityLabel",
+                ),
+            ) { onOpenSources() }
         }
         item("settings-cache-title") { SectionTitle(tr("在线歌曲缓存", "Online music cache")) }
         item("settings-cache-path") {
@@ -877,6 +867,156 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
     }
     if (clear) ConfirmDialog(tr("清除在线歌曲缓存？","Clear online music cache?"),
         tr("不会删除曲库和歌单。","Your library and playlists won’t be affected."),{clear=false}) {clear=false;action(PrismAction.ClearCache)}
+}
+
+@Composable
+internal fun PrismOnlineSources(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit) {
+    var subscribeDialog by remember { mutableStateOf(false) }
+    var removeSourceTarget by remember { mutableStateOf<String?>(null) }
+    val enabledCount = state.musicSources.count { it.enabled }
+    val totalCount = state.musicSources.size
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        item("sources-title") {
+            PageTitle(
+                tr("在线音源管理", "Online music sources"),
+                subtitle = tr(
+                    "已启用 $enabledCount/$totalCount 个 · 支持内置音源、落雪 .js 与 JSON",
+                    "$enabledCount/$totalCount active · Built-in, LX Music .js & JSON",
+                ),
+                back = back,
+            )
+        }
+        item("sources-quality-title") { SectionTitle(tr("在线音质", "Streaming quality")) }
+        item("sources-quality") {
+            Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "128k" to tr("128k 标准", "128k"),
+                    "320k" to tr("320k 高品质", "320k"),
+                    "flac" to tr("FLAC 无损", "FLAC"),
+                ).forEach { (code, label) ->
+                    FilterChip(
+                        selected = state.onlineQuality.equals(code, ignoreCase = true),
+                        onClick = { action(PrismAction.SetOnlineQuality(code)) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
+        item("sources-batch-test") {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = { action(PrismAction.TestAllMusicSources) },
+                    enabled = state.onlineEnabled && !state.testingAllSources && state.musicSources.isNotEmpty(),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    if (state.testingAllSources) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr("正在测速全部音源…", "Testing all sources…"))
+                    } else {
+                        PrismGlyph(Glyph.Refresh, Modifier.size(16.dp), MaterialTheme.colorScheme.onSecondaryContainer)
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr("一键测速全部音源", "Test all sources"))
+                    }
+                }
+            }
+        }
+        item("sources-list-title") { SectionTitle(tr("音源列表", "Sources")) }
+        items(state.musicSources, key = { "source:" + it.name }) { source ->
+            val kind = when {
+                source.isLxScript -> "LX JS"
+                source.builtIn -> tr("内置", "Built-in")
+                else -> "JSON"
+            }
+            val meta = "$kind · ${source.providers.joinToString(" / ")}"
+            val status = source.testStatus
+            val isReady = status != null && status.startsWith("可用")
+            val isFailed = status != null && (status.startsWith("不可用") || status.startsWith("测试失败"))
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.58f))
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(source.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Switch(
+                        checked = source.enabled,
+                        onCheckedChange = { action(PrismAction.ToggleMusicSource(source.name)) },
+                    )
+                }
+                if (!status.isNullOrBlank()) {
+                    val badgeColor = when {
+                        isReady -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                        isFailed -> MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+                        else -> MaterialTheme.colorScheme.surfaceVariant
+                    }
+                    val badgeInk = when {
+                        isReady -> MaterialTheme.colorScheme.primary
+                        isFailed -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Box(
+                        Modifier.padding(top = 6.dp).clip(RoundedCornerShape(8.dp))
+                            .background(badgeColor).padding(horizontal = 9.dp, vertical = 4.dp),
+                    ) {
+                        Text(status, style = MaterialTheme.typography.labelSmall, color = badgeInk, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        onClick = { action(PrismAction.TestMusicSource(source.name)) },
+                        enabled = !source.testing && !state.testingAllSources && state.onlineEnabled,
+                    ) {
+                        if (source.testing) {
+                            CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.8.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text(tr("测试中…", "Testing…"))
+                        } else {
+                            Text(tr("测速", "Test"))
+                        }
+                    }
+                    if (!source.subscription.isNullOrBlank()) {
+                        TextButton(onClick = { action(PrismAction.SubscribeMusicSource(source.subscription)) }) {
+                            Text(tr("刷新订阅", "Refresh"))
+                        }
+                    }
+                    if (!source.builtIn) {
+                        TextButton(onClick = { removeSourceTarget = source.name }) {
+                            Text(tr("删除", "Remove"), color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+        }
+        item("sources-custom-title") { SectionTitle(tr("导入自定义音源", "Add custom sources")) }
+        item("sources-import-file") {
+            OptionRow(
+                Glyph.Folder,
+                tr("导入本地音源 (.js / .json)", "Import local source (.js / .json)"),
+                subtitle = tr("支持落雪 (LX Music) 脚本与 JSON 音源", "Supports LX Music scripts and JSON sources"),
+            ) { action(PrismAction.ImportMusicSource) }
+        }
+        item("sources-subscribe-url") {
+            OptionRow(
+                Glyph.Add,
+                tr("通过 HTTPS 链接订阅音源", "Subscribe via HTTPS URL"),
+                subtitle = tr("导入公开 HTTPS 地址的 .js 或 .json 音源", "Import a .js or .json source from a public HTTPS URL"),
+            ) { subscribeDialog = true }
+        }
+    }
     if (subscribeDialog) PrismTextEditor(
         tr("订阅在线音源", "Subscribe to source"),
         tr("HTTPS 链接 (.js / .json)", "HTTPS URL (.js / .json)"),

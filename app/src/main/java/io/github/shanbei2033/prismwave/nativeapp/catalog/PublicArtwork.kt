@@ -1,35 +1,225 @@
 package io.github.shanbei2033.prismwave.nativeapp.catalog
 
 import android.content.Context
+import android.net.Uri
+import android.util.AtomicFile
 import io.github.shanbei2033.prismwave.nativeapp.BuildConfig
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.HttpURLConnection
 import java.net.URI
+import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Only unedited data from the public genre feed enters this map. */
+/** Only unedited data from the public feed/search enters this map. */
 internal data class PublicArtworkHint(val title: String, val artist: String, val album: String, val durationMs: Long)
 internal object PublicArtworkSeeds {
     private val records = object : LinkedHashMap<String, PublicArtworkHint>(128, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PublicArtworkHint>?) = size > 768
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PublicArtworkHint>?) = size > 1024
     }
-    private val deezerAlbum = Regex("""https://api\.deezer\.com/album/[0-9]{1,20}/image""")
 
-    @Synchronized fun rememberSection(sectionId: String, tracks: List<CatalogTrack>) {
-        if (!sectionId.startsWith("style-")) return
+    @Synchronized fun rememberSection(@Suppress("UNUSED_PARAMETER") sectionId: String, tracks: List<CatalogTrack>) {
+        rememberTracks(tracks)
+    }
+
+    @Synchronized fun rememberTracks(tracks: List<CatalogTrack>) {
         for (track in tracks) {
-            if (!track.id.startsWith("editorial:$sectionId:") || track.playbackUri != null) continue
-            val link = track.artworkUri?.takeIf { it.matches(deezerAlbum) } ?: continue
+            if (track.playbackUri?.startsWith("content:") == true) continue
+            if (track.id.startsWith("local:") || track.id.startsWith("saf:")) continue
+            val isPublic = track.id.startsWith("editorial:") || !track.provider.isNullOrBlank()
+            if (!isPublic) continue
             val title = networkTitle(track.title) ?: continue
             val artist = networkHint(track.artist) ?: continue
-            if (title.length + artist.length > 99) continue
-            records[link] = PublicArtworkHint(title, artist, networkHint(track.album).orEmpty(), track.durationMs)
+            if (title.length + artist.length > 110) continue
+            val hint = PublicArtworkHint(title, artist, networkHint(track.album).orEmpty(), track.durationMs)
+            track.artworkUri?.takeIf { it.startsWith("https://", ignoreCase = true) }?.let { link ->
+                records[link] = hint
+            }
+            records["track:${track.id}"] = hint
         }
     }
-    @Synchronized operator fun get(url: String): PublicArtworkHint? = records[url]
+    @Synchronized operator fun get(urlOrKey: String): PublicArtworkHint? = records[urlOrKey]
+}
+
+internal object OnlineCoverFallback {
+    private const val DIR_NAME = "online-cover-fallback-v1"
+    private val negativeCache = object : LinkedHashMap<String, Long>(64, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 256
+    }
+
+    private fun cacheKey(title: String, artist: String?): String {
+        val raw = "${normalizeTrackTag(title)}|${artist?.let(::primaryArtistHint)?.let(::normalizeTrackTag).orEmpty()}"
+        return MessageDigest.getInstance("SHA-256").digest(raw.encodeToByteArray())
+            .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 255) }
+    }
+
+    fun clearNegativeCache() {
+        synchronized(negativeCache) { negativeCache.clear() }
+    }
+
+    fun cachedFileUri(app: Context, title: String, artist: String?): String? {
+        val file = File(File(app.cacheDir, DIR_NAME), "${cacheKey(title, artist)}.jpg")
+        return if (file.isFile && file.length() in 10L..4_194_304L) Uri.fromFile(file).toString() else null
+    }
+
+    suspend fun resolve(
+        app: Context,
+        title: String,
+        artist: String?,
+        album: String? = null,
+        durationMs: Long = 0L,
+    ): String? = withContext(Dispatchers.IO) {
+        val safeTitle = networkTitle(title) ?: return@withContext null
+        val safeArtist = networkHint(artist)
+        val key = cacheKey(safeTitle, safeArtist)
+        val dir = File(app.cacheDir, DIR_NAME)
+        val file = File(dir, "$key.jpg")
+        if (usableArtworkFile(file)) {
+            file.setLastModified(System.currentTimeMillis())
+            return@withContext Uri.fromFile(file).toString()
+        }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (synchronized(negativeCache) { (negativeCache[key] ?: 0L) > now }) return@withContext null
+
+        val hint = PublicArtworkHint(safeTitle, safeArtist.orEmpty(), networkHint(album).orEmpty(), durationMs)
+        val imageUrl = withTimeoutOrNull(4_500L) {
+            findOnlineCoverUrl(hint)
+        }
+        if (imageUrl == null) {
+            synchronized(negativeCache) { negativeCache[key] = now + 90_000L }
+            return@withContext null
+        }
+        val downloaded = withTimeoutOrNull(4_000L) {
+            downloadSmallCover(imageUrl)
+        }
+        val normalized = downloaded?.let(::normalizedMetadataImage)
+        if (normalized == null) {
+            // Even if disk normalization fails, return the verified HTTPS cover URL so Coil can try it.
+            return@withContext imageUrl
+        }
+        runCatching {
+            dir.mkdirs()
+            val atomic = AtomicFile(file)
+            val out = atomic.startWrite()
+            try {
+                out.write(normalized)
+                atomic.finishWrite(out)
+            } catch (e: Throwable) {
+                atomic.failWrite(out)
+                throw e
+            }
+            val files = dir.listFiles { f -> f.isFile && f.extension == "jpg" }.orEmpty()
+            var totalBytes = files.sumOf(File::length)
+            var count = files.size
+            for (old in files.filter { it != file }.sortedBy(File::lastModified)) {
+                if (totalBytes <= 32L * 1024 * 1024 && count <= 256) break
+                val len = old.length()
+                if (old.delete()) {
+                    totalBytes -= len
+                    count--
+                }
+            }
+        }
+        if (file.isFile && file.length() > 10L) Uri.fromFile(file).toString() else imageUrl
+    }
+
+    internal suspend fun findOnlineCoverUrl(
+        hint: PublicArtworkHint,
+        gdStudio: GdStudioApi = GdStudioApi.shared,
+        netEaseRows: suspend (String, String?) -> List<CatalogTrack> = ::netEaseArtRows,
+        itunesLookup: suspend (String, String) -> String? = { query, country ->
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val reply = requestPublicSearchQuietly(
+                "https://itunes.apple.com/search?term=$encoded&country=$country&media=music&entity=song&limit=6",
+            )
+            if (reply.status == 200) {
+                val rows = titleMetadataRows(JSONObject(reply.body), MetadataSource.ITunes).orEmpty()
+                val best = bestAutomaticMatch(hint.title, hint.artist, hint.album, hint.durationMs, rows)
+                    ?: rows.firstOrNull()
+                best?.let(::coverUrls)?.firstOrNull()
+            } else null
+        },
+    ): String? {
+        // 1. Fast China NetEase search
+        val neHit = try {
+            matchingPublicArtwork(hint, netEaseRows(hint.title, hint.artist.takeIf(String::isNotBlank)))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        if (neHit != null) return neHit
+
+        // 2. GDStudio search + pic
+        val query = listOf(stripTitleBracketsAndSuffixes(hint.title), primaryArtistHint(hint.artist).orEmpty())
+            .filter(String::isNotBlank).joinToString(" ").trim()
+        if (query.isNotEmpty()) {
+            val gdHit = try {
+                val rows = gdStudio.search("netease", query, count = 6)
+                val best = rows.firstOrNull { row ->
+                    val titleMatch = normalizeTrackTag(stripTitleBracketsAndSuffixes(row.title)) ==
+                        normalizeTrackTag(stripTitleBracketsAndSuffixes(hint.title))
+                    val artistMatch = hint.artist.isBlank() || sameArtistEntity(hint.artist, row.artist)
+                    titleMatch && artistMatch && !isCoverOrTributeNoise(row.title, row.album, row.artist)
+                } ?: rows.firstOrNull()
+                best?.coverUrl ?: best?.picId?.let { gdStudio.resolvePic("netease", it, 500) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (gdHit != null && allowedMetadataUrl(gdHit, true) != null) return gdHit
+        }
+
+        // 3. iTunes HK / US fallback
+        if (query.isNotEmpty()) {
+            val country = if (containsCjk(hint.title) || containsCjk(hint.artist)) "HK" else "US"
+            val itunesHit = try {
+                itunesLookup(query, country)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (itunesHit != null && allowedMetadataUrl(itunesHit, true) != null) return itunesHit
+        }
+        return null
+    }
+
+    private fun downloadSmallCover(url: String): ByteArray? {
+        if (allowedMetadataUrl(url, true) == null) return null
+        val conn = URL(url).openConnection() as? HttpURLConnection ?: return null
+        return try {
+            conn.connectTimeout = 3_000
+            conn.readTimeout = 3_500
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
+            if (conn.responseCode != 200 || conn.contentLengthLong > 3 * 1024 * 1024L) return null
+            conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (out.size() + n > 3 * 1024 * 1024) return null
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn.disconnect()
+        }
+    }
 }
 
 internal fun publicImageUrl(value: String, audioDb: Boolean = false): String? {

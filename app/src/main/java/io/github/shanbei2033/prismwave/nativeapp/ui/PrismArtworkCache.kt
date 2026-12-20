@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import coil.imageLoader
+import io.github.shanbei2033.prismwave.nativeapp.catalog.OnlineCoverFallback
+import io.github.shanbei2033.prismwave.nativeapp.catalog.clearPortraitMemoryCache
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,7 +18,7 @@ import kotlinx.coroutines.withContext
 /** Never enumerate filesDir, the local catalog thumbnails, audio, lyrics, or document URIs. */
 internal fun automaticImageFiles(root: File): List<File> {
     val name = Regex("""[a-f0-9]{64}\.jpg(?:\.(?:bak|new))?""")
-    return listOf("artist-portraits-v1","album-art-enrichment-v1").flatMap { bucket ->
+    return listOf("artist-portraits-v1","album-art-enrichment-v1","online-cover-fallback-v1").flatMap { bucket ->
         val folder = File(root,bucket)
         if (folder.canonicalFile != File(root.canonicalFile,bucket)) return@flatMap emptyList()
         folder.listFiles().orEmpty().filter { child ->
@@ -43,11 +45,14 @@ internal object ArtworkCache {
             app.imageLoader.diskCache?.clear()
             app.imageLoader.memoryCache?.let { memory ->
                 memory.keys.filter { it.key.startsWith("https://") || it.key.startsWith("cover-pixels:") ||
-                    it.key.contains("/artist-portraits-v1/") || it.key.contains("/album-art-enrichment-v1/")
+                    it.key.contains("/artist-portraits-v1/") || it.key.contains("/album-art-enrichment-v1/") ||
+                    it.key.contains("/online-cover-fallback-v1/")
                 }.forEach { memory.remove(it) }
             }
             app.getSharedPreferences(ArtworkLookup.STORE,Context.MODE_PRIVATE).edit().clear().apply()
             ArtworkLookup.resetBackoff()
+            OnlineCoverFallback.clearNegativeCache()
+            clearPortraitMemoryCache()
             revision.value += 1
             (before - bytes(app)).coerceAtLeast(0L)
         }

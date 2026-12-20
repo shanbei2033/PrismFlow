@@ -1,11 +1,20 @@
 package io.github.shanbei2033.prismwave.nativeapp.catalog
 
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -26,6 +35,8 @@ internal class OnlinePlaybackResolver(
     private val cache = object : LinkedHashMap<String, CachedEntry>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedEntry>?): Boolean = size > 256
     }
+    private val inFlight = ConcurrentHashMap<String, Deferred<OnlinePlaybackResolution?>>()
+    private val prefetchGate = Semaphore(2)
 
     fun invalidate(trackId: String) {
         synchronized(cache) {
@@ -35,6 +46,40 @@ internal class OnlinePlaybackResolver(
 
     fun clearCache() {
         synchronized(cache) { cache.clear() }
+    }
+
+    fun cachedResolution(track: CatalogTrack): OnlinePlaybackResolution? {
+        val cacheKey = "${track.id}:${sources.quality.code}"
+        synchronized(cache) {
+            val cached = cache[cacheKey]
+            if (cached != null && clockMs() < cached.expiresAtMs) return cached.resolution
+        }
+        return null
+    }
+
+    suspend fun prefetch(tracks: List<CatalogTrack>, limit: Int = 3) = withContext(Dispatchers.IO) {
+        val targets = tracks.asSequence()
+            .filter { it.playbackUri.isNullOrBlank() && (it.provider != null || it.id.startsWith("editorial:")) }
+            .distinctBy { it.id }
+            .filter { cachedResolution(it) == null }
+            .take(limit)
+            .toList()
+        if (targets.isEmpty()) return@withContext
+        coroutineScope {
+            targets.forEach { track ->
+                launch {
+                    prefetchGate.withPermit {
+                        try {
+                            resolve(track)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Prefetch is best-effort and never surfaces errors.
+                        }
+                    }
+                }
+            }
+        }
     }
 
     suspend fun resolve(
@@ -77,6 +122,31 @@ internal class OnlinePlaybackResolver(
             }
         }
 
+        if (excludedUrls.isEmpty()) {
+            inFlight[cacheKey]?.let { running ->
+                val awaited = try { running.await() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+                if (awaited != null) return@withContext awaited
+            }
+        }
+
+        coroutineScope {
+            val task = async {
+                resolveUncached(track, cacheKey, excludedUrls)
+            }
+            if (excludedUrls.isEmpty()) inFlight[cacheKey] = task
+            try {
+                task.await()
+            } finally {
+                if (excludedUrls.isEmpty()) inFlight.remove(cacheKey, task)
+            }
+        }
+    }
+
+    private suspend fun resolveUncached(
+        track: CatalogTrack,
+        cacheKey: String,
+        excludedUrls: Set<String>,
+    ): OnlinePlaybackResolution? {
         // 2. Direct provider ID resolution via enabled MusicSources (GDStudio + OIAPI + Xunhuisi + LX scripts).
         val provider = track.provider?.lowercase(Locale.ROOT)
         val providerId = track.providerTrackId?.trim()?.takeIf(String::isNotBlank)
@@ -84,7 +154,7 @@ internal class OnlinePlaybackResolver(
             val direct = sources.resolve(track, provider, providerId, excludedUrls)
             if (direct != null) {
                 remember(cacheKey, direct)
-                return@withContext direct
+                return direct
             }
         }
 
@@ -92,11 +162,11 @@ internal class OnlinePlaybackResolver(
         val searchResolved = searchAndResolve(track, excludedUrls)
         if (searchResolved != null) {
             remember(cacheKey, searchResolved)
-            return@withContext searchResolved
+            return searchResolved
         }
 
         // 4. Local library exact fallback (preserves mix/live qualifiers and duration within ±2s).
-        findMatchingLocalTrack(track, excludedUrls)
+        return findMatchingLocalTrack(track, excludedUrls)
     }
 
     private suspend fun searchAndResolve(
@@ -108,31 +178,51 @@ internal class OnlinePlaybackResolver(
         val query = listOfNotNull(cleanTitle.takeIf(String::isNotBlank), primaryArtist).joinToString(" ").trim()
         if (query.isEmpty()) return null
 
-        val searchSources = listOf("netease", "kuwo", "joox")
-        return withTimeoutOrNull(10_000L) {
-            for (gdSource in searchSources) {
-                currentCoroutineContext().ensureActive()
-                val candidates = try {
-                    gdStudio.search(gdSource, query, count = 8)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    continue
+        val searchSources = listOf("netease", "kuwo", "joox", "kugou")
+        return withTimeoutOrNull(9_000L) {
+            coroutineScope {
+                val results = Channel<OnlinePlaybackResolution?>(searchSources.size)
+                val jobs = searchSources.mapIndexed { index, gdSource ->
+                    launch {
+                        if (index > 0) delay(180L * index)
+                        val resolved = try {
+                            val candidates = gdStudio.search(gdSource, query, count = 8)
+                            val matching = candidates.filter { hit -> matchesTargetTrack(track, hit) }
+                            var winner: OnlinePlaybackResolution? = null
+                            for (hit in matching.take(2)) {
+                                currentCoroutineContext().ensureActive()
+                                val hitProvider = gdStudioToProvider(hit.source)
+                                val hitTrack = track.copy(
+                                    provider = hitProvider,
+                                    providerTrackId = hit.urlId,
+                                    artworkUri = track.artworkUri ?: hit.coverUrl,
+                                )
+                                val attempt = sources.resolve(hitTrack, hitProvider, hit.urlId, excludedUrls)
+                                if (attempt != null) {
+                                    winner = attempt
+                                    break
+                                }
+                            }
+                            winner
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            null
+                        }
+                        results.trySend(resolved)
+                    }
                 }
-                val matching = candidates.filter { hit -> matchesTargetTrack(track, hit) }
-                for (hit in matching.take(2)) {
-                    currentCoroutineContext().ensureActive()
-                    val hitProvider = gdStudioToProvider(hit.source)
-                    val hitTrack = track.copy(
-                        provider = hitProvider,
-                        providerTrackId = hit.urlId,
-                        artworkUri = track.artworkUri ?: hit.coverUrl,
-                    )
-                    val resolved = sources.resolve(hitTrack, hitProvider, hit.urlId, excludedUrls)
-                    if (resolved != null) return@withTimeoutOrNull resolved
+                try {
+                    repeat(jobs.size) {
+                        val hit = results.receive()
+                        if (hit != null) return@coroutineScope hit
+                    }
+                    null
+                } finally {
+                    jobs.forEach { it.cancel() }
+                    results.close()
                 }
             }
-            null
         }
     }
 

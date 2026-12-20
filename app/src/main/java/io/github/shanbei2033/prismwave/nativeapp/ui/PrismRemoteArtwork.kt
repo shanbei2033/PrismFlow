@@ -154,8 +154,15 @@ internal object ArtworkLookup {
                     if (sectionKey != null) remember(prefs, sectionKey, hash(url))
                     return bitmap
                 }
-                for (url in ranked) for (candidate in routes(url)) {
-                    image(app, candidate, edge, false, software)?.let { return@withContext selected(url, it) }
+                for (url in ranked) {
+                    for (candidate in routes(url)) {
+                        image(app, candidate, edge, false, software)?.let { return@withContext selected(url, it) }
+                    }
+                    PublicArtworkSeeds[url]?.let { hint ->
+                        OnlineCoverFallback.cachedFileUri(app, hint.title, hint.artist)?.let { localUri ->
+                            image(app, localUri, edge, false, software)?.let { return@withContext selected(url, it) }
+                        }
+                    }
                 }
                 if (!online) return@withContext null
                 val origins = ranked.distinctBy { runCatching { URI(it).host }.getOrNull() }.take(3)
@@ -179,7 +186,12 @@ internal object ArtworkLookup {
                                 return@withLock art
                             }
                         }
-                        if (primary != url) fetch(url) else null
+                        if (primary != url) fetch(url)?.let { return@withLock it }
+                        val hint = PublicArtworkSeeds[url]
+                        if (hint != null && index < 3) {
+                            val fallbackFile = OnlineCoverFallback.resolve(app, hint.title, hint.artist, hint.album, hint.durationMs)
+                            if (fallbackFile != null) image(app, fallbackFile, edge, false, software) else null
+                        } else null
                     }
                     if (bitmap != null) return@withContext selected(url,bitmap)
                 }

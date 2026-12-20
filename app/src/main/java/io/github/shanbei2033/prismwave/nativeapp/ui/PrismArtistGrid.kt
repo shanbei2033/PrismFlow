@@ -1,6 +1,6 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
-import android.animation.ValueAnimator
+import android.graphics.drawable.BitmapDrawable
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -34,6 +35,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -105,6 +107,9 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
     var refresh by remember { mutableIntStateOf(0) }
     var refreshScope by remember { mutableStateOf(emptySet<String>()) }
     val lastRefreshByKey = remember { mutableMapOf<String, Int>() }
+    val preloadedPortraits = remember(groups, portraitLookup, revision) {
+        portraitLookup.preloadCachedPortraits(groups.map { it.name })
+    }
     val resolvedPortraits = remember { mutableStateMapOf<String, Pair<String?, Int>>() }
     val inFlightResolutions = remember { mutableMapOf<String, Job>() }
     var lift by remember { mutableStateOf<ArtistLift?>(null) }
@@ -231,7 +236,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                     }
                     gridItems(groups,key={it.key}){ group ->
                         val shown = group.key in visibleKeys && artist == null
-                        val cachedEntry = resolvedPortraits[group.key]
+                        val cachedEntry = resolvedPortraits[group.key] ?: preloadedPortraits[group.key]
                         val supplied = state.artistArtwork[group.key] ?: state.artistArtwork[group.name]
                         val displayedPhoto = cachedEntry?.first ?: supplied
                         val photoRevision = cachedEntry?.second ?: 0
@@ -250,6 +255,8 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                                 portraitLookup.cachedLocalUri(group.name)?.let { local ->
                                     resolvedPortraits[group.key] = local to portraitLookup.imageVersion(local)
                                 }
+                            } else if (group.key !in resolvedPortraits) {
+                                resolvedPortraits[group.key] = cachedEntry
                             }
                             if (!shown) return@LaunchedEffect
                             val force = foreground && group.key in refreshScope && lastRefreshByKey[group.key] != refresh
@@ -281,7 +288,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                             }
                             inFlightResolutions[group.key] = job
                         }
-                        ArtistPortraitCard(group, displayedPhoto, photoRevision, hidden = lift?.group?.key == group.key,
+                        ArtistPortraitCard(group, displayedPhoto, photoRevision, portraitLookup, hidden = lift?.group?.key == group.key,
                             open={lift=null;chosen=group.key},edit={lift=null;options=null;optionError=false;editing=group.name},
                             onLift={lift=it})
                     }
@@ -293,7 +300,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
         lift?.let { selected ->
             val density = LocalDensity.current
             val dia = with(density) { selected.diameter.toDp() }
-            ArtistPortrait(selected.group, selected.photo, selected.photoRevision, Modifier.zIndex(5f)
+            ArtistPortrait(selected.group, selected.photo, selected.photoRevision, portraitLookup, Modifier.zIndex(5f)
                 .offset { IntOffset((selected.anchor.x - rootAt.x).roundToInt(), (selected.anchor.y - rootAt.y).roundToInt()) }
                 .size(dia).graphicsLayer {
                     if (!reduced) {
@@ -325,7 +332,7 @@ private fun ArtistRefresh(onRefresh: () -> Unit) {
 }
 
 @Composable
-private fun ArtistPortraitCard(group: ArtistGroup, photo: String?, photoRevision: Int, hidden: Boolean, open: ()->Unit, edit: ()->Unit, onLift:(ArtistLift?)->Unit) {
+private fun ArtistPortraitCard(group: ArtistGroup, photo: String?, photoRevision: Int, portraitLookup: ArtistPortraitRepository, hidden: Boolean, open: ()->Unit, edit: ()->Unit, onLift:(ArtistLift?)->Unit) {
     val haptic = LocalHapticFeedback.current
     val currentGroup by rememberUpdatedState(group)
     val currentPhoto by rememberUpdatedState(photo)
@@ -337,7 +344,7 @@ private fun ArtistPortraitCard(group: ArtistGroup, photo: String?, photoRevision
     val openText=tr("打开艺人","Open artist")
     val editText=tr("更换艺人头像","Change artist portrait")
     Column(Modifier.fillMaxWidth(), horizontalAlignment=Alignment.CenterHorizontally) {
-        ArtistPortrait(group,photo,photoRevision,Modifier.fillMaxWidth().aspectRatio(1f).onGloballyPositioned{anchor=it.positionInRoot()}
+        ArtistPortrait(group,photo,photoRevision,portraitLookup,Modifier.fillMaxWidth().aspectRatio(1f).onGloballyPositioned{anchor=it.positionInRoot()}
             .semantics {
                 contentDescription=group.name; role=Role.Button
                 onClick(openText) { onOpen(); true }
@@ -392,27 +399,56 @@ private fun ArtistPortraitCard(group: ArtistGroup, photo: String?, photoRevision
 }
 
 @Composable
-private fun ArtistPortrait(group: ArtistGroup,photo: String?,photoRevision: Int,modifier: Modifier) {
+private fun ArtistPortrait(
+    group: ArtistGroup,
+    photo: String?,
+    photoRevision: Int,
+    portraitLookup: ArtistPortraitRepository,
+    modifier: Modifier,
+) {
     val context = LocalContext.current
-    val model = remember(context,photo,photoRevision) { photo?.takeIf(String::isNotBlank)?.let { uri ->
-        ImageRequest.Builder(context).data(uri)
-            .memoryCacheKey("artist-portrait:$uri:$photoRevision")
-            // The repository already persists decoded local images; avoid a stale
-            // second disk entry surviving app restart while this path has new bytes.
-            .diskCachePolicy(CachePolicy.DISABLED)
-            .build()
-    } }
-    val source = group.tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
-    Box(modifier.clip(CircleShape),contentAlignment=Alignment.Center) {
-        var imageShown by remember(model){mutableStateOf(false)}
-        if (!imageShown) {
-            PrismGeneratedCover(Modifier.matchParentSize(),"artist:"+group.key,source,subdued=true)
-            val initial=group.name.substring(0,group.name.offsetByCodePoints(0,1)).uppercase(Locale.ROOT)
-            Text(initial,color=Color(0xFFF6F5FF),fontSize=37.sp,fontWeight=FontWeight.SemiBold)
+    val syncBitmap = remember(photo, photoRevision) {
+        photo?.takeIf(String::isNotBlank)?.let(portraitLookup::cachedBitmapSync)
+    }
+    val model = remember(context, photo, photoRevision, syncBitmap) {
+        if (syncBitmap != null) null
+        else photo?.takeIf(String::isNotBlank)?.let { uri ->
+            ImageRequest.Builder(context).data(uri)
+                .memoryCacheKey("artist-portrait:$uri:$photoRevision")
+                // The repository already persists decoded local images; avoid a stale
+                // second disk entry surviving app restart while this path has new bytes.
+                .diskCachePolicy(CachePolicy.DISABLED)
+                .build()
         }
-        if (model != null) key(photo,photoRevision) {
-            AsyncImage(model,null,Modifier.matchParentSize(),contentScale=ContentScale.Crop,
-                onSuccess={ imageShown=true },onError={ imageShown=false })
+    }
+    val source = group.tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
+    Box(modifier.clip(CircleShape), contentAlignment = Alignment.Center) {
+        if (syncBitmap != null) {
+            val imageBitmap = remember(syncBitmap) { syncBitmap.asImageBitmap() }
+            Image(imageBitmap, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+        } else {
+            var imageShown by remember(model) { mutableStateOf(false) }
+            if (!imageShown) {
+                PrismGeneratedCover(Modifier.matchParentSize(), "artist:" + group.key, source, subdued = true)
+                val initial = group.name.substring(0, group.name.offsetByCodePoints(0, 1)).uppercase(Locale.ROOT)
+                Text(initial, color = Color(0xFFF6F5FF), fontSize = 37.sp, fontWeight = FontWeight.SemiBold)
+            }
+            if (model != null) key(photo, photoRevision) {
+                AsyncImage(
+                    model = model,
+                    contentDescription = null,
+                    modifier = Modifier.matchParentSize(),
+                    contentScale = ContentScale.Crop,
+                    onSuccess = { result ->
+                        imageShown = true
+                        val bmp = (result.result.drawable as? BitmapDrawable)?.bitmap
+                        if (bmp != null && !photo.isNullOrBlank()) {
+                            portraitLookup.rememberDecodedBitmap(photo, bmp)
+                        }
+                    },
+                    onError = { imageShown = false },
+                )
+            }
         }
     }
 }

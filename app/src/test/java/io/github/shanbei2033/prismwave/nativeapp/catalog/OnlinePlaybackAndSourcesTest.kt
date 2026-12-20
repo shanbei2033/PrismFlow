@@ -207,4 +207,149 @@ class OnlinePlaybackAndSourcesTest {
         assertNotNull(localFallback)
         assertEquals(localTrack.playbackUri, localFallback!!.playbackUrl)
     }
+
+    @Test fun expandedChinaBuiltInsMigrateLegacyPreferenceAndMultiSongCheckSucceeds() = runBlocking {
+        val tempFile = File.createTempFile("music-sources-r2", ".json")
+        try {
+            // Simulate a saved v1 preference array where legacy GDStudio was disabled
+            tempFile.writeText(
+                """[{"name":"GDStudio · 在线音源","enabled":false,"builtIn":true,"sources":[{"name":"GD","provider":"netease","url":"builtin://gdstudio","urlPath":"url"}]}]""",
+            )
+            var storedQuality = OnlineQualityPreference.LOSSLESS_FLAC
+            val seenIds = mutableListOf<String>()
+            val gdApi = GdStudioApi { url ->
+                when {
+                    url.contains("types=url") && url.contains("id=65528") -> {
+                        seenIds += "65528"
+                        // Simulate first probe failing so check() falls through to second well-known song
+                        PublicSearchResponse(200, """{"url":""}""")
+                    }
+                    url.contains("types=url") && url.contains("id=65766") -> {
+                        seenIds += "65766"
+                        PublicSearchResponse(200, """{"url":"https://m7.music.126.net/fushishanxia.mp3"}""")
+                    }
+                    url.contains("types=search") -> PublicSearchResponse(
+                        200,
+                        """[{"id":777,"url_id":777,"name":"十年","artist":["陈奕迅"],"album":"黑白灰"}]""",
+                    )
+                    url.contains("types=url") && url.contains("id=777") -> PublicSearchResponse(
+                        200,
+                        """{"url":"https://m7.music.126.net/shinian_search.mp3"}""",
+                    )
+                    else -> PublicSearchResponse(404, "")
+                }
+            }
+            val repo = MusicSourcesRepository(
+                storageFile = tempFile,
+                gdStudio = gdApi,
+                jsonFetcher = SourceJsonFetcher { url ->
+                    when {
+                        url.contains("id=65528") -> PublicSearchResponse(200, """{"data":{"items":[{"id":"65528","name":"十年","url":""}]}}""")
+                        url.contains("id=65766") -> PublicSearchResponse(
+                            200,
+                            """{"data":{"items":[{"id":"65766","name":"富士山下","url":"https://m7.music.126.net/oiapi_fushishanxia.mp3"}]}}""",
+                        )
+                        url.contains("001OyHbk2MSIi4") -> PublicSearchResponse(
+                            200,
+                            """{"title":"十年","music_url":"https://dl.stream.qqmusic.qq.com/shinian.m4a"}""",
+                        )
+                        else -> PublicSearchResponse(404, "")
+                    }
+                },
+                prober = StreamProber { url, _ ->
+                    ProbeHttpResult(url, 206, "audio/mpeg", 4_500_000L, 64)
+                },
+                qualityGetter = { storedQuality },
+                qualitySetter = { storedQuality = it },
+            )
+            // Expanded built-ins: 5 China sources with legacy GDStudio toggle migrated
+            assertEquals(5, repo.groups.size)
+            assertEquals(OnlineQualityPreference.LOSSLESS_FLAC, repo.quality)
+            assertFalse(repo.groups.first { it.name == GDSTUDIO_CN_GROUP_NAME }.enabled)
+            assertFalse(repo.groups.first { it.name == GDSTUDIO_GLOBAL_GROUP_NAME }.enabled)
+            assertTrue(repo.groups.first { it.name == "溯音 · NetEase" }.enabled)
+
+            // Multi-song probe skips unavailable first track and succeeds on 65766 (富士山下) — never stuck on VIP 186016
+            val gdCheck = repo.check(GDSTUDIO_CN_GROUP_NAME, null)
+            assertEquals("ready", gdCheck.outcome)
+            assertEquals("富士山下", gdCheck.title)
+            assertTrue("65528" in seenIds && "65766" in seenIds)
+            assertFalse("186016" in seenIds)
+
+            // Batch checkAll tests every group concurrently and emits callback per source
+            val callbackNames = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val allResults = repo.checkAll(track = null) { name, _ -> callbackNames += name }
+            assertEquals(5, allResults.size)
+            assertEquals(5, callbackNames.size)
+            assertEquals("ready", allResults["溯音 · NetEase"]?.outcome)
+            assertEquals("ready", allResults["轻量 · QQ Music"]?.outcome)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test fun onlinePlaybackResolverPrefetchesAndCoalescesConcurrentRequests() = runBlocking {
+        val urlCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val gdApi = GdStudioApi { url ->
+            if (url.contains("types=url")) {
+                urlCalls.incrementAndGet()
+                kotlinx.coroutines.delay(40)
+                PublicSearchResponse(200, """{"url":"https://m7.music.126.net/prefetched.mp3"}""")
+            } else PublicSearchResponse(404, "")
+        }
+        val repo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { PublicSearchResponse(404, "") },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mpeg", 3_000_000L, 48) },
+        )
+        val resolver = OnlinePlaybackResolver(sources = repo, gdStudio = gdApi)
+        val track = CatalogTrack("netease:65528", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "netease", providerTrackId = "65528")
+
+        assertNull(resolver.cachedResolution(track))
+        resolver.prefetch(listOf(track), limit = 3)
+        val cached = resolver.cachedResolution(track)
+        assertNotNull(cached)
+        assertEquals("https://m7.music.126.net/prefetched.mp3", cached!!.playbackUrl)
+        val callsAfterPrefetch = urlCalls.get()
+        // Subsequent resolve hits cache immediately without extra network calls
+        val second = resolver.resolve(track)
+        assertEquals(cached.playbackUrl, second!!.playbackUrl)
+        assertEquals(callsAfterPrefetch, urlCalls.get())
+    }
+
+    @Test fun onlineCoverFallbackSeedsTracksAndResolvesViaGdStudioPic() = runBlocking {
+        val track = CatalogTrack(
+            id = "editorial:trend:1",
+            title = "十年",
+            artist = "陈奕迅",
+            album = "黑白灰",
+            durationMs = 205_000L,
+            artworkUri = "https://e-cdns-images.dzcdn.net/images/cover/abc/500x500.jpg",
+        )
+        PublicArtworkSeeds.rememberTracks(listOf(track))
+        assertEquals("十年", PublicArtworkSeeds[track.artworkUri!!]?.title)
+        assertEquals("十年", PublicArtworkSeeds["track:${track.id}"]?.title)
+
+        val gdApi = GdStudioApi { url ->
+            when {
+                url.contains("types=search") -> PublicSearchResponse(
+                    200,
+                    """[{"id":65528,"url_id":65528,"pic_id":"pic123","name":"十年","artist":["陈奕迅"],"album":"黑白灰"}]""",
+                )
+                url.contains("types=pic") && url.contains("id=pic123") -> PublicSearchResponse(
+                    200,
+                    """{"url":"https://p1.music.126.net/shinian_cover.jpg"}""",
+                )
+                else -> PublicSearchResponse(404, "")
+            }
+        }
+        val cover = OnlineCoverFallback.findOnlineCoverUrl(
+            hint = PublicArtworkHint("十年", "陈奕迅", "黑白灰", 205_000L),
+            gdStudio = gdApi,
+            netEaseRows = { _, _ -> emptyList() },
+            itunesLookup = { _, _ -> null },
+        )
+        assertEquals("https://p1.music.126.net/shinian_cover.jpg", cover)
+    }
 }

@@ -132,7 +132,7 @@ private val ContentBelowChrome = 8.dp
 private data class PrismRouteFrame(val page: PrismPage, val detail: String? = null) {
     val key: String get() = if (detail == null) page.name else page.name + ":detail:" + detail
     val isDetail: Boolean get() = detail != null ||
-        page in setOf(PrismPage.Search, PrismPage.Settings, PrismPage.Radio, PrismPage.Albums)
+        page in setOf(PrismPage.Search, PrismPage.Settings, PrismPage.OnlineSources, PrismPage.Radio, PrismPage.Albums)
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
@@ -171,7 +171,7 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     val safeDrawing = WindowInsets.safeDrawing
     val systemBottom = with(density) { safeDrawing.getBottom(this).toDp() }
     val navigate: (PrismPage) -> Unit = { target ->
-        if (target == PrismPage.Settings && page != PrismPage.Settings) settingsReturn = when (page) {
+        if (target == PrismPage.Settings && page != PrismPage.Settings && page != PrismPage.OnlineSources) settingsReturn = when (page) {
             PrismPage.Home -> PrismPage.Home
             PrismPage.Library -> PrismPage.Library
             else -> PrismPage.More
@@ -186,6 +186,7 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
         when {
             playlistId != null -> playlistId = null
             featuredId != null -> featuredId = null
+            page == PrismPage.OnlineSources -> navigate(PrismPage.Settings)
             page == PrismPage.Search -> navigate(PrismPage.Home)
             page == PrismPage.Albums -> navigate(PrismPage.More)
             page == PrismPage.Settings -> navigate(settingsReturn)
@@ -248,17 +249,18 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                                 val feature = allFeatures.firstOrNull { it.id == destination.detail }
                                 val playlist = if (destination.detail == FavoritePlaylistId) favorite else state.playlists.firstOrNull { it.id == destination.detail }
                                 if (route == PrismPage.Home && feature != null) {
-                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = state.current?.id, enrichThisViewport = ownsViewport)
+                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
                                 } else when (route) {
                                     PrismPage.Home -> PrismHome(state, bottom, action, navigate, onMenu) { featuredId = it }
                                     PrismPage.Search -> PrismSearch(state, bottom, action, onMenu, goBack)
                                     PrismPage.Library -> PrismLibrary(state, bottom, action, onMenu, onManage={ navigate(PrismPage.Settings) }, enrichThisViewport = ownsViewport)
                                     PrismPage.Playlists -> if (playlist == null) {
                                         PrismPlaylists(state, favorite, bottom, action) { playlistId = it }
-                                    } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist, currentTrackId = state.current?.id, enrichThisViewport = ownsViewport)
+                                    } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
                                     PrismPage.More -> PrismMore(bottom, navigate)
-                                    PrismPage.Settings -> PrismSettings(state, bottom, action, goBack, glassScene.renderer)
-                                    PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite, currentTrackId = state.current?.id, enrichThisViewport = ownsViewport)
+                                    PrismPage.Settings -> PrismSettings(state, bottom, action, goBack, { navigate(PrismPage.OnlineSources) }, glassScene.renderer)
+                                    PrismPage.OnlineSources -> PrismOnlineSources(state, bottom, action, goBack)
+                                    PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
                                     PrismPage.Albums -> PrismAlbums(state, bottom, action, onMenu, goBack, enrichThisViewport = ownsViewport)
                                     PrismPage.Artists -> PrismArtists(state, bottom, action, onMenu)
                                     PrismPage.Radio -> PrismRadioPage(state.radio, bottom, action, goBack)
