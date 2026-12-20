@@ -21,6 +21,7 @@ internal data class MetadataEnrichmentDecision(
     val disposition: MetadataEnrichmentDisposition,
     val failure: OnlineLookupFailure,
     val status: Int? = null,
+    val retryCause: OnlineLookupFailure? = null,
 )
 
 private fun metadataFailurePrecedence(failure: OnlineLookupFailure): Int = when (failure) {
@@ -47,20 +48,38 @@ internal fun strongestMetadataFailure(signals: Iterable<MetadataFailureSignal>):
     return MetadataFailureSignal(strongest.failure, status)
 }
 
+internal fun strongestRetryableFailure(signals: Iterable<MetadataFailureSignal>): OnlineLookupFailure? =
+    signals.asSequence()
+        .map(MetadataFailureSignal::failure)
+        .filter(::metadataFailureRetryable)
+        .maxByOrNull(::metadataFailurePrecedence)
+
 internal fun metadataEnrichmentDecision(
     signals: Iterable<MetadataFailureSignal>,
     hasRetryableFailure: Boolean,
+    hasAutomaticMatch: Boolean = true,
+    missingArtworkWithoutCandidate: Boolean = false,
 ): MetadataEnrichmentDecision {
-    val strongest = strongestMetadataFailure(signals)
+    val signalList = signals.toList()
+    val strongest = strongestMetadataFailure(signalList)
     if (hasRetryableFailure) return MetadataEnrichmentDecision(
         MetadataEnrichmentDisposition.TRANSIENT_RETRY,
         strongest.failure.takeIf { it != OnlineLookupFailure.NONE } ?: OnlineLookupFailure.TRANSIENT,
         strongest.status,
+        retryCause = strongestRetryableFailure(signalList) ?: OnlineLookupFailure.TRANSIENT,
     )
     val disposition = when (strongest.failure) {
         OnlineLookupFailure.PERMISSION, OnlineLookupFailure.OTHER -> MetadataEnrichmentDisposition.PERMANENT
         OnlineLookupFailure.NO_MATCH -> MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN
         else -> MetadataEnrichmentDisposition.CLEAR
+    }
+    if (disposition == MetadataEnrichmentDisposition.CLEAR &&
+        (!hasAutomaticMatch || missingArtworkWithoutCandidate)) {
+        return MetadataEnrichmentDecision(
+            MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN,
+            strongest.failure.takeIf { it != OnlineLookupFailure.NONE } ?: OnlineLookupFailure.NO_MATCH,
+            strongest.status,
+        )
     }
     return MetadataEnrichmentDecision(disposition, strongest.failure, strongest.status)
 }
@@ -206,7 +225,9 @@ internal class MetadataRetryCoordinator(
         val boundedDelay = delayMillis.coerceIn(0L, METADATA_RETRY_MAX_DELAY_MS)
         val currentTime = clock()
         val dueAt = if (currentTime > Long.MAX_VALUE - boundedDelay) Long.MAX_VALUE else currentTime + boundedDelay
-        entries[key] = Entry(MetadataRetryState.NO_MATCH_COOLDOWN, previous?.attempts ?: 0, dueAt)
+        val entry = Entry(MetadataRetryState.NO_MATCH_COOLDOWN, previous?.attempts ?: 0, dueAt)
+        entries[key] = entry
+        arm(key, entry, boundedDelay)
     }
 
     @Synchronized
@@ -239,8 +260,11 @@ internal class MetadataRetryCoordinator(
     @Synchronized
     fun resume() {
         entries.forEach { (key, entry) ->
-            if (entry.state == MetadataRetryState.TRANSIENT_PENDING &&
-                entry.attempts in 1..maxAttempts && entry.task == null) {
+            if (entry.task == null && when (entry.state) {
+                    MetadataRetryState.TRANSIENT_PENDING -> entry.attempts in 1..maxAttempts
+                    MetadataRetryState.NO_MATCH_COOLDOWN -> true
+                    MetadataRetryState.PERMANENT -> false
+                }) {
                 arm(key, entry, (entry.dueAt - clock()).coerceAtLeast(0L))
             }
         }

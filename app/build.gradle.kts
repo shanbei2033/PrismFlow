@@ -16,13 +16,12 @@ android {
         applicationId = "io.github.shanbei2033.prismwave.nativeapp.prismflowqa"
         minSdk = 29
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.1.0-prismflow-internal.17"
+        versionCode = 18
+        versionName = "0.1.0-prismflow-internal.18"
         buildConfigField("boolean", "PERSONAL_ARTWORK", "false")
         buildConfigField("boolean", "OWNER_WORD_LYRICS_DEFAULTS", "false")
         buildConfigField("boolean", "PERSONAL_UNISON_LYRICS", "false")
         buildConfigField("boolean", "PERSONAL_NETEASE_LYRICS", "false")
-        buildConfigField("boolean", "ONLINE_MATERIALS_DEFAULT", "true")
     }
     // Explicit private, personal, non-commercial QA only. Normal/release builds never opt in here.
     buildTypes.getByName("debug") {
@@ -39,6 +38,10 @@ android {
         initWith(buildTypes.getByName("debug"))
         applicationIdSuffix = ".localtest"
         matchingFallbacks += listOf("debug")
+        buildConfigField("boolean", "OWNER_WORD_LYRICS_DEFAULTS", "true")
+        buildConfigField("boolean", "PERSONAL_ARTWORK", "true")
+        buildConfigField("boolean", "PERSONAL_NETEASE_LYRICS", "true")
+        buildConfigField("boolean", "PERSONAL_UNISON_LYRICS", "true")
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions {

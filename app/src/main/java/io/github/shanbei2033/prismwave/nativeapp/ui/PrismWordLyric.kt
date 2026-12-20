@@ -35,18 +35,43 @@ import java.util.Locale
  */
 @Composable
 internal fun rememberLyricClock(state: PrismUiState, wordTimed: Boolean): LongState {
+    val trackId = state.current?.id
     val position = state.positionMs
     val offset = state.lyricOffsetMs
     val running = wordTimed && state.playing && !state.buffering
-    val clock = remember(state.current?.id, position, offset, running) {
-        mutableLongStateOf(position - offset)
+    val clock = remember(trackId) { mutableLongStateOf(position - offset) }
+    val latestPosition = remember { mutableLongStateOf(position) }
+    val latestOffset = remember { mutableLongStateOf(offset) }
+    val anchorTime = remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+
+    val target = position - offset
+    if (latestPosition.longValue != position || latestOffset.longValue != offset) {
+        val current = clock.longValue
+        // Avoid tiny backward jitter when a Media3 poll tick arrives slightly behind local extrapolation,
+        // while immediately snapping on explicit seeks, pauses, or offset edits.
+        val isMinorLag = running && latestOffset.longValue == offset && current > target && current - target <= 180L
+        latestPosition.longValue = position
+        latestOffset.longValue = offset
+        anchorTime.longValue = SystemClock.elapsedRealtime()
+        if (!isMinorLag) clock.longValue = target
+    } else if (!running) {
+        clock.longValue = target
     }
-    if (running) LaunchedEffect(clock) {
-        val anchor = SystemClock.elapsedRealtime()
-        do {
-            val elapsed = withFrameMillis { (SystemClock.elapsedRealtime() - anchor).coerceIn(0L, 500L) }
-            clock.longValue = position + elapsed - offset
-        } while (elapsed < 500L)
+
+    LaunchedEffect(trackId, running) {
+        if (!running) {
+            clock.longValue = latestPosition.longValue - latestOffset.longValue
+            return@LaunchedEffect
+        }
+        anchorTime.longValue = SystemClock.elapsedRealtime()
+        while (true) {
+            withFrameMillis { }
+            val elapsed = (SystemClock.elapsedRealtime() - anchorTime.longValue).coerceIn(0L, 500L)
+            val next = latestPosition.longValue + elapsed - latestOffset.longValue
+            if (next >= clock.longValue || clock.longValue - next > 180L) {
+                clock.longValue = next
+            }
+        }
     }
     return clock
 }
@@ -83,7 +108,7 @@ internal fun PrismWordLyric(
     Text(
         line.text, fontSize = size.sp, lineHeight = (size + 8).sp, fontWeight = FontWeight.Bold,
         style = TextStyle(shadow = shadow),
-        color = if (timing == null) color else color.copy(alpha = color.alpha * .58f),
+        color = if (timing == null) color else Color(0xFFC4CAD4).copy(alpha = color.alpha * .44f),
         onTextLayout = { layout = it },
         modifier = modifier.drawWithContent {
             drawContent()

@@ -13,10 +13,15 @@ import android.provider.OpenableColumns
 import android.util.AtomicFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -44,6 +49,20 @@ class CatalogRepository(context: Context) {
         val lyricLocations: Map<String, TreeLyricLocation> = emptyMap())
     private val roots = LinkedHashMap<String, StoredRoot>()
     private val manualIds = LinkedHashSet<String>()
+    private val fileStamps = LinkedHashMap<String, TrackFileStamp>()
+
+    private data class EnumeratedDoc(
+        val uri: Uri,
+        val displayName: String? = null,
+        val mimeType: String? = null,
+        val sizeBytes: Long? = null,
+        val lastModifiedMs: Long? = null,
+        val parentId: String? = null,
+    ) {
+        val stamp: TrackFileStamp?
+            get() = if (sizeBytes != null && sizeBytes > 0L && lastModifiedMs != null && lastModifiedMs > 0L)
+                TrackFileStamp(sizeBytes, lastModifiedMs) else null
+    }
 
     suspend fun snapshot(): CatalogSnapshot = locked {
         val old = read()
@@ -59,7 +78,7 @@ class CatalogRepository(context: Context) {
     }
 
     suspend fun importDocuments(uris: List<Uri>): CatalogImportResult =
-        locked { scan(uris.distinct().take(MAX_TRACKS), keepDocumentGrants = true) }
+        locked { scan(uris.distinct().take(MAX_TRACKS).map { EnumeratedDoc(it) }, keepDocumentGrants = true) }
 
     suspend fun importTree(treeUri: Uri): CatalogImportResult = locked {
         if (treeUri.scheme != ContentResolver.SCHEME_CONTENT || !DocumentsContract.isTreeUri(treeUri)) {
@@ -70,7 +89,8 @@ class CatalogRepository(context: Context) {
         }
         try {
             val lyricLocations = linkedMapOf<String, TreeLyricLocation>()
-            val docs = enumerateTree(treeUri, lyricLocations)
+            val directoryChildren = hashMapOf<String, List<SidecarChild>>()
+            val docs = enumerateTree(treeUri, lyricLocations, directoryChildren)
             read()
             val key = stableId(treeUri)
             val rootDoc = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri))
@@ -78,8 +98,13 @@ class CatalogRepository(context: Context) {
                 ?.use { c -> if (c.moveToFirst()) c.getStringOrNull(OpenableColumns.DISPLAY_NAME) else null }
                 ?: "已授权的文件夹"
             val before = roots[key]?.trackIds.orEmpty()
-            roots[key] = StoredRoot(treeUri.toString(), name, before + docs.map(::stableId), lyricLocations)
-            scan(docs, keepDocumentGrants = false, treeLocations = lyricLocations).also { write(it.snapshot) }
+            roots[key] = StoredRoot(treeUri.toString(), name, before + docs.map { stableId(it.uri) }, lyricLocations)
+            scan(
+                docs,
+                keepDocumentGrants = false,
+                treeLocations = lyricLocations,
+                directoryChildren = directoryChildren,
+            ).also { write(it.snapshot) }
         } catch (error: SecurityException) {
             CatalogImportResult(read(), 0, 1, "无法访问该文件夹，请重新授权。")
         } catch (error: IOException) {
@@ -106,7 +131,7 @@ class CatalogRepository(context: Context) {
         val manualDocs = permissions.asSequence().map(Uri::parse)
             .filterNot(DocumentsContract::isTreeUri).associateBy(::stableId).filterKeys(manualIds::contains)
         if (manualDocs.isNotEmpty()) {
-            val scanned = scan(manualDocs.values.toList(), keepDocumentGrants = false, succeeded = succeeded)
+            val scanned = scan(manualDocs.values.map { EnumeratedDoc(it) }, keepDocumentGrants = false, succeeded = succeeded)
             snapshot = scanned.snapshot
             imports += scanned.imported
             failures += scanned.failed
@@ -123,12 +148,19 @@ class CatalogRepository(context: Context) {
             }
             try {
                 val lyricLocations = linkedMapOf<String, TreeLyricLocation>()
-                val docs = enumerateTree(Uri.parse(source.uri), lyricLocations)
-                roots[key] = source.copy(trackIds = source.trackIds + docs.map(::stableId), lyricLocations = lyricLocations)
-                val unread = docs.filterNot { stableId(it) in succeeded }
-                val result = scan(unread, keepDocumentGrants = false, succeeded = succeeded,
-                    unreadableManual = unreadableManual, treeLocations = lyricLocations)
-                attempted += unread.map(::stableId)
+                val directoryChildren = hashMapOf<String, List<SidecarChild>>()
+                val docs = enumerateTree(Uri.parse(source.uri), lyricLocations, directoryChildren)
+                roots[key] = source.copy(trackIds = source.trackIds + docs.map { stableId(it.uri) }, lyricLocations = lyricLocations)
+                val unread = docs.filterNot { stableId(it.uri) in succeeded }
+                val result = scan(
+                    unread,
+                    keepDocumentGrants = false,
+                    succeeded = succeeded,
+                    unreadableManual = unreadableManual,
+                    treeLocations = lyricLocations,
+                    directoryChildren = directoryChildren,
+                )
+                attempted += unread.map { stableId(it.uri) }
                 snapshot = result.snapshot
                 imports += result.imported
                 failures += result.failed
@@ -182,6 +214,7 @@ class CatalogRepository(context: Context) {
         val track = old.tracks.firstOrNull { it.id == id } ?: return@locked old
         val next = old.copy(tracks = old.tracks.filterNot { it.id == id }, favoriteIds = old.favoriteIds - id)
         manualIds.remove(id)
+        fileStamps.remove(id)
         write(next)
         coverFile(id).delete()
         val uri = track.playbackUri?.let(Uri::parse)
@@ -204,8 +237,12 @@ class CatalogRepository(context: Context) {
         withContext(Dispatchers.IO) { lock.withLock { action() } }
 
     private suspend fun scan(
-        uris: List<Uri>, keepDocumentGrants: Boolean, succeeded: MutableSet<String>? = null,
-        unreadableManual: Set<String> = emptySet(), treeLocations: Map<String, TreeLyricLocation> = emptyMap()
+        docs: List<EnumeratedDoc>,
+        keepDocumentGrants: Boolean,
+        succeeded: MutableSet<String>? = null,
+        unreadableManual: Set<String> = emptySet(),
+        treeLocations: Map<String, TreeLyricLocation> = emptyMap(),
+        directoryChildren: Map<String, List<SidecarChild>> = emptyMap(),
     ): CatalogImportResult {
         val old = read()
         val tracks = old.tracks.associateByTo(LinkedHashMap()) { it.id }
@@ -213,43 +250,128 @@ class CatalogRepository(context: Context) {
         var failed = 0
         var unavailableGrant = false
         var stats = CatalogMetadataStats()
-        val persistedFiles = if (keepDocumentGrants || manualIds.isEmpty()) emptySet() else
-            resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
-        for (uri in uris) {
+        val persistedSet = resolver.persistedUriPermissions.filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
+        val persistedFiles = if (keepDocumentGrants || manualIds.isEmpty()) emptySet() else persistedSet
+
+        // Pre-plan eligible work sequentially so MAX_TRACKS cap and deterministic ordering are exact,
+        // then execute the heavy MediaMetadataRetriever / stream / bitmap work with bounded concurrency.
+        data class PlannedDoc(
+            val doc: EnumeratedDoc,
+            val id: String,
+            val previous: CatalogTrack?,
+            val savedStamp: TrackFileStamp?,
+        )
+        val planned = ArrayList<PlannedDoc>(docs.size)
+        var projectedCount = tracks.size
+        val plannedNewIds = HashSet<String>()
+        for (doc in docs) {
             currentCoroutineContext().ensureActive()
-            if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
+            if (doc.uri.scheme != ContentResolver.SCHEME_CONTENT) {
                 failed++
                 continue
             }
-            val id = stableId(uri)
-            if (tracks.size >= MAX_TRACKS && id !in tracks) {
-                failed++
-                continue
+            val id = stableId(doc.uri)
+            if (id !in tracks && id !in plannedNewIds) {
+                if (projectedCount >= MAX_TRACKS) {
+                    failed++
+                    continue
+                }
+                projectedCount++
+                plannedNewIds.add(id)
             }
-            val result = try { readTrack(uri, id, tracks[id]?.title, treeLocations[id]) }
-                catch (error: CancellationException) { throw error }
-                catch (_: SecurityException) { TrackRead(null, CatalogMetadataStats(permissionFailures = 1)) }
-                catch (_: IOException) { TrackRead(null, CatalogMetadataStats(readFailures = 1)) }
-                catch (_: RuntimeException) { TrackRead(null, CatalogMetadataStats(readFailures = 1)) }
+            planned += PlannedDoc(doc, id, tracks[id], fileStamps[id])
+        }
+
+        val scanGate = Semaphore(SCAN_CONCURRENCY)
+        val results = coroutineScope {
+            planned.map { item ->
+                async(Dispatchers.IO) {
+                    scanGate.withPermit {
+                        currentCoroutineContext().ensureActive()
+                        val previous = item.previous
+                        val location = treeLocations[item.id]
+                        val parentChildren = location?.parentId?.let(directoryChildren::get)
+                        val audioDocId = if (location != null && DocumentsContract.isTreeUri(item.doc.uri)) {
+                            runCatching { DocumentsContract.getDocumentId(item.doc.uri) }.getOrNull()
+                        } else null
+                        val hasExistingCover = previous?.artworkUri?.let(::cachedCoverExists) == true
+                        val hasSidecarCandidate = !hasExistingCover && audioDocId != null && parentChildren != null &&
+                            selectArtworkChildren(audioDocId, parentChildren, true).isNotEmpty()
+                        val freshStamp = item.doc.stamp
+                        if (canReuseUnchangedTrack(
+                                previous = previous,
+                                savedStamp = item.savedStamp,
+                                freshStamp = freshStamp,
+                                hasValidCoverFile = hasExistingCover,
+                                hasEligibleSidecarCover = hasSidecarCandidate,
+                            )
+                        ) {
+                            val reused = previous!!.copy(playbackUri = item.doc.uri.toString())
+                            return@withPermit item to TrackRead(reused)
+                        }
+                        // Fast path when only a newly added sidecar cover needs to be attached to an unchanged file.
+                        if (previous != null && item.savedStamp != null && item.savedStamp == freshStamp &&
+                            previous.durationMs > 0L && hasSidecarCandidate
+                        ) {
+                            val sidecar = try {
+                                sidecarCoverThumbnail(item.id, item.doc.uri, requireNotNull(location), parentChildren, persistedSet)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                null
+                            }
+                            if (sidecar != null) {
+                                return@withPermit item to TrackRead(
+                                    previous.copy(artworkUri = sidecar, playbackUri = item.doc.uri.toString()),
+                                )
+                            }
+                        }
+                        val readResult = try {
+                            readTrack(
+                                doc = item.doc,
+                                id = item.id,
+                                previousTitle = previous?.title,
+                                treeLocation = location,
+                                preloadedChildren = parentChildren,
+                                persistedTreePermissions = persistedSet,
+                            )
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: SecurityException) {
+                            TrackRead(null, CatalogMetadataStats(permissionFailures = 1))
+                        } catch (_: IOException) {
+                            TrackRead(null, CatalogMetadataStats(readFailures = 1))
+                        } catch (_: RuntimeException) {
+                            TrackRead(null, CatalogMetadataStats(readFailures = 1))
+                        }
+                        item to readResult
+                    }
+                }
+            }.awaitAll()
+        }
+
+        for ((item, result) in results) {
+            currentCoroutineContext().ensureActive()
             stats += result.stats
             val track = result.track
             if (track == null) {
                 failed++
                 continue
             }
-            if (keepDocumentGrants && !keepGrant(uri)) {
+            if (keepDocumentGrants && !keepGrant(item.doc.uri)) {
                 unavailableGrant = true
                 stats += CatalogMetadataStats(permissionFailures = 1)
                 failed++
                 continue
             }
-            val previous = tracks[id]
+            val previous = tracks[item.id]
             // Keep an independently granted picker URI, but always enrich its tags.
-            val preserveManualUri = !keepDocumentGrants && id in manualIds && id !in unreadableManual &&
+            val preserveManualUri = !keepDocumentGrants && item.id in manualIds && item.id !in unreadableManual &&
                 previous?.playbackUri in persistedFiles
-            if (keepDocumentGrants) manualIds.add(id)
-            tracks[id] = mergeScannedMetadata(previous, track, preserveManualUri)
-            succeeded?.add(id)
+            if (keepDocumentGrants) manualIds.add(item.id)
+            tracks[item.id] = mergeScannedMetadata(previous, track, preserveManualUri)
+            item.doc.stamp?.let { fileStamps[item.id] = it }
+            succeeded?.add(item.id)
             added++
         }
         currentCoroutineContext().ensureActive()
@@ -274,22 +396,28 @@ class CatalogRepository(context: Context) {
     private data class TrackRead(val track: CatalogTrack?, val stats: CatalogMetadataStats = CatalogMetadataStats())
 
     private fun readTrack(
-        uri: Uri, id: String, previousTitle: String?, treeLocation: TreeLyricLocation? = null
+        doc: EnumeratedDoc,
+        id: String,
+        previousTitle: String?,
+        treeLocation: TreeLyricLocation? = null,
+        preloadedChildren: List<SidecarChild>? = null,
+        persistedTreePermissions: Set<String>? = null,
     ): TrackRead {
+        val uri = doc.uri
         var lookupIssue = false
         var readerIssue = false
         // Provider display-name queries are optional. A failing cursor must not hide readable audio.
         fun <T> optionalLookup(block: () -> T): T? = try { block() }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: RuntimeException) { lookupIssue = true; null }
-        val queriedName = optionalLookup {
+        val queriedName = doc.displayName ?: optionalLookup {
             resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
                 if (c.moveToFirst()) c.getStringOrNull(OpenableColumns.DISPLAY_NAME) else null
             }
         }
         if (queriedName == null) lookupIssue = true
         val name = queriedName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "音频"
-        val mime = optionalLookup { resolver.getType(uri) }
+        val mime = doc.mimeType ?: optionalLookup { resolver.getType(uri) }
         val extension = name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         if (!lookupIssue && mime?.startsWith("audio/") != true && extension !in allowedAudioExtensions) return TrackRead(null)
 
@@ -331,8 +459,7 @@ class CatalogRepository(context: Context) {
             catch (_: IOException) { readerIssue = true; null }
             catch (_: RuntimeException) { readerIssue = true; null }
 
-        val fallback = if (native.title == null || native.artist == null || native.album == null ||
-            native.durationMs <= 0 || nativeCover == null) {
+        val fallback = if (needsEmbeddedFallbackStream(platformAccepted, extension, native, nativeCover != null)) {
             try { resolver.openInputStream(uri)?.buffered()?.use(::readEmbeddedAudioTags) ?: throw IOException("No audio stream") }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (forbidden: SecurityException) {
@@ -348,7 +475,7 @@ class CatalogRepository(context: Context) {
             catch (_: IOException) { readerIssue = true; null }
             catch (_: RuntimeException) { readerIssue = true; null }
         val sidecarCover = if (embeddedCover == null && treeLocation != null) try {
-            sidecarCoverThumbnail(id, uri, treeLocation)
+            sidecarCoverThumbnail(id, uri, treeLocation, preloadedChildren, persistedTreePermissions)
         } catch (cancelled: CancellationException) { throw cancelled }
           catch (_: SecurityException) { readerIssue = true; null }
           catch (_: IOException) { readerIssue = true; null }
@@ -381,7 +508,7 @@ class CatalogRepository(context: Context) {
         val previous = now.tracks.firstOrNull { it.id == trackId } ?: return@locked null
         val uri = previous.playbackUri?.let(Uri::parse) ?: return@locked null
         val treeLocation = roots.values.firstNotNullOfOrNull { it.lyricLocations[trackId] }
-        val verified = try { readTrack(uri, trackId, previous.title, treeLocation).track }
+        val verified = try { readTrack(EnumeratedDoc(uri), trackId, previous.title, treeLocation).track }
             catch (cancelled: CancellationException) { throw cancelled }
             catch (_: IOException) { null }
             catch (_: RuntimeException) { null } ?: return@locked null
@@ -392,14 +519,23 @@ class CatalogRepository(context: Context) {
         now.copy(tracks = now.tracks.map { dropMissingCachedCover(if (it.id == trackId) next else it, ::cachedCoverExists) }).also(::write)
     }
 
-    private suspend fun enumerateTree(tree: Uri, lyricLocations: MutableMap<String, TreeLyricLocation>): List<Uri> {
-        val result = ArrayList<Uri>()
+    private suspend fun enumerateTree(
+        tree: Uri,
+        lyricLocations: MutableMap<String, TreeLyricLocation>,
+        directoryChildren: MutableMap<String, List<SidecarChild>>,
+    ): List<EnumeratedDoc> {
+        val result = ArrayList<EnumeratedDoc>()
         val pending = ArrayDeque<String>()
         val seen = HashSet<String>()
         pending.add(DocumentsContract.getTreeDocumentId(tree))
         var visited = 0
-        val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
         while (pending.isNotEmpty() && result.size < MAX_TRACKS && visited < MAX_TREE_ROWS) {
             currentCoroutineContext().ensureActive()
             val id = pending.removeFirst()
@@ -407,24 +543,44 @@ class CatalogRepository(context: Context) {
             val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
             val childrenCursor = resolver.query(children, columns, null, null, null)
                 ?: throw IOException("No folder listing from documents provider")
+            val dirEntries = ArrayList<SidecarChild>()
+            var dirExceededSidecarLimit = false
             childrenCursor.use { cursor ->
+                val idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
                 while (cursor.moveToNext() && result.size < MAX_TRACKS && visited < MAX_TREE_ROWS) {
                     visited++
                     if (visited % 64 == 0) currentCoroutineContext().ensureActive()
-                    val child = cursor.getStringOrNull(DocumentsContract.Document.COLUMN_DOCUMENT_ID) ?: continue
-                    val type = cursor.getStringOrNull(DocumentsContract.Document.COLUMN_MIME_TYPE).orEmpty()
-                    val extension = cursor.getStringOrNull(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                        ?.substringAfterLast('.', "")?.lowercase(Locale.ROOT).orEmpty()
-                    if (type == DocumentsContract.Document.MIME_TYPE_DIR) pending.add(child)
+                    val child = if (idCol >= 0 && !cursor.isNull(idCol)) cursor.getString(idCol) else null
+                    if (child == null) continue
+                    val type = if (mimeCol >= 0 && !cursor.isNull(mimeCol)) cursor.getString(mimeCol).orEmpty() else ""
+                    val displayName = if (nameCol >= 0 && !cursor.isNull(nameCol)) cursor.getString(nameCol) else null
+                    val isDir = type == DocumentsContract.Document.MIME_TYPE_DIR
+                    if (!dirExceededSidecarLimit && displayName != null) {
+                        if (dirEntries.size >= MAX_SIDECAR_CHILDREN) {
+                            dirExceededSidecarLimit = true
+                            dirEntries.clear()
+                        } else {
+                            dirEntries += SidecarChild(child, displayName, isDir)
+                        }
+                    }
+                    val extension = displayName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT).orEmpty()
+                    if (isDir) pending.add(child)
                     else if (type.startsWith("audio/") || extension in allowedAudioExtensions) {
                         val document = DocumentsContract.buildDocumentUriUsingTree(tree, child)
-                        result.add(document)
+                        val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else null
+                        val modified = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else null
+                        result.add(EnumeratedDoc(document, displayName, type.ifBlank { null }, size, modified, id))
                         lyricLocations[stableId(document)] = TreeLyricLocation(document.toString(), id)
                     }
                 }
             }
+            if (!dirExceededSidecarLimit) directoryChildren[id] = dirEntries
         }
-        return result.distinct()
+        return result.distinctBy { it.uri }
     }
 
     private fun coverThumbnail(id: String, readEmbedded: () -> ByteArray?): String? {
@@ -461,37 +617,53 @@ class CatalogRepository(context: Context) {
         return Uri.fromFile(file).toString()
     }
 
-    private fun sidecarCoverThumbnail(id: String, audio: Uri, indexed: TreeLyricLocation): String? {
+    private fun sidecarCoverThumbnail(
+        id: String,
+        audio: Uri,
+        indexed: TreeLyricLocation,
+        preloadedChildren: List<SidecarChild>? = null,
+        persistedTreePermissions: Set<String>? = null,
+    ): String? {
         if (indexed.documentUri != audio.toString() || audio.scheme != ContentResolver.SCHEME_CONTENT ||
             !DocumentsContract.isTreeUri(audio)) return null
         val authority = audio.authority ?: return null
         val treeId = DocumentsContract.getTreeDocumentId(audio)
         val tree = DocumentsContract.buildTreeDocumentUri(authority, treeId)
-        val hasTreeReadPermission = resolver.persistedUriPermissions.any {
-            it.isReadPermission && it.uri == tree
+        val hasTreeReadPermission = if (persistedTreePermissions != null) {
+            tree.toString() in persistedTreePermissions
+        } else {
+            resolver.persistedUriPermissions.any { it.isReadPermission && it.uri == tree }
         }
         if (!hasTreeReadPermission) return null
 
         val audioId = DocumentsContract.getDocumentId(audio)
-        val children = ArrayList<SidecarChild>()
-        var exceededLimit = false
-        val cursor = resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, indexed.parentId),
-            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE),
-            null, null, null) ?: return null
-        cursor.use {
-            while (it.moveToNext()) {
-                if (it.position >= MAX_SIDECAR_CHILDREN) {
-                    exceededLimit = true
-                    break
+        val children = preloadedChildren ?: run {
+            val loaded = ArrayList<SidecarChild>()
+            var exceededLimit = false
+            val cursor = resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, indexed.parentId),
+                arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE),
+                null, null, null) ?: return null
+            cursor.use {
+                val idCol = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = it.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                if (idCol < 0 || nameCol < 0) return null
+                while (it.moveToNext()) {
+                    if (it.position >= MAX_SIDECAR_CHILDREN) {
+                        exceededLimit = true
+                        break
+                    }
+                    val childId = if (!it.isNull(idCol)) it.getString(idCol) else null
+                    val name = if (!it.isNull(nameCol)) it.getString(nameCol) else null
+                    if (childId == null || name == null) continue
+                    val mime = if (mimeCol >= 0 && !it.isNull(mimeCol)) it.getString(mimeCol) else null
+                    loaded += SidecarChild(childId, name, mime == DocumentsContract.Document.MIME_TYPE_DIR)
                 }
-                val childId = it.getString(0) ?: continue
-                val name = it.getString(1) ?: continue
-                children += SidecarChild(childId, name,
-                    it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
             }
+            if (exceededLimit) return null
+            loaded
         }
-        if (exceededLimit) return null
 
         for (sidecar in selectArtworkChildren(audioId, children, hasTreeReadPermission)) {
             val sidecarUri = DocumentsContract.buildDocumentUriUsingTree(tree, sidecar.id)
@@ -578,6 +750,9 @@ class CatalogRepository(context: Context) {
             CatalogSnapshot(List(tracks.length().coerceAtMost(MAX_TRACKS)) { index ->
                 val track = tracks.getJSONObject(index)
                 val id = track.getString("id")
+                val size = track.optLong("size", -1L)
+                val modified = track.optLong("modified", -1L)
+                if (size > 0L && modified > 0L) fileStamps[id] = TrackFileStamp(size, modified)
                 val cover = coverFile(id.takeIf { it.matches(SAFE_ID) } ?: "missing")
                 CatalogTrack(id, track.getString("title"), track.getString("artist"), track.getString("album"),
                     track.getLong("durationMs"), if (cover.isFile) Uri.fromFile(cover).toString() else null,
@@ -591,9 +766,13 @@ class CatalogRepository(context: Context) {
     private fun write(snapshot: CatalogSnapshot) {
         val array = JSONArray()
         for (track in snapshot.tracks) {
-            array.put(JSONObject().put("id", track.id).put("title", track.title)
+            val row = JSONObject().put("id", track.id).put("title", track.title)
                 .put("artist", track.artist).put("album", track.album)
-                .put("durationMs", track.durationMs).put("source", track.playbackUri))
+                .put("durationMs", track.durationMs).put("source", track.playbackUri)
+            fileStamps[track.id]?.let { stamp ->
+                row.put("size", stamp.sizeBytes).put("modified", stamp.lastModifiedMs)
+            }
+            array.put(row)
         }
         val rootsJson = JSONArray()
         for ((id, root) in roots) rootsJson.put(JSONObject().put("id", id).put("uri", root.uri)
@@ -632,10 +811,43 @@ class CatalogRepository(context: Context) {
     private companion object {
         val SAFE_ID = Regex("saf:[0-9a-f]{64}")
         const val COVER_EDGE = 256
+        const val SCAN_CONCURRENCY = 5
         const val MAX_TRACKS = 10_000
         const val MAX_TREE_ROWS = 25_000
         const val MAX_SIDECAR_CHILDREN = 10_000
         const val MAX_DECODE_PIXELS = 64_000_000L
         const val MAX_CACHE_BYTES = 64L * 1024 * 1024
+    }
+}
+
+internal data class TrackFileStamp(val sizeBytes: Long, val lastModifiedMs: Long)
+
+internal fun canReuseUnchangedTrack(
+    previous: CatalogTrack?,
+    savedStamp: TrackFileStamp?,
+    freshStamp: TrackFileStamp?,
+    hasValidCoverFile: Boolean,
+    hasEligibleSidecarCover: Boolean,
+): Boolean {
+    if (previous == null || savedStamp == null || freshStamp == null || savedStamp != freshStamp) return false
+    if (previous.durationMs <= 0L) return false
+    if (hasEligibleSidecarCover && !hasValidCoverFile) return false
+    return true
+}
+
+internal fun needsEmbeddedFallbackStream(
+    platformAccepted: Boolean,
+    extension: String,
+    native: EmbeddedAudioTags,
+    hasCover: Boolean,
+): Boolean {
+    if (!platformAccepted) return true
+    return when (extension.lowercase(Locale.ROOT)) {
+        "mp3", "flac", "ogg", "opus" ->
+            native.title == null || native.artist == null || native.album == null ||
+                native.durationMs <= 0L || !hasCover
+        "wav" ->
+            native.title == null || native.artist == null || native.album == null
+        else -> false
     }
 }

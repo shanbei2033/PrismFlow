@@ -1,6 +1,27 @@
-# PrismFlow v10｜交给下一位开发者
+# PrismFlow v18｜当前交接摘要（2026-12-20）
 
-> v15 重试预算、Portrait backoff、隐私字段与 APK 指纹见 [docs/V15-ONLINE-MATERIALS-RETRY.md](docs/V15-ONLINE-MATERIALS-RETRY.md)；v14 设备交接步骤见 [docs/V14-ONLINE-MATERIALS-QA.md](docs/V14-ONLINE-MATERIALS-QA.md)，v13 历史说明见 [docs/V13-ONLINE-MATERIALS-QA.md](docs/V13-ONLINE-MATERIALS-QA.md)。
+> 本 worktree（`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers`，分支 `shanbei2033/prismflow-sidecar-covers`，并已快进同步至主线 `main` / `origin/main`）包含全部最新源码与构建产物。更早的 v15/v14/v13 文档见 [docs/V15-ONLINE-MATERIALS-RETRY.md](docs/V15-ONLINE-MATERIALS-RETRY.md)、[docs/V14-ONLINE-MATERIALS-QA.md](docs/V14-ONLINE-MATERIALS-QA.md)、[docs/V13-ONLINE-MATERIALS-QA.md](docs/V13-ONLINE-MATERIALS-QA.md)。
+
+- **当前版本与主线状态**：`versionCode = 18`（`0.1.0-prismflow-internal.18`），基于 v17 提交 `e92ae61`；全部 v18 改动已整理提交并推送至 GitHub（主线 `origin/main` 与开发分支 `origin/shanbei2033/prismflow-sidecar-covers` 同步指向本次 v18 提交）。
+- **最新 `localtest` APK**：`app/build/outputs/apk/localtest/app-localtest.apk`（`41,906,694` bytes，SHA-256：`60C53E74A74595CD95D0D61709CA00059F252306522493CE8147A715977CE2C1`）。
+- **测试状态**：`:app:testDebugUnitTest` + `:app:assembleLocaltest` 全量通过（**219 项测试，0 失败、0 错误、1 项可选跳过**，0 编译警告）。
+- **本轮主要改动**：
+  1. **歌曲元数据/封面补齐提速、跨源共识消歧与 CN 优化**（`TitleMetadataPolicy.kt`、`TitleMetadataRepository.kt`、`MetadataQueuePolicy.kt`、`MainActivity.kt`）：
+     - 新增 Apple iTunes 官方公开源（HK/TW/US，`mzstatic.com` 600/1200px），`NetEase + ITunes` 首波并发竞速 + `MusicBrainz/Deezer/TheAudioDB` 二波回退；5 Worker 并发补齐 + 320ms 防抖落盘 + 会话专辑封面缓存；修复 `mbGate` 持锁与 Deezer 大陆空列表降级。
+     - **多源共识消歧**：无艺人标签曲目（如 `Avicii - Levels`，3:21）在 ≥2 个独立源同时命中同一艺人且时长吻合（≤3.5s）而竞争艺人仅单源出现时自动采信共识艺人（单源同名歧义仍保持保守不误填）。
+     - **文件名与后缀增强**：修复 `splitDashArtistTitle` 对 `Avicii - Levels - Radio Edit` 多横杠误判，支持紧连横杠 `Avicii-Levels` 及 `Original Version / Extended Mix / Club Mix / Radio Mix` 后缀清洗、多层中英括号清洗、繁简归并、中英混写别名匹配；Media3 补获迟到 `durationMs` 或手动选封面后自动清掉 `NO_MATCH_COOLDOWN` 并重触发补齐。
+  2. **本地曲库扫描加速与 WAV ID3v2 支持**（`CatalogRepository.kt`、`EmbeddedAudioTags.kt`）：5 路有界并发扫描；`enumerateTree()` 一次拉齐 SAF 元信息消除每文件 2 次冗余 IPC；内存预索引父目录子项消除外置封面 $O(N^2)$ 目录扫描；`catalog-v1.json` 持久化 `(size, modified)` 增量跳过未改动文件；裁剪 `m4a/aac/wma` 及已提标签 WAV 的无效二次流读取；`EmbeddedAudioTags.readWave()` 新增 RIFF `"id3 "` / `"ID3 "` 块解析提取 WAV 内嵌标题/艺人/专辑与封面；清理 `CatalogRepository.kt:314` 编译警告。
+  3. **艺人头像修复与 QQ 音乐新源接入**（`ArtistPortraitRepository.kt`、`PublicArtwork.kt`、`PrismArtistGrid.kt`）：新增 QQ 音乐官方艺人头像源（`smartbox_new.fcg` + `y.gtimg.cn` 500×500，过滤 `_0.jpg` 占位图）；先过滤占位/空头像再计数、支持同名主艺人权重消歧及高权重官方 `trans`/`CJK 核心`/`alias` 覆盖 1～3 专辑假同名（带反垃圾守卫）、补齐空格紧凑/繁简/双语括号匹配；将 `PrismArtistGrid` 状态与在途任务提升到顶层防滚动打断/闪回，右上角刷新重置退避并覆盖全部可见艺人。
+  4. **Full Play 歌词视觉层级与滑动过渡优化**（`PrismFullPlay.kt`、`PrismWordLyric.kt`、`PrismFullPlayContrast.kt`、`PrismFullPlayContrastTest.kt`）：未播放/非当前歌词改为柔和模糊冷灰（46% 透明，API 31+ 渐进景深模糊 `2.1dp`/`3.0dp`，手动拖动浏览时自动去模糊提亮方便点击跳转），当前句保持 100% 纯白无模糊高光与微幅放大，逐字歌词未唱底色柔化，列表上下边缘添加平滑淡出遮罩；移除歌词页内 90% 黑底“硬切墙”，改为 `HorizontalPager` 底层全屏连续动态压暗层（歌词 50% / 队列 38%）+ 页面平滑缩放/透明度/微视差与顶部三点指示器。
+  5. **全量代码审计与歌词/播放修复**：修复 Android ICU4C 正则冷启动闪退；修复网易云已知艺人时支持原曲名匹配带逐字 YRC 的 `(Radio Edit)` 等软后缀版本（防 Live/Remix 串版）及 LRCLIB 已知时长同艺人重制版误报 `AMBIGUOUS`；修复 AMLL/Unison/本地解析、播放/电台/歌单/缓存与 AmbientArt 渲染多处 Bug。
+- **防踩坑提醒（给后续 AI / 开发者的硬性约束）**：
+  1. **Android ICU4C 正则语法比桌面 JVM 严格**：Android ART 使用 ICU4C 正则引擎，**禁止在字符类外出现未转义的 `}` / `{` / `]`**（必须写 `\{[^}]*\}`），也**禁止使用 JVM 专有 `\p{IsHan}` 等脚本类**（改用显式 Unicode 区间 `\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff`）。桌面 JVM 跑 `:app:testDebugUnitTest` 会放行，但 Android 启动触发 `<clinit>` 会抛 `PatternSyntaxException` → `ExceptionInInitializerError` 导致**打开即闪退**。
+  2. **AOSP `JSONObject.optString` 会把 JSON `null` 转成字面量 `"null"`**：解析可选字符串字段统一使用 `optNonNullString()` 或 `opt(key) as? String`。
+  3. **工作区与设备保护**：`F:\Project\PrismFlow` 处于历史分支 `work/v11-enrichment-artwork`，切勿覆盖或混淆；覆盖安装请用同签名 APK 执行 `adb install -r`，不要卸载或清数据。
+
+---
+
+# PrismFlow v10｜交给下一位开发者（历史文档）
 
 **接手入口：** [shanbei2033/PrismFlow · handoff/prismflow-v10](https://github.com/shanbei2033/PrismFlow/tree/handoff/prismflow-v10)，私人内测版，2026-12-17。先核对应用源码，再复现首次冷启动和联网问题。不要从旧版 APK 或默认分支猜测当前实现。
 

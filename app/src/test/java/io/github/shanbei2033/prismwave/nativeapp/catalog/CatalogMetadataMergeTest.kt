@@ -32,4 +32,26 @@ class CatalogMetadataMergeTest {
         }
         check(repaired == 10)
     }
+
+    @Test fun unchangedTrackReuseAndFallbackStreamRulesPreventRedundantIo() {
+        val track = CatalogTrack("saf:1", "Title", "Artist", "Album", 180_000L, "file:///cache/1.jpg", "content://tree/1")
+        val stamp = TrackFileStamp(sizeBytes = 5_000_000L, lastModifiedMs = 1_700_000_000_000L)
+        check(canReuseUnchangedTrack(track, stamp, stamp, hasValidCoverFile = true, hasEligibleSidecarCover = false))
+        check(!canReuseUnchangedTrack(track, stamp, stamp.copy(lastModifiedMs = stamp.lastModifiedMs + 1), hasValidCoverFile = true, hasEligibleSidecarCover = false))
+        check(!canReuseUnchangedTrack(track.copy(durationMs = 0L), stamp, stamp, hasValidCoverFile = true, hasEligibleSidecarCover = false))
+        check(!canReuseUnchangedTrack(track.copy(artworkUri = null), stamp, stamp, hasValidCoverFile = false, hasEligibleSidecarCover = true))
+        check(canReuseUnchangedTrack(track.copy(artworkUri = null), stamp, stamp, hasValidCoverFile = false, hasEligibleSidecarCover = false))
+
+        val fullTags = EmbeddedAudioTags("T", "A", "B", 180_000L)
+        // M4A/AAC never need the ID3/FLAC/OGG/WAV stream parser when platform retriever succeeded
+        check(!needsEmbeddedFallbackStream(platformAccepted = true, extension = "m4a", native = EmbeddedAudioTags(), hasCover = false))
+        // WAV with text tags never needs 32MB RIFF stream scan just for missing cover
+        check(!needsEmbeddedFallbackStream(platformAccepted = true, extension = "wav", native = fullTags, hasCover = false))
+        // WAV missing artist still runs RIFF INFO fallback
+        check(needsEmbeddedFallbackStream(platformAccepted = true, extension = "wav", native = fullTags.copy(artist = null), hasCover = false))
+        // FLAC missing cover still checks embedded Vorbis/FLAC picture block
+        check(needsEmbeddedFallbackStream(platformAccepted = true, extension = "flac", native = fullTags, hasCover = false))
+        // Complete FLAC skips fallback stream completely
+        check(!needsEmbeddedFallbackStream(platformAccepted = true, extension = "flac", native = fullTags, hasCover = true))
+    }
 }

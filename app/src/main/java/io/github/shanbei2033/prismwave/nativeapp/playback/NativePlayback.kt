@@ -41,6 +41,9 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
 
     private val listener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
+            if (player.playerError == null && (player.isPlaying || player.playbackState == Player.STATE_READY)) {
+                message = null
+            }
             publish(rebuildQueue = events.contains(Player.EVENT_TIMELINE_CHANGED) ||
                 events.contains(Player.EVENT_MEDIA_METADATA_CHANGED) ||
                 events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION))
@@ -114,6 +117,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     fun replaceQueue(tracks: List<PlaybackTrack>, startIndex: Int = 0, play: Boolean = true) = command { player ->
         message = null
         if (tracks.isEmpty()) {
+            if (NativeStation.state.value.active) NativeStation.controller?.dismissForNewQueue()
             player.pause()
             player.clearMediaItems()
             knownTracks.clear()
@@ -186,6 +190,10 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
         }
         message = null
         knownTracks[track.id] = track
+        if (NativeStation.state.value.active) {
+            NativeStation.controller?.appendAfterStation(listOf(track.toMediaItem()))
+            return@command
+        }
         // A previously cleared/ended timeline may retain playWhenReady=true.
         // Appending to an empty/stopped queue is not an implicit playback command.
         if (player.mediaItemCount == 0 || player.playbackState == Player.STATE_ENDED) player.pause()
@@ -197,7 +205,8 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
         if (player.mediaItemCount == 0) return@command
         message = null
         if (player.playWhenReady && player.playbackState != Player.STATE_ENDED && player.playerError == null) {
-            player.pause()
+            if (NativeStation.state.value.active) NativeStation.controller?.stop()
+            else player.pause()
         } else {
             when (player.playbackState) {
                 Player.STATE_IDLE -> player.prepare()
@@ -213,6 +222,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
             message = null
             // Explicit Previous must reach the previous song, not restart a >3s current track.
             player.seekToPreviousMediaItem()
+            if (player.playbackState == Player.STATE_IDLE) player.prepare()
             publish()
         }
     }
@@ -221,6 +231,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
         if (nextTarget(player) != null) {
             message = null
             player.seekToNextMediaItem()
+            if (player.playbackState == Player.STATE_IDLE) player.prepare()
             publish()
         }
     }
@@ -234,6 +245,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
         else distinctQueueNeighbor(player.currentMediaItemIndex, player.nextMediaItemIndex, player.mediaItemCount)
 
     fun seekTo(positionMs: Long) = command { player ->
+        if (NativeStation.state.value.active) return@command
         if (player.mediaItemCount == 0 || !player.isCurrentMediaItemSeekable) return@command
         val requested = positionMs.coerceAtLeast(0L)
         player.seekTo(player.duration.takeIf { it > 0L }?.let { requested.coerceAtMost(it) } ?: requested)
@@ -255,9 +267,13 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     }
 
     // Kept until all legacy UI entry points use the unified command.
-    fun setShuffle(enabled: Boolean) = command { it.shuffleModeEnabled = enabled }
+    fun setShuffle(enabled: Boolean) = command {
+        if (NativeStation.state.value.active) return@command
+        it.shuffleModeEnabled = enabled
+    }
 
     fun cycleRepeat() = command {
+        if (NativeStation.state.value.active) return@command
         it.repeatMode = when (it.repeatMode) {
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
@@ -266,15 +282,26 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     }
 
     fun removeAt(index: Int) = command {
+        message = null
+        if (NativeStation.state.value.active) {
+            if (index == 0) NativeStation.controller?.stop()
+            return@command
+        }
         if (index in 0 until it.mediaItemCount) it.removeMediaItem(index)
     }
 
     fun move(from: Int, to: Int) = command {
+        if (NativeStation.state.value.active) return@command
         if (from in 0 until it.mediaItemCount && to in 0 until it.mediaItemCount && from != to)
             it.moveMediaItem(from, to)
     }
 
     fun stop() = command { player ->
+        if (NativeStation.state.value.active) {
+            NativeStation.controller?.stop()
+            publish()
+            return@command
+        }
         player.pause()
         player.stop()
         publish()

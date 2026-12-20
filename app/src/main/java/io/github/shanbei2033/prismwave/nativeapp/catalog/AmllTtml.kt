@@ -74,10 +74,10 @@ internal fun parseAmllTtml(xml: String): AmllText? {
                 "span" -> if (paragraph > 0 && token == -1) {
                     val first = amllMillis(attrs.getValue("begin"))
                     val last = amllMillis(attrs.getValue("end"))
-                    if (first != null && last != null && last > first) {
+                    if (first != null && last != null && last >= first) {
                         token = depth
                         start = first
-                        end = last
+                        end = maxOf(last, first + 10L)
                         pos = text.length
                     }
                 }
@@ -109,7 +109,14 @@ internal fun parseAmllTtml(xml: String): AmllText? {
                 val first = begin ?: words.firstOrNull()?.startMs
                 if (first != null && text.isNotBlank()) {
                     if (lines.size >= 2000) throw SAXException("Too many lyric lines")
-                    if (words.isNotEmpty()) words[words.lastIndex] = words.last().let { it.copy(text = it.text.trimEnd()) }
+                    while (words.isNotEmpty()) {
+                        val trimmed = words.last().text.trimEnd()
+                        if (trimmed.isEmpty()) words.removeAt(words.lastIndex)
+                        else {
+                            words[words.lastIndex] = words.last().copy(text = trimmed)
+                            break
+                        }
+                    }
                     val row = TimedLyric(first, text.toString().trim(), words.toList())
                     lines += if (plain || !row.hasWordTiming) row.copy(words = emptyList()) else row
                 }

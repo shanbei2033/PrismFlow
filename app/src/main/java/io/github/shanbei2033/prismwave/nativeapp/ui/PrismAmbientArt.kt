@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import coil.imageLoader
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import java.io.File
@@ -35,12 +36,13 @@ private val paletteCache = LruCache<String,PrismPalette>(64)
 @Composable
 internal fun rememberPrismPalette(uri: String?, identity: String, retainDuringLoad: Boolean = false): State<PrismPalette> {
     val context = LocalContext.current.applicationContext
+    val online = LocalArtworkOnline.current
     val fallback = remember(identity) { identityPalette(identity) }
-    return produceState(fallback, uri, identity, retainDuringLoad) {
+    return produceState(fallback, uri, identity, retainDuringLoad, online) {
         if (!retainDuringLoad || uri.isNullOrBlank()) value = fallback
         if (uri.isNullOrBlank()) return@produceState
         val parsed = Uri.parse(uri)
-        val localFile = parsed.path?.takeIf { parsed.scheme == "file" }?.let(::File)
+        val localFile = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
         var observedKey: String? = null
         var attempt = 0
         val retries = longArrayOf(400L, 1_100L)
@@ -58,18 +60,25 @@ internal fun rememberPrismPalette(uri: String?, identity: String, retainDuringLo
                 val result = paletteCache.get(key) ?: withTimeoutOrNull(6_500L) {
                     withContext(Dispatchers.IO) {
                         runCatching {
+                            val ownBitmap = localFile != null
                             val bitmap = if (localFile != null) decodeSmallPaletteBitmap(localFile)
                                 else {
                                     val request = ImageRequest.Builder(context).data(parsed)
-                                        .size(64, 64).allowHardware(false).build()
+                                        .size(64, 64).allowHardware(false)
+                                        .networkCachePolicy(if (online) CachePolicy.ENABLED else CachePolicy.DISABLED)
+                                        .build()
                                     (context.imageLoader.execute(request) as? SuccessResult)
                                         ?.drawable?.toBitmap(64, 64, Bitmap.Config.ARGB_8888)
                                 } ?: return@runCatching null
-                            val width = bitmap.width
-                            val height = bitmap.height
-                            val pixels = IntArray(width * height)
-                            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-                            extractPalette(width, height, pixels, key).also { paletteCache.put(key, it) }
+                            try {
+                                val width = bitmap.width
+                                val height = bitmap.height
+                                val pixels = IntArray(width * height)
+                                bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+                                extractPalette(width, height, pixels, key).also { paletteCache.put(key, it) }
+                            } finally {
+                                if (ownBitmap) bitmap.recycle()
+                            }
                         }.getOrElse { error ->
                             if (error is CancellationException) throw error
                             null

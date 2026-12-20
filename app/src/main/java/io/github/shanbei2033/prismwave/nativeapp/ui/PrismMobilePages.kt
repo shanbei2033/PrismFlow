@@ -369,9 +369,10 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
     val local = remember(state.library,query) { if (query.isBlank()) emptyList() else state.library.filter { it.matches(query.trim()) } }
     val online = if (state.onlineEnabled && submitted.isNotBlank() && submitted == query.trim()) state.onlineSearch else emptyList()
     val localOrder=remember(local){local.playContextIds()}; val onlineOrder=remember(online){online.playContextIds()}
+    PrismVisibleEnrichment(remember(local) { local.take(12).map(PrismTrack::id) }, action)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item("search-title") { PageTitle(tr("搜索","Search"),back=back) }
-        item("search-field") { PrismSearchField(query, { query = it }, tr("歌曲、艺人或专辑", "Songs, artists, or albums")) {
+        item("search-field") { PrismSearchField(query, { query = it; submitted = "" }, tr("歌曲、艺人或专辑", "Songs, artists, or albums")) {
             submitted = query.trim()
             if (submitted.isNotBlank()) action(PrismAction.Search(submitted))
         } }
@@ -423,15 +424,29 @@ internal fun InlineState(title: String, detail: String, glyph: Glyph, button: St
 
 @Composable
 internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp, action: (PrismAction) -> Unit,
-    menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit, playlist: PrismPlaylist? = null, showInformationBadge: Boolean = true) {
+    menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit, playlist: PrismPlaylist? = null, showInformationBadge: Boolean = true,
+    currentTrackId: String? = null, enrichThisViewport: Boolean = true) {
     var options by remember { mutableStateOf(false) }
     var rename by remember { mutableStateOf(false) }
     var delete by remember { mutableStateOf(false) }
     var editCollage by rememberSaveable { mutableStateOf(false) }
+    var trackOptionsTarget by remember { mutableStateOf<Pair<Int, PrismTrack>?>(null) }
     val playable = tracks.filter { it.isPlayable }
     val order = remember(tracks) { tracks.playContextIds() }
-    val relatedCover = tracks.firstOrNull()?.artworkUri
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+    val relatedCover = tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
+    val listState = rememberLazyListState()
+    val visibleLocalIds by remember(listState, tracks) {
+        derivedStateOf {
+            val byId = tracks.associateBy(PrismTrack::id)
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                val rawKey = info.key as? String ?: return@mapNotNull null
+                val trackId = rawKey.substringAfter("track:", "")
+                trackId.takeIf { it.isNotEmpty() && byId[it]?.isLocal == true }
+            }
+        }
+    }
+    if (enrichThisViewport) PrismVisibleEnrichment(visibleLocalIds, action)
+    LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item("track-page-title") {
             PageTitle(title, tr(tracks.size.toString()+" 首歌曲", tracks.size.toString()+" tracks"), back) {
                 if (playlist != null && !playlist.isSystem) IconTap(Glyph.More, tr("歌单选项", "Playlist options")) { options = true }
@@ -443,17 +458,19 @@ internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp,
         if (tracks.isEmpty()) item("track-page-empty") {
             InlineState(tr("暂无曲目", "No tracks yet"), tr("这里还没有可显示的歌曲。", "There are no songs here yet."), Glyph.Music)
         }
-        itemsIndexed(tracks, key = { index, track -> index.toString() + ":" + track.id }) { index, track ->
-            if (playlist == null || playlist.isSystem) PrismTrackRow(track, false, action, menu, order, relatedCover, showInformationBadge)
-            else {
-                var trackOptions by remember { mutableStateOf(false) }
-                PrismTrackRow(track, false, action, { trackOptions=true }, order, relatedCover)
-                if (trackOptions) PrismSimpleSheet(tr("曲目选项","Track options"), { trackOptions = false }) {
-                    if (index > 0) OptionRow(Glyph.Prev,tr("上移一位","Move up")) { trackOptions=false; action(PrismAction.MovePlaylistTrack(playlist.id,index,index-1)) }
-                    if (index + 1 < tracks.size) OptionRow(Glyph.Next,tr("下移一位","Move down")) { trackOptions=false; action(PrismAction.MovePlaylistTrack(playlist.id,index,index+1)) }
-                    OptionRow(Glyph.Trash,tr("从歌单移除","Remove from playlist")) { trackOptions=false; action(PrismAction.RemoveFromPlaylist(playlist.id,track.id)) }
-                    OptionRow(Glyph.More,tr("更多选项","More options")) { trackOptions=false; menu(PrismTrackMenuRequest(track,order)) }
-                }
+        itemsIndexed(tracks, key = { _, track -> "track:" + track.id }) { index, track ->
+            val selected = currentTrackId != null && track.id == currentTrackId
+            if (playlist == null || playlist.isSystem) PrismTrackRow(track, selected, action, menu, order, relatedCover, showInformationBadge)
+            else PrismTrackRow(track, selected, action, { trackOptionsTarget = index to track }, order, relatedCover, showInformationBadge)
+        }
+    }
+    trackOptionsTarget?.let { (index, track) ->
+        if (playlist != null && !playlist.isSystem) {
+            PrismSimpleSheet(tr("曲目选项","Track options"), { trackOptionsTarget = null }) {
+                if (index > 0) OptionRow(Glyph.Prev,tr("上移一位","Move up")) { trackOptionsTarget = null; action(PrismAction.MovePlaylistTrack(playlist.id,index,index-1)) }
+                if (index + 1 < tracks.size) OptionRow(Glyph.Next,tr("下移一位","Move down")) { trackOptionsTarget = null; action(PrismAction.MovePlaylistTrack(playlist.id,index,index+1)) }
+                OptionRow(Glyph.Trash,tr("从歌单移除","Remove from playlist")) { trackOptionsTarget = null; action(PrismAction.RemoveFromPlaylist(playlist.id,track.id)) }
+                OptionRow(Glyph.More,tr("更多选项","More options")) { trackOptionsTarget = null; menu(PrismTrackMenuRequest(track,order)) }
             }
         }
     }
@@ -480,16 +497,17 @@ internal const val FavoritePlaylistId="prismwave-builtin:favorites"
 @Composable
 internal fun builtInFavorites(state: PrismUiState): PrismPlaylist {
     val tracks=remember(state.library){state.library.filter { it.isFavorite }.distinctBy{it.id}}
-    return PrismPlaylist(FavoritePlaylistId,tr("我最爱的","My Favorites"),tracks.size,tracks.firstOrNull()?.artworkUri,
+    val cover = tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
+    return PrismPlaylist(FavoritePlaylistId,tr("我最爱的","My Favorites"),tracks.size,cover,
         tracks,isSystem=true)
 }
 
 @Composable
 internal fun PrismPlaylists(state: PrismUiState, favorite: PrismPlaylist, bottom: Dp, action: (PrismAction) -> Unit, onSelect: (String) -> Unit) {
     var create by remember { mutableStateOf(false) }
-    var context by remember { mutableStateOf<PrismPlaylist?>(null) }
-    var rename by remember { mutableStateOf<PrismPlaylist?>(null) }
-    var delete by remember { mutableStateOf<PrismPlaylist?>(null) }
+    var contextId by rememberSaveable { mutableStateOf<String?>(null) }
+    var renameId by rememberSaveable { mutableStateOf<String?>(null) }
+    var deleteId by rememberSaveable { mutableStateOf<String?>(null) }
     var collageTarget by rememberSaveable { mutableStateOf<String?>(null) }
     val collections=remember(state.playlists,favorite) {
         listOf(favorite)+state.playlists.filterNot{it.id==FavoritePlaylistId || it.isSystem}
@@ -506,15 +524,15 @@ internal fun PrismPlaylists(state: PrismUiState, favorite: PrismPlaylist, bottom
             }
         }
         gridItems(collections,key={it.id}){ playlist ->
-            PlaylistCard(playlist,onOpen={onSelect(playlist.id)},onLongClick={context=playlist})
+            PlaylistCard(playlist,onOpen={onSelect(playlist.id)},onLongClick={contextId=playlist.id})
         }
     }
-    context?.let { item -> PrismSimpleSheet(tr("歌单选项","Playlist options"),{context=null}) {
-        OptionRow(Glyph.Play,tr("播放全部","Play all"),enabled=item.tracks.any{it.isPlayable}) {context=null;action(PrismAction.PlayAll(item.tracks.filter{it.isPlayable}))}
+    collections.firstOrNull { it.id == contextId }?.let { item -> PrismSimpleSheet(tr("歌单选项","Playlist options"),{contextId=null}) {
+        OptionRow(Glyph.Play,tr("播放全部","Play all"),enabled=item.tracks.any{it.isPlayable}) {contextId=null;action(PrismAction.PlayAll(item.tracks.filter{it.isPlayable}))}
         if(!item.isSystem) {
-            OptionRow(Glyph.Album,tr("设置四宫格封面","Set four-cover collage"),enabled=canEditCollage(item)) {context=null;collageTarget=item.id}
-            OptionRow(Glyph.Lyrics,tr("重命名歌单","Rename playlist")) {context=null;rename=item}
-            OptionRow(Glyph.Trash,tr("删除歌单","Delete playlist")) {context=null;delete=item}
+            OptionRow(Glyph.Album,tr("设置四宫格封面","Set four-cover collage"),enabled=canEditCollage(item)) {contextId=null;collageTarget=item.id}
+            OptionRow(Glyph.Lyrics,tr("重命名歌单","Rename playlist")) {contextId=null;renameId=item.id}
+            OptionRow(Glyph.Trash,tr("删除歌单","Delete playlist")) {contextId=null;deleteId=item.id}
         }
     } }
     collections.firstOrNull{it.id==collageTarget && !it.isSystem}?.let { item ->
@@ -522,8 +540,8 @@ internal fun PrismPlaylists(state: PrismUiState, favorite: PrismPlaylist, bottom
             collageTarget=null; action(PrismAction.SetPlaylistCollage(item.id,ids))
         }
     }
-    rename?.let { item -> NameDialog(tr("重命名歌单","Rename playlist"),item.title,{rename=null}) {rename=null;action(PrismAction.RenamePlaylist(item.id,it))} }
-    delete?.let { item -> ConfirmDialog(tr("删除此歌单？","Delete this playlist?"),tr("音乐文件不会被删除。","Your music files are not deleted."),{delete=null}) {delete=null;action(PrismAction.DeletePlaylist(item.id))} }
+    collections.firstOrNull { it.id == renameId && !it.isSystem }?.let { item -> NameDialog(tr("重命名歌单","Rename playlist"),item.title,{renameId=null}) {renameId=null;action(PrismAction.RenamePlaylist(item.id,it))} }
+    collections.firstOrNull { it.id == deleteId && !it.isSystem }?.let { item -> ConfirmDialog(tr("删除此歌单？","Delete this playlist?"),tr("音乐文件不会被删除。","Your music files are not deleted."),{deleteId=null}) {deleteId=null;action(PrismAction.DeletePlaylist(item.id))} }
     if (create) NameDialog(tr("新建歌单","New playlist"),"",{create=false}) {create=false;action(PrismAction.CreatePlaylist(it))}
 }
 
@@ -536,7 +554,7 @@ private fun PlaylistCollageDialog(playlist: PrismPlaylist,dismiss:()->Unit,save:
     val candidates = remember(playlist.tracks) {
         playlist.tracks.filter { !it.artworkUri.isNullOrBlank() }.distinctBy { it.id }
     }
-    var picks by remember(playlist.id,playlist.collageTrackIds) {
+    var picks by rememberSaveable(playlist.id,playlist.collageTrackIds) {
         mutableStateOf(playlist.collageTrackIds.filter { id -> candidates.any { it.id==id } }.distinct().take(4))
     }
     val ready = picks.size==4 && picks.mapNotNull { id -> candidates.find { it.id==id }?.artworkUri }.distinct().size==4
@@ -615,7 +633,7 @@ private fun PlaylistCard(playlist: PrismPlaylist,onOpen: ()->Unit,onLongClick: (
 
 @Composable
 private fun PlaylistArt(playlist: PrismPlaylist,modifier: Modifier,radius: Dp) {
-    val source=playlist.tracks.firstOrNull()?.artworkUri
+    val source=playlist.tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
     val choices=playlist.collageTrackIds.takeIf{it.size==4 && it.distinct().size==4}
         ?.map{ id->playlist.tracks.firstOrNull{it.id==id} }?.takeIf{it.all{row->row!=null}}
     if(choices==null) {
@@ -648,23 +666,27 @@ internal fun PrismAlbums(state: PrismUiState, bottom: Dp, action: (PrismAction) 
         derivedStateOf { grid.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.takeIf { key -> key.startsWith("album:") }?.removePrefix("album:") } }
     }
     val active = albums.firstOrNull { it.key == selected }
-    val visibleTracks = if (active != null) active.tracks.take(8).map { it.id } else {
-        val wanted = visibleKeys.toSet()
-        albums.asSequence().filter { it.key in wanted && it.artwork == null }.flatMap { it.tracks.take(2).asSequence() }.take(12).map { it.id }.toList()
+    val animationsEnabled = rememberSystemAnimationsEnabled()
+    val visibleTracks = remember(albums, visibleKeys, active) {
+        if (active != null) emptyList() else {
+            val wanted = visibleKeys.toSet()
+            albums.asSequence().filter { it.key in wanted && it.artwork == null }.flatMap { it.tracks.take(2).asSequence() }.take(12).map { it.id }.toList()
+        }
     }
-    if (enrichThisViewport) PrismVisibleEnrichment(visibleTracks, action)
+    if (enrichThisViewport && active == null) PrismVisibleEnrichment(visibleTracks, action)
     androidx.activity.compose.BackHandler(enabled=active!=null) { selected=null }
     androidx.compose.animation.AnimatedContent(
         active?.key, modifier = Modifier.fillMaxSize(),
         transitionSpec = {
-            val duration = if(android.animation.ValueAnimator.areAnimatorsEnabled()) 175 else 0
+            val duration = if (animationsEnabled) 175 else 0
             androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(duration)) togetherWith
                 androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(duration / 2))
         }, label = "album detail",
     ) { route ->
         val album = albums.firstOrNull { it.key == route }
         if (album != null) {
-            PrismTrackPage(album.title,album.tracks,bottom,action,menu,{selected=null},showInformationBadge=false)
+            PrismTrackPage(album.title,album.tracks,bottom,action,menu,{selected=null},showInformationBadge=false,
+                currentTrackId=state.current?.id,enrichThisViewport=enrichThisViewport)
         } else LazyVerticalGrid(
             columns = GridCells.Adaptive(142.dp), state = grid, modifier = Modifier.fillMaxSize().testTag("prism_album_grid"),
             contentPadding = PaddingValues(start=20.dp,end=20.dp,bottom=bottom),
@@ -699,7 +721,12 @@ internal fun PrismMore(bottom: Dp, nav: (PrismPage) -> Unit) {
 @Composable
 internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit,
     glassRenderer: PrismGlassRenderer) {
-    var entry by rememberSaveable(state.cacheLimitGb) { mutableStateOf(state.cacheLimitGb.toString()) }
+    val formattedLimit = remember(state.cacheLimitGb) {
+        val rounded = kotlin.math.round(state.cacheLimitGb * 10.0) / 10.0
+        if (rounded % 1.0 == 0.0) rounded.toLong().toString()
+        else java.lang.String.format(java.util.Locale.US, "%.1f", rounded)
+    }
+    var entry by rememberSaveable(formattedLimit) { mutableStateOf(formattedLimit) }
     var clear by remember { mutableStateOf(false) }
     val number = entry.trim().map { ch -> when(ch){in '０'..'９'->'0'+(ch-'０');'．',',','，'->'.';else->ch} }.joinToString("").toDoubleOrNull()
     val valid = number != null && number.isFinite() && number in 0.5..1024.0
@@ -752,8 +779,6 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
                 action(PrismAction.SetOutput(output.id))
             }
         }
-        item("settings-online-materials-title") { SectionTitle(tr("在线资料", "Online Materials")) }
-        item("settings-online-materials") { PrismOnlineMaterialsSetting(state, action) }
         item("settings-lyrics-size") { LyricSizeSetting() }
         item("settings-cache-title") { SectionTitle(tr("在线歌曲缓存", "Online music cache")) }
         item("settings-cache-path") {

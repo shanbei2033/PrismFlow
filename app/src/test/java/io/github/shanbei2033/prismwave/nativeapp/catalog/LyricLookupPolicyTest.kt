@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -14,17 +15,6 @@ class LyricLookupPolicyTest {
     private val timeout = OnlineLyricResult.Unavailable(OnlineLyricIssue.TIMEOUT)
     private val line = OnlineLyricResult.Found(listOf(TimedLyric(1000L, "Example")))
     private val key = OnlineLyricKey("Example", null, null, 120.0)
-
-    @Test fun onlyOwnerBuildSuppliesMissingChoices() {
-        for (debug in listOf(false, true)) for (owner in listOf(false, true)) for (personal in listOf(false, true)) {
-            val expected = debug && owner && personal
-            assertEquals(LyricOptIns(expected, expected, expected), lyricOptIns(debug, owner, personal, null, null, null))
-        }
-        assertEquals(LyricOptIns(false, false, false), lyricOptIns(true, true, true, false, null, null))
-        assertEquals(LyricOptIns(true, false, true), lyricOptIns(true, true, true, true, false, null))
-        assertEquals(LyricOptIns(true, true, false), lyricOptIns(true, true, true, null, null, false))
-        assertEquals(LyricOptIns(true, true, false), lyricOptIns(true, false, false, true, true, true))
-    }
 
     @Test fun retriesTransientErrorsOnlyAndStopsAfterSuccess() = runBlocking<Unit> {
         val pauses = mutableListOf<Long>()
@@ -55,6 +45,15 @@ class LyricLookupPolicyTest {
         assertEquals(1, attempts)
     }
 
+    @Test fun totalLookupBudgetStopsSlowAutomaticRetries() = runBlocking<Unit> {
+        val result = lookupWithRetry(true, { true }, totalTimeoutMs = 25L) {
+            delay(200L)
+            timeout
+        }
+
+        assertEquals(timeout, result)
+    }
+
     @Test fun provisionalLineDoesNotSuppressLateWordMatch() = runBlocking<Unit> {
         val words = OnlineLyricResult.Found(listOf(TimedLyric(1000L, "Example", listOf(
             TimedLyricWord(1000L, 1500L, "Ex"), TimedLyricWord(1500L, 1900L, "ample")))))
@@ -62,7 +61,7 @@ class LyricLookupPolicyTest {
             val release = CompletableDeferred<Unit>()
             val shown = CompletableDeferred<OnlineLyricResult.Found>()
             val group = OnlineLyricSources(listOf({ line }, { release.await(); words }),
-                sourceTimeoutMs = 12_500L, lineGraceMs = 25L)
+                sourceTimeoutMs = 8_000L, lineGraceMs = 25L)
             val result = async { group.get(key, local) { shown.complete(it) } }
             assertSame(line, withTimeout(2_000L) { shown.await() })
             assertFalse(result.isCompleted)

@@ -99,4 +99,20 @@ class AmllOnlineLyricsTest {
         assertTrue(AmllIds("bad&qq=1", "file://secret", "../private").lookups().isEmpty())
         assertEquals(listOf("isrc" to "USUG11901494"), AmllIds(isrc = "US-UG1-19-01494").lookups())
     }
+
+    @Test fun negativeClockDoesNotThrottleAndZeroDurationSpanKeepsWordTiming() = runBlocking<Unit> {
+        var now = -500_000L
+        val source = AmllOnlineLyrics(
+            transport = { if (it.path.endsWith("search")) page(row()) else reply(row()) },
+            clock = { now },
+        )
+        assertTrue(source.get(key) is OnlineLyricResult.Found)
+
+        val ttmlWithZeroDur = xml(
+            """<p begin="0.100" end="1.000"><span begin="0.100" end="0.100">One</span> <span begin="0.200" end="0.500">two</span><span begin="0.500" end="0.600"> </span></p>"""
+        )
+        val parsed = requireNotNull(parseAmllTtml(ttmlWithZeroDur))
+        assertTrue(parsed.lines.hasWordTiming)
+        assertEquals("One two", parsed.lines.single().text)
+    }
 }

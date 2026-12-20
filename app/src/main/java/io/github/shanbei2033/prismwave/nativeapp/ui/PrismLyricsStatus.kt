@@ -1,14 +1,9 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.Switch
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,11 +21,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-internal const val ONLINE_MATERIALS_PRIVACY_ZH =
-    "缺少本地资料时，会自动匹配曲目信息、封面、艺人头像和计时歌词。为匹配用途，相关来源可能接收当前或可见曲目的歌名、艺人、专辑及时长；网易云歌词查询还可能接收网易云曲目 ID；AMLL 查询还可能使用已有的 QQ MID、网易云 ID 或 ISRC。各字段只会发送给确实需要它的来源。来源类别：曲目元数据与封面（MusicBrainz、Deezer，以及获准私测中的网易云／TheAudioDB）；艺人头像（网易云、Deezer，以及获准私测中的 TheAudioDB）；计时歌词（LRCLIB，以及获准私测中的网易云、AMLL、Unison）。不会上传音频、文件名、路径或整份曲库，诊断也不会记录具体查询值。联网会产生流量并遵守各来源条款；本地标签和手动修改优先，失败时保留现有资料。"
-internal const val ONLINE_MATERIALS_PRIVACY_EN =
-    "When local materials are missing, lookups automatically match track metadata, covers, artist portraits, and timed lyrics. For matching, applicable providers may receive the current or visible track’s title, artist, album, and duration; NetEase lyric lookups may also receive the NetEase track ID; AMLL may additionally use an available QQ MID, NetEase ID, or ISRC. Each field is sent only to sources that need it. Provider categories: metadata and covers (MusicBrainz and Deezer, plus NetEase/TheAudioDB artwork in authorized personal builds); artist portraits (NetEase and Deezer, plus TheAudioDB in authorized personal builds); timed lyrics (LRCLIB, plus NetEase, AMLL, and Unison in authorized personal builds). Audio, filenames, paths, and the full library are never uploaded, and diagnostics never store query values. Lookups use network data and follow each source’s terms. Local tags and manual edits take priority; failures keep existing data."
-
 /** Used inside the playback-pager's empty-state surface; never reports a transient state as absence. */
 @Composable
 internal fun PrismLyricsEmpty(state: PrismUiState, action: (PrismAction) -> Unit) {
@@ -43,9 +33,6 @@ internal fun PrismLyricsEmpty(state: PrismUiState, action: (PrismAction) -> Unit
         PrismLyricAvailability.Idle,
         PrismLyricAvailability.CheckingLocal -> InlineState(tr("正在读取歌词…", "Reading lyrics…"),
             tr("先检查内嵌歌词和本地 LRC。", "Checking embedded lyrics and local LRC first."), Glyph.Lyrics)
-        PrismLyricAvailability.AwaitingConsent -> InlineState(tr("自动匹配歌词", "Automatic lyrics"),
-            tr("在线资料查询已关闭。可在设置的「在线资料」中统一启用。",
-                "Online lookup is off. Enable it in Settings → Online Materials."), Glyph.Lyrics)
         PrismLyricAvailability.Searching -> InlineState(tr("正在查找歌词…", "Searching for lyrics…"),
             tr("正在核对这首歌及其版本。", "Matching this song and recording."), Glyph.Lyrics)
         PrismLyricAvailability.Offline -> InlineState(tr("离线，暂时无法查找", "Offline, unable to look up"),
@@ -91,22 +78,6 @@ internal fun PrismPlainLyrics(lines: List<String>, tools: () -> Unit, credit: Pr
                 color = Color.White)
         }
         if (credit != null) item { PrismLyricsCredit(credit) }
-    }
-}
-
-@Composable
-internal fun PrismOnlineMaterialsSetting(state: PrismUiState, action: (PrismAction) -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 22.dp).toggleable(
-        value = state.onlineMaterialsEnabled, role = Role.Switch,
-        onValueChange = { action(PrismAction.SetOnlineMaterials(it)) }
-    ).padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f).padding(end = 12.dp)) {
-            Text(if (state.onlineMaterialsEnabled) tr("自动查找已开启", "Automatic lookup is on")
-                else tr("自动查找已关闭", "Automatic lookup is off"), fontWeight = FontWeight.SemiBold)
-            Text(tr(ONLINE_MATERIALS_PRIVACY_ZH, ONLINE_MATERIALS_PRIVACY_EN),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        Switch(checked = state.onlineMaterialsEnabled, onCheckedChange = null)
     }
 }
 

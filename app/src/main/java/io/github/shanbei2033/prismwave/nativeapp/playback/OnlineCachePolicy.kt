@@ -51,8 +51,7 @@ internal class OnlineCacheLeases {
         } else {
             active.remove(key)
             if (key in deferred) {
-                remove(key)
-                deferred.remove(key)
+                try { remove(key) } finally { deferred.remove(key) }
             }
         }
     }

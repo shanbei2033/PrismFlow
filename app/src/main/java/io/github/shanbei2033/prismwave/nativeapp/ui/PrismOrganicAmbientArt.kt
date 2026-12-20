@@ -186,31 +186,54 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
     val moving = resumed && movingAllowed && systemAnimationsEnabled
     val frame = remember(landscape) { mutableStateOf<Bitmap?>(null) }
     val frameRevision = remember(landscape) { mutableLongStateOf(0L) }
-    val frameBitmap = remember(landscape) {
-        Bitmap.createBitmap(if (landscape) 104 else 72, if (landscape) 72 else 104, Bitmap.Config.ARGB_8888)
+    val frameBitmaps = remember(landscape) {
+        val w = if (landscape) 104 else 72
+        val h = if (landscape) 72 else 104
+        arrayOf(
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
+        )
     }
-    DisposableEffect(frameBitmap, frame) {
-        onDispose { frame.value = null }
+    var bufferIndex by remember(landscape) { mutableIntStateOf(0) }
+    DisposableEffect(frameBitmaps, frame) {
+        onDispose {
+            frame.value = null
+            frameBitmaps.forEach { if (!it.isRecycled) it.recycle() }
+        }
+    }
+    val scrimBrush = remember {
+        Brush.verticalGradient(colorStops = arrayOf(
+            0f to Color.Black.copy(alpha = .38f),
+            .11f to Color.Black.copy(alpha = .20f),
+            .27f to Color.Transparent,
+            .57f to Color.Transparent,
+            .76f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
+            1f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
+        ))
     }
     val transitionBlur = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG) }
     val destination = remember { RectF() }
     val clock = remember { mutableLongStateOf(0L) }
     val presented = remember { mutableStateOf(mesh) }
-    val seed = remember(mesh) {
-        mesh.rgb.take(18).fold(0x51a7c3d9) { hash, channel -> hash * 31 + channel.toBits() }
+    val field = remember(landscape) {
+        if (landscape) PrismOrganicFieldRaster(104, 72) else PrismOrganicFieldRaster(72, 104)
     }
-    LaunchedEffect(mesh, moving, movingAllowed, landscape, frameBitmap) {
-        if (!movingAllowed && frame.value != null) return@LaunchedEffect
-        val field = if (landscape) PrismOrganicFieldRaster(104, 72, seed)
-            else PrismOrganicFieldRaster(72, 104, seed)
+    LaunchedEffect(mesh, moving, movingAllowed, landscape, frameBitmaps) {
+        if (!movingAllowed) {
+            transitionBlur.floatValue = 0f
+            if (frame.value != null) return@LaunchedEffect
+        }
         suspend fun present(colors: PrismFlowMesh, elapsed: Long) {
             val pixels = withContext(Dispatchers.Default) {
                 field.render(elapsed / 1_000_000_000f, colors)
             }
             withContext(Dispatchers.Main.immediate) {
-                frameBitmap.setPixels(pixels, 0, field.width, 0, 0, field.width, field.height)
-                frame.value = frameBitmap
+                val target = frameBitmaps[bufferIndex]
+                if (target.isRecycled) return@withContext
+                target.setPixels(pixels, 0, field.width, 0, 0, field.width, field.height)
+                bufferIndex = 1 - bufferIndex
+                frame.value = target
                 frameRevision.longValue += 1L
                 presented.value = colors
                 clock.longValue = elapsed
@@ -245,18 +268,11 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
         if (size.width <= 0f || size.height <= 0f) return@Canvas
         frameRevision.longValue
         val image = frame.value
-        if (image == null) drawRect(prismAmbientSurfaceColor(mesh))
+        if (image == null || image.isRecycled) drawRect(prismAmbientSurfaceColor(mesh))
         else drawIntoCanvas {
             destination.set(0f, 0f, size.width, size.height)
             it.nativeCanvas.drawBitmap(image, null, destination, paint)
         }
-        drawRect(Brush.verticalGradient(colorStops = arrayOf(
-            0f to Color.Black.copy(alpha = .38f),
-            .11f to Color.Black.copy(alpha = .20f),
-            .27f to Color.Transparent,
-            .57f to Color.Transparent,
-            .76f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
-            1f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
-        )))
+        drawRect(scrimBrush)
     }
 }

@@ -45,15 +45,15 @@ internal fun interpretUnison(key: OnlineLyricKey, response: LyricHttpResult): On
                 val root = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
                 val row = root.optJSONObject("data") ?: return stop(OnlineLyricIssue.INVALID_RESPONSE)
                 if (!root.optBoolean("success") || row.optBoolean("hidden")) return stop(OnlineLyricIssue.INVALID_RESPONSE)
-                val upstreamName = row.optString("song")
-                val upstreamArtist = row.optString("artist")
+                val upstreamName = row.optNonNullString("song")
+                val upstreamArtist = row.optNonNullString("artist")
                 val artist = key.artist ?: return stop(OnlineLyricIssue.AMBIGUOUS)
-                val candidateArtists = (upstreamArtist.split(',', '、', '，', ';') + upstreamArtist)
-                    .map(::canonical)
+                val artistMatches = canonical(upstreamArtist) == canonical(artist) ||
+                    sameArtistEntity(artist, upstreamArtist)
                 val duration = row.optDouble("duration")
                 val album = (row.opt("album") as? String).orEmpty()
-                val matchOrigin = root.optString("matchedBy").ifBlank { row.optString("matchedBy") }
-                if (canonical(upstreamName) != canonical(key.title) || canonical(artist) !in candidateArtists ||
+                val matchOrigin = root.optNonNullString("matchedBy").ifBlank { row.optNonNullString("matchedBy") }
+                if (canonical(upstreamName) != canonical(key.title) || !artistMatches ||
                     (key.durationSeconds != null && duration.isFinite() && abs(key.durationSeconds - duration) > 2) ||
                     (key.album != null && album.isNotBlank() && canonical(album) != canonical(key.album)) ||
                     matchOrigin.equals("linked_video", true)) return stop(OnlineLyricIssue.AMBIGUOUS)
@@ -97,6 +97,7 @@ internal fun parseUnisonTtml(content: String): LocalLyricText {
     var depth = 0
     var pDepth = -1
     var bodyDepth = -1
+    var skipDepth = -1
     var text = StringBuilder()
     var lineTime: Long? = null
     var sawTtml = false
@@ -108,6 +109,12 @@ internal fun parseUnisonTtml(content: String): LocalLyricText {
 
         override fun startElement(uri: String?, localName: String?, qName: String?, attrs: Attributes) {
             if (++depth > 30) throw SAXException("TTML depth exceeded")
+            if (skipDepth > 0) return
+            val role = attrs.getValue("http://www.w3.org/ns/ttml#metadata", "role") ?: attrs.getValue("role")
+            if (role?.startsWith("x-") == true || role in setOf("translation", "background", "romanization")) {
+                skipDepth = depth
+                return
+            }
             when (localName ?: qName) {
                 "tt" -> if (depth == 1) sawTtml = uri == "http://www.w3.org/ns/ttml"
                 "body" -> if (sawTtml) bodyDepth = depth
@@ -121,10 +128,11 @@ internal fun parseUnisonTtml(content: String): LocalLyricText {
         }
 
         override fun characters(chars: CharArray, offset: Int, length: Int) {
-            if (pDepth > 0 && text.length + length <= MaxTtml) text.append(chars, offset, length)
+            if (pDepth > 0 && skipDepth < 0 && text.length + length <= MaxTtml) text.append(chars, offset, length)
         }
 
         override fun endElement(uri: String?, localName: String?, qName: String?) {
+            if (skipDepth == depth) skipDepth = -1
             if (pDepth == depth) {
                 val clean = text.toString().trim().replace(Regex("[\\p{Z}\\s]+"), " ")
                 if (clean.isNotEmpty() && plain.size < MaxOnlineLines) {
@@ -155,7 +163,7 @@ internal fun parseUnisonTtml(content: String): LocalLyricText {
 }
 
 private fun unisonTimeMs(v: String?): Long? {
-    val t = v?.trim()?.takeIf { it.length in 2..24 } ?: return null
+    val t = v?.trim()?.takeIf { it.length in 1..24 } ?: return null
     val seconds = when {
         t.endsWith("ms") -> t.removeSuffix("ms").toDoubleOrNull()?.div(1_000)
         t.endsWith("s") -> t.removeSuffix("s").toDoubleOrNull()
@@ -163,11 +171,11 @@ private fun unisonTimeMs(v: String?): Long? {
             val p = t.split(':')
             if (p.size !in 2..3) return null
             val s = p.last().toDoubleOrNull()?.takeIf { it in 0.0..<60.0 } ?: return null
-            val m = p[p.lastIndex - 1].toLongOrNull()?.takeIf { it in 0..60 } ?: return null
+            val m = p[p.lastIndex - 1].toLongOrNull()?.takeIf { it in 0..59 } ?: return null
             val h = if (p.size == 3) p[0].toLongOrNull()?.takeIf { it in 0..1 } ?: return null else 0L
             h * 3600 + m * 60 + s
         }
-        else -> null
+        else -> t.toDoubleOrNull()
     } ?: return null
     return (seconds * 1000).takeIf { it.isFinite() && it in 0.0..MaxTrackMs.toDouble() }?.toLong()
 }
@@ -190,7 +198,7 @@ internal class UnisonOnlineLyrics(
     private data class Entry(val result: OnlineLyricResult.Found, val etag: String?, val until: Long)
     private val mutex = Mutex()
     private val cache = LinkedHashMap<OnlineLyricKey, Entry>(16, .75f, true)
-    private var notBefore = 0L
+    private var notBefore: Long? = null
     private var embargo = false
 
     suspend fun get(key: OnlineLyricKey): OnlineLyricResult = mutex.withLock {
@@ -198,9 +206,10 @@ internal class UnisonOnlineLyrics(
         val nowMs = now()
         val prior = cache[key]
         if (prior != null && nowMs < prior.until) return@withLock prior.result
-        if (nowMs < notBefore) {
+        val gate = notBefore
+        if (gate != null && nowMs < gate) {
             if (embargo) return@withLock OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
-            kotlinx.coroutines.delay(notBefore - nowMs)
+            kotlinx.coroutines.delay(gate - nowMs)
         }
         embargo = false
         fun store(result: OnlineLyricResult.Found, etag: String?) {
@@ -231,7 +240,8 @@ internal class UnisonOnlineLyrics(
         } catch (_: IOException) {
             OnlineLyricResult.Unavailable(OnlineLyricIssue.NETWORK)
         } finally {
-            notBefore = maxOf(notBefore, now() + 500L)
+            val nextSpacing = now() + 500L
+            notBefore = notBefore?.let { maxOf(it, nextSpacing) } ?: nextSpacing
         }
     }
 

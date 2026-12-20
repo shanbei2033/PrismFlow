@@ -118,6 +118,11 @@ internal fun PrismOnlineCovers(
 ) {
     var attempt by remember { mutableIntStateOf(0) }
     val previews = remember(attempt) { mutableStateListOf<CoverPreview>() }
+    DisposableEffect(previews) {
+        onDispose {
+            previews.forEach { if (!it.image.isRecycled) it.image.recycle() }
+        }
+    }
     var loading by remember(attempt) { mutableStateOf(true) }
     var available by remember(attempt) { mutableStateOf(false) }
     var selected by remember { mutableStateOf(false) }
@@ -142,7 +147,8 @@ internal fun PrismOnlineCovers(
                         choose(item)
                     }
                 }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Image(item.image.asImageBitmap(), contentDescription = null,
+                val bitmap = remember(item.image) { item.image.asImageBitmap() }
+                Image(bitmap, contentDescription = null,
                     modifier = Modifier.size(84.dp).clip(RoundedCornerShape(13.dp)), contentScale = ContentScale.Crop)
                 Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
                     Text(item.album, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)

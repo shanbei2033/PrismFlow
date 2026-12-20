@@ -93,7 +93,7 @@ internal class NativeCollections(context: Context) {
         PlaylistCollectionsCodec.load(prefs.getString(CurrentKey, null), prefs.getString(LegacyKey, null))
     }
     val loadFailed: Boolean = read.isFailure
-    var playlists: List<SavedPlaylist> = read.getOrDefault(emptyList())
+    @Volatile var playlists: List<SavedPlaylist> = read.getOrDefault(emptyList())
         private set
 
     @Synchronized fun create(name: String): Boolean {
@@ -148,7 +148,7 @@ internal class NativeCollections(context: Context) {
         it.withCollage(selection)
     }
 
-    fun findSavedReference(trackId: String): SavedPlaylistEntry? =
+    @Synchronized fun findSavedReference(trackId: String): SavedPlaylistEntry? =
         playlists.asSequence().flatMap { it.entries.asSequence() }.firstOrNull { it.trackId == trackId }
 
     private fun update(id: String, action: (SavedPlaylist) -> SavedPlaylist?): Boolean {
@@ -220,6 +220,8 @@ internal fun SavedPlaylist.withAdded(entry: SavedPlaylistEntry): SavedPlaylist {
     // Identity and available metadata cannot be removed by the legacy append overload.
     if ((previous.identity != null && entry.identity == null) ||
         (previous.identity != null && entry.identity != null && previous.identity != entry.identity))
+        return this
+    if (entry.identity != null && entries.any { it.entryId != previous.entryId && it.identity == entry.identity })
         return this
     val merged = entry.copy(
         entryId = previous.entryId,

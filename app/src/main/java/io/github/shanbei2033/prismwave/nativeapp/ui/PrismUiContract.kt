@@ -4,7 +4,7 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 enum class PrismThemeMode { System, Dark, Light }
 enum class PrismPlaybackMode { SEQUENTIAL, SHUFFLE, REPEAT_ALL, REPEAT_ONE }
 enum class PrismLyricAvailability {
-    Idle, CheckingLocal, AwaitingConsent, Searching, Offline, Retryable, PermissionDenied, RateLimited,
+    Idle, CheckingLocal, Searching, Offline, Retryable, PermissionDenied, RateLimited,
     ParseFailure, Ambiguous, NotFound
 }
 enum class PrismPage { Home, Search, Library, Playlists, More, Settings, Radio, Favorites, Albums, Artists }
@@ -83,8 +83,6 @@ data class PrismUiState(
     val privateUnisonAvailable: Boolean = false,
     val privateUnisonEnabled: Boolean = false,
     val lyricAvailability: PrismLyricAvailability = PrismLyricAvailability.Idle,
-    val automaticOnlineLyrics: Boolean = false,
-    val onlineMaterialsEnabled: Boolean = false,
     val onlineLyricsLoading: Boolean = false,
     val lyricOffsetMs: Long = 0,
     val error: String? = null,
@@ -123,7 +121,6 @@ sealed interface PrismAction {
     data class SetTheme(val mode: PrismThemeMode) : PrismAction
     data class SetLiquidGlass(val enabled: Boolean) : PrismAction
     data class SetOnline(val enabled: Boolean) : PrismAction
-    data class SetOnlineMaterials(val enabled: Boolean) : PrismAction
     data class SetCacheLimit(val gb: Double) : PrismAction
     data class SetOutput(val id: String) : PrismAction
     data class SetLyricOffset(val offsetMs: Long) : PrismAction

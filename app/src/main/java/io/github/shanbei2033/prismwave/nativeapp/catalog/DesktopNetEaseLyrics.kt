@@ -45,12 +45,37 @@ private fun artists(value: String) = feat.replace(canonical(value), "&")
 private fun unavailable(reason: OnlineLyricIssue) = DesktopNetEaseHit(OnlineLyricResult.Unavailable(reason))
 private class Invalid(val reason: OnlineLyricIssue = OnlineLyricIssue.INVALID_RESPONSE) : Exception()
 
+private val netEaseHardVersion = Regex(
+    """(?:\b(?:live|karaoke|instrumental|remix|sped\s*up|slowed|acoustic|cover|demo|dj)\b|伴奏|纯音乐|消音|翻唱|现场版?|演唱版?|原声伴奏)""",
+    RegexOption.IGNORE_CASE,
+)
+
+private fun netEaseHardVersionSet(value: String): Set<String> =
+    netEaseHardVersion.findAll(canonical(value)).map { match ->
+        when (val token = match.value.trim()) {
+            "现场", "现场版", "演唱", "演唱版" -> "live"
+            "伴奏", "纯音乐", "消音", "原声伴奏", "karaoke" -> "instrumental"
+            "翻唱" -> "cover"
+            else -> token
+        }
+    }.toSet()
+
 private data class Candidate(
     val id: String, val title: String, val artist: String, val album: String, val seconds: Double?
 ) {
     fun accepts(key: OnlineLyricKey): Boolean {
-        if (identity(title).isEmpty() || identity(title) != identity(key.title)) return false
+        val targetId = identity(key.title)
+        val candId = identity(title)
+        if (candId.isEmpty() || targetId.isEmpty()) return false
+        val exactTitle = candId == targetId
         val known = key.artist
+        if (!exactTitle) {
+            if (known == null) return false
+            val baseCand = identity(stripTitleBracketsAndSuffixes(title))
+            val baseTarget = identity(stripTitleBracketsAndSuffixes(key.title))
+            if (baseCand.isEmpty() || baseCand != baseTarget) return false
+            if (netEaseHardVersionSet(title) != netEaseHardVersionSet(key.title)) return false
+        }
         if (known != null) {
             val exactName = identity(known).isNotEmpty() && identity(known) == identity(artist)
             val knownArtists = artists(known)
@@ -65,9 +90,10 @@ private data class Candidate(
     fun score(key: OnlineLyricKey): Int {
         val delta = if (key.durationSeconds == null || seconds == null) Double.MAX_VALUE
             else abs(key.durationSeconds - seconds)
+        val titlePoints = if (identity(title) == identity(key.title)) 10 else 0
         val albumPoints = if (key.album != null && identity(key.album).isNotEmpty() &&
             identity(key.album) == identity(album)) 12 else 0
-        return albumPoints + when {
+        return titlePoints + albumPoints + when {
             delta <= 2 -> 16
             delta <= 5 -> 10
             delta <= 10 -> 5
@@ -231,9 +257,12 @@ internal class DesktopNetEaseLyrics(
 
     private suspend fun find(key: OnlineLyricKey): DesktopNetEaseHit {
         var choices = search(key)
-        if (choices.isEmpty()) key.withoutTrackNumber()?.let { choices = search(it) }
+        val numbered = if (choices.isEmpty()) key.withoutTrackNumber() else null
+        if (numbered != null) choices = search(numbered)
+        if (choices.isEmpty()) (numbered ?: key).withoutDecorativeBrackets()?.let { choices = search(it) }
         if (choices.isEmpty()) return unavailable(OnlineLyricIssue.NOT_FOUND)
         var best: DesktopNetEaseHit? = null
+        var firstError: Exception? = null
         for (candidate in choices) {
             val hit = try {
                 val previous = best
@@ -245,15 +274,24 @@ internal class DesktopNetEaseLyrics(
                 throw c
             } catch (e: Exception) {
                 if (e !is Invalid && e !is IOException && e !is JSONException) throw e
-                if (best?.result is OnlineLyricResult.Found) return requireNotNull(best)
-                throw e
+                if (e is Invalid && (e.reason == OnlineLyricIssue.THROTTLED || e.reason == OnlineLyricIssue.ACCESS_DENIED)) {
+                    if (best?.result is OnlineLyricResult.Found) return requireNotNull(best)
+                    throw e
+                }
+                if (firstError == null) firstError = e
+                continue
             }
             if (hit.wordSynced) return hit
             if (hit.result is OnlineLyricResult.Found) {
-                if (hit.result.lines.isNotEmpty() || best?.result !is OnlineLyricResult.Found) best = hit
+                val prevFound = best?.result as? OnlineLyricResult.Found
+                if (prevFound == null || (prevFound.lines.isEmpty() && hit.result.lines.isNotEmpty())) {
+                    best = hit
+                }
             } else if (best == null) best = hit
         }
-        return best ?: unavailable(OnlineLyricIssue.NOT_FOUND)
+        if (best != null) return best
+        firstError?.let { throw it }
+        return unavailable(OnlineLyricIssue.NOT_FOUND)
     }
 
     private suspend fun search(key: OnlineLyricKey): List<Candidate> {

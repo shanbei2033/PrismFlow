@@ -1,5 +1,6 @@
 package io.github.shanbei2033.prismwave.nativeapp.catalog
 
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
@@ -207,6 +208,27 @@ private fun readWave(input: InputStream): EmbeddedAudioTags {
                 if (length in 4..MAX_WAVE_INFO.toLong()) {
                     if (!readWaveListInfo(input, length.toInt(), tags)) return tags.tags()
                     if (length and 1L != 0L && !input.skipWaveBytes(1)) return tags.tags()
+                } else if (!input.skipWaveBytes(paddedLength)) {
+                    return tags.tags()
+                }
+            }
+            "id3 ", "ID3 " -> {
+                if (length in 10L..MAX_TAG.toLong()) {
+                    val payload = input.required(length.toInt())
+                    if (length and 1L != 0L && !input.skipWaveBytes(1)) return tags.tags()
+                    if (payload.ascii(0, 3) == "ID3") {
+                        val embedded = runCatching {
+                            ByteArrayInputStream(payload, 10, payload.size - 10).use { id3Body ->
+                                readId3(id3Body, payload.copyOfRange(0, 10))
+                            }
+                        }.getOrNull()
+                        if (embedded != null) {
+                            embedded.title?.let { tags.text("TITLE", it) }
+                            embedded.artist?.let { tags.text("ARTIST", it) }
+                            embedded.album?.let { tags.text("ALBUM", it) }
+                            embedded.artwork?.let { art -> tags.image(3, art, 0, art.size) }
+                        }
+                    }
                 } else if (!input.skipWaveBytes(paddedLength)) {
                     return tags.tags()
                 }

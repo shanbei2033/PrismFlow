@@ -51,13 +51,19 @@ class LocalSidecarLyrics(context: Context) {
             val cursor = resolver.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent),
                 columns, null, null, null) ?: return@withContext unavailable(SidecarFailure.IO)
             cursor.use {
+                val idCol = it.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = it.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = it.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                if (idCol < 0 || nameCol < 0) return@withContext unavailable(SidecarFailure.IO)
                 while (it.moveToNext()) {
                     currentCoroutineContext().ensureActive()
                     if (!isCurrent()) return@withContext unavailable(SidecarFailure.STALE)
                     if (it.position >= 10_000) return@withContext unavailable(SidecarFailure.LIMIT)
-                    val id = it.getString(0) ?: continue
-                    val name = it.getString(1) ?: continue
-                    children += SidecarChild(id, name, it.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
+                    val id = if (!it.isNull(idCol)) it.getString(idCol) else null
+                    val name = if (!it.isNull(nameCol)) it.getString(nameCol) else null
+                    if (id == null || name == null) continue
+                    val mime = if (mimeCol >= 0 && !it.isNull(mimeCol)) it.getString(mimeCol) else null
+                    children += SidecarChild(id, name, mime == DocumentsContract.Document.MIME_TYPE_DIR)
                 }
             }
             val candidates = selectLyricChildren(audioId, children)

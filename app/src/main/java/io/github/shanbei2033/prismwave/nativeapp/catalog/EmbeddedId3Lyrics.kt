@@ -2,7 +2,8 @@ package io.github.shanbei2033.prismwave.nativeapp.catalog
 
 import java.io.InputStream
 
-private const val MaxTag = 2 * 1024 * 1024
+private const val MaxTag = 14 * 1024 * 1024
+private const val MaxLyricFrame = 512 * 1024
 
 /** Read only the leading, unsplit ID3v2.3/v2.4 tag. Non-timed lyrics are not made up. */
 internal fun embeddedId3Lyrics(input: InputStream): List<TimedLyric> = embeddedId3LyricText(input).lines
@@ -18,25 +19,41 @@ internal fun embeddedId3LyricText(input: InputStream): LocalLyricText {
         }
         return bytes
     }
+    fun skipBytes(length: Int): Boolean {
+        var remaining = length.toLong()
+        while (remaining > 0) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0) remaining -= skipped
+            else if (input.read() < 0) return false
+            else remaining--
+        }
+        return true
+    }
     val header = exact(10) ?: return LocalLyricText()
     if (header.copyOfRange(0, 3).decodeToString() != "ID3") return LocalLyricText()
     val version = header[3].toInt()
-    if (version !in 3..4 || header[5].toInt() != 0) return LocalLyricText()
+    val flags = header[5].toInt() and 0xff
+    val allowedFlags = if (version == 4) 0x10 else 0
+    if (version !in 3..4 || (flags and allowedFlags.inv()) != 0) return LocalLyricText()
     val length = tagInt(header, 6, true).takeIf { it in 1..MaxTag } ?: return LocalLyricText()
-    val tag = exact(length) ?: return LocalLyricText()
-    var i = 0
+    var remaining = length
     var lrc = LocalLyricText()
-    while (i + 10 <= tag.size) {
-        val name = tag.copyOfRange(i, i + 4).decodeToString()
-        val size = tagInt(tag, i + 4, version == 4)
-        if (size <= 0 || size > tag.size - i - 10) break
-        if (tag[i + 9].toInt() == 0 && name in listOf("USLT", "SYLT")) {
-            val data = tag.copyOfRange(i + 10, i + 10 + size)
+    while (remaining >= 10) {
+        val frameHeader = exact(10) ?: break
+        remaining -= 10
+        if (frameHeader[0].toInt() == 0) break
+        val name = frameHeader.copyOfRange(0, 4).decodeToString()
+        val size = tagInt(frameHeader, 4, version == 4)
+        if (size <= 0 || size > remaining) break
+        remaining -= size
+        if (frameHeader[9].toInt() == 0 && name in listOf("USLT", "SYLT") && size <= MaxLyricFrame) {
+            val data = exact(size) ?: break
             val result = if (name == "SYLT") LocalLyricText(synchronizedWords(data)) else lrcFrame(data)
             if (result.lines.hasWordTiming) return result
             if (result.quality > lrc.quality || name == "SYLT" && result.quality == 2) lrc = result
+        } else if (!skipBytes(size)) {
+            break
         }
-        i += 10 + size
     }
     return lrc
 }
@@ -53,6 +70,7 @@ private fun tagInt(bytes: ByteArray, start: Int, sync: Boolean): Int {
 
 private class Id3Text(private val bytes: ByteArray, private val encoding: Int) {
     private val step = if (encoding == 1 || encoding == 2) 2 else 1
+    private var inferredUtf16: java.nio.charset.Charset? = null
     fun field(pos: Int): Pair<String, Int>? {
         var i = pos
         while (i + step <= bytes.size) {
@@ -63,13 +81,24 @@ private class Id3Text(private val bytes: ByteArray, private val encoding: Int) {
         return null
     }
     fun decode(from: Int, to: Int): String {
+        val len = to - from
         val charset = when (encoding) {
             0 -> Charsets.ISO_8859_1
-            1 -> Charsets.UTF_16
+            1 -> {
+                if (len >= 2) {
+                    val b0 = bytes[from].toInt() and 0xff
+                    val b1 = bytes[from + 1].toInt() and 0xff
+                    when {
+                        b0 == 0xff && b1 == 0xfe -> Charsets.UTF_16LE.also { inferredUtf16 = it }
+                        b0 == 0xfe && b1 == 0xff -> Charsets.UTF_16BE.also { inferredUtf16 = it }
+                        else -> inferredUtf16 ?: Charsets.UTF_16
+                    }
+                } else inferredUtf16 ?: Charsets.UTF_16
+            }
             2 -> Charsets.UTF_16BE
             else -> Charsets.UTF_8
         }
-        return String(bytes, from, to - from, charset).removePrefix("\uFEFF")
+        return String(bytes, from, len, charset).removePrefix("\uFEFF")
     }
 }
 

@@ -65,10 +65,12 @@ class MetadataRetryPolicyTest {
         assertEquals(MetadataEnrichmentDisposition.TRANSIENT_RETRY, decision.disposition)
         assertEquals(OnlineLookupFailure.OTHER, decision.failure)
         assertEquals(400, decision.status)
+        assertEquals(OnlineLookupFailure.TRANSIENT, decision.retryCause)
 
         val noMatchDecision = metadataEnrichmentDecision(
             listOf(
                 MetadataFailureSignal(OnlineLookupFailure.NO_MATCH, 404),
+                MetadataFailureSignal(OnlineLookupFailure.RATE_LIMIT, 429),
                 MetadataFailureSignal(OnlineLookupFailure.TRANSIENT, 503),
             ),
             hasRetryableFailure = true,
@@ -76,6 +78,7 @@ class MetadataRetryPolicyTest {
         assertEquals(MetadataEnrichmentDisposition.TRANSIENT_RETRY, noMatchDecision.disposition)
         assertEquals(OnlineLookupFailure.NO_MATCH, noMatchDecision.failure)
         assertEquals(404, noMatchDecision.status)
+        assertEquals(OnlineLookupFailure.RATE_LIMIT, noMatchDecision.retryCause)
     }
 
     @Test fun transientProviderFailureIsNotHiddenByAnotherHealthyProvider() {
@@ -101,6 +104,24 @@ class MetadataRetryPolicyTest {
         assertFalse(coordinator.isDue("track-a"))
         scheduler.advanceBy(METADATA_NO_MATCH_COOLDOWN_MS)
         assertTrue(coordinator.isDue("track-a"))
+    }
+
+    @Test fun unmatchedResultsAndMissingArtworkWithoutCandidatesEnterCooldown() {
+        val unmatched = metadataEnrichmentDecision(
+            signals = emptyList(),
+            hasRetryableFailure = false,
+            hasAutomaticMatch = false,
+        )
+        val noCoverCandidate = metadataEnrichmentDecision(
+            signals = emptyList(),
+            hasRetryableFailure = false,
+            hasAutomaticMatch = true,
+            missingArtworkWithoutCandidate = true,
+        )
+
+        assertEquals(MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN, unmatched.disposition)
+        assertEquals(MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN, noCoverCandidate.disposition)
+        assertEquals(OnlineLookupFailure.NO_MATCH, noCoverCandidate.failure)
     }
 
     @Test fun permissionFailuresDoNotEnterTheTransientRetryPolicy() {
@@ -283,7 +304,7 @@ class MetadataRetryPolicyTest {
         assertEquals(0, coordinator.attempts("track-b"))
     }
 
-    @Test fun noMatchCooldownNeverBecomesScheduledWorkAfterPauseResume() {
+    @Test fun noMatchCooldownAutomaticallyResumesAfterPause() {
         val scheduler = FakeScheduler()
         val retries = mutableListOf<String>()
         val coordinator = coordinator(scheduler, retries)
@@ -300,7 +321,7 @@ class MetadataRetryPolicyTest {
         coordinator.resume()
         scheduler.advanceBy(0L)
 
-        assertEquals(listOf("track-a"), retries)
+        assertEquals(listOf("track-a", "track-a"), retries)
         assertTrue(coordinator.isDue("track-a"))
         assertEquals(MetadataRetryState.NO_MATCH_COOLDOWN, coordinator.state("track-a"))
         assertTrue(coordinator.scheduleRetry("track-a"))

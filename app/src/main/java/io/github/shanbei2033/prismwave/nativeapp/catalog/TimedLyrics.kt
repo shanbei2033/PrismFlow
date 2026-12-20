@@ -33,7 +33,9 @@ private fun parseEnhancedLine(raw: TimedLyric, nextMs: Long?, offsetMs: Long): T
         if (text.isEmpty()) continue
         val start = (mark.timeMs() + offsetMs).coerceAtLeast(0L)
         val end = following?.let { it.timeMs() + offsetMs } ?: nextMs ?: return plain
-        if (end <= start || start < raw.startMs || (nextMs != null && start >= nextMs)) return plain
+        val strictNextBound = nextMs != null && nextMs > raw.startMs && start >= nextMs
+        if (end <= start || start < raw.startMs || strictNextBound ||
+            (parts.isNotEmpty() && start < parts.last().startMs)) return plain
         parts += TimedLyricWord(start, end, text)
     }
     return if (parts.isEmpty()) plain else plain.copy(words = parts)
@@ -45,7 +47,14 @@ fun parseLrc(contents: String): List<TimedLyric> {
     val offset = fileOffset.find(contents)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
     var remaining = 512 * 1024
     val raw = contents.lineSequence().flatMap { line ->
-        val matches = rowStamp.findAll(line).take(128).toList()
+        val matches = ArrayList<MatchResult>()
+        var cursor = 0
+        while (cursor < line.length && matches.size < 128) {
+            while (cursor < line.length && line[cursor].isWhitespace()) cursor++
+            val match = rowStamp.matchAt(line, cursor) ?: break
+            matches += match
+            cursor = match.range.last + 1
+        }
         if (matches.isEmpty()) emptySequence()
         else {
             val text = line.substring(matches.last().range.last + 1).trim()
@@ -56,7 +65,12 @@ fun parseLrc(contents: String): List<TimedLyric> {
             }
         }
     }.take(10_000).sortedBy(TimedLyric::startMs).toList()
-    return raw.mapIndexed { i, line -> parseEnhancedLine(line, raw.getOrNull(i+1)?.startMs, offset) }
+    return raw.mapIndexed { i, line ->
+        val nextDistinctMs = (i + 1 until raw.size).asSequence()
+            .map { raw[it].startMs }
+            .firstOrNull { it > line.startMs }
+        parseEnhancedLine(line, nextDistinctMs, offset)
+    }
 }
 
 internal data class LocalLyricText(val lines: List<TimedLyric> = emptyList(), val plainLines: List<String> = emptyList()) {

@@ -34,12 +34,16 @@ internal fun rememberSystemAnimationsEnabled(): Boolean {
                 val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
                     override fun onChange(selfChange: Boolean) = onChange()
                 }
-                resolver.registerContentObserver(
-                    Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
-                    false,
-                    observer,
-                )
-                AutoCloseable { resolver.unregisterContentObserver(observer) }
+                val registered = runCatching {
+                    resolver.registerContentObserver(
+                        Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
+                        false,
+                        observer,
+                    )
+                }.isSuccess
+                AutoCloseable {
+                    if (registered) runCatching { resolver.unregisterContentObserver(observer) }
+                }
             },
         )
     }

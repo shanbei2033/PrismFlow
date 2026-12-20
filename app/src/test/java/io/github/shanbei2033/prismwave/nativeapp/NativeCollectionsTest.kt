@@ -84,6 +84,19 @@ class NativeCollectionsTest {
         }
     }
 
+    @Test fun withAddedNeverDuplicatesProviderIdentityAcrossSeparateTrackIds() {
+        val legacyRow = SavedPlaylistEntry("e-1", "t1")
+        val providerRow = SavedPlaylistEntry("e-2", "t2", "Song", "Artist", "Album", 120_000, "netease", "1731")
+        val initial = playlist().copy(entries = listOf(legacyRow, providerRow))
+        val conflicting = SavedPlaylistEntry("e-3", "t1", "Song", "Artist", "Album", 120_000, "netease", "1731")
+        val updated = initial.withAdded(conflicting)
+        // Must remain decodable without violating provider-identity uniqueness.
+        val roundTrip = PlaylistCollectionsCodec.load(PlaylistCollectionsCodec.encode(listOf(updated)), null)
+        assertEquals(1, roundTrip.size)
+        assertEquals(2, roundTrip.single().entries.size)
+        assertNull(roundTrip.single().entries.first { it.trackId == "t1" }.identity)
+    }
+
     private fun playlist() = SavedPlaylist("p1", "歌单", emptyList())
 
     private fun local(id: String) = CatalogTrack("saf:$id", "Track $id", "", "", 90_000L,

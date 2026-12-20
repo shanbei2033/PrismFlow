@@ -111,7 +111,8 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
     return PublicSearchResult(items, emptyMap())
 }
 
-private val SearchPool = Executors.newFixedThreadPool(2) { thread -> Thread(thread, "public-search").apply { isDaemon = true } }
+private val SearchPool = Executors.newFixedThreadPool(8) { thread -> Thread(thread, "public-search").apply { isDaemon = true } }
+private val SearchCloser = Executors.newSingleThreadExecutor { thread -> Thread(thread, "public-search-close").apply { isDaemon = true } }
 
 internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse = requestPublicSearch(endpoint, true)
 
@@ -169,14 +170,20 @@ private suspend fun requestPublicSearch(endpoint: String, reportDiagnostics: Boo
                 status, bytes.toString(Charsets.UTF_8.name()), conn.getHeaderField("Retry-After"),
             ))
         } catch (error: Exception) {
-            if (reportDiagnostics) OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, parse = "n/a", cache = "bypass",
-                retry = "scheduled", elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
-                failure = OnlineLookupFailure.TRANSIENT))
-            if (continuation.isActive) continuation.resumeWithException(error)
+            if (continuation.isActive) {
+                if (reportDiagnostics) OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, parse = "n/a", cache = "bypass",
+                    retry = "scheduled", elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                    failure = OnlineLookupFailure.TRANSIENT))
+                continuation.resumeWithException(error)
+            }
         } finally {
-            active?.disconnect()
-            opened.set(null)
+            if (opened.compareAndSet(active, null)) active?.disconnect()
+            else active?.disconnect()
         }
     }
-    continuation.invokeOnCancellation { opened.getAndSet(null)?.disconnect(); future.cancel(true) }
+    continuation.invokeOnCancellation {
+        future.cancel(true)
+        val conn = opened.getAndSet(null)
+        if (conn != null) SearchCloser.execute { runCatching { conn.disconnect() } }
+    }
 }

@@ -35,12 +35,14 @@ private fun JSONObject.names(field: String): List<String> {
     }
 }
 
+private val amllArtistSplit = Regex("""(?:\s*(?:[,，、;；&＆~～]|\b(?:feat\.?|ft\.?|featuring)\b)\s*|\s*/\s*)""", RegexOption.IGNORE_CASE)
+
 private fun JSONObject.accepts(key: OnlineLyricKey): Boolean {
     if (names("musicNames").none { canonical(it) == canonical(key.title) }) return false
     val artists = names("artistNames").map(::canonical)
     if (artists.isEmpty()) return false
     val artist = key.artist ?: return true
-    return canonical(artist) in artists || artist.split(',', '，', '、', ';', '；', '~')
+    return canonical(artist) in artists || artist.split(amllArtistSplit)
         .map(::canonical).filter { it.isNotEmpty() }.let { it.isNotEmpty() && artists.containsAll(it) }
 }
 
@@ -62,14 +64,15 @@ internal class AmllOnlineLyrics(
 ) {
     private val lock = Mutex()
     private val cache = LinkedHashMap<Pair<OnlineLyricKey, AmllIds>, Pair<Long, OnlineLyricResult.Found>>(12, .75f, true)
-    private var nextRequest = 0L
-    private var blockedUntil = 0L
+    private var nextRequest: Long? = null
+    private var blockedUntil: Long? = null
     suspend fun clear() = lock.withLock { cache.clear() }
 
     private suspend fun read(url: URL): JSONObject? {
         currentCoroutineContext().ensureActive()
-        if (clock() < blockedUntil) throw AmllFault(OnlineLyricIssue.THROTTLED)
-        delay((nextRequest - clock()).coerceAtLeast(0L))
+        val now = clock()
+        if (blockedUntil?.let { now < it } == true) throw AmllFault(OnlineLyricIssue.THROTTLED)
+        nextRequest?.let { if (now < it) delay(it - now) }
         nextRequest = clock() + 250
         val reply = transport(url)
         currentCoroutineContext().ensureActive()
@@ -98,7 +101,12 @@ internal class AmllOnlineLyrics(
         if (internal !in 1..MAX_ID || item.optString("format") != "ttml") malformed()
         if (id.first == "id") {
             if (internal.toString() != id.second || !item.accepts(key)) throw AmllFault(OnlineLyricIssue.MISMATCH)
-        } else if (id.second !in item.names(id.first + "s")) throw AmllFault(OnlineLyricIssue.MISMATCH)
+        } else {
+            val expectedIds = item.names(id.first + "s").map {
+                if (id.first == "isrc") it.replace("-", "").uppercase() else it
+            }
+            if (id.second !in expectedIds) throw AmllFault(OnlineLyricIssue.MISMATCH)
+        }
         val payload = item.opt("lyrics") as? String ?: malformed()
         val parsed = parseAmllTtml(payload) ?: malformed()
         val expected = key.durationSeconds?.times(1000)?.toLong()
@@ -116,7 +124,7 @@ internal class AmllOnlineLyrics(
 
     private suspend fun search(key: OnlineLyricKey): OnlineLyricResult.Found? {
         val query = mutableListOf("musicName" to key.title)
-        key.artist?.let { artist -> query.add("artistName" to artist.split(',', '，', '、', ';', '；', '~').first().trim()) }
+        key.artist?.let { artist -> query.add("artistName" to artist.split(amllArtistSplit).first().trim()) }
         query += "pageSize" to "20"
         val data = read(requestUrl("search", query)) ?: throw AmllFault(OnlineLyricIssue.PROVIDER)
         val items = data.optJSONArray("items") ?: malformed()
@@ -124,9 +132,11 @@ internal class AmllOnlineLyrics(
         val total = page.optInt("total", -1)
         if (items.length() !in 0..20 || total < items.length()) malformed()
         if (total == 0) return null
-        if (page.optBoolean("hasMore") || total > items.length()) throw AmllFault(OnlineLyricIssue.AMBIGUOUS)
         val matches = (0 until items.length()).map { items.getJSONObject(it) }.filter { it.accepts(key) }
-        if (matches.isEmpty()) return null
+        if (matches.isEmpty()) {
+            if (page.optBoolean("hasMore") || total > items.length()) throw AmllFault(OnlineLyricIssue.AMBIGUOUS)
+            return null
+        }
         val albumMatches = key.album?.let { album ->
             matches.filter { row -> row.names("albumNames").any { canonical(it) == canonical(album) } }
         }.orEmpty()
@@ -151,13 +161,27 @@ internal class AmllOnlineLyrics(
         }
         try {
             // Multiple platform filters on a single request mean AND, not OR.
-            for (id in ids.lookups()) byId(id, key)?.let { return@withLock remember(it) }
+            var idFault: AmllFault? = null
+            for (id in ids.lookups()) {
+                try {
+                    byId(id, key)?.let { return@withLock remember(it) }
+                } catch (fault: AmllFault) {
+                    if (fault.issue == OnlineLyricIssue.THROTTLED || fault.issue == OnlineLyricIssue.ACCESS_DENIED) throw fault
+                    if (idFault == null) idFault = fault
+                }
+            }
             search(key)?.let { return@withLock remember(it) }
-            key.withoutTrackNumber()?.let { clean -> search(clean)?.let { return@withLock remember(it) } }
-            failed(OnlineLyricIssue.NOT_FOUND)
+            val numbered = key.withoutTrackNumber()
+            numbered?.let { clean -> search(clean)?.let { return@withLock remember(it) } }
+            (numbered ?: key).withoutDecorativeBrackets()?.let { clean ->
+                search(clean)?.let { return@withLock remember(it) }
+            }
+            idFault?.let { failed(it.issue) } ?: failed(OnlineLyricIssue.NOT_FOUND)
         } catch (fault: AmllFault) { failed(fault.issue) }
           catch (_: org.json.JSONException) { failed(OnlineLyricIssue.INVALID_RESPONSE) }
           catch (_: java.nio.charset.CharacterCodingException) { failed(OnlineLyricIssue.INVALID_RESPONSE) }
+          catch (_: java.net.SocketTimeoutException) { failed(OnlineLyricIssue.TIMEOUT) }
+          catch (_: java.io.IOException) { failed(OnlineLyricIssue.NETWORK) }
     }
 
     companion object { val shared by lazy { AmllOnlineLyrics() } }

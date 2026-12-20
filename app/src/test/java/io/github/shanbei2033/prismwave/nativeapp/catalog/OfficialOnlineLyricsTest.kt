@@ -259,4 +259,25 @@ class OfficialOnlineLyricsTest {
         assertFalse(key.needsRecheckWith(key.copy(album = null)))
         assertFalse(key.copy(album = null).needsRecheckWith(key))
     }
+
+    @Test fun multiArtistSlashAndDecorativeBracketFallbackAndNullAlbumWork() = runBlocking<Unit> {
+        val multi = requireNotNull(OnlineLyricKey.from("晴天（电影插曲）", "周杰伦 / 费玉清 / G.E.M.", "叶惠美", 269_000))
+        assertEquals("周杰伦 / 费玉清 / G.E.M.", multi.artist)
+        assertEquals("晴天", multi.withoutDecorativeBrackets()?.title)
+        assertNull(OnlineLyricKey.from("晴天 (Live)", "周杰伦", "", 269_000)?.withoutDecorativeBrackets())
+
+        val jsonNullAlbum = LyricHttpResult(
+            200, "application/json; charset=utf-8",
+            JSONObject()
+                .put("id", 99)
+                .put("trackName", key.title)
+                .put("artistName", key.artist)
+                .put("albumName", JSONObject.NULL)
+                .put("duration", 184.25)
+                .put("instrumental", false)
+                .put("syncedLyrics", "[00:01.00]Hello world")
+                .toString().encodeToByteArray(),
+        )
+        assertTrue(interpretOfficialLyric(key, jsonNullAlbum) is OnlineLyricResult.Found)
+    }
 }

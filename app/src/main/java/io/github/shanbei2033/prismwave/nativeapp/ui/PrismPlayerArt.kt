@@ -21,6 +21,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.Dp
 import androidx.core.graphics.drawable.toBitmap
+import androidx.lifecycle.compose.LifecycleStartEffect
 import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
@@ -98,6 +99,12 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
     val context = LocalContext.current.applicationContext
     val edge = ((widthPx + 127) / 128 * 128).coerceIn(384, 1536)
     val online = LocalArtworkOnline.current
+    val cacheRevision by ArtworkCache.revision.collectAsState()
+    var foreground by remember { mutableStateOf(true) }
+    LifecycleStartEffect(Unit) {
+        foreground = true
+        onStopOrDispose { foreground = false }
+    }
     val uri = track.artworkUri
     val audio = track.embeddedArtSource
     val fallback = remember(track.id) {
@@ -105,12 +112,12 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
         PrismPlayerArt(null, PrismFlowMesh.sample(24, 16, IntArray(384) { ink[(it % 24) / 8] }))
     }
     // Reset the visible bitmap synchronously on a song or cover change.
-    return key(track.id, uri, audio, edge) {
-        produceState(fallback, online) {
+    return key(track.id, uri, audio, edge, cacheRevision) {
+        produceState(fallback, online, foreground, cacheRevision) {
             if (uri.isNullOrBlank()) return@produceState
             val parsed = Uri.parse(uri)
-            val file = parsed.path?.takeIf { parsed.scheme == "file" }?.let(::File)
-            if (parsed.scheme == "https") {
+            val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
+            if (parsed.scheme.equals("https", ignoreCase = true)) {
                 // Resolve the same verified alternate and disk entry as the genre grid.
                 // A small in-memory thumbnail is not the final full-screen bitmap.
                 val remote = ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge)
@@ -121,9 +128,17 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
             }
             var loadedRevision: String? = null
             var attempts = 0
-            while (isActive) {
+            while (isActive && foreground) {
                 val revision = withContext(Dispatchers.IO) {
-                    file?.let { it.lastModified().toString() + ":" + it.length() }.orEmpty()
+                    file?.let {
+                        if (it.isFile) it.lastModified().toString() + ":" + it.length() else "missing"
+                    }.orEmpty()
+                }
+                if (revision == "missing") {
+                    if (value.bitmap != null) value = fallback
+                    loadedRevision = revision
+                    delay(2_000L)
+                    continue
                 }
                 if (revision != loadedRevision) {
                     val art = withContext(Dispatchers.IO) {
@@ -148,7 +163,7 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
                     }
                 }
                 if (file == null) break
-                // Atomic replacements can retain their path. Watch just this visible file.
+                // Atomic replacements can retain their path. Watch just this visible file while foregrounded.
                 delay(2_000L)
             }
         }
@@ -172,7 +187,14 @@ internal fun PlayerForeground(content: @Composable () -> Unit) {
 internal fun PlayerArtwork(art: PrismPlayerArt, track: PrismTrack, modifier: Modifier, radius: Dp) {
     val bitmap = art.bitmap
     if (bitmap == null) {
-        PrismArtwork(track.artworkUri, modifier, radius, track.title.hashCode())
+        val uri = track.artworkUri
+        // Avoid launching a competing RemoteArtwork fetch on the same ArtworkLookup mutex
+        // while rememberPlayerArt is already loading the full-resolution bitmap.
+        if (uri != null && uri.startsWith("https://", ignoreCase = true)) {
+            AbstractCover(modifier.clip(RoundedCornerShape(radius)), track.title.hashCode())
+        } else {
+            PrismArtwork(uri, modifier, radius, track.title.hashCode())
+        }
     } else {
         Image(remember(bitmap) { bitmap.asImageBitmap() }, contentDescription = null,
             modifier = modifier.clip(RoundedCornerShape(radius)), contentScale = ContentScale.Crop,

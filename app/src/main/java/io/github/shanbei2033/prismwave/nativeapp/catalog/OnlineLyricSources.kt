@@ -27,7 +27,7 @@ internal fun netEaseTrackId(track: CatalogTrack?): String? = track?.takeIf {
 internal class OnlineLyricSources(
     private val sources: List<LyricLookup>,
     private val lineFallbacks: List<LyricLookup> = emptyList(),
-    private val sourceTimeoutMs: Long = 12_500L,
+    private val sourceTimeoutMs: Long = 8_000L,
     private val lineGraceMs: Long = 3_800L,
     private val providerNames: List<String> = sources.indices.map { "lyric-source-$it" },
     private val fallbackProviderNames: List<String> = lineFallbacks.indices.map { "lyric-fallback-$it" },
@@ -120,6 +120,7 @@ internal class OnlineLyricSources(
         var plain: OnlineLyricResult.Found? = null
         var uncertain: OnlineLyricResult.Unavailable? = null
         var definitive: OnlineLyricResult.Unavailable? = null
+        val retryableIssues = setOf(OnlineLyricIssue.NETWORK, OnlineLyricIssue.TIMEOUT, OnlineLyricIssue.PROVIDER)
         fun collect(value: OnlineLyricResult): OnlineLyricResult.Found? {
             when (value) {
                 is OnlineLyricResult.Found -> when {
@@ -129,7 +130,11 @@ internal class OnlineLyricSources(
                 }
                 is OnlineLyricResult.Unavailable -> when {
                     value.issue.definitive -> if (definitive == null) definitive = value
-                    uncertain == null || uncertain?.issue == OnlineLyricIssue.MISMATCH || uncertain?.issue == OnlineLyricIssue.AMBIGUOUS ->
+                    uncertain == null ||
+                        uncertain?.issue == OnlineLyricIssue.MISMATCH ||
+                        uncertain?.issue == OnlineLyricIssue.AMBIGUOUS ||
+                        (value.issue in retryableIssues && uncertain?.issue !in retryableIssues &&
+                            uncertain?.issue != OnlineLyricIssue.THROTTLED) ->
                         uncertain = value
                 }
             }
@@ -137,9 +142,8 @@ internal class OnlineLyricSources(
         }
         if (local != null) collect(local)?.let { return it }
         for (value in outcomes.filterNotNull()) collect(value)?.let { return it }
-        for (lookup in lineFallbacks) {
+        for ((index, lookup) in lineFallbacks.withIndex()) {
             currentCoroutineContext().ensureActive()
-            val index = lineFallbacks.indexOf(lookup)
             collect(request(fallbackProviderNames.getOrElse(index) { "lyric-fallback-$index" }, lookup, key))?.let { return it }
         }
         return plain ?: uncertain ?: definitive ?: OnlineLyricResult.Unavailable(OnlineLyricIssue.PROVIDER)

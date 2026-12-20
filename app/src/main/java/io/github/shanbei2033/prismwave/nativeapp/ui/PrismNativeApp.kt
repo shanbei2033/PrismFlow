@@ -154,6 +154,9 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
         }
     }
     val page = pickedPage
+    LaunchedEffect(state.current == null) {
+        if (state.current == null && fullscreen) fullscreen = false
+    }
     val fullOpen = fullscreen && state.current != null
     val favorite = builtInFavorites(state)
     val dark = LocalPrismDark.current
@@ -161,14 +164,14 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     val glass = glassScene.backdrop
     val density = LocalDensity.current
     val keyboard = WindowInsets.ime.getBottom(density) > 0
-    val animateMotion = android.animation.ValueAnimator.areAnimatorsEnabled()
+    val animateMotion = rememberSystemAnimationsEnabled()
     LaunchedEffect(keyboard, state.current?.id) {
         if (keyboard || state.current == null) dockCoverBounds = Rect.Zero
     }
     val safeDrawing = WindowInsets.safeDrawing
     val systemBottom = with(density) { safeDrawing.getBottom(this).toDp() }
     val navigate: (PrismPage) -> Unit = { target ->
-        if(target==PrismPage.Settings) settingsReturn = when(page) {
+        if (target == PrismPage.Settings && page != PrismPage.Settings) settingsReturn = when (page) {
             PrismPage.Home -> PrismPage.Home
             PrismPage.Library -> PrismPage.Library
             else -> PrismPage.More
@@ -245,17 +248,17 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                                 val feature = allFeatures.firstOrNull { it.id == destination.detail }
                                 val playlist = if (destination.detail == FavoritePlaylistId) favorite else state.playlists.firstOrNull { it.id == destination.detail }
                                 if (route == PrismPage.Home && feature != null) {
-                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false)
+                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = state.current?.id, enrichThisViewport = ownsViewport)
                                 } else when (route) {
                                     PrismPage.Home -> PrismHome(state, bottom, action, navigate, onMenu) { featuredId = it }
                                     PrismPage.Search -> PrismSearch(state, bottom, action, onMenu, goBack)
                                     PrismPage.Library -> PrismLibrary(state, bottom, action, onMenu, onManage={ navigate(PrismPage.Settings) }, enrichThisViewport = ownsViewport)
                                     PrismPage.Playlists -> if (playlist == null) {
                                         PrismPlaylists(state, favorite, bottom, action) { playlistId = it }
-                                    } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist)
+                                    } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist, currentTrackId = state.current?.id, enrichThisViewport = ownsViewport)
                                     PrismPage.More -> PrismMore(bottom, navigate)
                                     PrismPage.Settings -> PrismSettings(state, bottom, action, goBack, glassScene.renderer)
-                                    PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite)
+                                    PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite, currentTrackId = state.current?.id, enrichThisViewport = ownsViewport)
                                     PrismPage.Albums -> PrismAlbums(state, bottom, action, onMenu, goBack, enrichThisViewport = ownsViewport)
                                     PrismPage.Artists -> PrismArtists(state, bottom, action, onMenu)
                                     PrismPage.Radio -> PrismRadioPage(state.radio, bottom, action, goBack)
@@ -290,7 +293,8 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
         if (fullOpen) PrismFullPlay(state, action, dockCoverBounds = dockCoverBounds) { fullscreen = false }
         state.notice?.takeIf { it.isNotBlank() }?.let { notice ->
             Surface(
-                Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(horizontal = 18.dp, vertical = 12.dp),
+                Modifier.align(Alignment.TopCenter).statusBarsPadding()
+                    .padding(top = if (fullOpen) 62.dp else 12.dp, start = 18.dp, end = 18.dp),
                 shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant, shadowElevation = 4.dp
             ) {
                 Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -373,11 +377,36 @@ private fun PrismNavigation(page: PrismPage, onSelect: (PrismPage) -> Unit) {
 
 @Composable
 internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: Dp = 14.dp, variant: Int = 0) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val cacheRevision by ArtworkCache.revision.collectAsState()
+    val cleanUri = uri?.takeIf(String::isNotBlank)
+    val isRemote = cleanUri?.startsWith("https://", ignoreCase = true) == true
+    val localRequest = remember(context, cleanUri, isRemote, cacheRevision) {
+        if (cleanUri == null || isRemote) null
+        else {
+            val parsed = android.net.Uri.parse(cleanUri)
+            val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let { java.io.File(it) }
+            val stamp = file?.let { "${it.lastModified()}:${it.length()}" } ?: cacheRevision.toString()
+            coil.request.ImageRequest.Builder(context)
+                .data(cleanUri)
+                .memoryCacheKey("prism-art:$cleanUri:$stamp")
+                .diskCachePolicy(if (file != null) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
+                .build()
+        }
+    }
+    var loaded by remember(cleanUri, localRequest) { mutableStateOf(false) }
     Box(modifier.clip(RoundedCornerShape(radius))) {
-        AbstractCover(Modifier.matchParentSize(), variant)
-        if (!uri.isNullOrBlank()) {
-            if (uri.startsWith("https://")) RemoteArtwork(listOf(uri), Modifier.matchParentSize())
-            else AsyncImage(uri, null, Modifier.matchParentSize(), contentScale = ContentScale.Crop)
+        if (!loaded) AbstractCover(Modifier.matchParentSize(), variant)
+        if (cleanUri != null) {
+            if (isRemote) RemoteArtwork(listOf(cleanUri), Modifier.matchParentSize())
+            else AsyncImage(
+                model = localRequest,
+                contentDescription = null,
+                modifier = Modifier.matchParentSize(),
+                contentScale = ContentScale.Crop,
+                onSuccess = { loaded = true },
+                onError = { loaded = false },
+            )
         }
     }
 }

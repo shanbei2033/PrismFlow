@@ -14,21 +14,34 @@ class PrismFullPlayContrastTest {
     }
 
     @Test fun lyricsAndTranslationsRemainReadableAcrossCoverTones() {
+        assertTrue(
+            "inactive lyrics should visually recede below active white highlight",
+            PRISM_FULL_PLAY_LYRIC_MIN_ALPHA <= .52f && PRISM_FULL_PLAY_LYRIC_ACTIVE_ALPHA >= .98f,
+        )
         for (coverLuminance in listOf(0f, .015f, .18f, .5f, 1f)) {
+            val ambient = prismOrganicCompressedLuminance(coverLuminance)
             assertTrue(
-                "lyric contrast on cover luminance $coverLuminance",
+                "active lyric contrast on cover luminance $coverLuminance",
                 whiteInkContrastRatio(
-                    coverLuminance,
+                    ambient,
                     PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA,
-                    PRISM_FULL_PLAY_LYRIC_MIN_ALPHA,
+                    PRISM_FULL_PLAY_LYRIC_ACTIVE_ALPHA,
                 ) >= 4.5f,
             )
             assertTrue(
-                "translation contrast on cover luminance $coverLuminance",
+                "inactive lyric legibility on cover luminance $coverLuminance",
                 whiteInkContrastRatio(
-                    coverLuminance,
+                    ambient,
                     PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA,
-                    PRISM_FULL_PLAY_LYRIC_MIN_ALPHA * PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR,
+                    PRISM_FULL_PLAY_LYRIC_MIN_ALPHA,
+                ) >= 3.0f,
+            )
+            assertTrue(
+                "active translation contrast on cover luminance $coverLuminance",
+                whiteInkContrastRatio(
+                    ambient,
+                    PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA,
+                    PRISM_FULL_PLAY_LYRIC_ACTIVE_ALPHA * PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR,
                 ) >= 4.5f,
             )
         }

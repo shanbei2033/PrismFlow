@@ -34,7 +34,7 @@ internal data class OnlineLyricKey(val title: String, val artist: String?, val a
                 !it.contains("://") && !drivePath.containsMatchIn(it) && !emailPattern.containsMatchIn(it) &&
                 !it.contains('\\') && !it.contains("../") && !it.startsWith("./") &&
                 !it.startsWith("file:", true) && !it.startsWith("content:", true) &&
-                !(it.contains('/') && (it.count { c -> c == '/' } > 1 || it.substringAfterLast('/').contains('.'))) }
+                !relativePathLike.containsMatchIn(it) }
 
         fun from(title: String, artist: String, album: String, durationMs: Long): OnlineLyricKey? {
             return OnlineLyricKey(field(title) ?: return null, field(artist), field(album),
@@ -44,6 +44,14 @@ internal data class OnlineLyricKey(val title: String, val artist: String?, val a
         private val trackNumberPrefix = Regex("^[0-9]{1,2}(?:\\s*[-–—]\\s+|[.)]\\s+)(?=\\p{L})")
         private val drivePath = Regex("^[a-zA-Z]:[/\\\\]")
         private val emailPattern = Regex("[^\\s@]+@[^\\s@]+\\.[^\\s@]+")
+        private val relativePathLike = Regex(
+            """(?:^|/)[^/\s]+/[^/\s]+\.(?:mp3|flac|m4a|aac|wav|opus|ogg|alac|wma|lrc|txt|qrc|yrc|ttml|jpg|jpeg|png|webp)$|^(?:storage|sdcard|emulated|data|mnt|Users|home|Documents|Downloads|Music)/""",
+            RegexOption.IGNORE_CASE,
+        )
+        private val lyricVersionWords = Regex(
+            """(?:\b(?:live|karaoke|instrumental|remix|sped\s*up|slowed|acoustic|cover|demo)\b|伴奏|纯音乐|消音|翻唱|现场版?)""",
+            RegexOption.IGNORE_CASE,
+        )
     }
 
     val hasExactSignature: Boolean get() = artist != null && durationSeconds != null
@@ -53,6 +61,14 @@ internal data class OnlineLyricKey(val title: String, val artist: String?, val a
         if (artist == null && durationSeconds == null) return null
         val clean = trackNumberPrefix.replaceFirst(title, "").trim()
         return if ((clean.length >= 2 || clean.singleOrNull()?.isLetter() == true) && clean != title) copy(title = clean) else null
+    }
+
+    /** Strips non-version bracketed decorations (e.g. OST/feat/quality tags) as a secondary lookup fallback. */
+    fun withoutDecorativeBrackets(): OnlineLyricKey? {
+        val clean = stripTitleBracketsAndSuffixes(title)
+        if (clean.isBlank() || canonical(clean) == canonical(title)) return null
+        if (lyricVersionWords.containsMatchIn(title) != lyricVersionWords.containsMatchIn(clean)) return null
+        return copy(title = clean)
     }
 
     fun needsRecheckWith(authoritative: OnlineLyricKey): Boolean =
@@ -107,10 +123,15 @@ private fun httpProblem(response: LyricHttpResult): OnlineLyricIssue? = when (re
     else -> OnlineLyricIssue.PROVIDER
 }
 
+internal fun JSONObject.optNonNullString(name: String): String =
+    if (isNull(name)) "" else (opt(name) as? String).orEmpty()
+
 private data class LrclibCandidate(val row: JSONObject, val title: String, val artist: String, val album: String,
     val duration: Double) {
     fun matches(key: OnlineLyricKey): Boolean =
-        title == canonical(key.title) && (key.artist == null || artist == canonical(key.artist)) &&
+        title == canonical(key.title) &&
+            (key.artist == null || artist == canonical(key.artist) ||
+                sameArtistEntity(key.artist, artist)) &&
             (key.durationSeconds == null || abs(duration - key.durationSeconds) <= 2.0) &&
             (key.album == null || album.isEmpty() || album == canonical(key.album))
 
@@ -130,9 +151,9 @@ private data class LrclibCandidate(val row: JSONObject, val title: String, val a
 
     companion object {
         fun decode(row: JSONObject): LrclibCandidate? {
-            val title = canonical(row.optString("trackName").ifBlank { row.optString("name") })
-            val artist = canonical(row.optString("artistName"))
-            val album = canonical(row.optString("albumName"))
+            val title = canonical(row.optNonNullString("trackName").ifBlank { row.optNonNullString("name") })
+            val artist = canonical(row.optNonNullString("artistName"))
+            val album = canonical(row.optNonNullString("albumName"))
             val duration = row.optDouble("duration")
             return if (row.optLong("id", 0) > 0 && title.isNotBlank() && artist.isNotBlank() &&
                 duration.isFinite() && duration in 1.0..3600.0) LrclibCandidate(row, title, artist, album, duration) else null
@@ -166,8 +187,10 @@ internal fun interpretOfficialLyricSearch(key: OnlineLyricKey, response: LyricHt
         if (matches.isEmpty()) return issue(OnlineLyricIssue.NOT_FOUND)
         // Remasters/reissues with nearly equal recording length are safe only when artist is consistent;
         // don't choose the first ranked search result from two distinct same-name recordings.
-        if (matches.map { it.artist }.distinct().size > 1 ||
-            matches.maxOf { it.duration } - matches.minOf { it.duration } > 2.0) return issue(OnlineLyricIssue.AMBIGUOUS)
+        if (matches.map { it.artist }.distinct().size > 1) return issue(OnlineLyricIssue.AMBIGUOUS)
+        if (key.durationSeconds == null && matches.maxOf { it.duration } - matches.minOf { it.duration } > 2.0) {
+            return issue(OnlineLyricIssue.AMBIGUOUS)
+        }
         val candidates = matches.sortedWith(compareBy<LrclibCandidate> {
             if (key.album != null && it.album == canonical(key.album)) 0 else 1
         }.thenBy { abs(it.duration - (key.durationSeconds ?: it.duration)) }).map { it.read() }
@@ -238,7 +261,11 @@ internal class OfficialOnlineLyrics(
                 val numberedFile = key.withoutTrackNumber()?.takeIf {
                     direct is OnlineLyricResult.Unavailable && direct.issue == OnlineLyricIssue.NOT_FOUND
                 }
-                val fallback = numberedFile?.let { fetch(it, searchTransport, ::interpretOfficialLyricSearch) } ?: direct
+                val afterNumbered = numberedFile?.let { fetch(it, searchTransport, ::interpretOfficialLyricSearch) } ?: direct
+                val unbracketed = (numberedFile ?: key).withoutDecorativeBrackets()?.takeIf {
+                    afterNumbered is OnlineLyricResult.Unavailable && afterNumbered.issue == OnlineLyricIssue.NOT_FOUND
+                }
+                val fallback = unbracketed?.let { fetch(it, searchTransport, ::interpretOfficialLyricSearch) } ?: afterNumbered
                 // A transient error is not transformed into a confirmed absence by another endpoint.
                 if (fallback is OnlineLyricResult.Unavailable && fallback.issue.definitive &&
                     exact is OnlineLyricResult.Unavailable && !exact.issue.definitive &&
@@ -335,7 +362,7 @@ internal fun parseRetryAfterMilliseconds(value: String?, wallMilliseconds: Long)
 
 private fun addBounded(a: Long, b: Long): Long = if (b > 0L && a > Long.MAX_VALUE - b) Long.MAX_VALUE else a + b
 
-private val lyricRequests = Executors.newFixedThreadPool(3) { job -> Thread(job, "prismflow-lyrics").apply { isDaemon = true } }
+private val lyricRequests = Executors.newFixedThreadPool(6) { job -> Thread(job, "prismflow-lyrics").apply { isDaemon = true } }
 private val lyricConnectionCloser = Executors.newSingleThreadExecutor { job -> Thread(job, "prismflow-lyrics-close").apply { isDaemon = true } }
 private const val ClientId = "PrismFlow/0.1.0 (https://github.com/shanbei2033/PrismWave)"
 
@@ -370,6 +397,7 @@ internal suspend fun requestLyricsHttps(url: URL, allowedHost: String, ifNoneMat
                     connection.setRequestProperty("User-Agent", ClientId)
                     connection.setRequestProperty("Accept", "application/json")
                     ifNoneMatch?.let { connection.setRequestProperty("If-None-Match", it) }
+                    if (!receiver.isActive) throw CancellationException()
                     val status = connection.responseCode
                     val mime = connection.contentType
                     val retryAfter = connection.getHeaderField("Retry-After")
@@ -398,10 +426,11 @@ internal suspend fun requestLyricsHttps(url: URL, allowedHost: String, ifNoneMat
                         LyricHttpResult(status, mime, body, retryAfter, etag, redirectHost)
                     }
                 } finally {
-                    if (active.compareAndSet(connection, null)) connection.disconnect()
+                    active.compareAndSet(connection, null)
+                    runCatching { connection.disconnect() }
                 }
             }
-            if (allowedHost != "lrclib.net") {
+            if (allowedHost != "lrclib.net" && receiver.isActive) {
                 val response = result.getOrNull()
                 if (response != null) {
                     OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(provider, response.status,
@@ -423,7 +452,7 @@ internal suspend fun requestLyricsHttps(url: URL, allowedHost: String, ifNoneMat
         }
         receiver.invokeOnCancellation {
             val connection = active.getAndSet(null)
-            if (connection != null) lyricConnectionCloser.execute { connection.disconnect() }
+            if (connection != null) lyricConnectionCloser.execute { runCatching { connection.disconnect() } }
             task.cancel(true)
         }
     }

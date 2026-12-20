@@ -38,7 +38,8 @@ internal object NativeStation {
 internal class StationController(
     private val player: Player,
     private val scope: CoroutineScope,
-    private val beforeStart: () -> Unit
+    private val beforeStart: () -> Unit,
+    private val onQueueChanged: () -> Unit = {},
 ) : Player.Listener {
     private data class Queue(
         val items: List<MediaItem>, val index: Int, val position: Long,
@@ -49,6 +50,8 @@ internal class StationController(
     private var revision = 0
     private var lastFetchAt = 0L
     private var prior: Queue? = null
+    private var pendingStart = false
+    private var internalMutationDepth = 0
     private val queueEdits = StationQueueEdits<MediaItem>()
     private val session = newSession()
     val active: Boolean get() = session.active
@@ -75,7 +78,14 @@ internal class StationController(
                 player.play()
             }
         },
-        pauseStation = { guarded { player.pause() } },
+        pauseStation = {
+            guarded {
+                player.pause()
+                if (player.currentMediaItem?.mediaId?.startsWith("hits:") == true) {
+                    player.clearMediaItems()
+                }
+            }
+        },
         restorePrior = { saved ->
             // A deliberate command replacing the radio is authoritative instead of the old queue.
             if (prior === saved) guarded {
@@ -127,17 +137,33 @@ internal class StationController(
                 val next = HitsScheduleRepository().load()
                 if (epoch != revision) return@launch
                 schedule = next
+                if (pendingStart && !active) {
+                    pendingStart = false
+                    val now = Instant.now()
+                    if (next.position(now).status == HitsStatus.LIVE) {
+                        beforeStart()
+                        publish(session.start(next, now))
+                        return@launch
+                    }
+                }
                 publish(session.tick(next, Instant.now()))
             } catch (ex: CancellationException) {
                 throw ex
             } catch (_: Exception) {
+                pendingStart = false
                 if (epoch == revision) NativeStation.publish(NativeStation.state.value.copy(loading = false, error = true))
             }
         }
     }
 
     fun start() {
-        val loaded = schedule ?: return refresh()
+        val loaded = schedule
+        if (loaded == null) {
+            pendingStart = true
+            refresh()
+            return
+        }
+        pendingStart = false
         val now = Instant.now()
         if (active || loaded.position(now).status != HitsStatus.LIVE) return
         beforeStart()
@@ -151,6 +177,7 @@ internal class StationController(
     }
 
     fun stop() {
+        pendingStart = false
         session.stop()
         publish(schedule?.position(Instant.now()))
     }
@@ -159,7 +186,22 @@ internal class StationController(
     fun appendAfterStation(items: List<MediaItem>): Boolean {
         if (!active || !queueEdits.append(items)) return false
         NativeStation.publish(NativeStation.state.value.copy(queuedAfterStation = queueEdits.count))
+        onQueueChanged()
         return true
+    }
+
+    fun adoptRestoredPrior(restored: PlaybackSnapshot) {
+        if (!active) return
+        val current = prior
+        if (current != null && current.items.isNotEmpty()) return
+        prior = Queue(
+            items = restored.tracks.map { it.toMediaItem() },
+            index = restored.index.coerceIn(0, (restored.tracks.size - 1).coerceAtLeast(0)),
+            position = restored.positionMs,
+            autoplay = false,
+            repeat = restored.repeatMode,
+            shuffle = restored.shuffle,
+        )
     }
 
     /** Save only local ordinary songs, including additions made while the station is playing. */
@@ -177,9 +219,28 @@ internal class StationController(
 
     /** Called before same-app playlist replacement; don't restore stale prior after user selects a new track. */
     fun dismissForNewQueue() {
+        pendingStart = false
         if (!active) return
+        val saved = prior
         prior = null
+        if (saved != null) guarded {
+            player.repeatMode = saved.repeat
+            player.shuffleModeEnabled = saved.shuffle
+        }
         stop()
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        if (active) publish(NativeStation.state.value.position)
+    }
+
+    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (!active || internalMutationDepth > 0) return
+        if (!playWhenReady && player.currentMediaItem?.mediaId?.startsWith("hits:") == true) {
+            stop()
+        } else {
+            publish(NativeStation.state.value.position)
+        }
     }
 
     override fun onPlayerError(error: PlaybackException) {
@@ -190,6 +251,7 @@ internal class StationController(
     }
 
     fun close() {
+        pendingStart = false
         revision++
         load?.cancel()
         timer.cancel()
@@ -198,7 +260,10 @@ internal class StationController(
         NativeStation.reset(this)
     }
 
-    private inline fun guarded(block: () -> Unit) = block()
+    private inline fun guarded(block: () -> Unit) {
+        internalMutationDepth++
+        try { block() } finally { internalMutationDepth-- }
+    }
 
     private fun publish(position: HitsPosition?, loading: Boolean = false, error: Boolean = false) =
         NativeStation.publish(StationState(position, active, loading, error, queueEdits.count,

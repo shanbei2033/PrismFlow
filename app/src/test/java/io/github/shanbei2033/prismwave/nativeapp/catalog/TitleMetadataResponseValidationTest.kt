@@ -25,4 +25,9 @@ class TitleMetadataResponseValidationTest {
             JSONObject("""{"data":[]}"""), MetadataSource.Deezer,
         ))
     }
+    @Test fun deezerPositiveTotalWithoutRowsIsRetryableMalformedPayload() {
+        assertNull(titleMetadataRows(
+            JSONObject("""{"total":287,"data":[]}"""), MetadataSource.Deezer,
+        ))
+    }
 }

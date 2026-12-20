@@ -229,4 +229,98 @@ class ArtistPortraitRepositoryTest {
             OnlineLookupDiagnostics.sink = oldSink
         }
     }
+
+    @Test fun netEaseDisambiguatesDominantArtistAndIgnoresEmptyDuplicates() {
+        val tao = JSONObject(
+            """{"code":200,"result":{"artists":[
+                {"id":1,"name":"陶喆","albumSize":30,"mvSize":68,"picUrl":"http://p1.music.126.net/real/109951170606711717.jpg"},
+                {"id":2,"name":"陶喆","albumSize":0,"mvSize":0,"picUrl":"http://p1.music.126.net/ghost/109951163783229290.jpg"}
+            ]}}""",
+        )
+        assertEquals(
+            listOf("https://p1.music.126.net/real/109951170606711717.jpg?param=480y480"),
+            extractArtistPortraits(tao, artistPortraitKey("陶喆"), PortraitSource.NetEase),
+        )
+
+        val vaundy = JSONObject(
+            """{"code":200,"result":{"artists":[
+                {"id":10,"name":"Vaundy","albumSize":56,"mvSize":52,"picUrl":"http://p1.music.126.net/vaundy/109951168735456496.jpg"},
+                {"id":11,"name":"Vaundy","albumSize":0,"mvSize":0,"picUrl":"","img1v1Url":"http://p1.music.126.net/empty/5639395138885805.jpg"}
+            ]}}""",
+        )
+        assertEquals(
+            listOf("https://p1.music.126.net/vaundy/109951168735456496.jpg?param=480y480"),
+            extractArtistPortraits(vaundy, artistPortraitKey("Vaundy"), PortraitSource.NetEase),
+        )
+
+        val peers = JSONObject(
+            """{"code":200,"result":{"artists":[
+                {"id":20,"name":"Echo","albumSize":6,"mvSize":2,"picUrl":"http://p1.music.126.net/a/111.jpg"},
+                {"id":21,"name":"Echo","albumSize":5,"mvSize":2,"picUrl":"http://p1.music.126.net/b/222.jpg"}
+            ]}}""",
+        )
+        assertEquals(emptyList<String>(), extractArtistPortraits(peers, artistPortraitKey("Echo"), PortraitSource.NetEase))
+    }
+
+    @Test fun netEaseMatchesAliasTransCjkCoreAndBlocksSpamAliases() {
+        val gem = JSONObject(
+            """{"code":200,"result":{"artists":[
+                {"id":1,"name":"G.E.M.邓紫棋","alias":["G.E.M.","Gloria Tang"],"albumSize":59,"mvSize":118,"picUrl":"http://p1.music.126.net/gem/1.jpg"},
+                {"id":2,"name":"邓紫棋","albumSize":1,"mvSize":0,"picUrl":"http://p1.music.126.net/fake/2.jpg"}
+            ]}}""",
+        )
+        assertEquals(
+            listOf("https://p1.music.126.net/gem/1.jpg?param=480y480"),
+            extractArtistPortraits(gem, artistPortraitKey("G.E.M. 邓紫棋"), PortraitSource.NetEase),
+        )
+        assertEquals(
+            listOf("https://p1.music.126.net/gem/1.jpg?param=480y480"),
+            extractArtistPortraits(gem, artistPortraitKey("邓紫棋"), PortraitSource.NetEase),
+        )
+
+        val jay = JSONObject(
+            """{"code":200,"result":{"artists":[
+                {"id":3,"name":"周杰伦","alias":["Jay Chou","周董"],"albumSize":46,"mvSize":9,"picUrl":"http://p1.music.126.net/jay/3.jpg"},
+                {"id":4,"name":"Jay Chou","alias":["周杰倫"],"albumSize":1,"mvSize":0,"picUrl":"http://p1.music.126.net/fake/4.jpg"}
+            ]}}""",
+        )
+        assertEquals(
+            listOf("https://p1.music.126.net/jay/3.jpg?param=480y480"),
+            extractArtistPortraits(jay, artistPortraitKey("Jay Chou"), PortraitSource.NetEase),
+        )
+
+        val spamOnly = JSONObject(
+            """{"code":200,"result":{"artists":[
+                {"id":5,"name":"何兵兵","alias":["林俊杰","周杰伦","王源","易烊千玺","黄明昊"],"albumSize":65,"mvSize":0,"picUrl":"http://p1.music.126.net/spam/5.jpg"}
+            ]}}""",
+        )
+        assertEquals(emptyList<String>(), extractArtistPortraits(spamOnly, artistPortraitKey("林俊杰"), PortraitSource.NetEase))
+
+        val kenshi = JSONObject(
+            """{"code":200,"result":{"artists":[
+                {"id":6,"name":"米津玄師","alias":["ハチ"],"trans":"米津玄师","albumSize":50,"mvSize":57,"picUrl":"http://p1.music.126.net/yonezu/6.jpg"}
+            ]}}""",
+        )
+        assertEquals(
+            listOf("https://p1.music.126.net/yonezu/6.jpg?param=480y480"),
+            extractArtistPortraits(kenshi, artistPortraitKey("米津玄师"), PortraitSource.NetEase),
+        )
+    }
+
+    @Test fun qqMusicExtractsUpgradedPortraitAndFiltersPlaceholders() {
+        val qq = JSONObject(
+            """{"code":0,"data":{"singer":{"itemlist":[
+                {"id":"1","mid":"001FEs4D2z3CLR","name":"NewJeans","pic":"http://y.gtimg.cn/music/photo_new/T001R150x150M000001FEs4D2z3CLR_11.jpg"},
+                {"id":"2","mid":"000wCbcg47eeSJ","name":"Newjeans","pic":"http://y.gtimg.cn/music/photo_new/T001R150x150M000003gzb0d1mpJki_0.jpg"}
+            ]}}}""",
+        )
+        assertEquals(
+            listOf("https://y.gtimg.cn/music/photo_new/T001R500x500M000001FEs4D2z3CLR_11.jpg"),
+            extractArtistPortraits(qq, artistPortraitKey("NewJeans"), PortraitSource.QqMusic),
+        )
+        assertNull(portraitUrl("https://evil.example/music/photo_new/T001R500x500M000abc_1.jpg", PortraitSource.QqMusic))
+        assertNull(portraitUrl("https://y.gtimg.cn/music/photo_new/T001R150x150M000abc_0.jpg", PortraitSource.QqMusic))
+        assertEquals(listOf("周杰伦", "Jay Chou"), artistPortraitQueries("周杰伦 (Jay Chou)"))
+        assertEquals(listOf("林俊杰 JJ Lin", "林俊杰"), artistPortraitQueries("林俊杰 JJ Lin"))
+    }
 }

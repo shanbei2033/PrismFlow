@@ -133,4 +133,21 @@ class DesktopNetEaseLyricsTest {
         } catch (_: CancellationException) { observed = true }
         assertTrue(observed)
     }
+
+    @Test fun knownArtistMatchesRadioEditTitleWithoutMixingRemixOrLive() = runBlocking {
+        val levelsKey = OnlineLyricKey("Levels", "Avicii", "", 201.0)
+        val radioEdit = JSONObject().put("id", 16345145).put("name", "Levels (Radio Edit)")
+            .put("ar", JSONArray().put(JSONObject().put("name", "Avicii")))
+            .put("al", JSONObject().put("name", "Levels")).put("dt", 199_906)
+        val remix = JSONObject().put("id", 16345149).put("name", "Levels (Skrillex Remix)")
+            .put("ar", JSONArray().put(JSONObject().put("name", "Avicii")))
+            .put("al", JSONObject().put("name", "Levels (Remixes)")).put("dt", 201_000)
+        val source = provider { url ->
+            if (url.path == "/api/cloudsearch/pc") search(remix, radioEdit)
+            else payload("[1000,900](1000,400,0)Oh (1400,500,0)sometimes", "[00:01]Oh sometimes")
+        }
+        val hit = source.lookup(levelsKey)
+        assertTrue(hit.wordSynced)
+        assertTrue(hit.result is OnlineLyricResult.Found)
+    }
 }

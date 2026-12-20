@@ -65,8 +65,9 @@ class MainActivity : ComponentActivity() {
     private var enriched = emptyMap<String, TrackMetadataPatch>()
     private var enrichmentVisible = emptyList<String>()
     private var enrichmentJob: Job? = null
+    private var enrichmentFlushJob: Job? = null
+    private val enrichmentInFlight = linkedSetOf<String>()
     private val panels = PrismPanelHost()
-    private var lastEnrichmentTrackId: String? = null
     private val enrichmentRetry: MetadataRetryCoordinator by lazy {
         MetadataRetryCoordinator(
             clock = { SystemClock.elapsedRealtime() },
@@ -80,9 +81,8 @@ class MainActivity : ComponentActivity() {
             onDue = { trackId ->
                 lifecycleScope.launch {
                     enrichmentJob?.takeIf { it.isActive }?.join()
-                    if (enrichmentRetry.attempts(trackId) > 0 && enrichmentRetry.isDue(trackId) &&
-                        ui.value.onlineMaterialsEnabled && ui.value.onlineEnabled &&
-                        (trackId == playback.state.value.currentTrack?.id || trackId in enrichmentVisible))
+                    if (enrichmentRetry.isDue(trackId) &&
+                        ui.value.onlineEnabled && trackId in localTracksById)
                         considerEnrichment()
                 }
             },
@@ -159,9 +159,6 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        enrichmentJob?.cancel()
-        enrichmentJob = null
-        enrichmentRetry.pause()
         artworkAuditJob?.cancel()
         artworkAuditJob = null
         artworkCheckedAt.clear()
@@ -208,17 +205,14 @@ class MainActivity : ComponentActivity() {
         val savedPage = savedInstanceState?.getString("initial-page")?.let { value ->
             runCatching { PrismPage.valueOf(value) }.getOrNull()
         }
-        val onlineMaterialsEnabled = OnlineMaterials.enabled(applicationContext)
         ui.update { it.copy(themeMode = theme, liquidGlass = prefs.getBoolean("liquid-glass-enabled", true),
             initialPage = savedPage, outputs = outputs(),
-            onlineMaterialsEnabled = onlineMaterialsEnabled,
-            automaticOnlineLyrics = onlineMaterialsEnabled,
             amllAvailable = BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
-            amllEnabled = onlineMaterialsEnabled && BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
+            amllEnabled = BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
             privateNetEaseAvailable = BuildConfig.PERSONAL_NETEASE_LYRICS,
-            privateNetEaseEnabled = onlineMaterialsEnabled && BuildConfig.PERSONAL_NETEASE_LYRICS,
+            privateNetEaseEnabled = BuildConfig.PERSONAL_NETEASE_LYRICS,
             privateUnisonAvailable = BuildConfig.PERSONAL_UNISON_LYRICS,
-            privateUnisonEnabled = onlineMaterialsEnabled && BuildConfig.PERSONAL_UNISON_LYRICS) }
+            privateUnisonEnabled = BuildConfig.PERSONAL_UNISON_LYRICS) }
         updateSystemBars(theme)
         setContent {
             val state = ui.collectAsStateWithLifecycle().value
@@ -244,6 +238,7 @@ class MainActivity : ComponentActivity() {
                 ui.update { it.copy(onlineEnabled = available) }
                 if (available && !wasAvailable) {
                     ArtworkLookup.resetBackoff()
+                    titleMetadata.resetProviderHealth()
                     enrichmentRetry.resume()
                     considerEnrichment()
                     requestOnlineLyricsForCurrent()
@@ -252,6 +247,8 @@ class MainActivity : ComponentActivity() {
                 } else if (!available && wasAvailable) {
                     enrichmentJob?.cancel()
                     enrichmentJob = null
+                    enrichmentFlushJob?.cancel()
+                    enrichmentFlushJob = null
                     enrichmentRetry.pause()
                     searchJob?.cancel()
                     homeRequest?.cancel()
@@ -267,7 +264,7 @@ class MainActivity : ComponentActivity() {
                     ui.update { state -> state.copy(onlineSearch = emptyList(), isSearching = false,
                         home = state.home.copy(loading = false), onlineLyricsLoading = false,
                         lyricAvailability = if (activeLyricTrack != null && state.lyrics.isEmpty() &&
-                            state.plainLyrics.isEmpty() && state.automaticOnlineLyrics &&
+                            state.plainLyrics.isEmpty() &&
                             localLyricsSettled == lyricGeneration.get()) PrismLyricAvailability.Offline else state.lyricAvailability) }
                 }
                 publishCatalog(snapshot)
@@ -281,15 +278,19 @@ class MainActivity : ComponentActivity() {
                 if (player.connected && radioOpen && NativeStation.state.value.position == null &&
                     !NativeStation.state.value.error && ui.value.onlineEnabled) NativeStation.controller?.refresh()
                 val track = player.currentTrack
-                if (track?.id != lastEnrichmentTrackId) {
-                    lastEnrichmentTrackId = track?.id
-                    enrichmentJob?.cancel()
-                    enrichmentJob = null
-                }
                 if (track?.id != lastLocalRepairId) {
                     lastLocalRepairId = track?.id
                     repairSelectedMetadata(track?.id)
                     considerEnrichment()
+                } else if (track != null && player.durationMs > 0L) {
+                    val localTrack = localTracksById[track.id]
+                    if (localTrack != null && localTrack.durationMs <= 0L &&
+                        enrichmentRetry.state(track.id) == MetadataRetryState.NO_MATCH_COOLDOWN &&
+                        needsEnrichment(projectMetadata(localTrack))
+                    ) {
+                        enrichmentRetry.clear(track.id)
+                        considerEnrichment()
+                    }
                 }
                 if (projectedQueueSource !== player.queue) {
                     projectedQueueSource = player.queue
@@ -735,7 +736,6 @@ class MainActivity : ComponentActivity() {
             }
             is PrismAction.EditTrackMetadata -> showTrackMetadataOptions(action.track)
             is PrismAction.ChooseTrackCover -> showTrackCoverOptions(action.track)
-            is PrismAction.SetOnlineMaterials -> setOnlineMaterials(action.enabled)
             PrismAction.ImportFiles -> chooseFiles.launch(arrayOf("audio/*"))
             PrismAction.ImportFolder -> chooseFolder.launch(null)
             PrismAction.ManageSources -> showSources()
@@ -778,16 +778,24 @@ class MainActivity : ComponentActivity() {
                 // Cancel partially completed enrichment before applying the new source list.
                 enrichmentJob?.cancel()
                 enrichmentJob = null
+                enrichmentFlushJob?.cancel()
+                enrichmentFlushJob = null
+                enrichmentInFlight.clear()
                 resetPortraitBackoff()
+                titleMetadata.resetProviderHealth()
                 enrichmentRetry.clearAll()
                 considerEnrichment()
             }
             PrismAction.ClearArtworkCache -> launchSafe("封面缓存未能完全清除。") {
                 enrichmentJob?.cancel()
                 enrichmentJob?.join()
+                enrichmentFlushJob?.cancel()
+                enrichmentFlushJob = null
+                enrichmentInFlight.clear()
                 artworkAuditJob?.cancel()
                 artworkAuditJob?.join()
                 val freed = ArtworkCache.clear(applicationContext)
+                titleMetadata.clearAlbumCoverCache()
                 resetPortraitBackoff()
                 val missing = titleMetadata.missingArtwork(enriched.values.mapNotNull { it.cover }.distinct())
                 if (dropEnrichedArtwork(missing)) {
@@ -885,79 +893,180 @@ class MainActivity : ComponentActivity() {
 
     private fun considerEnrichment() {
         if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) ||
-            !ui.value.onlineMaterialsEnabled || !ui.value.onlineEnabled ||
+            !ui.value.onlineEnabled ||
             enrichmentJob?.isActive == true) return
         val currentId = playback.state.value.currentTrack?.id
         val visible = (listOfNotNull(currentId) + enrichmentVisible).distinct().mapNotNull(localTracksById::get)
         checkEnrichedArtwork(visible)
-        fun due(track: CatalogTrack): Boolean {
+        fun eligible(track: CatalogTrack): Boolean {
             val candidate = projectMetadata(track)
-            if (networkTitle(candidate.title) == null || !needsEnrichment(candidate)) return false
-            return enrichmentRetry.isDue(track.id)
+            return networkTitle(candidate.title) != null && needsEnrichment(candidate)
         }
-        if (visible.none(::due)) return
+        fun due(track: CatalogTrack) = eligible(track) && enrichmentRetry.isDue(track.id)
+        if (snapshot.tracks.none(::due)) return
         if (!titleMetadata.allowed()) return
         enrichmentJob = lifecycleScope.launch {
-            // Merge rapid viewport updates so a fling does not query every tile it passes.
-            kotlinx.coroutines.delay(260)
-            while (ui.value.onlineEnabled && titleMetadata.allowed()) {
-                val playing = playback.state.value.currentTrack?.id
-                val request = (listOfNotNull(playing) + enrichmentVisible).distinct()
-                    .mapNotNull(localTracksById::get).firstOrNull(::due) ?: break
-                val known = projectMetadata(request)
-                val duration = known.durationMs.takeIf { it > 0 }
-                    ?: playback.state.value.durationMs.takeIf { request.id == playing && it > 0 } ?: 0
-                val before = enriched[request.id] ?: TrackMetadataPatch()
-                val response = titleMetadata.lookup(known.title, known.artist, known.album)
-                val now = localTracksById[request.id]?.let(::projectMetadata)
-                if (now != null && (now.title != known.title || now.artist != known.artist || now.album != known.album)) {
-                    // A manual correction or a re-import won the race. Search the new identity, not the old one.
-                    continue
+            kotlinx.coroutines.delay(80)
+            try {
+                kotlinx.coroutines.coroutineScope {
+                    repeat(5) {
+                        launch {
+                            while (ui.value.onlineEnabled && titleMetadata.allowed()) {
+                                val playing = playback.state.value.currentTrack?.id
+                                val order = snapshot.tracks.map(CatalogTrack::id)
+                                val dueIds = snapshot.tracks.asSequence().filter(::due).map(CatalogTrack::id).toSet()
+                                val requestId = nextAutomaticMetadataTrack(
+                                    order, playing, enrichmentVisible, dueIds, excluded = enrichmentInFlight,
+                                ) ?: break
+                                enrichmentInFlight.add(requestId)
+                                try {
+                                    enrichSingleTrack(requestId)
+                                } finally {
+                                    enrichmentInFlight.remove(requestId)
+                                }
+                            }
+                        }
+                    }
                 }
-                val best = bestAutomaticMatch(known.title, known.artist, known.album, duration, response.rows)
-                val candidates = if (best == null) emptyList() else listOf(best) +
-                    matchingTracks(known.title, known.artist, known.album, duration,response.rows)
-                        .filter { normalizeTrackTag(it.artist) == normalizeTrackTag(best.artist) &&
-                            (usefulTag(known.album) ?: usefulTag(best.album))?.let(::normalizeTrackTag) ==
-                                usefulTag(it.album)?.let(::normalizeTrackTag) }
-                val hasCoverSource = safeCoverCandidates(candidates).isNotEmpty()
-                val coverResult = if (now != null && known.artworkUri.isNullOrBlank() && hasCoverSource)
-                    titleMetadata.cover(candidates) else null
-                val cover = coverResult?.uri
-                if (dropEnrichedArtwork(titleMetadata.takeEvictedArtwork())) {
-                    persistEnrichedArtwork()
-                    publishCatalog(snapshot)
-                }
-                val latest = localTracksById[request.id]?.let(::projectMetadata)
-                if (latest == null || latest.title != known.title || latest.artist != known.artist || latest.album != known.album ||
-                    !titleMetadata.allowed() || !ui.value.onlineEnabled) continue
-                val after = TrackMetadataPatch(
-                    before.artist ?: best?.artist?.let(::usefulTag)?.takeIf { usefulTag(latest.artist) == null },
-                    before.album ?: best?.album?.let(::usefulTag)?.takeIf { usefulTag(latest.album) == null },
-                    cover?.takeIf { latest.artworkUri.isNullOrBlank() } ?: before.cover
-                )
-                val retryableFailure = response.retryableFailure || coverResult?.retryableFailure == true
-                val failures = buildList {
-                    add(MetadataFailureSignal(response.failure, response.status))
-                    coverResult?.let { add(MetadataFailureSignal(it.failure, it.status)) }
-                }
-                val decision = metadataEnrichmentDecision(failures, retryableFailure)
-                val retryAfterMillis = listOfNotNull(response.retryAfterMillis, coverResult?.retryAfterMillis).maxOrNull()
-                when (decision.disposition) {
-                    MetadataEnrichmentDisposition.TRANSIENT_RETRY -> enrichmentRetry.scheduleRetry(
-                        request.id, retryAfterMillis, decision.failure, hasRetryableFailure = true,
-                    )
-                    MetadataEnrichmentDisposition.PERMANENT -> enrichmentRetry.deferPermanently(request.id)
-                    MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN -> enrichmentRetry.deferWithoutRetry(request.id)
-                    MetadataEnrichmentDisposition.CLEAR -> enrichmentRetry.clear(request.id)
-                }
-                if (after != before) {
-                    enriched = (enriched.toMutableMap().apply { remove(request.id); put(request.id,after) }).entries
-                        .toList().takeLast(1024).associate { it.toPair() }
+            } finally {
+                enrichmentInFlight.clear()
+                if (enrichmentFlushJob?.isActive == true) {
+                    enrichmentFlushJob?.cancel()
+                    enrichmentFlushJob = null
                     persistEnrichedArtwork()
                     publishCatalog(snapshot)
                 }
             }
+        }
+    }
+
+    private suspend fun enrichSingleTrack(requestId: String) {
+        val rawTrack = localTracksById[requestId] ?: return
+        val known = projectMetadata(rawTrack)
+        if (networkTitle(known.title) == null || !needsEnrichment(known)) return
+        val playing = playback.state.value.currentTrack?.id
+        val duration = known.durationMs.takeIf { it > 0 }
+            ?: playback.state.value.durationMs.takeIf { requestId == playing && it > 0 } ?: 0
+        val before = enriched[requestId] ?: TrackMetadataPatch()
+
+        // Fast path: if artist + album are already known and only cover is missing, reuse session album cover cache.
+        if (usefulTag(known.artist) != null && usefulTag(known.album) != null && known.artworkUri.isNullOrBlank()) {
+            val cachedAlbumCover = titleMetadata.cachedAlbumCover(known.artist, known.album)
+            if (cachedAlbumCover != null) {
+                val latest = localTracksById[requestId]?.let(::projectMetadata) ?: return
+                if (latest.title == known.title && latest.artist == known.artist && latest.album == known.album &&
+                    latest.artworkUri.isNullOrBlank() && titleMetadata.allowed() && ui.value.onlineEnabled) {
+                    val after = before.copy(cover = cachedAlbumCover)
+                    enrichmentRetry.clear(requestId)
+                    if (after != before) {
+                        enriched = (enriched.toMutableMap().apply { remove(requestId); put(requestId, after) }).entries
+                            .toList().takeLast(4096).associate { it.toPair() }
+                        persistEnrichedArtwork()
+                        publishCatalog(snapshot)
+                    }
+                    return
+                }
+            }
+        }
+
+        val response = titleMetadata.lookup(
+            known.title, known.artist, known.album, durationMs = duration, needCover = known.artworkUri.isNullOrBlank(),
+        )
+        val now = localTracksById[requestId]?.let(::projectMetadata)
+        if (now != null && (now.title != known.title || now.artist != known.artist || now.album != known.album)) {
+            // A manual correction or a re-import won the race. Search the new identity, not the old one.
+            return
+        }
+        val best = bestAutomaticMatch(known.title, known.artist, known.album, duration, response.rows)
+        val candidates = if (best == null) emptyList() else {
+            val allSameArtist = matchingTracks(known.title, known.artist, known.album, duration, response.rows)
+                .filter { sameArtistEntity(it.artist, best.artist) }
+            val targetAlbum = (usefulTag(known.album) ?: usefulTag(best.album))
+                ?.let(::stripTitleBracketsAndSuffixes)?.let(::normalizeTrackTag)
+            val sameAlbum = allSameArtist.filter {
+                targetAlbum != null &&
+                    usefulTag(it.album)?.let(::stripTitleBracketsAndSuffixes)?.let(::normalizeTrackTag) == targetAlbum
+            }
+            (listOf(best) + sameAlbum + allSameArtist).distinctBy { it.source to it.id }
+        }
+        val hasCoverSource = safeCoverCandidates(candidates).isNotEmpty()
+        val coverResult = if (now != null && known.artworkUri.isNullOrBlank() && hasCoverSource)
+            titleMetadata.cover(candidates) else null
+        val cover = coverResult?.uri
+        if (dropEnrichedArtwork(titleMetadata.takeEvictedArtwork())) {
+            persistEnrichedArtwork()
+            publishCatalog(snapshot)
+        }
+        val latest = localTracksById[requestId]?.let(::projectMetadata)
+        if (latest == null || latest.title != known.title || latest.artist != known.artist || latest.album != known.album ||
+            !titleMetadata.allowed() || !ui.value.onlineEnabled) return
+        val after = TrackMetadataPatch(
+            before.artist ?: best?.artist?.let(::usefulTag)?.takeIf { usefulTag(latest.artist) == null },
+            before.album ?: best?.album?.let(::usefulTag)?.takeIf { usefulTag(latest.album) == null },
+            cover?.takeIf { latest.artworkUri.isNullOrBlank() } ?: before.cover,
+        )
+        if (cover != null) {
+            titleMetadata.rememberAlbumCover(
+                after.artist ?: latest.artist,
+                after.album ?: latest.album,
+                cover,
+            )
+        }
+        val projectedAfter = latest.copy(
+            artist = usefulTag(latest.artist) ?: after.artist ?: latest.artist,
+            album = usefulTag(latest.album) ?: after.album ?: latest.album,
+            artworkUri = latest.artworkUri ?: after.cover,
+        )
+        val stillMissingAnything = needsEnrichment(projectedAfter)
+        if (!stillMissingAnything) {
+            enrichmentRetry.clear(requestId)
+        } else {
+            val retryableFailure = response.retryableFailure || coverResult?.retryableFailure == true
+            val failures = buildList {
+                add(MetadataFailureSignal(response.failure, response.status))
+                coverResult?.let { add(MetadataFailureSignal(it.failure, it.status)) }
+            }
+            val decision = metadataEnrichmentDecision(
+                failures,
+                retryableFailure,
+                hasAutomaticMatch = best != null,
+                missingArtworkWithoutCandidate = projectedAfter.artworkUri.isNullOrBlank() && !hasCoverSource,
+            )
+            val retryAfterMillis = listOfNotNull(response.retryAfterMillis, coverResult?.retryAfterMillis).maxOrNull()
+            when (decision.disposition) {
+                MetadataEnrichmentDisposition.TRANSIENT_RETRY -> enrichmentRetry.scheduleRetry(
+                    requestId,
+                    retryAfterMillis,
+                    decision.retryCause ?: decision.failure,
+                    hasRetryableFailure = true,
+                )
+                MetadataEnrichmentDisposition.PERMANENT -> enrichmentRetry.deferPermanently(requestId)
+                MetadataEnrichmentDisposition.NO_MATCH_COOLDOWN -> enrichmentRetry.deferWithoutRetry(requestId)
+                MetadataEnrichmentDisposition.CLEAR -> enrichmentRetry.clear(requestId)
+            }
+        }
+        if (after != before) {
+            enriched = (enriched.toMutableMap().apply { remove(requestId); put(requestId, after) }).entries
+                .toList().takeLast(4096).associate { it.toPair() }
+            val isPriorityTrack = requestId == playback.state.value.currentTrack?.id || requestId in enrichmentVisible
+            if (isPriorityTrack) {
+                enrichmentFlushJob?.cancel()
+                enrichmentFlushJob = null
+                persistEnrichedArtwork()
+                publishCatalog(snapshot)
+            } else {
+                scheduleBackgroundEnrichmentFlush()
+            }
+        }
+    }
+
+    private fun scheduleBackgroundEnrichmentFlush() {
+        if (enrichmentFlushJob?.isActive == true) return
+        enrichmentFlushJob = lifecycleScope.launch {
+            delay(320)
+            enrichmentFlushJob = null
+            persistEnrichedArtwork()
+            publishCatalog(snapshot)
         }
     }
     private fun checkEnrichedArtwork(visible: List<CatalogTrack>) {
@@ -1069,10 +1178,9 @@ class MainActivity : ComponentActivity() {
                 }
                 OptionRow(Glyph.Search, tr("在线找封面", "Find artwork online"),
                     subtitle = when {
-                        !ui.value.onlineMaterialsEnabled -> tr("请先在设置的「在线资料」中启用", "Enable Online Materials in Settings first")
                         !online -> tr("联网后可用", "Connect to the internet to search")
                         else -> null
-                    }, enabled = online && ui.value.onlineMaterialsEnabled) {
+                    }, enabled = online) {
                     dismiss()
                     showOnlineCovers(track)
                 }
@@ -1094,7 +1202,9 @@ class MainActivity : ComponentActivity() {
                         metadataStore.replaceCover(listOf(track.id), image.readBytes())
                         metadataStore.snapshot()
                     }
+                    enrichmentRetry.clear(track.id)
                     publishCatalog(snapshot)
+                    considerEnrichment()
                 }
             }
         }
@@ -1105,7 +1215,7 @@ class MainActivity : ComponentActivity() {
             lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
         if (!canQuery()) return false
         val row = projectMetadata(track)
-        val lookup = titleMetadata.lookup(row.title, row.artist, row.album)
+        val lookup = titleMetadata.lookup(row.title, row.artist, row.album, durationMs = row.durationMs, needCover = true)
         val candidates = matchingTracks(row.title, row.artist, row.album, row.durationMs, lookup.rows)
             .filter { coverUrls(it).isNotEmpty() }.distinctBy { Triple(it.source, it.artist, it.album) }.take(8)
         val shown = mutableSetOf<String>()
@@ -1306,42 +1416,13 @@ class MainActivity : ComponentActivity() {
                 requestOnlineLyricsForCurrent()
             }
         }
-        if (!ui.value.onlineMaterialsEnabled) return notice(lyricText("请先在设置的「在线资料」中统一启用查询。",
-            "Enable lookups in Settings → Online Materials first."))
-        if (ui.value.automaticOnlineLyrics) fetch()
-        else panels.confirm(lyricText("在 LRCLIB 搜索歌词", "Search LRCLIB for lyrics"),
-            lyricText("仅把当前歌曲的歌名、歌手、专辑和时长发给 LRCLIB，不发送音乐文件。",
-                "Only this song's title, artist, album and duration are sent to LRCLIB. No music files are uploaded."),
-            lyricText("查询这首", "Look up this song")) { fetch() }
+        fetch()
     }
 
     private fun restartAfterSourceChange() {
         if (selectedLocalLyrics) return
         val open = lyricPaneGeneration == lyricGeneration.get()
         applyLyrics(activeLyricTrack, paneOpen = open)
-    }
-
-    private fun setOnlineMaterials(enabled: Boolean) {
-        if (ui.value.onlineMaterialsEnabled == enabled) return
-        OnlineMaterials.setEnabled(applicationContext, enabled)
-        if (!enabled) {
-            enrichmentJob?.cancel()
-            enrichmentJob = null
-            enrichmentRetry.pause()
-            onlineLyricRequest?.cancel()
-            onlineLyricRequest = null
-        }
-        ui.update { it.copy(onlineMaterialsEnabled = enabled, automaticOnlineLyrics = enabled,
-            amllEnabled = enabled && BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
-            privateNetEaseEnabled = enabled && BuildConfig.PERSONAL_NETEASE_LYRICS,
-            privateUnisonEnabled = enabled && BuildConfig.PERSONAL_UNISON_LYRICS,
-            onlineLyricsLoading = if (enabled) it.onlineLyricsLoading else false) }
-        autoOnlineAttempt = null
-        if (enabled) {
-            enrichmentRetry.resume()
-            considerEnrichment()
-            requestOnlineLyricsForCurrent()
-        }
     }
 
     private fun currentLyricKey(id: String): OnlineLyricKey? {
@@ -1367,24 +1448,15 @@ class MainActivity : ComponentActivity() {
         }
         val hasLyrics = previewLyricKey == null && (ui.value.lyrics.isNotEmpty() || ui.value.plainLyrics.isNotEmpty())
         val explicit = explicitOnlineAttempt == generation
-        val automatic = ui.value.automaticOnlineLyrics
-        // Keep local lyrics visible unless a stronger, enabled word-synced source can improve them.
-        if (!explicit && !ui.value.amllEnabled && !ui.value.privateNetEaseEnabled && localLyricFallback != null &&
-            resolvedOnlineLyricKey == null && onlineLyricRequest?.isActive != true && showLocalFallback()) return
         if (hasLyrics) {
             val resolved = resolvedOnlineLyricKey
             if (resolved == null && localLyricFallback == null) return
             if (resolved != null) {
                 val moreCertain = currentLyricKey(id) ?: return
-                if (!explicit && (!automatic || !resolved.needsRecheckWith(moreCertain))) return
+                if (!explicit && !resolved.needsRecheckWith(moreCertain)) return
                 resolvedOnlineLyricKey = null
                 ui.update { it.copy(lyrics = emptyList(), plainLyrics = emptyList(), lyricCredit = null) }
             }
-        }
-        if (!ui.value.onlineMaterialsEnabled) {
-            if (showLocalFallback()) return
-            ui.update { it.copy(lyricAvailability = PrismLyricAvailability.AwaitingConsent) }
-            return
         }
         if (!ui.value.onlineEnabled) {
             if (showLocalFallback()) return
@@ -1413,27 +1485,26 @@ class MainActivity : ComponentActivity() {
         ui.update { it.copy(onlineLyricsLoading = true, lyricAvailability = PrismLyricAvailability.Searching) }
         val currentTrack = lookup(id)
         val sources = OnlineLyricSources.desktop(
-            amll = if (automatic && BuildConfig.OWNER_WORD_LYRICS_DEFAULTS && ui.value.amllEnabled) AmllOnlineLyrics.shared else null,
+            amll = if (BuildConfig.OWNER_WORD_LYRICS_DEFAULTS && ui.value.amllEnabled) AmllOnlineLyrics.shared else null,
             amllIds = AmllIds.from(currentTrack),
-            netEase = if (automatic && BuildConfig.PERSONAL_NETEASE_LYRICS && ui.value.privateNetEaseEnabled)
+            netEase = if (BuildConfig.PERSONAL_NETEASE_LYRICS && ui.value.privateNetEaseEnabled)
                 DesktopNetEaseLyrics.shared else null,
             providerTrackId = netEaseTrackId(currentTrack),
-            unison = if (automatic && BuildConfig.PERSONAL_UNISON_LYRICS && ui.value.privateUnisonEnabled)
+            unison = if (BuildConfig.PERSONAL_UNISON_LYRICS && ui.value.privateUnisonEnabled)
                 UnisonOnlineLyrics.shared else null
         )
         val local = localLyricFallback
         onlineLyricRequest = lifecycleScope.launch {
-            val result = lookupWithRetry(automatic = automatic && !explicit, isCurrent = {
+            val result = lookupWithRetry(automatic = !explicit, isCurrent = {
                 lyricGeneration.get() == generation && activeLyricTrack == id && !selectedLocalLyrics &&
-                    ui.value.onlineEnabled && ui.value.onlineMaterialsEnabled &&
+                    ui.value.onlineEnabled &&
                     currentLyricKey(id) == key
             }) {
                 withContext(Dispatchers.Default) {
                     sources.get(key, local) { preview ->
                         withContext(Dispatchers.Main.immediate) {
                             if (lyricGeneration.get() == generation && activeLyricTrack == id &&
-                                !selectedLocalLyrics && currentLyricKey(id) == key && ui.value.onlineEnabled &&
-                                (ui.value.automaticOnlineLyrics || explicitOnlineAttempt == generation)) {
+                                !selectedLocalLyrics && currentLyricKey(id) == key && ui.value.onlineEnabled) {
                                 previewLyricKey = key
                                 ui.update { it.copy(lyrics = preview.lines.map { line -> line.toUiLyric() },
                                     plainLyrics = preview.plainLines, lyricCredit = preview.credit?.let { credit ->

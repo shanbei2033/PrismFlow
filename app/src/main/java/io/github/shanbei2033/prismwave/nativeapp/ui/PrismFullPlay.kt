@@ -36,11 +36,16 @@ import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -94,6 +99,7 @@ internal fun PrismFullPlay(
     var menu by rememberSaveable { mutableStateOf(false) }
     var lyricTools by rememberSaveable(track.id) { mutableStateOf(false) }
     var wideOptIn by rememberSaveable { mutableStateOf(false) }
+    var pendingQueueJump by remember { mutableStateOf(false) }
     val latestClose by rememberUpdatedState(onClose)
     val density = LocalDensity.current
     val moves = rememberSystemAnimationsEnabled()
@@ -184,6 +190,12 @@ internal fun PrismFullPlay(
         val isWide = maxWidth >= 560.dp && maxWidth > maxHeight
         LaunchedEffect(isWide) { if (!isWide) wideOptIn = false }
         val split = isWide && wideOptIn
+        LaunchedEffect(split, pendingQueueJump) {
+            if (!split && pendingQueueJump) {
+                pendingQueueJump = false
+                pager.animateScrollToPage(0)
+            }
+        }
         val backAction: () -> Unit = {
             if (lyricTools) lyricTools = false
             else if (menu) menu = false
@@ -224,13 +236,60 @@ internal fun PrismFullPlay(
             refreshArtworkBounds()
         }) {
             PrismOrganicAmbientField(Modifier.matchParentSize(), art.mesh, movingAllowed = motion == PlayerTransition.Idle, landscape = isWide)
+            // One continuous full-screen scrim driven by pager position eliminates any hard vertical
+            // seam between the cover, queue and lyrics pages during horizontal swipes.
+            Box(Modifier.matchParentSize().drawBehind {
+                val scrimAlpha = if (split) {
+                    PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA * .72f
+                } else {
+                    val pagePosition = (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 2f)
+                    val lyricsProgress = (pagePosition - 1f).coerceIn(0f, 1f)
+                    val queueProgress = (1f - pagePosition).coerceIn(0f, 1f)
+                    maxOf(
+                        lyricsProgress * PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA,
+                        queueProgress * PRISM_FULL_PLAY_QUEUE_SCRIM_ALPHA,
+                    )
+                }
+                if (scrimAlpha > .005f) drawRect(Color.Black.copy(alpha = scrimAlpha))
+            })
             PlayerForeground {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     Box(Modifier.fillMaxWidth().height(54.dp).fullPlayPullDown(pull).padding(horizontal = 11.dp),
                         contentAlignment = Alignment.Center) {
                         IconTap(Glyph.Back, tr("返回", "Back"), Modifier.align(Alignment.CenterStart), onClick = backAction)
-                        if (!split && pager.currentPage == 0) {
-                            Text(tr("播放队列", "Up Next"), fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        if (!split) {
+                            val pagePosition by remember(pager) {
+                                derivedStateOf { (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 2f) }
+                            }
+                            if (pagePosition < .5f) {
+                                Text(
+                                    tr("播放队列", "Up Next"),
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.graphicsLayer {
+                                        alpha = (1f - pagePosition * 2f).coerceIn(0f, 1f)
+                                    },
+                                )
+                            } else {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.graphicsLayer {
+                                        alpha = ((pagePosition - .5f) * 2f).coerceIn(0f, 1f)
+                                    },
+                                ) {
+                                    for (dot in 0..2) {
+                                        val closeness = (1f - abs(pagePosition - dot)).coerceIn(0f, 1f)
+                                        Box(
+                                            Modifier
+                                                .height(4.dp)
+                                                .width((5f + 13f * closeness).dp)
+                                                .clip(RoundedCornerShape(50))
+                                                .background(Color.White.copy(alpha = .28f + .62f * closeness)),
+                                        )
+                                    }
+                                }
+                            }
                         }
                         IconTap(Glyph.More, tr("播放选项", "Playback options"), Modifier.align(Alignment.CenterEnd)) { menu = true }
                     }
@@ -245,12 +304,31 @@ internal fun PrismFullPlay(
                             }
                         }
                     } else {
-                        HorizontalPager(state = pager, modifier = Modifier.fillMaxWidth().weight(1f), key = { it }) { index ->
-                            when (index) {
-                                0 -> QueuePage(state, action)
-                                2 -> LyricsPage(state, action, moves) { lyricTools = true }
-                                else -> CoverPage(state, action, art, compact = false, coverMotion = coverMotion, pull = pull,
-                                    surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
+                        HorizontalPager(
+                            state = pager,
+                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            beyondViewportPageCount = 1,
+                            key = { it },
+                        ) { index ->
+                            Box(
+                                Modifier.fillMaxSize().graphicsLayer {
+                                    if (!moves) return@graphicsLayer
+                                    val rawOffset = (pager.currentPage - index) + pager.currentPageOffsetFraction
+                                    val fraction = abs(rawOffset).coerceIn(0f, 1f)
+                                    val eased = FastOutSlowInEasing.transform(fraction)
+                                    alpha = 1f - eased * .58f
+                                    val scale = 1f - eased * .045f
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = -rawOffset * size.width * .06f
+                                },
+                            ) {
+                                when (index) {
+                                    0 -> QueuePage(state, action)
+                                    2 -> LyricsPage(state, action, moves) { lyricTools = true }
+                                    else -> CoverPage(state, action, art, compact = false, coverMotion = coverMotion, pull = pull,
+                                        surface = restingSurface, hiddenArtwork = morphing, onCoverMeasured = marker)
+                                }
                             }
                         }
                     }
@@ -282,18 +360,20 @@ internal fun PrismFullPlay(
                 }, radius = 0.dp)
         }
         if (menu) PrismSimpleSheet(tr("播放选项","Playback options"),{menu=false}) {
-            OptionRow(Glyph.Music, tr("更换封面", "Change cover")) {
-                menu = false
-                scope.launch {
-                    withFrameNanos { }
-                    action(PrismAction.ChooseTrackCover(track))
+            if (track.isLocal) {
+                OptionRow(Glyph.Music, tr("更换封面", "Change cover")) {
+                    menu = false
+                    scope.launch {
+                        withFrameNanos { }
+                        action(PrismAction.ChooseTrackCover(track))
+                    }
                 }
-            }
-            OptionRow(Glyph.Artist, tr("编辑艺人和专辑", "Edit artist and album")) {
-                menu = false
-                scope.launch {
-                    withFrameNanos { }
-                    action(PrismAction.EditTrackMetadata(track))
+                OptionRow(Glyph.Artist, tr("编辑艺人和专辑", "Edit artist and album")) {
+                    menu = false
+                    scope.launch {
+                        withFrameNanos { }
+                        action(PrismAction.EditTrackMetadata(track))
+                    }
                 }
             }
             // Jumping to the current pager index used to dismiss the menu without opening anything.
@@ -303,7 +383,13 @@ internal fun PrismFullPlay(
                 lyricTools = true
                 if (!split && pager.currentPage != 2) scope.launch { pager.animateScrollToPage(2) }
             }
-            OptionRow(Glyph.List,tr("播放队列","Up Next")){menu=false;wideOptIn=false;scope.launch{pager.animateScrollToPage(0)}}
+            OptionRow(Glyph.List,tr("播放队列","Up Next")){
+                menu = false
+                if (split) {
+                    wideOptIn = false
+                    pendingQueueJump = true
+                } else scope.launch { pager.animateScrollToPage(0) }
+            }
             if(isWide)OptionRow(Glyph.Expand,if(split)tr("恢复单页","Return to single page")else tr("并排显示封面与歌词","Show cover and lyrics side by side")) {
                 menu=false;wideOptIn=!wideOptIn
             }
@@ -320,10 +406,6 @@ internal fun PrismFullPlay(
                 lyricTools = false
                 action(PrismAction.SearchLyrics)
             }
-            Text(tr("在线歌词与其他在线资料共用「设置 → 在线资料」总开关。只查询当前歌曲；不上传音频或文件路径。",
-                "Online lyrics share the Settings → Online Materials control with other lookups. Only the current track is queried; audio and file paths are never uploaded."),
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             OptionRow(Glyph.Lyrics, tr("选择本地歌词文件", "Choose local lyrics file")) {
                 lyricTools = false
                 action(PrismAction.ChooseLyrics)
@@ -498,6 +580,18 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
     val showsProgress = total > 0L && !state.radio.active
     val seekable = showsProgress && state.canSeek
     var pending by remember(state.current?.id, seekable) { mutableStateOf<Float?>(null) }
+    var settlingTargetMs by remember(state.current?.id, seekable) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(settlingTargetMs, state.positionMs) {
+        val targetMs = settlingTargetMs ?: return@LaunchedEffect
+        if (abs(state.positionMs - targetMs) <= 1_500L) {
+            pending = null
+            settlingTargetMs = null
+        } else {
+            delay(650L)
+            pending = null
+            settlingTargetMs = null
+        }
+    }
     val fraction = pending ?: if (showsProgress) (state.positionMs.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
     val label = tr("播放进度", "Playback position")
     val pale = surface.luminance() >= .39f
@@ -513,10 +607,19 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
     Column(modifier) {
         Slider(
             value = fraction,
-            onValueChange = { pending = it },
+            onValueChange = {
+                settlingTargetMs = null
+                pending = it
+            },
             onValueChangeFinished = {
-                if (seekable) pending?.let { action(PrismAction.Seek((it * total).roundToLong())) }
-                pending = null
+                val chosen = pending
+                if (seekable && chosen != null) {
+                    val targetMs = (chosen * total).roundToLong()
+                    settlingTargetMs = targetMs
+                    action(PrismAction.Seek(targetMs))
+                } else {
+                    pending = null
+                }
             },
             enabled = seekable,
             interactionSource = interaction,
@@ -596,11 +699,15 @@ private fun LyricsPage(
         derivedStateOf { activeLyricIndex(lines, clock.longValue) }
     }
     var dragging by remember(ll) { mutableStateOf(false) }
+    var browsing by remember(ll) { mutableStateOf(false) }
     var resumeAt by remember(ll) { mutableLongStateOf(0L) }
     LaunchedEffect(ll) {
         ll.interactionSource.interactions.collect { event ->
             when (event) {
-                is DragInteraction.Start -> dragging = true
+                is DragInteraction.Start -> {
+                    dragging = true
+                    browsing = true
+                }
                 is DragInteraction.Stop, is DragInteraction.Cancel -> {
                     dragging = false
                     resumeAt = SystemClock.elapsedRealtime() + 6500L
@@ -609,16 +716,27 @@ private fun LyricsPage(
             }
         }
     }
+    LaunchedEffect(dragging, resumeAt) {
+        if (!dragging && browsing) {
+            delay(2_200L)
+            browsing = false
+        }
+    }
     LaunchedEffect(ll, active, lines, dragging, resumeAt, animationsEnabled) {
         if (active < 0 || dragging || !timed) return@LaunchedEffect
         delay((resumeAt - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
         if (animationsEnabled) ll.animateScrollToItem(active)
         else ll.scrollToItem(active)
     }
-    val lyricScrim = Color.Black.copy(alpha = PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA)
-    val backdrop = Modifier.background(androidx.compose.ui.graphics.Brush.verticalGradient(
-        0f to Color.Transparent, .16f to lyricScrim, 1f to lyricScrim))
-    BoxWithConstraints(Modifier.fillMaxSize().then(backdrop)) {
+    val edgeFadeBrush = remember {
+        Brush.verticalGradient(
+            0f to Color.Transparent,
+            .075f to Color.Black,
+            .88f to Color.Black,
+            1f to Color.Transparent,
+        )
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
         if (lines.isEmpty() && state.plainLyrics.isNotEmpty()) {
             PrismPlainLyrics(state.plainLyrics, tools, state.lyricCredit, size)
         } else if (lines.isEmpty()) {
@@ -628,45 +746,74 @@ private fun LyricsPage(
                 PrismLyricsEmpty(state, action)
             }
         } else {
-            val lineInk = MaterialTheme.colorScheme.onSurface
+            val inactiveInk = Color(0xFFBFC5D0)
             val canBlur = Build.VERSION.SDK_INT >= 31
-            val shadowRadius = with(LocalDensity.current) { 2.dp.toPx() }
+            val shadowRadius = with(LocalDensity.current) { 2.5.dp.toPx() }
             LazyColumn(
-                Modifier.fillMaxSize(), state = ll,
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                    .drawWithContent {
+                        drawContent()
+                        drawRect(brush = edgeFadeBrush, blendMode = BlendMode.DstIn)
+                    },
+                state = ll,
                 contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = maxHeight * .30f,
                     bottom = maxHeight * .58f),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
                 itemsIndexed(lines, key = { i, line -> i.toString() + ":" + line.atMs }) { index, line ->
                     // Fixed font metrics prevent neighboring lines from moving when highlight changes.
                     val emphasize = !timed || index == active || (active < 0 && index == 0)
-                    val intensity by animateFloatAsState(if (emphasize) 1f else 0f, tween(185), label = "lyric focus")
-                    val softness = (1f - intensity) * 1.20f
-                    val alpha = PRISM_FULL_PLAY_LYRIC_MIN_ALPHA +
-                        (1f - PRISM_FULL_PLAY_LYRIC_MIN_ALPHA) * intensity
-                    val inactiveShadow = if (!canBlur && softness > .05f)
-                        Shadow(lineInk.copy(alpha = .55f * (1f - intensity)), Offset.Zero, shadowRadius)
-                    else Shadow(Color.Black.copy(alpha = .50f), Offset.Zero, shadowRadius)
+                    val intensity by animateFloatAsState(
+                        if (emphasize) 1f else 0f,
+                        tween(if (animationsEnabled) 260 else 0, easing = FastOutSlowInEasing),
+                        label = "lyric focus",
+                    )
+                    val distance = if (active >= 0) abs(index - active) else index
+                    val targetBlur = when {
+                        emphasize || browsing -> 0f
+                        distance <= 1 -> 2.1f
+                        else -> 3.0f
+                    }
+                    val blurDp by animateFloatAsState(
+                        targetBlur,
+                        tween(if (animationsEnabled) 280 else 0, easing = FastOutSlowInEasing),
+                        label = "lyric blur",
+                    )
+                    val baseMinAlpha = if (browsing && !emphasize) .68f else PRISM_FULL_PLAY_LYRIC_MIN_ALPHA
+                    val alpha = baseMinAlpha + (PRISM_FULL_PLAY_LYRIC_ACTIVE_ALPHA - baseMinAlpha) * intensity
+                    val lineColor = lerp(inactiveInk, Color.White, intensity).copy(alpha = alpha)
+                    val textShadow = when {
+                        emphasize -> Shadow(Color.Black.copy(alpha = .42f), Offset(0f, 1.5f), shadowRadius * 1.4f)
+                        !canBlur && !browsing -> Shadow(inactiveInk.copy(alpha = .32f * (1f - intensity)), Offset.Zero, shadowRadius * 1.6f)
+                        else -> Shadow(Color.Black.copy(alpha = .24f), Offset.Zero, shadowRadius)
+                    }
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).combinedClickable(
                         onLongClickLabel = tr("歌词工具", "Lyric tools"), onLongClick = tools,
                         onClick = if (timed) { { action(PrismAction.Seek((line.atMs + state.lyricOffsetMs).coerceAtLeast(0))) } }
                             else tools,
-                    ).padding(vertical = 6.dp, horizontal = 3.dp)) {
-                        val softModifier = if (canBlur && softness > .05f)
-                            Modifier.blur(softness.dp, BlurredEdgeTreatment.Unbounded) else Modifier
+                    ).padding(vertical = 6.dp, horizontal = 3.dp).graphicsLayer {
+                        val scale = .965f + .035f * intensity
+                        scaleX = scale
+                        scaleY = scale
+                        transformOrigin = TransformOrigin(0f, .5f)
+                    }) {
+                        val softModifier = if (canBlur && blurDp > .08f)
+                            Modifier.blur(blurDp.dp, BlurredEdgeTreatment.Unbounded) else Modifier
                         if (emphasize && line.words.isNotEmpty()) {
-                            PrismWordLyric(line, clock, softModifier, Color.White, inactiveShadow, size)
+                            PrismWordLyric(line, clock, softModifier, Color.White, textShadow, size)
                         } else {
                             Text(line.text, modifier = softModifier, fontSize = size.sp, lineHeight = (size + 8).sp,
-                                color = lineInk.copy(alpha = alpha), fontWeight = FontWeight.Bold,
-                                style = TextStyle(shadow = inactiveShadow))
+                                color = lineColor, fontWeight = FontWeight.Bold,
+                                style = TextStyle(shadow = textShadow))
                         }
                         if (!line.translation.isNullOrBlank()) {
                             Text(line.translation, fontSize = (size / 2).coerceAtLeast(13).sp,
                                 lineHeight = ((size / 2).coerceAtLeast(13) + 6).sp,
-                                color = lineInk.copy(alpha = alpha * PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR),
+                                color = lineColor.copy(alpha = alpha * PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR),
                                 modifier = softModifier.padding(top = 5.dp),
-                                style = TextStyle(shadow = inactiveShadow))
+                                style = TextStyle(shadow = textShadow))
                         }
                     }
                 }

@@ -79,14 +79,16 @@ class PublicHomeRepository(context: Context) {
                 if (cached?.trending != null) return@withContext PublicHomeResult.Loaded(
                     parsed.copy(trending = cached.trending), true)
             }
-            runCatching {
-                val stream = cache.startWrite()
-                try {
-                    stream.write(fresh)
-                    cache.finishWrite(stream)
-                } catch (error: Exception) {
-                    cache.failWrite(stream)
-                    throw error
+            synchronized(CacheGate) {
+                runCatching {
+                    val stream = cache.startWrite()
+                    try {
+                        stream.write(fresh)
+                        cache.finishWrite(stream)
+                    } catch (error: Exception) {
+                        cache.failWrite(stream)
+                        throw error
+                    }
                 }
             }
             PublicHomeResult.Loaded(parsed, false)
@@ -98,10 +100,12 @@ class PublicHomeRepository(context: Context) {
         }
     }
 
-    private fun readCache(language: String): PublicHomeFeed? = runCatching {
-        if (cache.baseFile.length() > MAX_BYTES) error("Cache exceeds limit")
-        parsePublicHome(cache.readFully().decodeToString(throwOnInvalidSequence = true), language)
-    }.getOrNull()
+    private fun readCache(language: String): PublicHomeFeed? = synchronized(CacheGate) {
+        runCatching {
+            if (cache.baseFile.length() > MAX_BYTES) error("Cache exceeds limit")
+            parsePublicHome(cache.readFully().decodeToString(throwOnInvalidSequence = true), language)
+        }.getOrNull()
+    }
 
     private suspend fun firstOfficialFeed(language: String): Pair<ByteArray, PublicHomeFeed> = coroutineScope {
         val results = Channel<Result<Pair<ByteArray, PublicHomeFeed>>>(2)
@@ -128,14 +132,18 @@ class PublicHomeRepository(context: Context) {
     }
 
     companion object {
+        private val CacheGate = Any()
         const val FEED = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/home/latest_home.json"
         const val API_FEED = "https://api.github.com/repos/shanbei2033/prismwave-hits/contents/home/latest_home.json?ref=main"
         const val MAX_BYTES = 2 * 1024 * 1024
     }
 }
 
-private val HomeRequests = Executors.newFixedThreadPool(2) { task ->
+private val HomeRequests = Executors.newFixedThreadPool(4) { task ->
     Thread(task, "public-home-feed").apply { isDaemon = true }
+}
+private val HomeCloser = Executors.newSingleThreadExecutor { task ->
+    Thread(task, "public-home-close").apply { isDaemon = true }
 }
 
 private suspend fun requestOfficialFeed(url: String): ByteArray = suspendCancellableCoroutine { continuation ->
@@ -176,7 +184,8 @@ private suspend fun requestOfficialFeed(url: String): ByteArray = suspendCancell
     }
     continuation.invokeOnCancellation {
         future.cancel(true)
-        active.getAndSet(null)?.disconnect()
+        val conn = active.getAndSet(null)
+        if (conn != null) HomeCloser.execute { runCatching { conn.disconnect() } }
     }
 }
 
@@ -188,27 +197,27 @@ internal fun parsePublicHome(raw: String, language: String): PublicHomeFeed {
         (!root.has("topPlaylist") && !root.has("sections"))) throw HomeFeedFailure(PublicHomeIssue.FORMAT)
     fun text(value: JSONObject, key: String): String {
         val translated = value.optJSONObject(key)
-        return if (translated == null) value.optString(key)
-        else translated.optString(language).ifBlank { translated.optString("zh-Hans").ifBlank { translated.optString("en-US") } }
+        return if (translated == null) value.optNonNullString(key)
+        else translated.optNonNullString(language).ifBlank { translated.optNonNullString("zh-Hans").ifBlank { translated.optNonNullString("en-US") } }
     }
     fun uri(value: String): URI? = runCatching { URI(value) }.getOrNull()?.takeIf {
         it.scheme == "https" && it.host != null && it.userInfo == null && it.port in intArrayOf(-1, 443)
     }
     fun section(obj: JSONObject, limit: Int = 30): PublicHomeSection {
         val records = obj.optJSONArray("tracks")
-        val key = obj.optString("id")
+        val key = obj.optNonNullString("id")
         val tracks = (0 until (records?.length()?.coerceAtMost(limit) ?: 0)).mapNotNull { i ->
             val row = records?.optJSONObject(i) ?: return@mapNotNull null
-            val title = row.optString("title").takeIf(String::isNotBlank) ?: return@mapNotNull null
-            val provider = row.optString("audioProvider").takeIf { it.isNotBlank() && it != "null" }
-            val trackId = row.optString("providerTrackId").takeIf { it.isNotBlank() && it != "null" }
-            val playback = uri(row.optString("audioUrl"))?.takeIf {
+            val title = row.optNonNullString("title").takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val provider = row.optNonNullString("audioProvider").takeIf { it.isNotBlank() }
+            val trackId = row.optNonNullString("providerTrackId").takeIf { it.isNotBlank() }
+            val playback = uri(row.optNonNullString("audioUrl"))?.takeIf {
                 provider == "audius" && trackId?.matches(Regex("[A-Za-z0-9]{1,32}")) == true &&
                     it.host == "api.audius.co" && it.path == "/v1/tracks/$trackId/stream" && it.rawQuery == null
             }?.toString()
             CatalogTrack(if (trackId != null && provider != null) "$provider:$trackId" else "editorial:$key:$i",
-                title, row.optString("artist"), row.optString("album"), row.optLong("durationMs").coerceAtLeast(0),
-                uri(row.optString("coverUrl"))?.toString(), playback, provider, trackId, row.optString("isrc").takeIf { it.isNotBlank() })
+                title, row.optNonNullString("artist"), row.optNonNullString("album"), row.optLong("durationMs").coerceAtLeast(0),
+                uri(row.optNonNullString("coverUrl"))?.toString(), playback, provider, trackId, row.optNonNullString("isrc").takeIf { it.isNotBlank() })
         }
         PublicArtworkSeeds.rememberSection(key, tracks)
         return PublicHomeSection(key, text(obj, "title"), text(obj, "subtitle"), tracks.distinctBy(CatalogTrack::id))
@@ -220,9 +229,9 @@ internal fun parsePublicHome(raw: String, language: String): PublicHomeFeed {
     val albums = root.optJSONArray("albumRecommendations")
     val albumRows = (0 until (albums?.length()?.coerceAtMost(15) ?: 0)).mapNotNull { i ->
         val row = albums?.optJSONObject(i) ?: return@mapNotNull null
-        val name = row.optString("title").ifBlank { row.optString("name") }.takeIf(String::isNotBlank) ?: return@mapNotNull null
-        PublicHomeAlbum(row.optString("albumId").ifBlank { row.optString("id") }, name, row.optString("artist"), uri(row.optString("coverUrl"))?.toString())
+        val name = row.optNonNullString("title").ifBlank { row.optNonNullString("name") }.takeIf(String::isNotBlank) ?: return@mapNotNull null
+        PublicHomeAlbum(row.optNonNullString("albumId").ifBlank { row.optNonNullString("id") }, name, row.optNonNullString("artist"), uri(row.optNonNullString("coverUrl"))?.toString())
     }
-    return PublicHomeFeed(root.optString("editionDate"), trending, cards.filterNot { it.id.startsWith("style-") },
+    return PublicHomeFeed(root.optNonNullString("editionDate"), trending, cards.filterNot { it.id.startsWith("style-") },
         cards.filter { it.id.startsWith("style-") }, albumRows)
 }

@@ -97,12 +97,17 @@ internal class DesktopQqLyrics(private val transport: QqLyricsTransport) {
     private suspend fun resolve(key: OnlineLyricKey, only: QqFormat?): OnlineLyricResult {
         if (only == QqFormat.WORDS && !transport.supportsWords)
             return qqIssue(OnlineLyricIssue.NOT_SYNCHRONIZED)
-        // One outer budget covers search, candidates and the numbered-file retry.
+        // One outer budget covers search, candidates and the numbered-file / decorative-bracket retries.
         return withTimeoutOrNull(12_000) {
             val first = lookup(key, only)
-            if (first is OnlineLyricResult.Unavailable && first.issue == OnlineLyricIssue.NOT_FOUND) {
+            val afterNumbered = if (first is OnlineLyricResult.Unavailable &&
+                first.issue in setOf(OnlineLyricIssue.NOT_FOUND, OnlineLyricIssue.MISMATCH)) {
                 key.withoutTrackNumber()?.let { lookup(it, only) } ?: first
             } else first
+            if (afterNumbered is OnlineLyricResult.Unavailable &&
+                afterNumbered.issue in setOf(OnlineLyricIssue.NOT_FOUND, OnlineLyricIssue.MISMATCH)) {
+                (key.withoutTrackNumber() ?: key).withoutDecorativeBrackets()?.let { lookup(it, only) } ?: afterNumbered
+            } else afterNumbered
         } ?: qqIssue(OnlineLyricIssue.TIMEOUT)
     }
 
@@ -149,7 +154,7 @@ internal class DesktopQqLyrics(private val transport: QqLyricsTransport) {
                         val text = reply.value
                         if (format == QqFormat.WORDS) {
                             val qrc = parsePlainQrc(text).filter { it.startMs <= ceiling && it.words.all { w -> w.endMs <= ceiling } }
-                            if (qrc.isNotEmpty())
+                            if (qrc.hasWordTiming)
                                 return OnlineLyricResult.Found(qrc)
                         } else if (text.length in 1..QQ_TEXT_LIMIT && !text.trimStart().startsWith("<")) {
                             val lrc = parseLocalLyricText(text)
@@ -225,9 +230,12 @@ internal fun parsePlainQrc(contents: String): List<TimedLyric> {
             val text = line.substring(offset, tag.range.first)
             offset = tag.range.last + 1
             val wordStart = tag.groupValues[1].toLong()
-            val end = wordStart + tag.groupValues[2].toLong()
-            if (text.isEmpty() || wordStart > QQ_LIMIT_MS || end > QQ_LIMIT_MS || end <= wordStart) continue
+            val rawDuration = tag.groupValues[2].toLong()
+            val end = wordStart + rawDuration.coerceAtLeast(10L)
+            if (text.isEmpty() || wordStart > QQ_LIMIT_MS || end > QQ_LIMIT_MS ||
+                (parts.isNotEmpty() && wordStart < parts.last().startMs)) continue
             parts += TimedLyricWord(wordStart, end, text)
+            if (parts.size >= 1024) break
         }
         if (parts.isEmpty()) continue
         val text = parts.joinToString("") { it.text }

@@ -75,7 +75,11 @@ object NativeAudioCache {
     private fun getHolder(context: Context): CacheHolder {
         val app = context.applicationContext
         return instance ?: synchronized(initializationLock) {
-            instance ?: CacheHolder(File(app.cacheDir, DirectoryName), app, limitBytes(app)).also { instance = it }
+            instance ?: CacheHolder(File(app.cacheDir, DirectoryName), app, limitBytes(app)).also {
+                it.cache.checkInitialization()
+                it.trim(it.cache, 0)
+                instance = it
+            }
         }
     }
 
@@ -86,7 +90,7 @@ object NativeAudioCache {
             override fun requiresCacheSpanTouches() = true
             override fun onCacheInitialized() = Unit
             override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) =
-                trim(cache, length.coerceAtLeast(0).coerceAtMost(FragmentBytes))
+                trim(cache, if (length < 0L) FragmentBytes else length.coerceAtMost(FragmentBytes))
             override fun onSpanAdded(cache: Cache, added: CacheSpan) = trim(cache, 0)
             override fun onSpanRemoved(cache: Cache, removed: CacheSpan) = Unit
             override fun onSpanTouched(cache: Cache, before: CacheSpan, after: CacheSpan) = Unit

@@ -204,24 +204,79 @@ internal class ArtistPortraitRepository(context: Context) {
         if (SupplementalArt.enabled(app)) listOf(PortraitSource.TheAudioDB) else emptyList()
     private fun allowed(source: PortraitSource) =
         hasOptIn() && (source != PortraitSource.TheAudioDB || SupplementalArt.enabled(app))
-    private suspend fun portraits(query: String, key: String, source: PortraitSource, manual: Boolean): List<String>? {
+    private suspend fun portraits(
+        queries: List<String>,
+        key: String,
+        source: PortraitSource,
+        manual: Boolean,
+        deadlineElapsedMs: Long,
+    ): List<String>? {
         if (!allowed(source)) return null
-        if (source == PortraitSource.TheAudioDB) return when (val result = SupplementalArt.image(app,query)) {
-            is SupplementalArtImageResult.Found -> listOf(result.url)
-            is SupplementalArtImageResult.Failed -> throw PortraitLookupException(
-                result.failure, result.status, result.retryAfterMillis,
-            )
-            SupplementalArtImageResult.NoMatch -> emptyList()
-            SupplementalArtImageResult.Unavailable -> throw PortraitLookupException(OnlineLookupFailure.TRANSIENT)
-            SupplementalArtImageResult.Skipped -> throw PortraitLookupException(OnlineLookupFailure.PERMISSION)
+        if (source == PortraitSource.TheAudioDB) {
+            var sawSuccess = false
+            var lastFailure: PortraitLookupException? = null
+            for (query in queries) {
+                currentCoroutineContext().ensureActive()
+                val remaining = remainingOperationTimeout(deadlineElapsedMs, android.os.SystemClock.elapsedRealtime())
+                    ?: throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.TRANSIENT)
+                val result = kotlinx.coroutines.withTimeoutOrNull(remaining) { SupplementalArt.image(app, query) }
+                    ?: throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.TRANSIENT)
+                when (result) {
+                    is SupplementalArtImageResult.Found -> return listOf(result.url)
+                    is SupplementalArtImageResult.Failed -> lastFailure = PortraitLookupException(
+                        result.failure, result.status, result.retryAfterMillis,
+                    )
+                    SupplementalArtImageResult.NoMatch -> sawSuccess = true
+                    SupplementalArtImageResult.Unavailable -> lastFailure = PortraitLookupException(OnlineLookupFailure.TRANSIENT)
+                    SupplementalArtImageResult.Skipped -> throw PortraitLookupException(OnlineLookupFailure.PERMISSION)
+                }
+            }
+            if (sawSuccess) return emptyList()
+            throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.TRANSIENT)
         }
-        return extractArtistPortraits(readPortraitSearch(query,source),key,source,manual)
+        val collected = linkedSetOf<String>()
+        var sawSuccess = false
+        var lastFailure: PortraitLookupException? = null
+        for (query in queries) {
+            currentCoroutineContext().ensureActive()
+            if (remainingOperationTimeout(deadlineElapsedMs, android.os.SystemClock.elapsedRealtime()) == null) break
+            try {
+                val matched = extractArtistPortraits(
+                    readPortraitSearch(query, source, deadlineElapsedMs),
+                    key,
+                    source,
+                    manual,
+                )
+                if (matched == null) {
+                    lastFailure = PortraitLookupException(OnlineLookupFailure.PARSE)
+                    continue
+                }
+                sawSuccess = true
+                if (matched.isNotEmpty()) {
+                    collected += matched
+                    if (!manual) return collected.toList()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: PortraitLookupException) {
+                lastFailure = failure
+                if (failure.failure == OnlineLookupFailure.RATE_LIMIT || failure.failure == OnlineLookupFailure.PERMISSION) {
+                    break
+                }
+            }
+        }
+        if (collected.isNotEmpty()) return collected.toList()
+        if (sawSuccess) return emptyList()
+        throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.PARSE)
     }
     // Unlike a cell-local counter, this survives scroll, rotation and navigation. Coil's
     // memory cache has the same lifetime; disk contains the atomically replaced JPEG.
     fun imageVersion(uri: String?): Int = uri?.let { versions[it] } ?: 0
 
     suspend fun manualUri(name: String): String? = withContext(Dispatchers.IO) { usable(File(manual, portraitName(name))) }
+    suspend fun cachedLocalUri(name: String): String? = withContext(Dispatchers.IO) {
+        usable(File(manual, portraitName(name))) ?: usable(File(cache, portraitName(name)))
+    }
     suspend fun replaceFromPhone(name: String, photo: Uri) = withContext(Dispatchers.IO) {
         saveManual(name, AndroidMetadataCover.decode(app.contentResolver,photo))
     }
@@ -264,13 +319,16 @@ internal class ArtistPortraitRepository(context: Context) {
         if (!refresh) hit()?.let { return@withContext it }
         if (!online || !hasOptIn()) return@withContext hit()
         permits.withPermit {
+            val deadline = android.os.SystemClock.elapsedRealtime() + ARTIST_PORTRAIT_LOOKUP_TIMEOUT_MS
             currentCoroutineContext().ensureActive()
             if (!refresh) hit()?.let { return@withPermit it }
             if (!hasOptIn()) return@withPermit hit()
-            val query = networkHint(name) ?: return@withPermit hit()
+            val queries = artistPortraitQueries(name)
+            if (queries.isEmpty()) return@withPermit hit()
             val epoch = portraitBackoffEpoch.get()
             for (source in sources(key)) {
                 currentCoroutineContext().ensureActive()
+                if (remainingOperationTimeout(deadline, android.os.SystemClock.elapsedRealtime()) == null) break
                 if (!hasOptIn()) return@withPermit null
                 val backoffKey = "$key|${source.diagnosticName()}"
                 if (!portraitBackoff.isDue(backoffKey, force = refresh)) continue
@@ -289,15 +347,19 @@ internal class ArtistPortraitRepository(context: Context) {
                         } else "none"
                     },
                 ) {
-                    val results = portraits(query,key,source,false)
+                    val results = portraits(queries, key, source, false, deadline)
                         ?: throw PortraitLookupException(OnlineLookupFailure.PARSE)
                     if (results.isEmpty()) return@recordPortraitLookup OnlineLookupFailure.NO_MATCH
                     var lastFailure: PortraitLookupException? = null
                     for (url in results.take(2)) {
                         currentCoroutineContext().ensureActive()
+                        if (remainingOperationTimeout(deadline, android.os.SystemClock.elapsedRealtime()) == null) {
+                            lastFailure = PortraitLookupException(OnlineLookupFailure.TRANSIENT)
+                            break
+                        }
                         if (!allowed(source)) throw PortraitLookupException(OnlineLookupFailure.PERMISSION)
                         try {
-                            val body = readHttps(url, IMAGE_LIMIT, source, image = true)
+                            val body = readHttps(url, IMAGE_LIMIT, source, image = true, deadlineElapsedMs = deadline)
                             currentCoroutineContext().ensureActive()
                             if (storePortrait(file, body)) {
                                 stored = true
@@ -325,19 +387,22 @@ internal class ArtistPortraitRepository(context: Context) {
     // Restore user choice without sending any local tags. Results advertised for manual
     // selection are decoded from allowed hosts before the image view can display them.
     suspend fun artistOptions(name: String, online: Boolean): List<Option> = withContext(Dispatchers.IO) {
-        val query = networkHint(name) ?: return@withContext emptyList()
-        if (!online || !hasOptIn()) return@withContext emptyList()
+        val queries = artistPortraitQueries(name)
+        if (queries.isEmpty() || !online || !hasOptIn()) return@withContext emptyList()
         val key = artistPortraitKey(name)
         permits.withPermit {
+            val deadline = android.os.SystemClock.elapsedRealtime() + ARTIST_PORTRAIT_LOOKUP_TIMEOUT_MS
             val found = mutableListOf<Option>()
             for (source in sources(key)) {
                 currentCoroutineContext().ensureActive()
+                if (remainingOperationTimeout(deadline, android.os.SystemClock.elapsedRealtime()) == null) break
                 if (!hasOptIn()) break
-                val urls = try { portraits(query,key,source,true).orEmpty() }
+                val urls = try { portraits(queries, key, source, true, deadline).orEmpty() }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (_: Exception) { emptyList() }
                 for (url in urls.take(4)) {
                     currentCoroutineContext().ensureActive()
+                    if (remainingOperationTimeout(deadline, android.os.SystemClock.elapsedRealtime()) == null) break
                     if (!allowed(source)) break
                     val file = File(cache,sha256("option:" + url) + ".jpg")
                     val cached = usable(file)
@@ -346,7 +411,7 @@ internal class ArtistPortraitRepository(context: Context) {
                         found += Option(cached,source)
                         continue
                     }
-                    val bytes = try { readHttps(url,IMAGE_LIMIT,source,true) }
+                    val bytes = try { readHttps(url, IMAGE_LIMIT, source, true, deadline) }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { null } ?: continue
                     if (!allowed(source)) break
@@ -359,14 +424,17 @@ internal class ArtistPortraitRepository(context: Context) {
             found.distinctBy { it.cachedUri }
         }
     }
-    private suspend fun readPortraitSearch(query: String, source: PortraitSource): JSONObject {
+    private suspend fun readPortraitSearch(query: String, source: PortraitSource, deadlineElapsedMs: Long): JSONObject {
         val encoded = URLEncoder.encode(query, Charsets.UTF_8.name())
         val url = when (source) {
             PortraitSource.NetEase -> "https://music.163.com/api/cloudsearch/pc?s=$encoded&type=100&limit=10&offset=0"
+            PortraitSource.QqMusic -> "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=$encoded&format=json"
             PortraitSource.TheAudioDB -> error("Use the private artwork supplemental client")
             PortraitSource.Deezer -> "https://api.deezer.com/search/artist?q=$encoded&limit=10"
         }
-        return JSONObject(readHttps(url,JSON_LIMIT,source,image = false).decodeToString())
+        return JSONObject(readHttps(
+            url, JSON_LIMIT, source, image = false, deadlineElapsedMs = deadlineElapsedMs,
+        ).decodeToString())
     }
 
     private fun storePortrait(file: File, bytes: ByteArray): Boolean {
@@ -410,8 +478,8 @@ internal class ArtistPortraitRepository(context: Context) {
 
     private companion object {
         const val JSON_LIMIT = 512 * 1024
-        const val IMAGE_LIMIT = 2 * 1024 * 1024
-        val permits = Semaphore(2)
+        const val IMAGE_LIMIT = 4 * 1024 * 1024
+        val permits = Semaphore(6)
         val diskGate = Any()
         val versions = ConcurrentHashMap<String,Int>()
         val generation = AtomicInteger()
@@ -427,41 +495,295 @@ internal fun resetPortraitBackoff() {
     portraitBackoff.clearAll()
 }
 
-internal enum class PortraitSource { NetEase, Deezer, TheAudioDB }
+internal enum class PortraitSource { NetEase, QqMusic, Deezer, TheAudioDB }
 private fun PortraitSource.diagnosticName() = when (this) {
     PortraitSource.NetEase -> "netease-portrait"
+    PortraitSource.QqMusic -> "qqmusic-portrait"
     PortraitSource.Deezer -> "deezer-portrait"
     PortraitSource.TheAudioDB -> "audiodb-portrait"
 }
 internal fun orderedPortraitSources(key: String, country: String = Locale.getDefault().country): List<PortraitSource> =
-    if (country.equals("CN",true) || key.any { it.code > 127 }) listOf(PortraitSource.NetEase, PortraitSource.Deezer)
-    else listOf(PortraitSource.Deezer, PortraitSource.NetEase)
+    if (country.equals("CN", true) || key.any { it.code > 127 }) {
+        listOf(PortraitSource.NetEase, PortraitSource.QqMusic, PortraitSource.Deezer)
+    } else {
+        listOf(PortraitSource.Deezer, PortraitSource.NetEase, PortraitSource.QqMusic)
+    }
+
+private val portraitBracketAliasRegex = Regex("""[\(\[【]([^\(\)\[\]【】]{1,60})[\)\]】]""")
+private val portraitCompactNoiseRegex = Regex("""[\s·•・.．\-–—_'’"&,，/]+""")
+private val portraitCjkRunRegex = Regex("""[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]+""")
+private val portraitLatinRunRegex = Regex("""[a-z0-9]+(?:[\s.\-'][a-z0-9]+)*""")
+private val qqPortraitSizeRegex = Regex("""/music/photo_new/T001R\d+x\d+M000""")
+private val qqPortraitRevisionRegex = Regex("""_([0-9]+)\.(?:jpe?g|png|webp)$""", RegexOption.IGNORE_CASE)
 
 internal fun artistPortraitKey(name: String) = Normalizer.normalize(name, Normalizer.Form.NFKC).trim()
     .replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
 
+private fun artistCompactKey(value: String): String {
+    val folded = foldChineseToSimplified(artistPortraitKey(value))
+    return folded.replace(portraitCompactNoiseRegex, "")
+}
+
+internal fun artistPortraitMatchKeys(name: String): Set<String> {
+    val base = artistPortraitKey(name)
+    if (base.isBlank()) return emptySet()
+    val keys = linkedSetOf<String>()
+    fun addKey(raw: String) {
+        val k = foldChineseToSimplified(artistPortraitKey(raw))
+        if (k.isNotBlank()) {
+            keys += k
+            val compact = k.replace(portraitCompactNoiseRegex, "")
+            if (compact.length >= 2) keys += compact
+        }
+    }
+    addKey(base)
+    val bracketMatches = portraitBracketAliasRegex.findAll(base).toList()
+    if (bracketMatches.isNotEmpty()) {
+        val outside = portraitBracketAliasRegex.replace(base, " ").replace(Regex("\\s+"), " ").trim()
+        if (outside.isNotBlank()) addKey(outside)
+        for (match in bracketMatches) {
+            val inside = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (inside.length >= 2) addKey(inside)
+        }
+    }
+    val foldedBase = foldChineseToSimplified(base)
+    val cjkPart = portraitCjkRunRegex.findAll(foldedBase).joinToString("") { it.value }.trim()
+    val latinPart = portraitLatinRunRegex.findAll(foldedBase).joinToString(" ") { it.value }.trim()
+    if (cjkPart.length >= 2 && latinPart.length >= 2) {
+        addKey(cjkPart)
+        addKey(latinPart)
+    }
+    return keys
+}
+
+private fun artistDirectKeys(name: String): Set<String> {
+    val base = artistPortraitKey(name)
+    if (base.isBlank()) return emptySet()
+    val folded = foldChineseToSimplified(base)
+    val out = linkedSetOf(folded)
+    val compact = folded.replace(portraitCompactNoiseRegex, "")
+    if (compact.length >= 2) out += compact
+    val bracketMatches = portraitBracketAliasRegex.findAll(folded).toList()
+    if (bracketMatches.isNotEmpty()) {
+        val outside = portraitBracketAliasRegex.replace(folded, " ").replace(Regex("\\s+"), " ").trim()
+        if (outside.isNotBlank()) {
+            out += outside
+            val compactOut = outside.replace(portraitCompactNoiseRegex, "")
+            if (compactOut.length >= 2) out += compactOut
+        }
+        for (match in bracketMatches) {
+            val inside = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (inside.length >= 2) {
+                out += inside
+                val compactIn = inside.replace(portraitCompactNoiseRegex, "")
+                if (compactIn.length >= 2) out += compactIn
+            }
+        }
+    }
+    return out
+}
+
+internal fun artistPortraitQueries(name: String): List<String> {
+    val safe = networkHint(name) ?: return emptyList()
+    val normalized = Normalizer.normalize(safe, Normalizer.Form.NFKC).trim().replace(Regex("\\s+"), " ")
+    if (normalized.isBlank()) return emptyList()
+    val queries = linkedSetOf<String>()
+    val bracketMatches = portraitBracketAliasRegex.findAll(normalized).toList()
+    if (bracketMatches.isNotEmpty()) {
+        val outside = portraitBracketAliasRegex.replace(normalized, " ").replace(Regex("\\s+"), " ").trim()
+        if (outside.isNotBlank()) queries += outside
+        for (match in bracketMatches) {
+            val inside = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (inside.length >= 2) queries += inside
+        }
+    } else {
+        queries += normalized
+        val simplified = foldChineseToSimplified(normalized)
+        if (simplified != normalized && simplified.isNotBlank()) queries += simplified
+        val lower = simplified.lowercase(Locale.ROOT)
+        val cjkPart = portraitCjkRunRegex.findAll(lower).joinToString("") { it.value }.trim()
+        val latinPart = portraitLatinRunRegex.findAll(lower).joinToString(" ") { it.value }.trim()
+        if (cjkPart.length >= 2 && latinPart.length >= 2 && normalized.contains(' ')) {
+            queries += cjkPart
+        }
+    }
+    return queries.mapNotNull(::networkHint).distinct().take(2)
+}
+
+private data class ScoredPortraitCandidate(
+    val id: String,
+    val tier: Int, // 0 = exact name, 1 = editorial trans/tns, 2 = mixed CJK/Latin core, 3 = alias
+    val prominence: Long,
+    val urls: List<String>,
+)
+
+private fun pickAutoPortraitUrls(
+    candidates: List<ScoredPortraitCandidate>,
+    dominanceRatio: Long = 4L,
+    minProminenceForTieBreak: Long = 1L,
+): List<String> {
+    if (candidates.isEmpty()) return emptyList()
+    if (candidates.size == 1) return candidates[0].urls
+    val sorted = candidates.sortedByDescending { it.prominence }
+    val top = sorted[0]
+    val second = sorted[1]
+    if (top.prominence >= minProminenceForTieBreak &&
+        (second.prominence == 0L || top.prominence >= second.prominence * dominanceRatio)
+    ) {
+        return top.urls
+    }
+    return emptyList()
+}
+
 /** null means transport/data problem, empty means no defensible exact portrait. */
-internal fun extractArtistPortraits(json: JSONObject, normalizedArtist: String, source: PortraitSource, manual: Boolean = false): List<String>? {
+internal fun extractArtistPortraits(
+    json: JSONObject,
+    normalizedArtist: String,
+    source: PortraitSource,
+    manual: Boolean = false,
+): List<String>? {
+    if (source == PortraitSource.TheAudioDB) {
+        return parseAudioDbImage(json, normalizedArtist, null)?.let { listOf(it) }
+    }
     val artists = when (source) {
         PortraitSource.NetEase -> {
             if (json.optInt("code", 200) != 200) return null
             val result = json.optJSONObject("result") ?: return null
             result.optJSONArray("artists") ?: return emptyList()
         }
-        PortraitSource.TheAudioDB -> return parseAudioDbImage(json,normalizedArtist,null)?.let { listOf(it) }
+        PortraitSource.QqMusic -> {
+            if (json.optInt("code", -1) != 0) return null
+            json.optJSONObject("data")?.optJSONObject("singer")?.optJSONArray("itemlist") ?: return emptyList()
+        }
         PortraitSource.Deezer -> json.optJSONArray("data") ?: return null
-    }
-    val exact = (0 until minOf(artists.length(), 20)).mapNotNull { artists.optJSONObject(it) }
-        .filter { artistPortraitKey(it.optString("name")) == normalizedArtist }
-        .distinctBy { it.optString("id").takeIf(String::isNotBlank) ?: it.toString() }
-    // Ambiguous identities are better left as initials than silently using a different person.
-    if (!manual && exact.size != 1) return emptyList()
-    val keys = when (source) {
-        PortraitSource.NetEase -> listOf("picUrl","img1v1Url")
-        PortraitSource.Deezer -> listOf("picture_big","picture_medium")
         PortraitSource.TheAudioDB -> return null
     }
-    return exact.flatMap { artist -> keys.mapNotNull { key -> portraitUrl(artist.optString(key), source) } }.distinct()
+
+    val directQueryKeys = artistDirectKeys(normalizedArtist)
+    val allQueryKeys = artistPortraitMatchKeys(normalizedArtist)
+    if (directQueryKeys.isEmpty()) return emptyList()
+
+    val matched = mutableListOf<ScoredPortraitCandidate>()
+    val seenIds = hashSetOf<String>()
+    for (index in 0 until minOf(artists.length(), 20)) {
+        val artist = artists.optJSONObject(index) ?: continue
+        val id = artist.optNonNullString("id").ifBlank { artist.optNonNullString("mid") }
+            .ifBlank { artist.toString() }
+        if (!seenIds.add(id)) continue
+
+        val urls = when (source) {
+            PortraitSource.NetEase -> listOf("picUrl", "img1v1Url")
+                .mapNotNull { portraitUrl(artist.optNonNullString(it), source) }
+                .distinct()
+            PortraitSource.QqMusic -> {
+                val mid = artist.optNonNullString("mid")
+                val rawPic = artist.optNonNullString("pic")
+                if (rawPic.endsWith("_0.jpg", ignoreCase = true) ||
+                    rawPic.endsWith("_0.png", ignoreCase = true) ||
+                    rawPic.endsWith("_0.webp", ignoreCase = true) ||
+                    (mid.isNotBlank() && !rawPic.contains(mid))
+                ) {
+                    emptyList()
+                } else {
+                    listOfNotNull(portraitUrl(rawPic, source))
+                }
+            }
+            PortraitSource.Deezer -> listOf("picture_big", "picture_medium")
+                .mapNotNull { portraitUrl(artist.optNonNullString(it), source) }
+                .distinct()
+            PortraitSource.TheAudioDB -> emptyList()
+        }
+        if (urls.isEmpty()) continue
+
+        val rawName = artist.optNonNullString("name")
+        val nameDirectKeys = artistDirectKeys(rawName)
+        val nameAllKeys = artistPortraitMatchKeys(rawName)
+        val albumSize = artist.optInt("albumSize", 0).coerceAtLeast(0).toLong()
+        val mvSize = artist.optInt("mvSize", 0).coerceAtLeast(0).toLong()
+        val prominence = when (source) {
+            PortraitSource.NetEase -> albumSize * 4L + mvSize * 5L
+            PortraitSource.QqMusic -> qqPortraitRevisionRegex.find(urls.first())?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+            PortraitSource.Deezer -> artist.optLong("nb_fan", 0L).coerceAtLeast(0L) +
+                artist.optLong("nb_album", 0L).coerceAtLeast(0L) * 100L
+            PortraitSource.TheAudioDB -> 0L
+        }
+
+        val tier = when {
+            nameDirectKeys.any { it in directQueryKeys } -> 0
+            source == PortraitSource.NetEase && matchesNetEaseTrans(artist, directQueryKeys) -> 1
+            nameAllKeys.any { it in allQueryKeys } -> 2
+            source == PortraitSource.NetEase && matchesNetEaseAlias(artist, directQueryKeys, albumSize, mvSize, manual) -> 3
+            else -> -1
+        }
+        if (tier >= 0) {
+            matched += ScoredPortraitCandidate(id = id, tier = tier, prominence = prominence, urls = urls)
+        }
+    }
+
+    if (matched.isEmpty()) return emptyList()
+    if (manual) {
+        return matched.sortedWith(compareBy<ScoredPortraitCandidate> { it.tier }.thenByDescending { it.prominence })
+            .flatMap { it.urls }
+            .distinct()
+    }
+
+    val exact = matched.filter { it.tier == 0 }
+    val trans = matched.filter { it.tier == 1 }
+    val core = matched.filter { it.tier == 2 }
+    val alias = matched.filter { it.tier == 3 }
+
+    // On NetEase, fake 1-3 album accounts sometimes squat English/short names ("Jay Chou", "Eason Chan",
+    // "A-Lin", "邓紫棋") while the official canonical artist sits in trans/CJK-core/alias with huge catalog.
+    if (source == PortraitSource.NetEase && exact.isNotEmpty()) {
+        val bestExact = exact.maxOf { it.prominence }
+        val canonicalAlts = (trans + core + alias).filter { it.prominence >= 80L }
+        val bestAlt = canonicalAlts.maxOfOrNull { it.prominence } ?: 0L
+        if (bestExact <= 16L && bestAlt >= maxOf(1L, bestExact) * 5L) {
+            return pickAutoPortraitUrls(canonicalAlts, dominanceRatio = 4L)
+        }
+    }
+
+    val activePool = when {
+        exact.isNotEmpty() -> exact
+        trans.isNotEmpty() -> trans
+        core.isNotEmpty() -> core
+        else -> alias
+    }
+    return when (source) {
+        PortraitSource.QqMusic -> pickAutoPortraitUrls(activePool, dominanceRatio = 2L, minProminenceForTieBreak = 4L)
+        else -> pickAutoPortraitUrls(activePool, dominanceRatio = 4L, minProminenceForTieBreak = 1L)
+    }
+}
+
+private fun matchesNetEaseTrans(artist: JSONObject, queryKeys: Set<String>): Boolean {
+    val trans = artist.optNonNullString("trans")
+    if (trans.isNotBlank() && artistDirectKeys(trans).any { it in queryKeys }) return true
+    val tns = artist.optJSONArray("tns") ?: return false
+    for (i in 0 until minOf(tns.length(), 8)) {
+        val entry = tns.optString(i).takeIf { !tns.isNull(i) }?.trim().orEmpty()
+        if (entry.isNotBlank() && artistDirectKeys(entry).any { it in queryKeys }) return true
+    }
+    return false
+}
+
+private fun matchesNetEaseAlias(
+    artist: JSONObject,
+    queryKeys: Set<String>,
+    albumSize: Long,
+    mvSize: Long,
+    manual: Boolean,
+): Boolean {
+    val aliases = artist.optJSONArray("alias") ?: return false
+    val count = aliases.length()
+    if (count == 0) return false
+    // Guard against NetEase spam accounts stuffing 5+ celebrity names into alias with zero MVs.
+    if (!manual && count > 4 && mvSize == 0L) return false
+    if (!manual && mvSize == 0L && albumSize < 5L) return false
+    for (i in 0 until minOf(count, 10)) {
+        val entry = aliases.optString(i).takeIf { !aliases.isNull(i) }?.trim().orEmpty()
+        if (entry.isNotBlank() && artistDirectKeys(entry).any { it in queryKeys }) return true
+    }
+    return false
 }
 
 internal fun portraitUrl(value: String, source: PortraitSource): String? {
@@ -469,20 +791,36 @@ internal fun portraitUrl(value: String, source: PortraitSource): String? {
     val host = parsed.host?.lowercase(Locale.ROOT) ?: return null
     val domain = when (source) {
         PortraitSource.NetEase -> "music.126.net"
+        PortraitSource.QqMusic -> "y.gtimg.cn"
         PortraitSource.Deezer -> "dzcdn.net"
-        PortraitSource.TheAudioDB -> return publicImageUrl(value,true)
+        PortraitSource.TheAudioDB -> return publicImageUrl(value, true)
     }
     if (host != domain && !host.endsWith(".$domain")) return null
     if (parsed.scheme !in setOf("http","https") || parsed.userInfo != null || parsed.port !in setOf(-1,80,443)) return null
-    val path = parsed.rawPath.orEmpty()
+    var path = parsed.rawPath.orEmpty()
     if (path.isBlank() || path == "/" || path.contains("/artist//") ||
+        path.contains("/d41d8cd98f00b204e9800998ecf8427e/") ||
         path.endsWith("/18686200114669622.jpg") || path.endsWith("/5639395138885805.jpg")) return null
+    if (source == PortraitSource.QqMusic) {
+        if (!path.startsWith("/music/photo_new/T001R") ||
+            path.endsWith("_0.jpg", ignoreCase = true) ||
+            path.endsWith("_0.png", ignoreCase = true) ||
+            path.endsWith("_0.webp", ignoreCase = true)
+        ) return null
+        path = qqPortraitSizeRegex.replaceFirst(path, "/music/photo_new/T001R500x500M000")
+    }
     // Keep provider-escaped signed paths/queries intact; upgrade old CDN URLs to HTTPS.
     val query = parsed.rawQuery ?: if (source == PortraitSource.NetEase) "param=480y480" else null
     return "https://$host$path" + (query?.let { "?$it" } ?: "")
 }
 
-private suspend fun readHttps(initial: String, maxBytes: Int, source: PortraitSource, image: Boolean): ByteArray {
+private suspend fun readHttps(
+    initial: String,
+    maxBytes: Int,
+    source: PortraitSource,
+    image: Boolean,
+    deadlineElapsedMs: Long,
+): ByteArray {
     var url = initial
     repeat(3) {
         currentCoroutineContext().ensureActive()
@@ -492,13 +830,20 @@ private suspend fun readHttps(initial: String, maxBytes: Int, source: PortraitSo
         var status: Int? = null
         var redirectHost: String? = null
         try {
+            val budget = remainingTimeoutBudget(
+                ARTIST_PORTRAIT_TIMEOUT,
+                deadlineElapsedMs,
+                android.os.SystemClock.elapsedRealtime(),
+            ) ?: throw java.net.SocketTimeoutException()
             connection.instanceFollowRedirects = false
-            connection.connectTimeout = 2_800
-            connection.readTimeout = 3_400
+            connection.connectTimeout = budget.connectMillis
+            connection.readTimeout = budget.readMillis
             connection.setRequestProperty("User-Agent", "PrismFlow/0.1 (https://github.com/shanbei2033/PrismWave)")
             connection.setRequestProperty("Accept", if (image) "image/*" else "application/json")
             if (source == PortraitSource.NetEase && !image)
                 connection.setRequestProperty("Referer", "https://music.163.com/")
+            else if (source == PortraitSource.QqMusic)
+                connection.setRequestProperty("Referer", "https://y.qq.com/")
             status = connection.responseCode
             redirectHost = connection.getHeaderField("Location")?.let { location ->
                 runCatching { URI(url).resolve(location).host }.getOrNull()
@@ -522,6 +867,11 @@ private suspend fun readHttps(initial: String, maxBytes: Int, source: PortraitSo
                 val buffer = ByteArray(8_192)
                 while (true) {
                     currentCoroutineContext().ensureActive()
+                    connection.readTimeout = remainingReadTimeout(
+                        deadlineElapsedMs,
+                        android.os.SystemClock.elapsedRealtime(),
+                        ARTIST_PORTRAIT_TIMEOUT.readMillis,
+                    ) ?: throw java.net.SocketTimeoutException()
                     val count = stream.read(buffer)
                     if (count < 0) break
                     if (count == 0 || out.size() + count > maxBytes) throw IOException("Invalid portrait response")

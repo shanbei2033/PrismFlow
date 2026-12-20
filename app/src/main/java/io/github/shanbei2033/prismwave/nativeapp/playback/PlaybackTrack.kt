@@ -65,6 +65,10 @@ internal fun PlaybackTrack.toMediaItem(): MediaItem {
 
 internal fun MediaItem.toPlaybackTrack(known: PlaybackTrack? = null): PlaybackTrack {
     val metadata = mediaMetadata
+    val extras = metadata.extras
+    val duration = if (extras != null && extras.containsKey(DurationMetadataKey)) {
+        extras.getLong(DurationMetadataKey)
+    } else known?.durationMs ?: 0L
     return PlaybackTrack(
         id = mediaId,
         title = metadata.title?.toString() ?: known?.title.orEmpty(),
@@ -72,6 +76,6 @@ internal fun MediaItem.toPlaybackTrack(known: PlaybackTrack? = null): PlaybackTr
         album = metadata.albumTitle?.toString() ?: known?.album.orEmpty(),
         uri = localConfiguration?.uri?.toString() ?: known?.uri.orEmpty(),
         artworkUri = metadata.artworkUri?.toString() ?: known?.artworkUri,
-        durationMs = metadata.extras?.getLong(DurationMetadataKey) ?: known?.durationMs ?: 0L
+        durationMs = duration.coerceAtLeast(0L)
     )
 }

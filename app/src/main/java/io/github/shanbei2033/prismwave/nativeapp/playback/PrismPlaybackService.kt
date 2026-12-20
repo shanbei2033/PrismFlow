@@ -80,7 +80,7 @@ class PrismPlaybackService : MediaSessionService() {
             .build()
         engine = player
         player.addListener(persistenceListener)
-        station = StationController(player, scope, ::saveSnapshot).also {
+        station = StationController(player, scope, ::saveSnapshot, ::saveSnapshot).also {
             player.addListener(it)
             NativeStation.controller = it
         }
@@ -102,16 +102,21 @@ class PrismPlaybackService : MediaSessionService() {
         scope.launch {
             val restored = withContext(Dispatchers.IO) { snapshots.read() }
             if (engine !== player) return@launch
-            if (station?.active != true && !queueTouched && player.mediaItemCount == 0 && restored != null && restored.tracks.isNotEmpty()) {
-                player.applyPlaybackMode(PlaybackMode.fromFlags(restored.repeatMode, restored.shuffle))
-                player.playWhenReady = false
-                player.setMediaItems(
-                    restored.tracks.map { it.toMediaItem() },
-                    restored.index.coerceIn(0, restored.tracks.lastIndex),
-                    restored.positionMs
-                )
-                // Leave IDLE until a deliberate play action, including on app/device reboot.
-                lastSaved = restored
+            if (restored != null && restored.tracks.isNotEmpty()) {
+                if (station?.active == true) {
+                    station?.adoptRestoredPrior(restored)
+                    lastSaved = restored
+                } else if (!queueTouched && player.mediaItemCount == 0) {
+                    player.applyPlaybackMode(PlaybackMode.fromFlags(restored.repeatMode, restored.shuffle))
+                    player.playWhenReady = false
+                    player.setMediaItems(
+                        restored.tracks.map { it.toMediaItem() },
+                        restored.index.coerceIn(0, restored.tracks.lastIndex),
+                        restored.positionMs
+                    )
+                    // Leave IDLE until a deliberate play action, including on app/device reboot.
+                    lastSaved = restored
+                }
             }
             restoreComplete = true
             if (queueTouched) saveSnapshot()

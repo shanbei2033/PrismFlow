@@ -61,8 +61,11 @@ class HitsScheduleRepository(
 private const val RawRoot = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/"
 private const val ApiRoot = "https://api.github.com/repos/shanbei2033/prismwave-hits/contents/"
 private const val MaxBytes = 4 * 1024 * 1024
-private val hitsRequests = Executors.newFixedThreadPool(2) { job ->
+private val hitsRequests = Executors.newFixedThreadPool(6) { job ->
     Thread(job, "prism-hits-feed").apply { isDaemon = true }
+}
+private val hitsCloser = Executors.newSingleThreadExecutor { job ->
+    Thread(job, "prism-hits-close").apply { isDaemon = true }
 }
 
 private suspend fun fetchHitsResource(path: String): String = coroutineScope {
@@ -138,7 +141,8 @@ private suspend fun requestHitsText(url: String, viaContentsApi: Boolean): Strin
         }
         consumer.invokeOnCancellation {
             task.cancel(true)
-            active.getAndSet(null)?.disconnect()
+            val connection = active.getAndSet(null)
+            if (connection != null) hitsCloser.execute { runCatching { connection.disconnect() } }
         }
     }
 

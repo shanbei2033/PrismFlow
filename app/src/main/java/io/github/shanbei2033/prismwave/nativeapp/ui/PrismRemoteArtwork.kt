@@ -51,11 +51,20 @@ internal fun RemoteArtwork(urls: List<String>, modifier: Modifier, section: Stri
     if (urls.isEmpty()) return
     val app = LocalContext.current.applicationContext
     val online = LocalArtworkOnline.current
-    key(urls, section) {
-        val art by produceState<Bitmap?>(null, online) {
-            if (value == null) value = ArtworkLookup.load(app, urls, section, online)
+    val cacheRevision by ArtworkCache.revision.collectAsState()
+    key(urls, section, cacheRevision) {
+        val art by produceState<Bitmap?>(null, online, cacheRevision) {
+            var loaded = ArtworkLookup.load(app, urls, section, online)
+            if (loaded == null && online) {
+                kotlinx.coroutines.delay(1_500L)
+                loaded = ArtworkLookup.load(app, urls, section, online)
+            }
+            if (loaded != null || value == null) value = loaded
         }
-        art?.let { Image(it.asImageBitmap(), null, modifier, contentScale = ContentScale.Crop) }
+        art?.let { bitmap ->
+            val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+            Image(imageBitmap, null, modifier, contentScale = ContentScale.Crop)
+        }
     }
 }
 
@@ -170,7 +179,7 @@ internal object ArtworkLookup {
                                 return@withLock art
                             }
                         }
-                        if (primary != url && (ranked.size == 1 || index == plan.lastIndex)) fetch(url) else null
+                        if (primary != url) fetch(url) else null
                     }
                     if (bitmap != null) return@withContext selected(url,bitmap)
                 }

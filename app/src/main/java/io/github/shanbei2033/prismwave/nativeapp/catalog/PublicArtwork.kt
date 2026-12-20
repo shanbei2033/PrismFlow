@@ -95,19 +95,56 @@ internal fun supplementalArtImageResponse(
 
 internal suspend fun netEaseArtRows(title: String, artist: String?): List<CatalogTrack> {
     val safe = networkTitle(title) ?: return emptyList()
-    val query = URLEncoder.encode(listOfNotNull(safe,networkHint(artist)).joinToString(" ").take(100),"UTF-8")
-    val reply = requestPublicSearch("https://music.163.com/api/cloudsearch/pc?s=$query&type=1&limit=8")
-    if (reply.status !in 200..299) {
-        throw MetadataHttpFailure(
-            reply.status,
-            onlineLookupFailure(reply.status),
-            if (reply.status == 429 || reply.status == 503)
-                parseRetryAfterMilliseconds(reply.retryAfter, System.currentTimeMillis()) else null,
-        )
+    val safeArtist = networkHint(artist)
+    val primaryArtist = primaryArtistHint(safeArtist)
+    val base = stripTitleBracketsAndSuffixes(safe)
+    val dashPair = if (safeArtist == null) splitDashArtistTitle(safe) else null
+    val queries = buildList {
+        if (dashPair != null) {
+            add("${stripTitleBracketsAndSuffixes(dashPair.first)} ${stripTitleBracketsAndSuffixes(dashPair.second)}")
+        }
+        if (base.isNotBlank() && base != safe) {
+            add(listOfNotNull(base, primaryArtist).joinToString(" "))
+            add(listOfNotNull(safe, safeArtist).joinToString(" "))
+        } else {
+            add(listOfNotNull(safe, primaryArtist).joinToString(" "))
+            if (safeArtist != null && safeArtist != primaryArtist) {
+                add(listOfNotNull(safe, safeArtist).joinToString(" "))
+            }
+        }
+    }.map { it.replace(Regex("\\s+"), " ").trim().take(100) }.filter(String::isNotBlank).distinct().take(2)
+
+    val collected = mutableListOf<CatalogTrack>()
+    var lastFailure: Throwable? = null
+    for (term in queries) {
+        val query = URLEncoder.encode(term, "UTF-8")
+        val reply = requestPublicSearch("https://music.163.com/api/cloudsearch/pc?s=$query&type=1&limit=15")
+        if (reply.status !in 200..299) {
+            val error = MetadataHttpFailure(
+                reply.status,
+                onlineLookupFailure(reply.status),
+                if (reply.status == 429 || reply.status == 503)
+                    parseRetryAfterMilliseconds(reply.retryAfter, System.currentTimeMillis()) else null,
+            )
+            if (collected.isEmpty()) throw error
+            lastFailure = error
+            break
+        }
+        val result = parsePublicSearch(PublicSource.NETEASE, reply)
+        if (result.failures.isNotEmpty()) {
+            if (collected.isEmpty()) throw java.io.IOException("Artwork provider unavailable")
+            break
+        }
+        val rows = result.items.map { it.track }
+        collected += rows
+        val asCandidates = rows.mapNotNull { row ->
+            val art = row.artworkUri?.let { publicImageUrl(it) } ?: return@mapNotNull null
+            TrackMetadataCandidate(row.id, row.title, row.artist, row.album, row.durationMs, MetadataSource.NetEase, art)
+        }
+        if (hasExactMetadataCandidate(safe, safeArtist, asCandidates)) break
     }
-    val result = parsePublicSearch(PublicSource.NETEASE,reply)
-    if (result.failures.isNotEmpty()) throw java.io.IOException("Artwork provider unavailable")
-    return result.items.map { it.track }
+    if (collected.isEmpty() && lastFailure != null) throw lastFailure
+    return collected.distinctBy(CatalogTrack::id)
 }
 
 /** TheAudioDB remains available only to the explicit private artwork build. */
@@ -147,9 +184,22 @@ internal fun parseAudioDbImage(root: JSONObject, artist: String, album: String?)
     val rows = root.optJSONArray(if (album == null) "artists" else "album") ?: return null
     val artistKey = artistPortraitKey(artist)
     if (artistKey.isBlank()) return null
-    return (0 until minOf(rows.length(), 20)).mapNotNull { rows.optJSONObject(it) }
-        .filter { artistPortraitKey(it.optString("strArtist")) == artistKey &&
-            (album == null || artistPortraitKey(it.optString("strAlbum")) == artistPortraitKey(album)) }
-        .singleOrNull()?.optString(if (album == null) "strArtistThumb" else "strAlbumThumb")
-        ?.let { publicImageUrl(it,true) }
+    val artistMatchKeys = artistPortraitMatchKeys(artist)
+    val albumKey = album?.let(::artistPortraitKey)
+    val items = (0 until minOf(rows.length(), 20)).mapNotNull { rows.optJSONObject(it) }
+    val exact = items.filter { row ->
+        val rowArtist = row.optNonNullString("strArtist")
+        val matchesArtist = artistPortraitKey(rowArtist) == artistKey ||
+            (album == null && artistPortraitMatchKeys(rowArtist).any { it in artistMatchKeys })
+        matchesArtist && (albumKey == null || artistPortraitKey(row.optNonNullString("strAlbum")) == albumKey)
+    }
+    val chosen = exact.singleOrNull() ?: if (album == null && exact.isEmpty()) {
+        items.filter { row ->
+            row.optNonNullString("strArtistAlternate")
+                .split(',', ';', '/', '|')
+                .any { alt -> alt.isNotBlank() && artistPortraitMatchKeys(alt).any { it in artistMatchKeys } }
+        }.singleOrNull()
+    } else null
+    return chosen?.optNonNullString(if (album == null) "strArtistThumb" else "strAlbumThumb")
+        ?.let { publicImageUrl(it, true) }
 }

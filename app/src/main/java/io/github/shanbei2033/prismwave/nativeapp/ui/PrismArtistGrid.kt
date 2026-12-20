@@ -66,9 +66,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.shanbei2033.prismwave.nativeapp.catalog.ArtistPortraitRepository
 import io.github.shanbei2033.prismwave.nativeapp.catalog.artistPortraitKey
+import io.github.shanbei2033.prismwave.nativeapp.catalog.resetPortraitBackoff
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,19 +99,26 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
     val scope = rememberCoroutineScope()
     val lifecycleStatus by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
     val foreground = lifecycleStatus.isAtLeast(Lifecycle.State.STARTED)
-    val onlineMaterialsEnabled = state.onlineMaterialsEnabled
     var editing by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingArtist by rememberSaveable { mutableStateOf<String?>(null) }
     var revision by remember { mutableIntStateOf(0) }
     var refresh by remember { mutableIntStateOf(0) }
     var refreshScope by remember { mutableStateOf(emptySet<String>()) }
     val lastRefreshByKey = remember { mutableMapOf<String, Int>() }
+    val resolvedPortraits = remember { mutableStateMapOf<String, Pair<String?, Int>>() }
+    val inFlightResolutions = remember { mutableMapOf<String, Job>() }
     var lift by remember { mutableStateOf<ArtistLift?>(null) }
     var rootAt by remember { mutableStateOf(Offset.Zero) }
     var options by remember { mutableStateOf<List<ArtistPortraitRepository.Option>?>(null) }
     var optionError by remember { mutableStateOf(false) }
     var requesting by remember { mutableStateOf(false) }
     var savingPortrait by remember { mutableStateOf(false) }
+    LaunchedEffect(foreground, state.onlineEnabled) {
+        if (!foreground || !state.onlineEnabled) {
+            inFlightResolutions.values.forEach { it.cancel() }
+            inFlightResolutions.clear()
+        }
+    }
     fun closeEditor() { editing = null; options = null; requesting = false; optionError = false }
     fun savePortrait(artist: String, save: suspend () -> Unit) {
         if (savingPortrait || editing != artist) return
@@ -119,6 +128,9 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
         scope.launch {
             try {
                 save()
+                val key = artistPortraitKey(artist)
+                val updated = portraitLookup.cachedLocalUri(artist)
+                resolvedPortraits[key] = updated to portraitLookup.imageVersion(updated)
                 revision++
                 if (editing == artist) closeEditor()
             } catch (cancelled: CancellationException) {
@@ -140,17 +152,16 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
     }
     fun refreshShown() {
         lift = null
-        if (onlineMaterialsEnabled) {
-            refreshScope = visibleKeys.filter { it != "artist-title" && it != "artist-empty" }.take(12).toSet()
-            refresh++
-        }
+        resetPortraitBackoff()
+        refreshScope = visibleKeys.filter { it != "artist-title" && it != "artist-empty" }.toSet()
+        refresh++
     }
     val artist=groups.firstOrNull{it.key==chosen}
     BackHandler(enabled=artist!=null){chosen=null}
     editing?.let { name ->
-        LaunchedEffect(name, requesting, state.onlineEnabled, onlineMaterialsEnabled, foreground) {
+        LaunchedEffect(name, requesting, state.onlineEnabled, foreground) {
             if (requesting && foreground) {
-                if (!state.onlineEnabled || !onlineMaterialsEnabled) options = emptyList()
+                if (!state.onlineEnabled) options = emptyList()
                 else try {
                     options = portraitLookup.artistOptions(name, true)
                 } catch (cancelled: CancellationException) {
@@ -188,10 +199,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                 optionError = false
                 options = null
                 if (!state.onlineEnabled) options = emptyList()
-                else {
-                    requesting = true
-                    if (!onlineMaterialsEnabled) options = emptyList()
-                }
+                else requesting = true
             }
             OptionRow(Glyph.Folder, tr("从手机选图", "Choose from phone"), enabled = !savingPortrait) {
                 pendingArtist = name
@@ -207,7 +215,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
             label="Artist detail") { id ->
             val detail = groups.firstOrNull { it.key == id }
             if (detail != null) {
-                PrismTrackPage(detail.name,detail.tracks,bottom,action,menu,back={chosen=null})
+                PrismTrackPage(detail.name,detail.tracks,bottom,action,menu,back={chosen=null},currentTrackId=state.current?.id)
             } else {
                 LazyVerticalGrid(columns=GridCells.Adaptive(122.dp),state=galleryScroll,modifier=Modifier.fillMaxSize(),
                     contentPadding=PaddingValues(start=19.dp,end=19.dp,bottom=bottom),verticalArrangement=Arrangement.spacedBy(17.dp),
@@ -223,22 +231,57 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                     }
                     gridItems(groups,key={it.key}){ group ->
                         val shown = group.key in visibleKeys && artist == null
-                        var resolved by remember(group.key) { mutableStateOf<String?>(null) }
-                        var photoRevision by remember(group.key) { mutableIntStateOf(0) }
+                        val cachedEntry = resolvedPortraits[group.key]
                         val supplied = state.artistArtwork[group.key] ?: state.artistArtwork[group.name]
-                        LaunchedEffect(group.key, shown, state.onlineEnabled, onlineMaterialsEnabled,
+                        val displayedPhoto = cachedEntry?.first ?: supplied
+                        val photoRevision = cachedEntry?.second ?: 0
+                        LaunchedEffect(group.key, shown, state.onlineEnabled,
                             supplied, revision, refresh, foreground) {
-                            if (shown) {
-                                val manual = portraitLookup.manualUri(group.name)
-                                val force = group.key in refreshScope && lastRefreshByKey[group.key] != refresh
-                                if (force) lastRefreshByKey[group.key] = refresh
-                                val fresh = manual ?: supplied ?: portraitLookup.resolve(group.name,
-                                    online=onlineMaterialsEnabled && state.onlineEnabled && foreground, refresh=force && foreground)
-                                photoRevision = portraitLookup.imageVersion(fresh)
-                                resolved = fresh
+                            val manual = portraitLookup.manualUri(group.name)
+                            if (manual != null) {
+                                resolvedPortraits[group.key] = manual to portraitLookup.imageVersion(manual)
+                                return@LaunchedEffect
                             }
+                            if (supplied != null) {
+                                resolvedPortraits[group.key] = supplied to portraitLookup.imageVersion(supplied)
+                                return@LaunchedEffect
+                            }
+                            if (cachedEntry?.first == null) {
+                                portraitLookup.cachedLocalUri(group.name)?.let { local ->
+                                    resolvedPortraits[group.key] = local to portraitLookup.imageVersion(local)
+                                }
+                            }
+                            if (!shown) return@LaunchedEffect
+                            val force = foreground && group.key in refreshScope && lastRefreshByKey[group.key] != refresh
+                            val needsOnline = force || (resolvedPortraits[group.key]?.first == null && state.onlineEnabled && foreground)
+                            if (!needsOnline) return@LaunchedEffect
+                            if (force) {
+                                lastRefreshByKey[group.key] = refresh
+                                inFlightResolutions.remove(group.key)?.cancel()
+                            } else if (inFlightResolutions[group.key]?.isActive == true) {
+                                return@LaunchedEffect
+                            }
+                            val job = scope.launch {
+                                try {
+                                    val fresh = portraitLookup.resolve(
+                                        group.name,
+                                        online = state.onlineEnabled && foreground,
+                                        refresh = force,
+                                    )
+                                    resolvedPortraits[group.key] = fresh to portraitLookup.imageVersion(fresh)
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    // Keep current fallback until next eligible retry or refresh.
+                                } finally {
+                                    if (inFlightResolutions[group.key] == coroutineContext[Job]) {
+                                        inFlightResolutions.remove(group.key)
+                                    }
+                                }
+                            }
+                            inFlightResolutions[group.key] = job
                         }
-                        ArtistPortraitCard(group,resolved ?: supplied,photoRevision,hidden = lift?.group?.key == group.key,
+                        ArtistPortraitCard(group, displayedPhoto, photoRevision, hidden = lift?.group?.key == group.key,
                             open={lift=null;chosen=group.key},edit={lift=null;options=null;optionError=false;editing=group.name},
                             onLift={lift=it})
                     }
@@ -246,10 +289,10 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
             }
         }
         // Draw above the entire viewport, never in the cell's rounded/clipped clickable layer.
+        val reduced = !rememberSystemAnimationsEnabled()
         lift?.let { selected ->
             val density = LocalDensity.current
             val dia = with(density) { selected.diameter.toDp() }
-            val reduced = !ValueAnimator.areAnimatorsEnabled()
             ArtistPortrait(selected.group, selected.photo, selected.photoRevision, Modifier.zIndex(5f)
                 .offset { IntOffset((selected.anchor.x - rootAt.x).roundToInt(), (selected.anchor.y - rootAt.y).roundToInt()) }
                 .size(dia).graphicsLayer {
@@ -359,7 +402,7 @@ private fun ArtistPortrait(group: ArtistGroup,photo: String?,photoRevision: Int,
             .diskCachePolicy(CachePolicy.DISABLED)
             .build()
     } }
-    val source = group.tracks.firstNotNullOfOrNull(PrismTrack::artworkUri)
+    val source = group.tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
     Box(modifier.clip(CircleShape),contentAlignment=Alignment.Center) {
         var imageShown by remember(model){mutableStateOf(false)}
         if (!imageShown) {
