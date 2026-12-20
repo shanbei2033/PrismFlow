@@ -39,11 +39,15 @@ private val amllArtistSplit = Regex("""(?:\s*(?:[,，、;；&＆~～]|\b(?:feat\
 
 private fun JSONObject.accepts(key: OnlineLyricKey): Boolean {
     if (names("musicNames").none { canonical(it) == canonical(key.title) }) return false
-    val artists = names("artistNames").map(::canonical)
+    val rawArtists = names("artistNames")
+    val artists = rawArtists.map(::canonical)
     if (artists.isEmpty()) return false
     val artist = key.artist ?: return true
-    return canonical(artist) in artists || artist.split(amllArtistSplit)
-        .map(::canonical).filter { it.isNotEmpty() }.let { it.isNotEmpty() && artists.containsAll(it) }
+    if (canonical(artist) in artists) return true
+    val parts = artist.split(amllArtistSplit).map(::canonical).filter { it.isNotEmpty() }
+    if (parts.isNotEmpty() && artists.containsAll(parts)) return true
+    val joinedUpstream = rawArtists.joinToString(", ")
+    return sameArtistEntity(artist, joinedUpstream)
 }
 
 private fun JSONObject.anchors() = sequenceOf("qqMusicIds", "ncmMusicIds", "isrcs", "spotifyIds", "appleMusicIds")
@@ -98,7 +102,7 @@ internal class AmllOnlineLyrics(
     private suspend fun byId(id: Pair<String, String>, key: OnlineLyricKey): OnlineLyricResult.Found? {
         val item = read(requestUrl("get", listOf(id))) ?: return null
         val internal = item.optLong("id", -1)
-        if (internal !in 1..MAX_ID || item.optString("format") != "ttml") malformed()
+        if (internal !in 1..MAX_ID || item.optNonNullString("format") != "ttml") malformed()
         if (id.first == "id") {
             if (internal.toString() != id.second || !item.accepts(key)) throw AmllFault(OnlineLyricIssue.MISMATCH)
         } else {

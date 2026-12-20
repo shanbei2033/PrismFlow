@@ -30,6 +30,7 @@ import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackMode
 import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackRepeatMode
 import io.github.shanbei2033.prismwave.nativeapp.ui.*
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -142,6 +143,17 @@ class MainActivity : ComponentActivity() {
     private var lastSearch = ""
     private val searchRemote = LinkedHashMap<String, CatalogTrack>()
     private val publicSearch = PublicSearchRepository()
+    private val musicSources by lazy { MusicSourcesRepository(applicationContext) }
+    private val onlinePlaybackResolver by lazy {
+        OnlinePlaybackResolver(
+            sources = musicSources,
+            localTracksProvider = { snapshot.tracks },
+        )
+    }
+    private var playbackResolveJob: Job? = null
+    private var onlineQueuePrefetchJob: Job? = null
+    private val sourceTestStatus = LinkedHashMap<String, String>()
+    private val sourceTesting = LinkedHashSet<String>()
     private val remote = LinkedHashMap<String, CatalogTrack>()
     private val history = ArrayDeque<CatalogTrack>()
     private val audioManager by lazy { getSystemService(AudioManager::class.java) }
@@ -159,6 +171,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onStop() {
+        enrichmentJob?.cancel()
+        enrichmentJob = null
+        enrichmentRetry.pause()
         artworkAuditJob?.cancel()
         artworkAuditJob = null
         artworkCheckedAt.clear()
@@ -185,6 +200,27 @@ class MainActivity : ComponentActivity() {
                 persistLyrics(id, lines)
                 if (activeLyricTrack == id) applyLyrics(id)
             }
+        }
+    }
+    private val chooseMusicSource = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) launchSafe("无法导入音源文件，请检查格式。") {
+            val text = withContext(Dispatchers.IO) {
+                contentResolver.openInputStream(uri)?.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (out.size() + n > 1_048_576) throw java.io.IOException("音源文件超过 1 MB")
+                        out.write(buf, 0, n)
+                    }
+                    out.toString(Charsets.UTF_8.name())
+                } ?: throw java.io.IOException("无法读取文件")
+            }
+            val imported = musicSources.importFromText(text)
+            onlinePlaybackResolver.clearCache()
+            publishMusicSources()
+            notice("已导入音源：${imported.name}")
         }
     }
 
@@ -219,6 +255,7 @@ class MainActivity : ComponentActivity() {
             PrismNativeApp(state = state, onAction = ::handle, overlays = { panels.Render() })
         }
         diagnostics.record(NativeEvent.Started)
+        publishMusicSources()
         connectivity.start()
         playback.connect()
         launchSafe("无法读取本地曲库。") {
@@ -230,9 +267,15 @@ class MainActivity : ComponentActivity() {
         launchSafe("无法读取在线缓存用量。") { refreshCacheState() }
         lifecycleScope.launch {
             val initial = savedPage ?: if (connectivity.resolveInitialAvailability()) PrismPage.Home else PrismPage.Library
-            ui.update { it.copy(initialPage = initial, onlineEnabled = connectivity.available.value) }
+            val initialOnline = connectivity.available.value
+            ui.update { it.copy(initialPage = initial, onlineEnabled = initialOnline) }
             diagnostics.record(if (initial == PrismPage.Home) NativeEvent.ConnectedRoute else NativeEvent.LocalRoute)
-            if (connectivity.available.value) refreshHome()
+            if (initialOnline) {
+                publishCatalog(snapshot)
+                considerEnrichment()
+                requestOnlineLyricsForCurrent()
+                refreshHome()
+            }
             connectivity.available.collect { available ->
                 val wasAvailable = ui.value.onlineEnabled
                 ui.update { it.copy(onlineEnabled = available) }
@@ -501,9 +544,9 @@ class MainActivity : ComponentActivity() {
         val rows = JSONArray(prefs.getString("recommendation-seeds-v1", "[]"))
         (0 until rows.length().coerceAtMost(50)).mapNotNull { index ->
             val row = rows.optJSONObject(index) ?: return@mapNotNull null
-            val id = cleanTrackId(row.optString("id")) ?: return@mapNotNull null
-            CatalogTrack(id, row.optString("title").take(250), row.optString("artist").take(250),
-                row.optString("album").take(250), 0)
+            val id = cleanTrackId(row.optNonNullString("id")) ?: return@mapNotNull null
+            CatalogTrack(id, row.optNonNullString("title").take(250), row.optNonNullString("artist").take(250),
+                row.optNonNullString("album").take(250), 0)
         }
     }.getOrDefault(emptyList())
 
@@ -561,7 +604,8 @@ class MainActivity : ComponentActivity() {
                 source.startsWith("content:") && metadata[track.id]?.artworkUri == null &&
                     clean.artworkUri?.contains("/catalog-cover-v1/") == true
             },
-            isPlayable = clean.playbackUri?.let { !it.startsWith("https:") || ui.value.onlineEnabled } == true)
+            isPlayable = clean.playbackUri?.let { !it.startsWith("https:") || ui.value.onlineEnabled }
+                ?: (ui.value.onlineEnabled && (clean.provider != null || clean.id.startsWith("editorial:"))))
     }
 
     private fun playbackUiTrack(track: PlaybackTrack) = lookup(track.id)?.let(::uiTrack) ?:
@@ -588,6 +632,7 @@ class MainActivity : ComponentActivity() {
                         PublicSource.NETEASE -> "网易云音乐"
                         PublicSource.AUDIUS -> "Audius"
                         PublicSource.QQ -> "QQ 音乐"
+                        PublicSource.GDSTUDIO -> "GDStudio"
                     }
                     val message = when (why) {
                         PublicSearchIssue.SIGN_IN_REQUIRED -> "需要登录"
@@ -657,22 +702,160 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun publishMusicSources() {
+        val currentQuality = musicSources.quality.code
+        val items = musicSources.groups.map { group ->
+            PrismMusicSourceUi(
+                name = group.name,
+                providers = group.providers,
+                enabled = group.enabled,
+                builtIn = group.builtIn,
+                isLxScript = group.isLxScript,
+                subscription = group.subscription,
+                testStatus = sourceTestStatus[group.name],
+                testing = group.name in sourceTesting,
+            )
+        }
+        ui.update { it.copy(onlineQuality = currentQuality, musicSources = items) }
+    }
+
+    private fun resolveTrackForPlayback(
+        track: CatalogTrack,
+        resolution: OnlinePlaybackResolution,
+    ): PlaybackTrack {
+        val updated = track.copy(
+            playbackUri = resolution.playbackUrl,
+            artworkUri = track.artworkUri ?: resolution.coverUrl,
+            durationMs = track.durationMs.takeIf { it > 0L } ?: resolution.durationMs,
+        )
+        if (track.id in searchRemote) searchRemote[track.id] = updated
+        if (track.id in remote || track.id !in localTracksById) remote[track.id] = updated
+        val displayed = uiTrack(updated)
+        return PlaybackTrack(
+            updated.id, displayed.title, displayed.artist, displayed.album,
+            resolution.playbackUrl, displayed.artworkUri, updated.durationMs,
+        )
+    }
+
+    private fun resolveAndPlay(primary: CatalogTrack, upcoming: List<CatalogTrack> = emptyList()) {
+        val direct = asPlaybackTrack(primary)
+        if (direct != null) {
+            playbackResolveJob?.cancel()
+            onlineQueuePrefetchJob?.cancel()
+            if (upcoming.isEmpty()) {
+                playback.play(direct)
+            } else {
+                val readyUpcoming = upcoming.mapNotNull(::asPlaybackTrack)
+                playback.replaceQueue(listOf(direct) + readyUpcoming, startIndex = 0, play = true)
+                val unresolved = upcoming.filter { asPlaybackTrack(it) == null }.take(4)
+                if (unresolved.isNotEmpty() && ui.value.onlineEnabled) prefetchOnlineQueue(unresolved)
+            }
+            return
+        }
+        if (!ui.value.onlineEnabled) {
+            unavailable()
+            return
+        }
+        playbackResolveJob?.cancel()
+        onlineQueuePrefetchJob?.cancel()
+        ui.update { it.copy(resolvingPlayback = true) }
+        playbackResolveJob = lifecycleScope.launch {
+            try {
+                val resolved = onlinePlaybackResolver.resolve(primary)
+                if (resolved == null) {
+                    unavailable()
+                    return@launch
+                }
+                val firstTrack = resolveTrackForPlayback(primary, resolved)
+                val readyUpcoming = upcoming.mapNotNull(::asPlaybackTrack)
+                playback.replaceQueue(listOf(firstTrack) + readyUpcoming, startIndex = 0, play = true)
+                val unresolved = upcoming.filter { asPlaybackTrack(it) == null }.take(4)
+                if (unresolved.isNotEmpty() && ui.value.onlineEnabled) prefetchOnlineQueue(unresolved)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                unavailable()
+            } finally {
+                ui.update { it.copy(resolvingPlayback = false) }
+            }
+        }
+    }
+
+    private fun prefetchOnlineQueue(tracks: List<CatalogTrack>) {
+        onlineQueuePrefetchJob?.cancel()
+        onlineQueuePrefetchJob = lifecycleScope.launch {
+            for (next in tracks) {
+                if (!ui.value.onlineEnabled) break
+                val res = try { onlinePlaybackResolver.resolve(next) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null } ?: continue
+                playback.addToQueue(resolveTrackForPlayback(next, res))
+            }
+        }
+    }
+
+    private fun resolveAndAddToQueue(track: CatalogTrack) {
+        val direct = asPlaybackTrack(track)
+        if (direct != null) {
+            playback.addToQueue(direct)
+            return
+        }
+        if (!ui.value.onlineEnabled) {
+            unavailable()
+            return
+        }
+        lifecycleScope.launch {
+            val resolved = try { onlinePlaybackResolver.resolve(track) }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+            if (resolved == null) unavailable()
+            else playback.addToQueue(resolveTrackForPlayback(track, resolved))
+        }
+    }
+
     private fun handle(action: PrismAction) {
         when (action) {
             is PrismAction.Play -> {
                 val existing = playback.state.value.queue.indexOfFirst { it.id == action.track.id }
                 if (existing >= 0) playback.playAt(existing)
-                else playbackTrack(action.track)?.let(playback::play) ?: unavailable()
+                else {
+                    val catalogTrack = lookup(action.track.id) ?: CatalogTrack(
+                        action.track.id, action.track.title, action.track.artist,
+                        action.track.album, action.track.durationMs, action.track.artworkUri,
+                        provider = action.track.sourceLabel,
+                    )
+                    resolveAndPlay(catalogTrack)
+                }
             }
             is PrismAction.PlayFromContext -> {
                 val local = localTracksById
-                playback.playFromContext(action.orderedTrackIds, action.selectedId) { id ->
-                    (local[id] ?: searchRemote[id] ?: remote[id])?.let(::asPlaybackTrack)
+                val allResolved = action.orderedTrackIds.mapNotNull { id -> local[id] ?: searchRemote[id] ?: remote[id] }
+                val selected = allResolved.firstOrNull { it.id == action.selectedId }
+                if (selected != null && asPlaybackTrack(selected) == null && ui.value.onlineEnabled) {
+                    val idx = allResolved.indexOfFirst { it.id == action.selectedId }
+                    val after = if (idx >= 0) allResolved.drop(idx + 1) else emptyList()
+                    resolveAndPlay(selected, after)
+                } else {
+                    playback.playFromContext(action.orderedTrackIds, action.selectedId) { id ->
+                        (local[id] ?: searchRemote[id] ?: remote[id])?.let(::asPlaybackTrack)
+                    }
                 }
             }
-            is PrismAction.PlayAll -> action.tracks.mapNotNull(::playbackTrack)
-                .takeIf { it.isNotEmpty() }?.let { playback.replaceQueue(it) } ?: unavailable()
-            is PrismAction.AddToQueue -> playbackTrack(action.track)?.let(playback::addToQueue) ?: unavailable()
+            is PrismAction.PlayAll -> {
+                val direct = action.tracks.mapNotNull(::playbackTrack)
+                if (direct.isNotEmpty()) {
+                    playback.replaceQueue(direct)
+                } else {
+                    val resolvedList = action.tracks.mapNotNull { lookup(it.id) }
+                    val first = resolvedList.firstOrNull()
+                    if (first != null && ui.value.onlineEnabled) resolveAndPlay(first, resolvedList.drop(1))
+                    else unavailable()
+                }
+            }
+            is PrismAction.AddToQueue -> {
+                val track = lookup(action.track.id)
+                if (track != null) resolveAndAddToQueue(track) else unavailable()
+            }
             is PrismAction.PlayQueueIndex -> playback.playAt(action.index)
             is PrismAction.RemoveQueueIndex -> playback.removeAt(action.index)
             is PrismAction.MoveQueueEntry -> playback.move(action.from, action.to)
@@ -815,6 +998,59 @@ class MainActivity : ComponentActivity() {
                 publishCatalog(catalog.remove(action.track.id))
             }
             is PrismAction.ShowTrackInfo -> showTrackInfo(action.track)
+            is PrismAction.SetOnlineQuality -> {
+                val pref = OnlineQualityPreference.fromCode(action.code)
+                musicSources.setQuality(pref)
+                onlinePlaybackResolver.clearCache()
+                publishMusicSources()
+                notice("在线音质已切换为 ${pref.labelZh}")
+            }
+            is PrismAction.ToggleMusicSource -> {
+                musicSources.toggle(action.name)
+                onlinePlaybackResolver.clearCache()
+                publishMusicSources()
+            }
+            is PrismAction.RemoveMusicSource -> {
+                musicSources.remove(action.name)
+                sourceTestStatus.remove(action.name)
+                onlinePlaybackResolver.clearCache()
+                publishMusicSources()
+                notice("已删除音源：${action.name}")
+            }
+            PrismAction.ImportMusicSource -> {
+                chooseMusicSource.launch(arrayOf("*/*"))
+            }
+            is PrismAction.SubscribeMusicSource -> launchSafe("订阅音源失败，请检查链接和网络。") {
+                val imported = musicSources.subscribe(action.url)
+                onlinePlaybackResolver.clearCache()
+                publishMusicSources()
+                notice("已订阅音源：${imported.name}")
+            }
+            is PrismAction.TestMusicSource -> {
+                if (action.name in sourceTesting) return
+                sourceTesting.add(action.name)
+                sourceTestStatus[action.name] = "正在测试…"
+                publishMusicSources()
+                lifecycleScope.launch {
+                    try {
+                        val currentTrack = activeLyricTrack?.let(::lookup)
+                        val result = musicSources.check(action.name, currentTrack)
+                        val label = when (result.outcome) {
+                            "ready" -> "可用 · ${result.provider} · ${result.milliseconds} ms"
+                            "need-track" -> "请先播放或搜索匹配平台歌曲 (${result.provider})"
+                            else -> "不可用 (${result.outcome}${result.httpStatus?.let { " · HTTP $it" }.orEmpty()}) · ${result.milliseconds} ms"
+                        }
+                        sourceTestStatus[action.name] = label
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        sourceTestStatus[action.name] = "测试失败"
+                    } finally {
+                        sourceTesting.remove(action.name)
+                        publishMusicSources()
+                    }
+                }
+            }
             PrismAction.RadioOpen, PrismAction.RadioPreview, PrismAction.RadioRefresh, PrismAction.RadioStart, PrismAction.RadioStop,
             PrismAction.RadioRetry -> handleRadio(action)
         }
@@ -933,8 +1169,10 @@ class MainActivity : ComponentActivity() {
                 if (enrichmentFlushJob?.isActive == true) {
                     enrichmentFlushJob?.cancel()
                     enrichmentFlushJob = null
-                    persistEnrichedArtwork()
-                    publishCatalog(snapshot)
+                    withContext(NonCancellable) {
+                        persistEnrichedArtwork()
+                    }
+                    if (!isDestroyed) publishCatalog(snapshot)
                 }
             }
         }
@@ -1049,6 +1287,12 @@ class MainActivity : ComponentActivity() {
             enriched = (enriched.toMutableMap().apply { remove(requestId); put(requestId, after) }).entries
                 .toList().takeLast(4096).associate { it.toPair() }
             val isPriorityTrack = requestId == playback.state.value.currentTrack?.id || requestId in enrichmentVisible
+            if (requestId == activeLyricTrack && !selectedLocalLyrics &&
+                ui.value.lyrics.none { it.words.isNotEmpty() }
+            ) {
+                autoOnlineAttempt = null
+                resolvedOnlineLyricKey = null
+            }
             if (isPriorityTrack) {
                 enrichmentFlushJob?.cancel()
                 enrichmentFlushJob = null
@@ -1202,7 +1446,24 @@ class MainActivity : ComponentActivity() {
                         metadataStore.replaceCover(listOf(track.id), image.readBytes())
                         metadataStore.snapshot()
                     }
+                    // Also backfill blank artist/album from the chosen online cover candidate and re-trigger lyrics.
+                    val latest = localTracksById[track.id]?.let(::projectMetadata)
+                    if (latest != null) {
+                        val prevPatch = enriched[track.id] ?: TrackMetadataPatch()
+                        val filledArtist = prevPatch.artist ?: usefulTag(selected.artistName)?.takeIf { usefulTag(latest.artist) == null }
+                        val filledAlbum = prevPatch.album ?: usefulTag(selected.albumName)?.takeIf { usefulTag(latest.album) == null }
+                        val nextPatch = prevPatch.copy(artist = filledArtist, album = filledAlbum)
+                        if (nextPatch != prevPatch) {
+                            enriched = (enriched.toMutableMap().apply { remove(track.id); put(track.id, nextPatch) })
+                                .entries.toList().takeLast(4096).associate { it.toPair() }
+                            persistEnrichedArtwork()
+                        }
+                    }
                     enrichmentRetry.clear(track.id)
+                    if (track.id == activeLyricTrack && !selectedLocalLyrics) {
+                        autoOnlineAttempt = null
+                        resolvedOnlineLyricKey = null
+                    }
                     publishCatalog(snapshot)
                     considerEnrichment()
                 }
@@ -1237,9 +1498,12 @@ class MainActivity : ComponentActivity() {
                 while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 480) options.inSampleSize *= 2
                 android.graphics.BitmapFactory.decodeFile(path, options)
             } ?: continue
-            if (!canQuery()) return false
+            if (!canQuery()) {
+                bitmap.recycle()
+                return false
+            }
             shown.add(path)
-            publish(CoverPreview(hit.album.ifBlank { hit.title }, "${hit.artist} · ${hit.source}", path, bitmap))
+            publish(CoverPreview(hit.album.ifBlank { hit.title }, "${hit.artist} · ${hit.source}", path, bitmap, hit.artist, hit.album))
         }
         return lookup.providerAvailable && (candidates.isEmpty() || shown.isNotEmpty())
     }
@@ -1339,14 +1603,14 @@ class MainActivity : ComponentActivity() {
                 val parts = if (words == null || words.length() > 1024) emptyList()
                     else (0 until words.length()).mapNotNull tokenLoop@ { index ->
                         val token = words.optJSONArray(index) ?: return@tokenLoop null
-                        TimedLyricWord(token.optLong(0, -1L), token.optLong(1, -1L), token.optString(2, ""))
+                        TimedLyricWord(token.optLong(0, -1L), token.optLong(1, -1L), token.optNonNullString(2))
                     }
                 if (text.isBlank()) null else TimedLyric(row.getLong("ms"), text, parts).toUiLyric()
             }
         }.getOrNull() }.orEmpty()
         val plain = id?.let { value -> runCatching {
             val json = JSONArray(lyricsPrefs.getString("plain:$value", "[]"))
-            List(minOf(json.length(), 2000)) { json.optString(it) }.filter { it.isNotBlank() }
+            List(minOf(json.length(), 2000)) { json.optNonNullString(it) }.filter { it.isNotBlank() }
         }.getOrNull() }.orEmpty()
         ui.update {
             it.copy(lyrics = lines, plainLyrics = plain, lyricCredit = null,
@@ -1491,7 +1755,8 @@ class MainActivity : ComponentActivity() {
                 DesktopNetEaseLyrics.shared else null,
             providerTrackId = netEaseTrackId(currentTrack),
             unison = if (BuildConfig.PERSONAL_UNISON_LYRICS && ui.value.privateUnisonEnabled)
-                UnisonOnlineLyrics.shared else null
+                UnisonOnlineLyrics.shared else null,
+            gdStudio = GdStudioApi.shared,
         )
         val local = localLyricFallback
         onlineLyricRequest = lifecycleScope.launch {

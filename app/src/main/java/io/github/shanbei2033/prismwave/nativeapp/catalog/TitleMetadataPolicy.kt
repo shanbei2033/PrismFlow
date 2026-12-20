@@ -5,7 +5,7 @@ import java.util.Locale
 import org.json.JSONObject
 import kotlin.math.abs
 
-internal enum class MetadataSource { MusicBrainz, Deezer, ITunes, NetEase, TheAudioDB }
+internal enum class MetadataSource { MusicBrainz, Deezer, ITunes, NetEase, TheAudioDB, GdStudio }
 internal data class TrackMetadataCandidate(
     val id: String, val title: String, val artist: String, val album: String,
     val durationMs: Long, val source: MetadataSource, val coverRef: String? = null,
@@ -18,6 +18,12 @@ private val hardVersionTerms = Regex(
     """(?:\b(?:live|karaoke|instrumental|remix|sped\s*up|slowed|acoustic|cover|demo|dj)\b|伴奏|纯音乐|消音|翻唱|现场版?|演唱版?|原声伴奏)""",
     RegexOption.IGNORE_CASE,
 )
+private val coverNoiseTerms = Regex(
+    """(?:\b(?:cover|covers|tribute|karaoke|instrumental|remix(?:ed|es)?|remixes|sped\s*up|slowed|nightcore|8-?bit|lullaby|piano\s+version|backing\s+track)\b|翻唱|伴奏|纯音乐|消音|原声伴奏|致敬|八音盒)""",
+    RegexOption.IGNORE_CASE,
+)
+internal fun isCoverOrTributeNoise(title: String, album: String = "", artist: String = ""): Boolean =
+    coverNoiseTerms.containsMatchIn(title) || coverNoiseTerms.containsMatchIn(album) || coverNoiseTerms.containsMatchIn(artist)
 private val softVersionTerms = Regex(
     """(?:\b(?:remaster(?:ed)?|radio\s*(?:edit|mix)|original(?:\s+(?:version|mix|edit))?|single\s+version|album\s+version|club\s+mix|acoustic|unplugged|extended(?:\s+(?:version|mix|edit))?|edit|version|ver\.?)\b|重制版?|无损|官方版?|正式版?|完整版?|原曲)""",
     RegexOption.IGNORE_CASE,
@@ -262,7 +268,7 @@ internal fun metadataSearchTerms(title: String, artist: String?, album: String? 
     }
     val baseTitle = stripTitleBracketsAndSuffixes(safeTitle)
     val hasBrackets = baseTitle != safeTitle
-    val prioritized = if (hasBrackets && safeTitle.contains('（') || safeTitle.contains('【') || safeTitle.contains('「')) {
+    val prioritized = if (hasBrackets && (safeTitle.contains('（') || safeTitle.contains('【') || safeTitle.contains('「'))) {
         listOf(
             listOf(baseTitle, primaryArtist).filterNotNull().joinToString(" "),
             listOf(safeTitle, safeArtist, safeAlbum).filterNotNull().joinToString(" "),
@@ -358,6 +364,11 @@ internal fun matchingTracks(
         if (!exactTitle && !baseTitleMatch && !matchedViaDash) return@mapNotNull null
 
         val hitStrong = versionTokens(hit.title, hardVersionTerms)
+        val localRequestsCoverNoise = strongVersion.isNotEmpty() ||
+            isCoverOrTributeNoise(safeTitle, album.orEmpty())
+        if (!localRequestsCoverNoise && isCoverOrTributeNoise(hit.title, hit.album, hit.artist)) {
+            return@mapNotNull null
+        }
         val effectiveArtistScore = when {
             knownArtistRaw != null -> artistMatchScore(knownArtistRaw, hit.artist) ?: return@mapNotNull null
             dashArtistScore != null -> dashArtistScore
@@ -439,18 +450,22 @@ private fun consensusAutomaticMatch(
         if (group != null) group += candidate else clusters += mutableListOf(candidate)
     }
     if (clusters.size < 2) return null
-    val ranked = clusters.map { group ->
-        group to group.map(TrackMetadataCandidate::source).distinct().size
-    }.sortedByDescending { it.second }
-    val (topGroup, topSources) = ranked.first()
-    val secondSources = ranked[1].second
-    if (topSources < 2 || topSources <= secondSources) return null
+    val rankedBySources = clusters.map { group ->
+        Triple(group, group.map(TrackMetadataCandidate::source).distinct().size, group.size)
+    }.sortedWith(compareByDescending<Triple<MutableList<TrackMetadataCandidate>, Int, Int>> { it.second }
+        .thenByDescending { it.third })
+    val (topGroup, topSources, topCount) = rankedBySources.first()
+    val (_, secondSources, secondCount) = rankedBySources[1]
+    val multiSourceWin = topSources >= 2 && topSources > secondSources
+    val singleSourceConvergence = topCount >= 2 && topCount > secondCount && durationMs > 0L
+    if (!multiSourceWin && !singleSourceConvergence) return null
     val chosen = topGroup.first()
     if (durationMs > 0L) {
         val bestDiff = topGroup.mapNotNull { it.durationMs.takeIf { d -> d > 0L }?.let { d -> abs(d - durationMs) } }.minOrNull()
             ?: return null
-        if (bestDiff > 3_500L) return null
-        val closestRivalDiff = ranked.drop(1).flatMap { it.first }
+        val maxAllowedDiff = if (multiSourceWin) 5_000L else 5_000L
+        if (bestDiff > maxAllowedDiff) return null
+        val closestRivalDiff = rankedBySources.drop(1).flatMap { it.first }
             .mapNotNull { it.durationMs.takeIf { d -> d > 0L }?.let { d -> abs(d - durationMs) } }
             .minOrNull()
         if (closestRivalDiff != null && bestDiff > closestRivalDiff + 1_500L) return null
@@ -465,7 +480,7 @@ internal fun titleMetadataRows(json: JSONObject, source: MetadataSource): List<T
         MetadataSource.MusicBrainz -> json.optJSONArray("recordings")
         MetadataSource.Deezer -> json.optJSONArray("data")
         MetadataSource.ITunes -> json.optJSONArray("results")
-        MetadataSource.NetEase, MetadataSource.TheAudioDB -> return null // Typed, permission-gated lookup.
+        MetadataSource.NetEase, MetadataSource.TheAudioDB, MetadataSource.GdStudio -> return null // Typed, permission-gated lookup.
     } ?: return null
     // Deezer can return HTTP 200 with a positive total but no usable data array
     // under an upstream or regional response quirk. Treat that as malformed so
@@ -491,33 +506,37 @@ internal fun titleMetadataRows(json: JSONObject, source: MetadataSource): List<T
                 id, title, artistName, albumName, durationMs, source, covers.firstOrNull(), covers.drop(1),
             )
         }
-        val id = row.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-        val title = usefulTag(row.optString("title")) ?: return@mapNotNull null
+        val id = row.optIdString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val title = usefulTag(row.optNonNullString("title")) ?: return@mapNotNull null
         if (source == MetadataSource.Deezer) {
             val albumData = row.optJSONObject("album")
-            val name = usefulTag(row.optJSONObject("artist")?.optString("name")) ?: return@mapNotNull null
+            val name = usefulTag(row.optJSONObject("artist")?.optNonNullString("name")) ?: return@mapNotNull null
             val covers = listOf("cover_xl","cover_big","cover_medium").mapNotNull { field ->
-                albumData?.optString(field)?.takeIf { it.startsWith("https://") }
+                albumData?.optNonNullString(field)?.takeIf {
+                    it.startsWith("https://") &&
+                        !it.contains("/d41d8cd98f00b204e9800998ecf8427e/") &&
+                        !it.contains("/cover//")
+                }
             }.distinct()
-            TrackMetadataCandidate(id,title,name,albumData?.optString("title").orEmpty(),
+            TrackMetadataCandidate(id,title,name,albumData?.optNonNullString("title").orEmpty(),
                 row.optLong("duration") * 1000,source,covers.firstOrNull(),covers.drop(1))
         } else {
             val credit = row.optJSONArray("artist-credit") ?: return@mapNotNull null
             val name = buildString {
                 for (i in 0 until minOf(credit.length(), 9)) {
                     val part = credit.optJSONObject(i) ?: continue
-                    append(part.optString("name").ifBlank { part.optJSONObject("artist")?.optString("name").orEmpty() })
-                    append(part.optString("joinphrase"))
+                    append(part.optNonNullString("name").ifBlank { part.optJSONObject("artist")?.optNonNullString("name").orEmpty() })
+                    append(part.optNonNullString("joinphrase"))
                 }
             }.trim().takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val releases = row.optJSONArray("releases")
             val options = (0 until minOf(releases?.length() ?: 0, 16)).mapNotNull { releases?.optJSONObject(it) }
-            val release = options.firstOrNull { it.optString("status").equals("Official", true) &&
-                it.optJSONObject("release-group")?.optString("primary-type") in setOf("Album", "Single", "EP") }
-                ?: options.firstOrNull { it.optString("status").equals("Official", true) } ?: options.firstOrNull()
-            val releaseId = release?.optString("id")?.takeIf { it.matches(mbId) }
-            val groupId = release?.optJSONObject("release-group")?.optString("id")?.takeIf { it.matches(mbId) }
-            TrackMetadataCandidate(id,title,name,release?.optString("title").orEmpty(),row.optLong("length"),source,
+            val release = options.firstOrNull { it.optNonNullString("status").equals("Official", true) &&
+                it.optJSONObject("release-group")?.optNonNullString("primary-type") in setOf("Album", "Single", "EP") }
+                ?: options.firstOrNull { it.optNonNullString("status").equals("Official", true) } ?: options.firstOrNull()
+            val releaseId = release?.optNonNullString("id")?.takeIf { it.matches(mbId) }
+            val groupId = release?.optJSONObject("release-group")?.optNonNullString("id")?.takeIf { it.matches(mbId) }
+            TrackMetadataCandidate(id,title,name,release?.optNonNullString("title").orEmpty(),row.optLong("length"),source,
                 listOf(releaseId.orEmpty(),groupId.orEmpty()).joinToString(":").takeIf { releaseId != null || groupId != null })
         }
     }.distinctBy { it.id }
@@ -526,8 +545,8 @@ internal fun titleMetadataRows(json: JSONObject, source: MetadataSource): List<T
 
 private val mbId = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 internal fun coverUrls(candidate: TrackMetadataCandidate): List<String> = when (candidate.source) {
-    MetadataSource.Deezer, MetadataSource.ITunes -> (listOfNotNull(candidate.coverRef) + candidate.alternateCovers)
-        .filter { it.startsWith("https://") }
+    MetadataSource.Deezer, MetadataSource.ITunes, MetadataSource.GdStudio -> (listOfNotNull(candidate.coverRef) + candidate.alternateCovers)
+        .filter { it.startsWith("https://") && !it.contains("/d41d8cd98f00b204e9800998ecf8427e/") && !it.contains("/cover//") }
     MetadataSource.NetEase -> listOfNotNull(candidate.coverRef?.let { publicImageUrl(it) })
     MetadataSource.TheAudioDB -> listOfNotNull(candidate.coverRef?.let { publicImageUrl(it,true) })
     MetadataSource.MusicBrainz -> {

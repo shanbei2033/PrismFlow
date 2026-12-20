@@ -47,6 +47,12 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
             publish(rebuildQueue = events.contains(Player.EVENT_TIMELINE_CHANGED) ||
                 events.contains(Player.EVENT_MEDIA_METADATA_CHANGED) ||
                 events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION))
+            if (player.isPlaying) {
+                main.removeCallbacks(tick)
+                main.postDelayed(tick, 400L)
+            } else {
+                main.removeCallbacks(tick)
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -70,8 +76,10 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     private val tick = object : Runnable {
         override fun run() {
             val active = controller ?: return
-            if (active.isPlaying) publish()
-            main.postDelayed(this, 400L)
+            if (active.isPlaying) {
+                publish()
+                main.postDelayed(this, 400L)
+            }
         }
     }
 

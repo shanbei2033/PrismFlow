@@ -1,0 +1,624 @@
+import SwiftUI
+
+// MARK: - Floating Liquid Glass Icon Button (Apple HIG >= 44x44 pt hit region)
+
+public struct PrismGlassIconButton: View {
+    @Environment(\.prismColors) private var colors
+
+    public let systemName: String
+    public let accessibilityLabel: String
+    public let tint: Color?
+    public let useGlass: Bool
+    public let glassKind: PrismGlassKind
+    public let isEnabled: Bool
+    public let size: CGFloat
+    public let iconSize: CGFloat
+    public let action: () -> Void
+
+    public init(
+        systemName: String,
+        accessibilityLabel: String,
+        tint: Color? = nil,
+        useGlass: Bool = false,
+        glassKind: PrismGlassKind = .control,
+        isEnabled: Bool = true,
+        size: CGFloat = PrismMetrics.minTapTarget,
+        iconSize: CGFloat = 19,
+        action: @escaping () -> Void
+    ) {
+        self.systemName = systemName
+        self.accessibilityLabel = accessibilityLabel
+        self.tint = tint
+        self.useGlass = useGlass
+        self.glassKind = glassKind
+        self.isEnabled = isEnabled
+        self.size = max(size, PrismMetrics.minTapTarget)
+        self.iconSize = iconSize
+        self.action = action
+    }
+
+    public var body: some View {
+        let fg = tint ?? colors.onSurface
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: iconSize, weight: .semibold))
+                .foregroundStyle(isEnabled ? fg : fg.opacity(0.34))
+                .frame(width: size, height: size)
+                .contentShape(Circle())
+                .modifier(ConditionalGlassCircleModifier(useGlass: useGlass, kind: glassKind))
+        }
+        .buttonStyle(PrismPressScaleButtonStyle())
+        .disabled(!isEnabled)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private struct ConditionalGlassCircleModifier: ViewModifier {
+    let useGlass: Bool
+    let kind: PrismGlassKind
+
+    func body(content: Content) -> some View {
+        if useGlass {
+            content.prismLiquidGlass(in: Circle(), kind: kind, interactive: true)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Floating Liquid Glass Pill Button
+
+public struct PrismGlassPillButton: View {
+    @Environment(\.prismColors) private var colors
+
+    public let title: String
+    public let systemName: String?
+    public let prominent: Bool
+    public let useGlass: Bool
+    public let action: () -> Void
+
+    public init(
+        title: String,
+        systemName: String? = nil,
+        prominent: Bool = false,
+        useGlass: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemName = systemName
+        self.prominent = prominent
+        self.useGlass = useGlass
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let systemName {
+                    Image(systemName: systemName)
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(prominent ? colors.onPrimary : colors.onPrimaryContainer)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
+            .background {
+                if !useGlass {
+                    Capsule(style: .continuous)
+                        .fill(prominent ? colors.primary : colors.primaryContainer)
+                }
+            }
+            .modifier(ConditionalGlassCapsuleModifier(
+                useGlass: useGlass,
+                tint: prominent ? colors.primary : nil
+            ))
+        }
+        .buttonStyle(PrismPressScaleButtonStyle())
+    }
+}
+
+private struct ConditionalGlassCapsuleModifier: ViewModifier {
+    let useGlass: Bool
+    let tint: Color?
+
+    func body(content: Content) -> some View {
+        if useGlass {
+            content.prismLiquidGlass(in: Capsule(style: .continuous), kind: .control, interactive: true, tint: tint)
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Floating Liquid Glass Bottom Tab Bar (5 Top-Level Tabs Matching Android)
+
+public struct PrismFloatingTabBar: View {
+    @Environment(\.prismColors) private var colors
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public let selectedPage: PrismPage
+    public let onSelect: (PrismPage) -> Void
+
+    private struct TabItem: Identifiable {
+        let page: PrismPage
+        let title: String
+        let symbol: String
+        let filledSymbol: String
+        var id: PrismPage { page }
+    }
+
+    private var items: [TabItem] {
+        [
+            TabItem(page: .home, title: PrismL10n.tr("首页", "Home"), symbol: "house", filledSymbol: "house.fill"),
+            TabItem(page: .artists, title: PrismL10n.tr("艺人", "Artists"), symbol: "person.2", filledSymbol: "person.2.fill"),
+            TabItem(page: .library, title: PrismL10n.tr("曲库", "Library"), symbol: "music.note.list", filledSymbol: "music.note.list"),
+            TabItem(page: .playlists, title: PrismL10n.tr("歌单", "Playlists"), symbol: "rectangle.stack", filledSymbol: "rectangle.stack.fill"),
+            TabItem(page: .more, title: PrismL10n.tr("更多", "More"), symbol: "ellipsis.circle", filledSymbol: "ellipsis.circle.fill"),
+        ]
+    }
+
+    private var activeTab: PrismPage {
+        switch selectedPage {
+        case .search: return .home
+        case .albums, .settings, .radio: return .more
+        case .favorites: return .playlists
+        case .home, .artists, .library, .playlists, .more: return selectedPage
+        }
+    }
+
+    public init(selectedPage: PrismPage, onSelect: @escaping (PrismPage) -> Void) {
+        self.selectedPage = selectedPage
+        self.onSelect = onSelect
+    }
+
+    public var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        HStack(spacing: 2) {
+            ForEach(items) { item in
+                let active = item.page == activeTab
+                let tint = active ? colors.onPrimaryContainer : colors.onSurface
+                Button {
+                    onSelect(item.page)
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: active ? item.filledSymbol : item.symbol)
+                            .font(.system(size: 19, weight: active ? .semibold : .regular))
+                        Text(item.title)
+                            .font(.system(size: 11, weight: active ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundStyle(tint)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background {
+                        if active {
+                            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                .fill(colors.primaryContainer.opacity(0.92))
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(active ? [.isSelected] : [])
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+        .frame(height: PrismMetrics.navigationHeight)
+        .prismLiquidGlass(in: shape, kind: .navigation, interactive: true)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: activeTab)
+    }
+}
+
+// MARK: - Search Field
+
+public struct PrismSearchBar: View {
+    @Environment(\.prismColors) private var colors
+
+    @Binding public var text: String
+    public let placeholder: String
+    public let onSubmit: (() -> Void)?
+
+    public init(text: Binding<String>, placeholder: String, onSubmit: (() -> Void)? = nil) {
+        self._text = text
+        self.placeholder = placeholder
+        self.onSubmit = onSubmit
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(colors.onSurfaceVariant)
+
+            TextField(placeholder, text: $text)
+                .font(.system(size: 15))
+                .foregroundStyle(colors.onSurface)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(onSubmit != nil ? .search : .done)
+                .onSubmit { onSubmit?() }
+
+            if !text.isEmpty {
+                Button {
+                    text = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 17))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(PrismL10n.tr("清空", "Clear"))
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 46)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(colors.surfaceVariant)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(colors.outlineVariant.opacity(0.75), lineWidth: 0.75)
+        )
+    }
+}
+
+// MARK: - Content-Layer Reusable Components (No Liquid Glass per Apple HIG)
+
+public struct PrismPageHeader<Trailing: View>: View {
+    @Environment(\.prismColors) private var colors
+
+    public let title: String
+    public let subtitle: String?
+    public let onBack: (() -> Void)?
+    private let trailing: Trailing
+
+    public init(
+        title: String,
+        subtitle: String? = nil,
+        onBack: (() -> Void)? = nil,
+        @ViewBuilder trailing: () -> Trailing = { EmptyView() }
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.onBack = onBack
+        self.trailing = trailing()
+    }
+
+    public var body: some View {
+        HStack(spacing: 8) {
+            if let onBack {
+                PrismGlassIconButton(
+                    systemName: "chevron.left",
+                    accessibilityLabel: PrismL10n.tr("返回", "Back"),
+                    action: onBack
+                )
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 30, weight: .bold))
+                    .foregroundStyle(colors.onBackground)
+                    .lineLimit(1)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 13))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            trailing
+        }
+        .padding(.leading, onBack == nil ? 20 : 10)
+        .padding(.trailing, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+    }
+}
+
+public struct PrismSectionHeader: View {
+    @Environment(\.prismColors) private var colors
+
+    public let title: String
+    public let actionTitle: String?
+    public let action: (() -> Void)?
+
+    public init(title: String, actionTitle: String? = nil, action: (() -> Void)? = nil) {
+        self.title = title
+        self.actionTitle = actionTitle
+        self.action = action
+    }
+
+    public var body: some View {
+        HStack(alignment: .center) {
+            Text(title)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(colors.onBackground)
+            Spacer()
+            if let actionTitle, let action {
+                Button(action: action) {
+                    Text(actionTitle)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(colors.primary)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 4)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
+    }
+}
+
+public struct PrismEmptyStateView: View {
+    @Environment(\.prismColors) private var colors
+
+    public let title: String
+    public let detail: String
+    public let systemName: String
+    public let buttonTitle: String?
+    public let action: (() -> Void)?
+    public let foregroundOverride: Color?
+
+    public init(
+        title: String,
+        detail: String,
+        systemName: String,
+        buttonTitle: String? = nil,
+        foregroundOverride: Color? = nil,
+        action: (() -> Void)? = nil
+    ) {
+        self.title = title
+        self.detail = detail
+        self.systemName = systemName
+        self.buttonTitle = buttonTitle
+        self.foregroundOverride = foregroundOverride
+        self.action = action
+    }
+
+    public var body: some View {
+        let fg = foregroundOverride ?? colors.onBackground
+        let secondary = foregroundOverride?.opacity(0.78) ?? colors.onSurfaceVariant
+        VStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 19, style: .continuous)
+                    .fill(foregroundOverride != nil ? Color.white.opacity(0.14) : colors.surfaceVariant)
+                    .frame(width: 58, height: 58)
+                Image(systemName: systemName)
+                    .font(.system(size: 23, weight: .medium))
+                    .foregroundStyle(foregroundOverride ?? colors.primary)
+            }
+            Text(title)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(fg)
+                .multilineTextAlignment(.center)
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 13))
+                    .foregroundStyle(secondary)
+                    .multilineTextAlignment(.center)
+            }
+            if let buttonTitle, let action {
+                PrismGlassPillButton(title: buttonTitle, action: action)
+                    .padding(.top, 4)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 36)
+    }
+}
+
+public struct PrismOptionRow: View {
+    @Environment(\.prismColors) private var colors
+
+    public let systemName: String
+    public let title: String
+    public let subtitle: String?
+    public let isEnabled: Bool
+    public let isDestructive: Bool
+    public let showsChevron: Bool
+    public let action: () -> Void
+
+    public init(
+        systemName: String,
+        title: String,
+        subtitle: String? = nil,
+        isEnabled: Bool = true,
+        isDestructive: Bool = false,
+        showsChevron: Bool = true,
+        action: @escaping () -> Void
+    ) {
+        self.systemName = systemName
+        self.title = title
+        self.subtitle = subtitle
+        self.isEnabled = isEnabled
+        self.isDestructive = isDestructive
+        self.showsChevron = showsChevron
+        self.action = action
+    }
+
+    public var body: some View {
+        let fg: Color = {
+            if !isEnabled { return colors.onSurfaceVariant.opacity(0.6) }
+            if isDestructive { return colors.error }
+            return colors.onSurface
+        }()
+        let iconTint: Color = {
+            if !isEnabled { return colors.onSurfaceVariant.opacity(0.6) }
+            if isDestructive { return colors.error }
+            return colors.primary
+        }()
+
+        Button(action: action) {
+            HStack(spacing: 13) {
+                Image(systemName: systemName)
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(iconTint)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(fg)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 12))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                    }
+                }
+                Spacer(minLength: 4)
+                if showsChevron && isEnabled {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(colors.onSurfaceVariant.opacity(0.75))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(minHeight: 52)
+            .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(!isEnabled)
+    }
+}
+
+// MARK: - Track Row (1:1 Parity with PrismTrackRow)
+
+public struct PrismTrackRowView: View {
+    @Environment(\.prismColors) private var colors
+
+    public let track: CatalogTrack
+    public let isCurrent: Bool
+    public let isResolving: Bool
+    public let artworkRevision: Int
+    public let onlineAllowed: Bool
+    public let showInformationBadge: Bool
+    public let onPlay: () -> Void
+    public let onMenu: () -> Void
+
+    public init(
+        track: CatalogTrack,
+        isCurrent: Bool,
+        isResolving: Bool = false,
+        artworkRevision: Int = 0,
+        onlineAllowed: Bool = true,
+        showInformationBadge: Bool = false,
+        onPlay: @escaping () -> Void,
+        onMenu: @escaping () -> Void
+    ) {
+        self.track = track
+        self.isCurrent = isCurrent
+        self.isResolving = isResolving
+        self.artworkRevision = artworkRevision
+        self.onlineAllowed = onlineAllowed
+        self.showInformationBadge = showInformationBadge
+        self.onPlay = onPlay
+        self.onMenu = onMenu
+    }
+
+    private var safeTitle: String {
+        let t = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? PrismL10n.tr("未知曲目", "Unknown track") : t
+    }
+
+    private var canAttemptPlayback: Bool {
+        track.isPlayable || (!track.isLocal && onlineAllowed)
+    }
+
+    private var detailText: String {
+        let parts = [track.artist, track.album == track.title ? "" : track.album]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                !$0.isEmpty
+                    && $0.caseInsensitiveCompare("unknown") != .orderedSame
+                    && $0.caseInsensitiveCompare("unknown artist") != .orderedSame
+                    && $0.caseInsensitiveCompare("unknown album") != .orderedSame
+            }
+        var unique: [String] = []
+        for p in parts where !unique.contains(p) { unique.append(p) }
+        return unique.joined(separator: " • ")
+    }
+
+    public var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                if canAttemptPlayback {
+                    onPlay()
+                } else {
+                    onMenu()
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        ArtworkImageView(
+                            uri: track.artworkUri,
+                            cornerRadius: 10,
+                            variantSeed: track.title.isEmpty ? track.id : track.title,
+                            revision: artworkRevision,
+                            targetPixelSize: 160,
+                            onlineAllowed: onlineAllowed
+                        )
+                        if isResolving {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.black.opacity(0.45))
+                            ProgressView()
+                                .tint(.white)
+                                .scaleEffect(0.8)
+                        }
+                    }
+                    .frame(width: 48, height: 48)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(safeTitle)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(isCurrent ? colors.primary : colors.onSurface)
+                            .lineLimit(2)
+                        if !detailText.isEmpty {
+                            Text(detailText)
+                                .font(.system(size: 12))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .lineLimit(1)
+                        }
+                        if showInformationBadge && !canAttemptPlayback {
+                            Text(PrismL10n.tr("离线不可播", "Offline unavailable"))
+                                .font(.system(size: 11))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            PrismGlassIconButton(
+                systemName: "ellipsis",
+                accessibilityLabel: PrismL10n.tr("曲目操作", "Track actions"),
+                tint: colors.onSurfaceVariant,
+                size: 44,
+                iconSize: 16,
+                action: onMenu
+            )
+        }
+        .padding(.leading, 8)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .frame(minHeight: 62)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(isCurrent ? colors.primary.opacity(0.11) : Color.clear)
+        )
+        .padding(.horizontal, 14)
+        .onLongPressGesture(perform: onMenu)
+    }
+}

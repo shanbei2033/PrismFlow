@@ -41,6 +41,7 @@ internal fun publicImageUrl(value: String, audioDb: Boolean = false): String? {
         else host.endsWith(".music.126.net")
     if (!allowed || uri.scheme != "https" || uri.port !in setOf(-1,443) || uri.rawUserInfo != null ||
         uri.rawFragment != null || uri.rawQuery != null || value.length > 512 ||
+        path.endsWith("/18686200114669622.jpg") || path.endsWith("/5639395138885805.jpg") ||
         !path.replace("%3D","=",ignoreCase=true).matches(Regex("""/[A-Za-z0-9/_=-]+\.(?:jpe?g|png|webp)""",RegexOption.IGNORE_CASE))) return null
     return value
 }
@@ -51,7 +52,8 @@ internal fun matchingPublicArtwork(hint: PublicArtworkHint, rows: List<CatalogTr
     if (title.isBlank() || artist.isBlank()) return null
     val album = normalizeTrackTag(hint.album)
     return rows.asSequence().filter {
-        it.provider == "netease" && normalizeTrackTag(it.title) == title && normalizeTrackTag(it.artist) == artist &&
+        it.provider == "netease" && normalizeTrackTag(it.title) == title &&
+            (normalizeTrackTag(it.artist) == artist || sameArtistEntity(hint.artist, it.artist)) &&
             (it.durationMs <= 0 || hint.durationMs <= 0 || abs(it.durationMs - hint.durationMs) <= 5_000L)
     }.sortedByDescending { album.isNotBlank() && normalizeTrackTag(it.album) == album }
         .firstNotNullOfOrNull { it.artworkUri?.let { value -> publicImageUrl(value) } }

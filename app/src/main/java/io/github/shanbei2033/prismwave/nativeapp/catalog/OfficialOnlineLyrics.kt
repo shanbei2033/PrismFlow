@@ -126,6 +126,18 @@ private fun httpProblem(response: LyricHttpResult): OnlineLyricIssue? = when (re
 internal fun JSONObject.optNonNullString(name: String): String =
     if (isNull(name)) "" else (opt(name) as? String).orEmpty()
 
+internal fun JSONObject.optIdString(name: String): String {
+    if (isNull(name)) return ""
+    return when (val v = opt(name)) {
+        is String -> v
+        is Int, is Long -> v.toString()
+        else -> ""
+    }
+}
+
+internal fun JSONArray.optNonNullString(index: Int): String =
+    if (isNull(index)) "" else (opt(index) as? String).orEmpty()
+
 private data class LrclibCandidate(val row: JSONObject, val title: String, val artist: String, val album: String,
     val duration: Double) {
     fun matches(key: OnlineLyricKey): Boolean =
@@ -183,11 +195,27 @@ internal fun interpretOfficialLyricSearch(key: OnlineLyricKey, response: LyricHt
             rows.optJSONObject(i)?.let(LrclibCandidate::decode)
         }
         if (rows.length() > 0 && decoded.isEmpty()) return issue(OnlineLyricIssue.INVALID_RESPONSE)
-        val matches = decoded.filter { it.matches(key) }
-        if (matches.isEmpty()) return issue(OnlineLyricIssue.NOT_FOUND)
-        // Remasters/reissues with nearly equal recording length are safe only when artist is consistent;
-        // don't choose the first ranked search result from two distinct same-name recordings.
-        if (matches.map { it.artist }.distinct().size > 1) return issue(OnlineLyricIssue.AMBIGUOUS)
+        val rawMatches = decoded.filter { it.matches(key) }
+        if (rawMatches.isEmpty()) return issue(OnlineLyricIssue.NOT_FOUND)
+        val filtered = if (!isCoverOrTributeNoise(key.title, key.album.orEmpty())) {
+            val clean = rawMatches.filterNot { isCoverOrTributeNoise(it.title, it.album, it.artist) }
+            clean.ifEmpty { rawMatches }
+        } else rawMatches
+        // Cluster solo/collab credits of the same primary artist (e.g. "Avicii" and "Avicii, Audra Mae")
+        // and multiple editions of one artist as one entity instead of failing with AMBIGUOUS.
+        val artistClusters = mutableListOf<MutableList<LrclibCandidate>>()
+        for (candidate in filtered) {
+            val group = artistClusters.firstOrNull { sameArtistEntity(it.first().artist, candidate.artist) }
+            if (group != null) group += candidate else artistClusters += mutableListOf(candidate)
+        }
+        val matches = if (artistClusters.size > 1) {
+            if (key.artist == null) {
+                val ranked = artistClusters.sortedByDescending { it.size }
+                if (ranked[0].size >= 2 && ranked[0].size > ranked[1].size && key.durationSeconds != null) {
+                    ranked[0]
+                } else return issue(OnlineLyricIssue.AMBIGUOUS)
+            } else return issue(OnlineLyricIssue.AMBIGUOUS)
+        } else artistClusters.first()
         if (key.durationSeconds == null && matches.maxOf { it.duration } - matches.minOf { it.duration } > 2.0) {
             return issue(OnlineLyricIssue.AMBIGUOUS)
         }

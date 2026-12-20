@@ -66,6 +66,8 @@ dependencies {
     implementation("androidx.documentfile:documentfile:1.1.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("io.github.kyant0:backdrop:1.0.6")
+    implementation("io.github.dokar3:quickjs-kt:1.1.4")
+    testImplementation("io.github.dokar3:quickjs-kt-jvm:1.1.4")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

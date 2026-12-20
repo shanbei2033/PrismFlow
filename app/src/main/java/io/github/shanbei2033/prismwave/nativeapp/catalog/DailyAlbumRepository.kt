@@ -31,14 +31,14 @@ class DailyAlbumRepository(context: Context) {
             }.getOrNull()
         }
         if (!online || cached?.day == today) return@withContext cached
-        val deadline = android.os.SystemClock.elapsedRealtime() + 8_000
+        val deadline = android.os.SystemClock.elapsedRealtime() + 10_000
         val initial = candidates.filter { isAlbumId(it.id) }.map { it.id }.distinct()
         val ids = if (initial.isNotEmpty()) initial else runCatching {
             currentCoroutineContext().ensureActive()
             val discovered = request("/api/discovery/newAlbum", deadline).optJSONArray("albums")
             (0 until (discovered?.length()?.coerceAtMost(70) ?: 0)).mapNotNull {
                 discovered?.optJSONObject(it)?.takeIf { json -> json.optInt("size") >= 3 }
-                    ?.optNonNullString("id")?.takeIf(::isAlbumId)
+                    ?.optIdString("id")?.takeIf(::isAlbumId)
             }.distinct()
         }.getOrDefault(emptyList())
         if (ids.isEmpty()) return@withContext cached
@@ -68,13 +68,14 @@ class DailyAlbumRepository(context: Context) {
     }
 
     private fun request(path: String, deadline: Long): JSONObject {
-        val remaining = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtMost(2500).toInt()
+        val remaining = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtMost(4_000).toInt()
         if (remaining <= 0) throw IOException("Daily album request ended")
         val connection = URL("https://music.163.com$path").openConnection() as HttpsURLConnection
         try {
             connection.connectTimeout = remaining
             connection.readTimeout = remaining
             connection.instanceFollowRedirects = false
+            connection.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
             connection.setRequestProperty("Referer", "https://music.163.com/")
             connection.setRequestProperty("Accept", "application/json")
             if (connection.responseCode != 200 || connection.contentLength > MAX_BYTES)
@@ -83,6 +84,9 @@ class DailyAlbumRepository(context: Context) {
                 val buffer = ByteArray(8192)
                 val result = ByteArrayOutputStream()
                 while (true) {
+                    val left = (deadline - android.os.SystemClock.elapsedRealtime()).toInt()
+                    if (left <= 0) throw IOException("Daily album metadata timed out")
+                    connection.readTimeout = left.coerceAtMost(4_000).coerceAtLeast(1)
                     val n = stream.read(buffer)
                     if (n < 0) break
                     if (result.size() + n > MAX_BYTES || android.os.SystemClock.elapsedRealtime() > deadline)
@@ -105,17 +109,18 @@ internal fun isAlbumId(id: String) = id.length in 1..19 && id.all { it in '0'..'
 internal fun parseDailyAlbum(day: LocalDate, root: JSONObject): DailyAlbumEdition? {
     val album = root.optJSONObject("album") ?: return null
     val title = album.optNonNullString("name").takeIf(String::isNotBlank) ?: return null
-    val id = album.optNonNullString("id").takeIf(::isAlbumId) ?: return null
+    val id = album.optIdString("id").takeIf(::isAlbumId) ?: return null
     val artist = album.optJSONObject("artist")?.optNonNullString("name")?.takeIf(String::isNotBlank) ?: return null
     val songs = root.optJSONArray("songs") ?: return null
     if (songs.length() !in 3..100 || album.optInt("size", songs.length()) != songs.length()) return null
     val rawCover = album.optNonNullString("picUrl").replaceFirst("http://", "https://")
     val cover = runCatching { URI(rawCover) }.getOrNull()?.takeIf {
-        it.scheme == "https" && it.userInfo == null && it.host?.endsWith(".music.126.net") == true
+        it.scheme == "https" && it.userInfo == null && it.port in intArrayOf(-1, 443) &&
+            it.host?.endsWith(".music.126.net") == true
     }?.toString()
     val tracks = List(songs.length()) { i ->
         val row = songs.optJSONObject(i) ?: return null
-        val songId = row.optNonNullString("id").takeIf(::isAlbumId) ?: return null
+        val songId = row.optIdString("id").takeIf(::isAlbumId) ?: return null
         val name = row.optNonNullString("name").takeIf(String::isNotBlank) ?: return null
         val performers = row.optJSONArray("ar") ?: row.optJSONArray("artists")
         val credited = (0 until (performers?.length() ?: 0)).mapNotNull {

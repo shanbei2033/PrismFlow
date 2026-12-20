@@ -1,0 +1,210 @@
+package io.github.shanbei2033.prismwave.nativeapp.catalog
+
+import java.io.File
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.*
+import org.junit.Test
+
+class OnlinePlaybackAndSourcesTest {
+
+    @Test fun gdStudioParsesSearchUrlPicAndLyricWithBitrateFallback() = runBlocking {
+        val searchBody = """[
+            {"id":27580347,"url_id":27580347,"pic_id":"10995116311111","lyric_id":27580347,
+             "name":"Long Road To Hell","artist":["Avicii","Audra Mae"],"album":"True"}
+        ]"""
+        val tracks = parseGdStudioSearch(searchBody, "netease")
+        assertEquals(1, tracks.size)
+        val first = tracks.single()
+        assertEquals("27580347", first.urlId)
+        assertEquals("Avicii, Audra Mae", first.artist)
+        assertEquals("True", first.album)
+
+        assertEquals(
+            "https://m7.music.126.net/stream.mp3?a=1&b=2",
+            parseGdStudioUrl("""{"url":"http:\/\/m7.music.126.net\/stream.mp3?a=1&amp;b=2"}"""),
+        )
+        assertEquals(
+            "https://p1.music.126.net/cover.jpg",
+            parseGdStudioPic("""{"url":"http://p1.music.126.net/cover.jpg"}"""),
+        )
+        val lyricResult = parseGdStudioLyric("""{"lyric":"[00:01.20]First line\n[00:05.00]Second line"}""")
+        assertTrue(lyricResult is OnlineLyricResult.Found)
+        assertEquals(2, (lyricResult as OnlineLyricResult.Found).lines.size)
+
+        val calledBitrates = mutableListOf<String>()
+        val api = GdStudioApi { url ->
+            val br = Regex("""br=(\d+)""").find(url)?.groupValues?.get(1).orEmpty()
+            calledBitrates += br
+            if (br == "320") PublicSearchResponse(200, """{"url":""}""")
+            else PublicSearchResponse(200, """{"url":"https://m8.music.126.net/ok_192.mp3"}""")
+        }
+        val resolved = api.resolveUrl("netease", "27580347", OnlineQualityPreference.HIGH_320)
+        assertEquals("https://m8.music.126.net/ok_192.mp3", resolved)
+        assertEquals(listOf("320", "192"), calledBitrates)
+    }
+
+    @Test fun sourcePriorityRanksLatencyAndBacksOffRepeatedFailures() {
+        var now = 10_000L
+        val priority = SourcePriority { now }
+        assertEquals(1500.0, priority.rank("netease:A"), 0.01)
+        priority.ready("netease:A", 200.0)
+        assertEquals(200.0, priority.rank("netease:A"), 0.01)
+        priority.ready("netease:A", 400.0)
+        assertEquals(270.0, priority.rank("netease:A"), 0.01)
+
+        priority.failed("netease:B")
+        assertEquals(15_000.0, priority.rank("netease:B"), 0.01)
+        priority.failed("netease:B")
+        assertTrue(priority.rank("netease:B").isInfinite())
+
+        now += 6_000L
+        assertEquals(-1.0, priority.rank("netease:B"), 0.01)
+    }
+
+    @Test fun lxSourceEngineInspectsAndResolvesViaQuickJsBridge() = runBlocking {
+        val sampleLxScript = """
+            /**
+             * @name Synthetic LX Source
+             * @description Unit test LX source
+             * @version 1.0.0
+             */
+            const { EVENT_NAMES, on, send, request } = globalThis.lx;
+            on(EVENT_NAMES.request, ({ source, action, info }) => {
+              return new Promise((resolve, reject) => {
+                request('https://oiapi.net/api/Music_163?id=' + info.musicInfo.id, {
+                  method: 'GET',
+                  headers: { Accept: 'application/json' },
+                  timeout: 4000,
+                }, (err, resp, body) => {
+                  if (err || !resp || resp.statusCode !== 200) return reject(new Error('failed'));
+                  const parsed = JSON.parse(body);
+                  resolve(parsed.data[0].url);
+                });
+              });
+            });
+            send(EVENT_NAMES.inited, {
+              status: true,
+              sources: {
+                wy: { name: 'NetEase', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k', 'flac'] },
+                tx: { name: 'QQ', type: 'music', actions: ['musicUrl'], qualitys: ['128k', '320k'] },
+              },
+            });
+        """.trimIndent()
+
+        val group = LxSourceEngine.inspect(sampleLxScript)
+        assertEquals("Synthetic LX Source", group.name)
+        assertTrue(group.isLxScript)
+        assertEquals(listOf("netease", "qq"), group.providers)
+
+        val track = CatalogTrack("netease:186016", "晴天", "周杰伦", "叶惠美", 269_000L, provider = "netease", providerTrackId = "186016")
+        val resolvedUrl = LxSourceEngine.resolve(
+            script = sampleLxScript,
+            sourceKey = "wy",
+            track = track,
+            trackId = "186016",
+            quality = OnlineQualityPreference.HIGH_320,
+            http = LxHttpClient { req ->
+                assertEquals("https://oiapi.net/api/Music_163?id=186016", req.url)
+                // Also verifies OIAPI data.items -> data compatibility shim!
+                LxHttpResponse(
+                    statusCode = 200,
+                    headers = mapOf("content-type" to "application/json"),
+                    body = """{"code":1,"data":{"items":[{"id":"186016","name":"晴天","url":"https://m7.music.126.net/qingtian.mp3"}]}}""",
+                )
+            },
+        )
+        assertEquals("https://m7.music.126.net/qingtian.mp3", resolvedUrl)
+    }
+
+    @Test fun musicSourcesValidatesImportResolvesJsonAndProbesStream() = runBlocking {
+        val tempFile = File.createTempFile("music-sources-test", ".json")
+        tempFile.delete()
+        try {
+            val repo = MusicSourcesRepository(
+                storageFile = tempFile,
+                gdStudio = GdStudioApi { PublicSearchResponse(503, "") },
+                jsonFetcher = SourceJsonFetcher { url ->
+                    if (url.contains("oiapi.net")) {
+                        PublicSearchResponse(
+                            200,
+                            """{"data":{"items":[{"id":"186016","name":"晴天","url":"https://m7.music.126.net/ok.mp3"}]}}""",
+                        )
+                    } else PublicSearchResponse(404, "")
+                },
+                prober = StreamProber { url, _ ->
+                    ProbeHttpResult(url, 206, "audio/mpeg", 4_200_000L, 128)
+                },
+            )
+            val track = CatalogTrack("netease:186016", "晴天", "周杰伦", "叶惠美", 269_000L, provider = "netease", providerTrackId = "186016")
+            val resolution = repo.resolve(track, "netease", "186016")
+            assertNotNull(resolution)
+            assertEquals("https://m7.music.126.net/ok.mp3", resolution!!.playbackUrl)
+            assertEquals("溯音 · NetEase", resolution.backupSourceName)
+
+            val customJson = """{
+                "name": "Custom JSON Source",
+                "sources": [{"name":"Custom","provider":"netease","url":"https://example.org/music?id={id}","urlPath":"url"}]
+            }"""
+            val imported = repo.importFromText(customJson)
+            assertEquals("Custom JSON Source", imported.name)
+            assertTrue(repo.groups.any { it.name == "Custom JSON Source" })
+
+            // Reject non-HTTPS / loopback / raw script in JSON
+            assertTrue(runCatching {
+                repo.importFromText("""{"name":"Bad","sources":[{"name":"x","provider":"netease","url":"http://127.0.0.1/?id={id}","urlPath":"url"}]}""")
+            }.isFailure)
+        } finally {
+            tempFile.delete()
+        }
+    }
+
+    @Test fun onlinePlaybackResolverFallsBackFromEditorialSearchAndLocalLibrary() = runBlocking {
+        val gdApi = GdStudioApi { url ->
+            when {
+                url.contains("types=search") -> PublicSearchResponse(
+                    200,
+                    """[
+                        {"id":999,"url_id":999,"name":"Long Road To Hell","artist":["Charlie Wang"],"album":"Avicii cover"},
+                        {"id":27580347,"url_id":27580347,"name":"Long Road To Hell","artist":["Avicii","Audra Mae"],"album":"True"}
+                    ]""",
+                )
+                url.contains("types=url") && url.contains("id=27580347") -> PublicSearchResponse(
+                    200,
+                    """{"url":"https://m7.music.126.net/avicii_lrth.mp3"}""",
+                )
+                else -> PublicSearchResponse(404, "")
+            }
+        }
+        val repo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { PublicSearchResponse(404, "") },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mpeg", 5_000_000L, 128) },
+        )
+        val localTrack = CatalogTrack(
+            id = "saf:local1",
+            title = "Offline Song",
+            artist = "Local Artist",
+            album = "Local Album",
+            durationMs = 200_000L,
+            playbackUri = "content://com.android.externalstorage.documents/document/local1",
+        )
+        val resolver = OnlinePlaybackResolver(
+            sources = repo,
+            gdStudio = gdApi,
+            localTracksProvider = { listOf(localTrack) },
+        )
+
+        // Editorial Home track without providerTrackId resolves via GDStudio search (skipping Charlie Wang cover!)
+        val editorial = CatalogTrack("editorial:today:0", "Long Road To Hell", "Avicii", "True", 222_000L)
+        val resolved = resolver.resolve(editorial)
+        assertNotNull(resolved)
+        assertEquals("https://m7.music.126.net/avicii_lrth.mp3", resolved!!.playbackUrl)
+
+        // When online sources fail, falls back to exact matching local track
+        val offlineOnlineTrack = CatalogTrack("editorial:today:1", "Offline Song", "Local Artist", "Local Album", 200_500L)
+        val localFallback = resolver.resolve(offlineOnlineTrack)
+        assertNotNull(localFallback)
+        assertEquals(localTrack.playbackUri, localFallback!!.playbackUrl)
+    }
+}

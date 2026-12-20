@@ -54,6 +54,16 @@ data class PrismHomeContent(
     val message: String? = null
 )
 data class PrismOutput(val id: String, val label: String, val selected: Boolean = false)
+data class PrismMusicSourceUi(
+    val name: String,
+    val providers: List<String>,
+    val enabled: Boolean,
+    val builtIn: Boolean,
+    val isLxScript: Boolean,
+    val subscription: String? = null,
+    val testStatus: String? = null,
+    val testing: Boolean = false,
+)
 data class PrismUiState(
     val themeMode: PrismThemeMode = PrismThemeMode.Dark,
     val liquidGlass: Boolean = true,
@@ -96,7 +106,10 @@ data class PrismUiState(
     val canSkipPrevious: Boolean = false,
     val canSkipNext: Boolean = false,
     val artistArtwork: Map<String, String> = emptyMap(),
-    val radio: PrismRadioState = PrismRadioState()
+    val radio: PrismRadioState = PrismRadioState(),
+    val onlineQuality: String = "320k",
+    val musicSources: List<PrismMusicSourceUi> = emptyList(),
+    val resolvingPlayback: Boolean = false,
 )
 
 sealed interface PrismAction {
@@ -156,4 +169,10 @@ sealed interface PrismAction {
     data object RefreshRecommendations : PrismAction
     data object RetryPlayback : PrismAction
     data object DismissNotice : PrismAction
+    data class SetOnlineQuality(val code: String) : PrismAction
+    data class ToggleMusicSource(val name: String) : PrismAction
+    data class RemoveMusicSource(val name: String) : PrismAction
+    data class TestMusicSource(val name: String) : PrismAction
+    data object ImportMusicSource : PrismAction
+    data class SubscribeMusicSource(val url: String) : PrismAction
 }

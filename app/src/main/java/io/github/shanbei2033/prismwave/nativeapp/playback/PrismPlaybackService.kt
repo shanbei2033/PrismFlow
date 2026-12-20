@@ -21,6 +21,7 @@ import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import io.github.shanbei2033.prismwave.nativeapp.catalog.optNonNullString
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -260,16 +261,16 @@ private class SessionSnapshotStore(context: Context) {
         val entries = body.getJSONArray("tracks")
         val list = buildList {
             for (index in 0 until entries.length().coerceAtMost(250)) {
-                val item = entries.getJSONObject(index)
-                val uri = item.optString("uri")
+                val item = entries.optJSONObject(index) ?: continue
+                val uri = item.optNonNullString("uri")
                 if (!uri.startsWith("content://") || !isSupportedMediaUri(Uri.parse(uri))) continue
                 add(PlaybackTrack(
-                    id = item.optString("id", uri),
-                    title = item.optString("title"),
-                    artist = item.optString("artist"),
-                    album = item.optString("album"),
+                    id = item.optNonNullString("id").ifBlank { uri },
+                    title = item.optNonNullString("title"),
+                    artist = item.optNonNullString("artist"),
+                    album = item.optNonNullString("album"),
                     uri = uri,
-                    artworkUri = item.optString("artworkUri").takeIf { it.startsWith("content://") },
+                    artworkUri = item.optNonNullString("artworkUri").takeIf { it.startsWith("content://") },
                     durationMs = item.optLong("durationMs").coerceAtLeast(0L)
                 ))
             }

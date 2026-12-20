@@ -166,7 +166,7 @@ internal object ArtworkLookup {
                             image(app,candidate,edge,false,software)?.let { return@withLock it }
                         }
                         suspend fun fetch(candidate: String): Bitmap? =
-                            withTimeoutOrNull(2_900) { image(app,candidate,edge,true,software) }
+                            withTimeoutOrNull(if (edge > 512) 4_500L else 3_500L) { image(app,candidate,edge,true,software) }
                         val primary = fullQualityArtwork(url)
                         val saved = alias(url)
                         if (saved != null && SupplementalArt.enabled(app)) {

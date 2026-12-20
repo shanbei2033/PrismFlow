@@ -58,12 +58,12 @@ internal fun interpretUnison(key: OnlineLyricKey, response: LyricHttpResult): On
                     (key.album != null && album.isNotBlank() && canonical(album) != canonical(key.album)) ||
                     matchOrigin.equals("linked_video", true)) return stop(OnlineLyricIssue.AMBIGUOUS)
 
-                val video = row.optString("videoId").takeIf(videoId::matches)
+                val video = row.optNonNullString("videoId").takeIf(videoId::matches)
                     ?: return stop(OnlineLyricIssue.INVALID_RESPONSE)
                 val author = row.optJSONObject("submitter") ?: return stop(OnlineLyricIssue.INVALID_RESPONSE)
-                val curator = author.optString("keyId").takeIf(contributorId::matches)
+                val curator = author.optNonNullString("keyId").takeIf(contributorId::matches)
                     ?: return stop(OnlineLyricIssue.INVALID_RESPONSE)
-                val creditName = author.optString("displayName").trim()
+                val creditName = author.optNonNullString("displayName").trim()
                     .takeIf { it.length in 1..120 && it.none(Char::isISOControl) }
                     ?: return stop(OnlineLyricIssue.INVALID_RESPONSE)
                 val credit = OnlineLyricCredit("https://$UnisonHost/song/$video", creditName,
@@ -71,7 +71,7 @@ internal fun interpretUnison(key: OnlineLyricKey, response: LyricHttpResult): On
                 val content = (row.opt("lyrics") as? String).orEmpty()
                 if (content.length !in 1..MaxTtml) return stop(OnlineLyricIssue.INVALID_RESPONSE)
                 val ceiling = key.durationSeconds?.let { ((it + 2.0) * 1_000).toLong() } ?: MaxTrackMs
-                val lyric = when (row.optString("format").lowercase(Locale.ROOT)) {
+                val lyric = when (row.optNonNullString("format").lowercase(Locale.ROOT)) {
                     "ttml" -> parseUnisonTtml(content)
                     "lrc", "plain" -> parseLocalLyricText(content)
                     else -> return stop(OnlineLyricIssue.INVALID_RESPONSE)

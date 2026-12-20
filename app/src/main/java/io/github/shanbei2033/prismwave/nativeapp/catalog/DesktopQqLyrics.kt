@@ -124,12 +124,22 @@ internal class DesktopQqLyrics(private val transport: QqLyricsTransport) {
         val merged = valid.groupBy { it.mid.lowercase(Locale.ROOT) }.values.map { group ->
             group.maxBy { (if (it.durationSeconds != null) 2 else 0) + (if (!it.album.isNullOrBlank()) 1 else 0) }
         }
-        val matches = merged.filter { it.matches(key) }.sortedByDescending { it.score(key, query) }
-        if (matches.isEmpty()) return qqIssue(OnlineLyricIssue.MISMATCH)
+        val rawMatches = merged.filter { it.matches(key) }.sortedByDescending { it.score(key, query) }
+        if (rawMatches.isEmpty()) return qqIssue(OnlineLyricIssue.MISMATCH)
+        val filtered = if (!isCoverOrTributeNoise(key.title, key.album.orEmpty())) {
+            val clean = rawMatches.filterNot { isCoverOrTributeNoise(it.title, it.album.orEmpty(), it.artist) }
+            clean.ifEmpty { rawMatches }
+        } else rawMatches
+        val clusters = mutableListOf<MutableList<QqSong>>()
+        for (song in filtered) {
+            val group = clusters.firstOrNull { sameArtistEntity(it.first().artist, song.artist) }
+            if (group != null) group += song else clusters += mutableListOf(song)
+        }
+        if (clusters.size > 1) return qqIssue(OnlineLyricIssue.AMBIGUOUS)
+        val matches = clusters.first()
         val durations = matches.mapNotNull { it.durationSeconds }
-        if (matches.map { artists(it.artist) }.distinct().size > 1 ||
-            (durations.size > 1 && durations.max() - durations.min() > 2.0) ||
-            (key.artist == null && matches.size > 1 && durations.size != matches.size))
+        if ((key.durationSeconds == null && durations.size > 1 && durations.max() - durations.min() > 2.0) ||
+            (key.artist == null && key.durationSeconds == null && matches.size > 1 && durations.size != matches.size))
             return qqIssue(OnlineLyricIssue.AMBIGUOUS)
 
         val attempts = when {
@@ -188,10 +198,10 @@ internal class DesktopQqLyrics(private val transport: QqLyricsTransport) {
 private const val QQ_TEXT_LIMIT = 96 * 1024
 private const val QQ_LINES = 2_000
 private const val QQ_LIMIT_MS = 3_602_000L
-private val row = Regex("""^\[(\d{1,8}),(\d{1,8})](.*)$""")
+private val row = Regex("""^\[(\d{1,8}),(\d{1,8})\](.*)$""")
 private val wordTime = Regex("""\((\d{1,8}),(\d{1,8})\)""")
 private val attribute = Regex("""\bLyricContent\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
-private val cdata = Regex("""<LyricContent>\s*<!\[CDATA\[([\s\S]*?)]]>\s*</LyricContent>""", RegexOption.IGNORE_CASE)
+private val cdata = Regex("""<LyricContent>\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*</LyricContent>""", RegexOption.IGNORE_CASE)
 private val escape = Regex("""&(#(?:[0-9]{1,7}|[xX][0-9a-fA-F]{1,6})|amp|lt|gt|quot|apos);""")
 private fun decodeAttr(value: String): String = escape.replace(value) { match ->
     val item = match.groupValues[1]

@@ -2,6 +2,7 @@ package io.github.shanbei2033.prismwave.nativeapp
 
 import android.content.Context
 import io.github.shanbei2033.prismwave.nativeapp.catalog.CatalogTrack
+import io.github.shanbei2033.prismwave.nativeapp.catalog.optNonNullString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -276,14 +277,14 @@ internal object PlaylistCollectionsCodec {
                 val row = rows.getJSONObject(rowIndex)
                 val entryId = requireNotNull(cleanOpaqueId(row.getString("id")))
                 val trackId = requireNotNull(cleanTrackId(row.getString("trackId")))
-                val provider = row.optString("provider").takeIf(String::isNotBlank)
-                val providerTrackId = row.optString("providerTrackId").takeIf(String::isNotBlank)
+                val provider = row.optNonNullString("provider").takeIf(String::isNotBlank)
+                val providerTrackId = row.optNonNullString("providerTrackId").takeIf(String::isNotBlank)
                 val identity = PlaylistProviderIdentity.safe(provider, providerTrackId)
                 require((provider == null && providerTrackId == null) || identity != null)
                 require(entryIds.add(entryId) && songIds.add(trackId) &&
                     (identity == null || providerIds.add(identity)))
-                SavedPlaylistEntry(entryId, trackId, cleanSavedText(row.optString("title")),
-                    cleanSavedText(row.optString("artist")), cleanSavedText(row.optString("album")),
+                SavedPlaylistEntry(entryId, trackId, cleanSavedText(row.optNonNullString("title")),
+                    cleanSavedText(row.optNonNullString("artist")), cleanSavedText(row.optNonNullString("album")),
                     row.optLong("durationMs").coerceAtLeast(0L), identity?.provider, identity?.trackId)
             }
             val cover = json.optJSONArray("collage")

@@ -1,0 +1,258 @@
+import Foundation
+
+// MARK: - Public Multi-Source Search Repository (NetEase + QQ + GDStudio + Audius, All Directly Playable)
+
+public enum PublicSource: String, CaseIterable, Sendable {
+    case netease
+    case qq
+    case audius
+    case gdstudio
+}
+
+public enum PublicSearchIssue: String, Sendable, Equatable {
+    case signInRequired
+    case accessDenied
+    case rateLimited
+    case networkOrProtocol
+}
+
+public struct PublicSearchResult: Sendable {
+    public let tracks: [CatalogTrack]
+    public let failures: [PublicSource: PublicSearchIssue]
+
+    public init(tracks: [CatalogTrack] = [], failures: [PublicSource: PublicSearchIssue] = [:]) {
+        self.tracks = tracks
+        self.failures = failures
+    }
+}
+
+public func parsePublicSearchResponse(
+    source: PublicSource,
+    status: Int,
+    data: Data
+) -> PublicSearchResult {
+    func issue(for code: Int) -> PublicSearchIssue {
+        switch code {
+        case 301, 401: return .signInRequired
+        case 403: return .accessDenied
+        case 429: return .rateLimited
+        default: return .networkOrProtocol
+        }
+    }
+    guard (200...299).contains(status) else {
+        return PublicSearchResult(failures: [source: issue(for: status)])
+    }
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        OnlineLookupDiagnostics.shared.record(OnlineLookupDiagnostic(
+            provider: source.rawValue, status: status, parse: "invalid", failure: .parse
+        ))
+        return PublicSearchResult(failures: [source: .networkOrProtocol])
+    }
+    if source == .netease && jsonInt(json["code"]) != 200 {
+        return PublicSearchResult(failures: [source: issue(for: jsonInt(json["code"]))])
+    }
+    if source == .qq && jsonInt(json["code"], default: -1) != 0 {
+        return PublicSearchResult(failures: [source: issue(for: jsonInt(json["code"], default: -1))])
+    }
+
+    let rawRows: [[String: Any]]
+    switch source {
+    case .audius:
+        rawRows = (json["data"] as? [[String: Any]]) ?? []
+    case .netease:
+        rawRows = ((json["result"] as? [String: Any])?["songs"] as? [[String: Any]]) ?? []
+    case .qq:
+        rawRows = (((json["data"] as? [String: Any])?["song"] as? [String: Any])?["itemlist"] as? [[String: Any]]) ?? []
+    case .gdstudio:
+        rawRows = []
+    }
+
+    var tracks: [CatalogTrack] = []
+    for row in rawRows.prefix(25) {
+        switch source {
+        case .qq:
+            let mid = jsonString(row["mid"])
+            let name = jsonString(row["name"])
+            guard mid.range(of: #"^[A-Za-z0-9]{1,32}$"#, options: .regularExpression) != nil,
+                  !name.isEmpty else { continue }
+            tracks.append(CatalogTrack(
+                id: "qq:\(mid)",
+                title: name,
+                artist: jsonString(row["singer"]),
+                album: "",
+                durationMs: 0,
+                artworkUri: nil,
+                playbackUri: "online://qq/\(mid)",
+                provider: "qq",
+                providerTrackId: mid,
+                isLocal: false,
+                sourceLabel: "QQ 音乐"
+            ))
+
+        case .netease:
+            let id = jsonStringOrNumber(row["id"])
+            let title = jsonString(row["name"])
+            guard isValidNetEaseNumericId(id), !title.isEmpty else { continue }
+            let artists = (row["ar"] as? [[String: Any]]) ?? (row["artists"] as? [[String: Any]]) ?? []
+            let artistName = artists.map { jsonString($0["name"]) }.filter { !$0.isEmpty }.joined(separator: ", ")
+            let albumObj = (row["al"] as? [String: Any]) ?? (row["album"] as? [String: Any])
+            let albumName = jsonString(albumObj?["name"])
+            let rawArt = jsonString(albumObj?["picUrl"]).replacingOccurrences(of: "http://", with: "https://")
+            let artwork = isValidHTTPSURL(rawArt)?.absoluteString
+            let durationMs = max(0, jsonInt64(row["dt"], default: jsonInt64(row["duration"])))
+
+            tracks.append(CatalogTrack(
+                id: "netease:\(id)",
+                title: title,
+                artist: artistName,
+                album: albumName,
+                durationMs: durationMs,
+                artworkUri: artwork,
+                playbackUri: "online://netease/\(id)",
+                provider: "netease",
+                providerTrackId: id,
+                isLocal: false,
+                sourceLabel: "网易云音乐"
+            ))
+
+        case .audius:
+            let id = jsonString(row["id"])
+            let title = jsonString(row["title"])
+            guard id.range(of: #"^[A-Za-z0-9]{1,32}$"#, options: .regularExpression) != nil,
+                  !title.isEmpty else { continue }
+            let artist = jsonString((row["user"] as? [String: Any])?["name"])
+            let isStreamable = jsonBool(row["is_streamable"]) &&
+                !jsonBool(row["is_stream_gated"], default: true) &&
+                !jsonBool(row["is_unlisted"], default: true) &&
+                !jsonBool(row["is_delete"]) &&
+                !jsonBool(row["is_scheduled_release"]) &&
+                jsonBool((row["access"] as? [String: Any])?["stream"])
+            let streamUrl = isStreamable ? "https://api.audius.co/v1/tracks/\(id)/stream" : "online://audius/\(id)"
+            let rawArt = jsonString((row["artwork"] as? [String: Any])?["480x480"]).replacingOccurrences(of: "http://", with: "https://")
+            let artwork = isValidHTTPSURL(rawArt)?.absoluteString
+            let durationMs = min(max(0, jsonInt64(row["duration"])), 86_400) * 1_000
+
+            tracks.append(CatalogTrack(
+                id: "audius:\(id)",
+                title: title,
+                artist: artist,
+                album: "",
+                durationMs: durationMs,
+                artworkUri: artwork,
+                playbackUri: streamUrl,
+                provider: "audius",
+                providerTrackId: id,
+                isLocal: false,
+                sourceLabel: "Audius"
+            ))
+
+        case .gdstudio:
+            break
+        }
+    }
+
+    OnlineLookupDiagnostics.shared.record(OnlineLookupDiagnostic(
+        provider: source.rawValue,
+        status: status,
+        parse: "valid",
+        failure: tracks.isEmpty ? .noMatch : .none
+    ))
+    return PublicSearchResult(tracks: tracks)
+}
+
+public final class PublicSearchRepository: OnlineSearchServiceProtocol, @unchecked Sendable {
+    public static let shared = PublicSearchRepository()
+
+    private let client: ChinaWeakNetworkClient
+    private let gdStudio: GDStudioClient
+    private let playbackResolver: OnlinePlaybackResolverProtocol
+    private let qualityProvider: @Sendable () -> OnlineQualityPreference
+
+    public init(
+        client: ChinaWeakNetworkClient = .shared,
+        gdStudio: GDStudioClient = .shared,
+        playbackResolver: OnlinePlaybackResolverProtocol = OnlinePlaybackResolver.shared,
+        qualityProvider: @escaping @Sendable () -> OnlineQualityPreference = { .high320 }
+    ) {
+        self.client = client
+        self.gdStudio = gdStudio
+        self.playbackResolver = playbackResolver
+        self.qualityProvider = qualityProvider
+    }
+
+    // MARK: - OnlineSearchServiceProtocol
+
+    public func searchTracks(query: String) async -> [CatalogTrack] {
+        await search(query: query, debounceMs: 0).tracks
+    }
+
+    public func resolvePlayback(for track: CatalogTrack) async -> ProviderPlaybackResult {
+        if let resolution = await playbackResolver.resolve(track: track, quality: qualityProvider()) {
+            return .ready(mediaUri: resolution.playbackUrl, headers: resolution.headers)
+        }
+        return client.connectivity.isOnline ? .failed(.unavailable) : .failed(.network)
+    }
+
+    public func search(query: String, debounceMs: Int64 = 300) async -> PublicSearchResult {
+        let trimmed = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(100))
+        guard !trimmed.isEmpty, OnlineMaterialsPolicy.isEnabled() else {
+            return PublicSearchResult()
+        }
+        if debounceMs > 0 {
+            let clamped = min(debounceMs, 750)
+            try? await Task.sleep(nanoseconds: UInt64(clamped) * 1_000_000)
+            if Task.isCancelled { return PublicSearchResult() }
+        }
+
+        let encoded = urlEncodeQueryComponent(trimmed)
+        let directSources: [(PublicSource, String, [String: String])] = [
+            (.netease, "https://music.163.com/api/cloudsearch/pc?s=\(encoded)&type=1&limit=15", ["Referer": "https://music.163.com/", "Accept": "application/json"]),
+            (.qq, "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(encoded)&format=json", ["Referer": "https://y.qq.com/", "Accept": "application/json"]),
+            (.audius, "https://api.audius.co/v1/tracks/search?query=\(encoded)&limit=15&app_name=PrismWave", ["Accept": "application/json"])
+        ]
+
+        return await withTaskGroup(of: PublicSearchResult.self) { group in
+            for (source, endpoint, headers) in directSources {
+                group.addTask { [self] in
+                    guard let url = URL(string: endpoint) else {
+                        return PublicSearchResult(failures: [source: .networkOrProtocol])
+                    }
+                    do {
+                        let response = try await self.client.get(
+                            url: url,
+                            headers: headers,
+                            timeout: .publicSearch,
+                            maxBytes: 1_048_576,
+                            maxRetries: 0
+                        )
+                        return parsePublicSearchResponse(source: source, status: response.status, data: response.data)
+                    } catch is CancellationError {
+                        return PublicSearchResult()
+                    } catch {
+                        return PublicSearchResult(failures: [source: .networkOrProtocol])
+                    }
+                }
+            }
+
+            // Also search GDStudio concurrently (netease + kuwo + joox) so Mainland China queries return rich playable hits.
+            group.addTask { [gdStudio] in
+                let hits = await gdStudio.search(query: trimmed, sources: ["netease", "kuwo", "joox"], count: 8)
+                return PublicSearchResult(tracks: hits.map { $0.toCatalogTrack() })
+            }
+
+            var allTracks: [CatalogTrack] = []
+            var seenIds = Set<String>()
+            var allFailures: [PublicSource: PublicSearchIssue] = [:]
+
+            for await batch in group {
+                for track in batch.tracks where seenIds.insert(track.id).inserted {
+                    allTracks.append(track)
+                }
+                for (k, v) in batch.failures {
+                    allFailures[k] = v
+                }
+            }
+            return PublicSearchResult(tracks: allTracks, failures: allFailures)
+        }
+    }
+}

@@ -12,9 +12,10 @@ internal val TimedLyric.hasWordTiming: Boolean get() =
 
 internal val List<TimedLyric>.hasWordTiming: Boolean get() = any { it.hasWordTiming }
 
-private val rowStamp = Regex("""\[(\d{1,4}):([0-5]\d)(?:[.:](\d{1,3}))?]""")
+private val rowStamp = Regex("""\[(\d{1,4}):([0-5]\d)(?:[.:](\d{1,3}))?\]""")
 private val wordStamp = Regex("""<(\d{1,4}):([0-5]\d)(?:[.:](\d{1,3}))?>""")
-private val fileOffset = Regex("""(?im)^\[offset:([+-]?\d{1,8})]\s*$""")
+private val fileOffset = Regex("""(?im)^\[offset:([+-]?\d{1,8})\]\s*$""")
+private val metadataTag = Regex("""^\[[a-zA-Z]{1,12}:[^\]]*\]$""")
 
 private fun MatchResult.timeMs(): Long =
     (groupValues[1].toLong() * 60L + groupValues[2].toLong()) * 1000L + groupValues[3].padEnd(3, '0').toLong()
@@ -97,9 +98,8 @@ internal fun parseLocalLyricText(contents: String): LocalLyricText {
         body.contains("LyricContent", true) || body.contains("<Qrc", true))) return LocalLyricText()
     val timed = parseLrc(body).filter { it.text.isNotBlank() }
     if (timed.isNotEmpty()) return LocalLyricText(timed)
-    val metadata = Regex("""^\[[a-zA-Z]{1,12}:[^]]*]$""")
     val plain = body.lineSequence().map(String::trim)
-        .filter { it.isNotEmpty() && !metadata.matches(it) }
+        .filter { it.isNotEmpty() && !metadataTag.matches(it) }
         .filterNot { it.startsWith("[") && it.getOrNull(1)?.isDigit() == true }
         .take(2_000).toList()
     return LocalLyricText(plainLines = plain)

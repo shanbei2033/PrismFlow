@@ -581,13 +581,16 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
     val seekable = showsProgress && state.canSeek
     var pending by remember(state.current?.id, seekable) { mutableStateOf<Float?>(null) }
     var settlingTargetMs by remember(state.current?.id, seekable) { mutableStateOf<Long?>(null) }
+    LaunchedEffect(settlingTargetMs) {
+        if (settlingTargetMs != null) {
+            delay(650L)
+            pending = null
+            settlingTargetMs = null
+        }
+    }
     LaunchedEffect(settlingTargetMs, state.positionMs) {
         val targetMs = settlingTargetMs ?: return@LaunchedEffect
         if (abs(state.positionMs - targetMs) <= 1_500L) {
-            pending = null
-            settlingTargetMs = null
-        } else {
-            delay(650L)
             pending = null
             settlingTargetMs = null
         }

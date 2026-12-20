@@ -12,10 +12,10 @@ import javax.net.ssl.HttpsURLConnection
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
@@ -38,7 +38,7 @@ class HitsScheduleRepository(
             error
         }
         val active = try {
-            val manifest = JSONObject(fetch("latest.json"))
+            val manifest = JSONObject(fetch("latest.json").trimStart('\uFEFF'))
             LocalDate.parse(manifest.getString("active_edition_date")).also { date ->
                 require(manifest.getString("schedule_url") == "${RawRoot}schedules/$date.json") {
                     "Invalid HITS schedule location"
@@ -71,9 +71,10 @@ private val hitsCloser = Executors.newSingleThreadExecutor { job ->
 private suspend fun fetchHitsResource(path: String): String = coroutineScope {
     require(path == "latest.json" || Regex("schedules/\\d{4}-\\d{2}-\\d{2}\\.json").matches(path))
     val results = Channel<Result<String>>(2)
+    val primaryFailed = CompletableDeferred<Unit>()
     val attempts = listOf(RawRoot + path, ApiRoot + path + "?ref=main").mapIndexed { index, url ->
         launch {
-            if (index > 0) delay(1250L)
+            if (index > 0) withTimeoutOrNull(1250L) { primaryFailed.await() }
             try {
                 val body = requestHitsText(url, viaContentsApi = index > 0)
                 // A successful HTTP response from a broken/stale edge is not a usable programme.
@@ -89,6 +90,7 @@ private suspend fun fetchHitsResource(path: String): String = coroutineScope {
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
+                if (index == 0) primaryFailed.complete(Unit)
                 results.send(Result.failure(error))
             }
         }
@@ -117,6 +119,7 @@ private suspend fun requestHitsText(url: String, viaContentsApi: Boolean): Strin
                 conn.instanceFollowRedirects = false
                 conn.connectTimeout = 8500
                 conn.readTimeout = 11_000
+                conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
                 conn.setRequestProperty("Accept", if (viaContentsApi) "application/vnd.github.raw+json" else "application/json")
                 if (conn.responseCode != 200) throw IOException("HITS feed HTTP ${conn.responseCode}")
                 if (conn.contentLength > MaxBytes) throw IOException("HITS feed exceeds size limit")
@@ -129,6 +132,7 @@ private suspend fun requestHitsText(url: String, viaContentsApi: Boolean): Strin
                         if (output.size() + count > MaxBytes) throw IOException("HITS feed exceeds size limit")
                         output.write(buffer, 0, count)
                     }
+                    if (!consumer.isActive) return@use ""
                     output.toByteArray().decodeToString(throwOnInvalidSequence = true)
                 }
                 if (consumer.isActive) consumer.resume(result)

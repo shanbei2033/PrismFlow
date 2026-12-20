@@ -728,6 +728,8 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
     }
     var entry by rememberSaveable(formattedLimit) { mutableStateOf(formattedLimit) }
     var clear by remember { mutableStateOf(false) }
+    var subscribeDialog by remember { mutableStateOf(false) }
+    var removeSourceTarget by remember { mutableStateOf<String?>(null) }
     val number = entry.trim().map { ch -> when(ch){in '０'..'９'->'0'+(ch-'０');'．',',','，'->'.';else->ch} }.joinToString("").toDoubleOrNull()
     val valid = number != null && number.isFinite() && number in 0.5..1024.0
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -780,6 +782,78 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
             }
         }
         item("settings-lyrics-size") { LyricSizeSetting() }
+        item("settings-online-sources-title") { SectionTitle(tr("在线音源管理", "Online music sources")) }
+        item("settings-online-quality") {
+            Row(Modifier.padding(horizontal = 20.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(
+                    "128k" to tr("128k 标准", "128k"),
+                    "320k" to tr("320k 高品质", "320k"),
+                    "flac" to tr("FLAC 无损", "FLAC"),
+                ).forEach { (code, label) ->
+                    FilterChip(
+                        selected = state.onlineQuality.equals(code, ignoreCase = true),
+                        onClick = { action(PrismAction.SetOnlineQuality(code)) },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
+        items(state.musicSources, key = { "source:" + it.name }) { source ->
+            val kind = when {
+                source.isLxScript -> "LX JS"
+                source.builtIn -> tr("内置", "Built-in")
+                else -> "JSON"
+            }
+            val meta = "$kind · ${source.providers.joinToString(" / ")}"
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                .padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(source.name, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(meta, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Switch(
+                        checked = source.enabled,
+                        onCheckedChange = { action(PrismAction.ToggleMusicSource(source.name)) },
+                    )
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = { action(PrismAction.TestMusicSource(source.name)) },
+                        enabled = !source.testing && state.onlineEnabled,
+                    ) {
+                        Text(if (source.testing) tr("测试中…", "Testing…") else tr("测试音源", "Test"))
+                    }
+                    if (!source.subscription.isNullOrBlank()) {
+                        TextButton(onClick = { action(PrismAction.SubscribeMusicSource(source.subscription)) }) {
+                            Text(tr("刷新订阅", "Refresh"))
+                        }
+                    }
+                    if (!source.builtIn) {
+                        TextButton(onClick = { removeSourceTarget = source.name }) {
+                            Text(tr("删除", "Remove"), color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+                if (!source.testStatus.isNullOrBlank()) {
+                    Text(source.testStatus, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        item("settings-import-source") {
+            OptionRow(Glyph.Folder, tr("导入本地音源 (.js / .json)", "Import local source (.js / .json)"),
+                subtitle = tr("支持落雪 (LX Music) 脚本与 JSON 音源", "Supports LX Music scripts and JSON sources")) {
+                action(PrismAction.ImportMusicSource)
+            }
+        }
+        item("settings-subscribe-source") {
+            OptionRow(Glyph.Add, tr("通过 HTTPS 链接订阅音源", "Subscribe to source via HTTPS"),
+                subtitle = tr("导入公开 HTTPS 地址的 .js 或 .json 音源", "Import a .js or .json source from a public HTTPS URL")) {
+                subscribeDialog = true
+            }
+        }
         item("settings-cache-title") { SectionTitle(tr("在线歌曲缓存", "Online music cache")) }
         item("settings-cache-path") {
             Text(tr("保存在应用的固定缓存目录", "Stored in the app’s fixed cache directory"),
@@ -803,6 +877,26 @@ internal fun PrismSettings(state: PrismUiState, bottom: Dp, action: (PrismAction
     }
     if (clear) ConfirmDialog(tr("清除在线歌曲缓存？","Clear online music cache?"),
         tr("不会删除曲库和歌单。","Your library and playlists won’t be affected."),{clear=false}) {clear=false;action(PrismAction.ClearCache)}
+    if (subscribeDialog) PrismTextEditor(
+        tr("订阅在线音源", "Subscribe to source"),
+        tr("HTTPS 链接 (.js / .json)", "HTTPS URL (.js / .json)"),
+        "",
+        512,
+        { subscribeDialog = false },
+    ) { url ->
+        subscribeDialog = false
+        action(PrismAction.SubscribeMusicSource(url))
+    }
+    removeSourceTarget?.let { target ->
+        ConfirmDialog(
+            tr("删除此音源？", "Remove this source?"),
+            target,
+            { removeSourceTarget = null },
+        ) {
+            removeSourceTarget = null
+            action(PrismAction.RemoveMusicSource(target))
+        }
+    }
 }
 
 @Composable

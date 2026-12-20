@@ -1,0 +1,359 @@
+import Foundation
+
+// MARK: - Lyric Lookup Retry Policy
+
+public let lyricLookupTotalTimeoutMs: Int64 = 12_000
+public let lyricLineGraceMs: Int64 = 3_800
+
+/// Automatic retry helper: retries transient network/timeout/provider failures at 1.5s & 6.0s;
+/// never retries rate-limit, mismatch, or definitive misses, and stops immediately on track switch.
+public func lookupLyricsWithRetry(
+    automatic: Bool,
+    isCurrent: @escaping @Sendable () -> Bool,
+    pause: @escaping @Sendable (Int64) async throws -> Void = { ms in
+        try await Task.sleep(nanoseconds: UInt64(max(0, ms)) * 1_000_000)
+    },
+    totalTimeoutMs: Int64 = lyricLookupTotalTimeoutMs,
+    lookup: @escaping @Sendable () async -> OnlineLyricResult
+) async -> OnlineLyricResult? {
+    let deadline = monotonicMillis() + max(1, totalTimeoutMs)
+    let backoffs: [Int64] = [1_500, 6_000]
+    var attempt = 0
+
+    while true {
+        if Task.isCancelled || !isCurrent() { return nil }
+        if remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil {
+            return .unavailable(.timeout)
+        }
+        let value = await lookup()
+        if Task.isCancelled || !isCurrent() { return nil }
+        if !automatic { return value }
+        guard case let .unavailable(issue) = value,
+              attempt < backoffs.count,
+              issue == .network || issue == .timeout || issue == .provider else {
+            return value
+        }
+        let delayMs = backoffs[attempt]
+        attempt += 1
+        guard let remaining = remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()),
+              remaining > delayMs else {
+            return value
+        }
+        do {
+            try await pause(delayMs)
+        } catch {
+            return nil
+        }
+    }
+}
+
+/// Maps an OnlineLyricIssue to user-facing LyricAvailability without misreporting timeout/rate-limit/ambiguous as "not found".
+public func lyricAvailability(for issue: OnlineLyricIssue) -> LyricAvailability {
+    switch issue {
+    case .notFound, .instrumental, .notSynchronized: return .notFound
+    case .ambiguous, .mismatch: return .ambiguous
+    case .throttled: return .rateLimited
+    case .accessDenied: return .permissionDenied
+    case .invalidResponse: return .parseFailure
+    case .network, .timeout, .provider: return .retryable
+    }
+}
+
+// MARK: - Concurrent Online Lyric Sources & Coordinator
+
+public typealias LyricSourceLookup = @Sendable (OnlineLyricKey) async -> OnlineLyricResult
+
+public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sendable {
+    public static let shared = LyricCoordinator()
+
+    private let amll: AmllOnlineLyrics
+    private let netEase: DesktopNetEaseLyrics
+    private let lrclib: OfficialOnlineLyrics
+    private let gdStudio: GDStudioClient
+    private let sourceTimeoutMs: Int64
+    private let lineGraceMs: Int64
+
+    public init(
+        amll: AmllOnlineLyrics = .shared,
+        netEase: DesktopNetEaseLyrics = .shared,
+        lrclib: OfficialOnlineLyrics = .shared,
+        gdStudio: GDStudioClient = .shared,
+        sourceTimeoutMs: Int64 = 8_000,
+        lineGraceMs: Int64 = lyricLineGraceMs
+    ) {
+        self.amll = amll
+        self.netEase = netEase
+        self.lrclib = lrclib
+        self.gdStudio = gdStudio
+        self.sourceTimeoutMs = sourceTimeoutMs
+        self.lineGraceMs = lineGraceMs
+    }
+
+    /// Call immediately whenever automatic metadata enrichment or manual cover pick fills a track's artist/album.
+    public func invalidateNegativeCaches() async {
+        await netEase.clearNegativeCache()
+        await lrclib.clearNegativeCache()
+    }
+
+    // MARK: - OnlineLyricsServiceProtocol
+
+    public func fetchLyrics(
+        for track: CatalogTrack,
+        key: OnlineLyricKey,
+        localFallback: LocalLyricText? = nil
+    ) async -> OnlineLyricResult {
+        await resolveLyrics(
+            for: track,
+            key: key,
+            manualLyricContent: nil,
+            localFallback: localFallback,
+            isCurrent: { true },
+            onProvisionalLines: nil
+        ) ?? .unavailable(.timeout)
+    }
+
+    /// Full precedence coordinator:
+    /// 1. Manual lyrics (if supplied)
+    /// 2. Local sidecar/embedded word-timed lyrics
+    /// 3. Concurrent online race (AMLL + NetEase YRC + LRCLIB + GDStudio) with 3.8s line fallback preview and instant word upgrade.
+    public func resolveLyrics(
+        for track: CatalogTrack,
+        key: OnlineLyricKey,
+        manualLyricContent: String? = nil,
+        localFallback: LocalLyricText? = nil,
+        automatic: Bool = true,
+        isCurrent: @escaping @Sendable () -> Bool = { true },
+        onProvisionalLines: (@Sendable ([TimedLyric], [String], OnlineLyricCredit?) -> Void)? = nil
+    ) async -> OnlineLyricResult? {
+        // 1. Manual lyrics always take absolute priority.
+        if let manual = manualLyricContent, !manual.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let parsed = parseLocalLyricText(manual)
+            if !parsed.isEmpty {
+                return .found(lines: parsed.lines, plainLines: parsed.plainLines)
+            }
+        }
+
+        // 2. Local sidecar or embedded word-timed lyrics win immediately.
+        let effectiveLocal: LocalLyricText
+        if let localFallback, !localFallback.isEmpty {
+            effectiveLocal = localFallback
+        } else if track.isLocal, let uri = track.playbackUri, let fileURL = URL(string: uri) {
+            effectiveLocal = loadLocalSidecarLyrics(forAudioURL: fileURL)
+        } else {
+            effectiveLocal = LocalLyricText()
+        }
+
+        if effectiveLocal.lines.hasWordTiming {
+            return .found(lines: effectiveLocal.lines, plainLines: effectiveLocal.plainLines)
+        }
+
+        let localFound: OnlineLyricResult? = effectiveLocal.isEmpty
+            ? nil
+            : .found(lines: effectiveLocal.lines, plainLines: effectiveLocal.plainLines)
+
+        guard OnlineMaterialsPolicy.isEnabled() else {
+            return localFound ?? .unavailable(.accessDenied)
+        }
+
+        let providerTrackId = netEaseTrackId(from: track)
+        let amllIds = AmllIds.from(track: track)
+
+        let sources: [(name: String, lookup: LyricSourceLookup)] = [
+            ("amll", { [amll] k in await amll.get(k, ids: amllIds) }),
+            ("netease-lyrics", { [netEase] k in await netEase.lookup(k, providerTrackId: providerTrackId).result }),
+            ("lrclib", { [lrclib] k in await lrclib.get(k) }),
+            ("gdstudio-lyrics", { [gdStudio] k in await gdStudio.fetchLyrics(for: k, preferredProvider: track.provider, trackId: track.providerTrackId) })
+        ]
+
+        return await lookupLyricsWithRetry(automatic: automatic, isCurrent: isCurrent) { [self] in
+            await self.raceSources(
+                sources: sources,
+                key: key,
+                localFallback: localFound,
+                onProvisionalLines: onProvisionalLines
+            )
+        }
+    }
+
+    public func searchCandidates(for track: CatalogTrack, key: OnlineLyricKey) async -> [OnlineLyricCandidate] {
+        guard OnlineMaterialsPolicy.isEnabled() else { return [] }
+        async let netEaseList = netEase.searchCandidates(for: key)
+        async let lrclibList = lrclib.searchCandidates(for: key)
+        async let amllSingle: OnlineLyricCandidate? = {
+            let res = await amll.get(key, ids: AmllIds.from(track: track))
+            if case let .found(lines, plainLines, credit) = res, !lines.isEmpty || !plainLines.isEmpty {
+                return OnlineLyricCandidate(
+                    id: "amll:\(key.title):\(key.artist ?? "")",
+                    title: key.title,
+                    artist: key.artist ?? track.artist,
+                    album: key.album ?? track.album,
+                    durationMs: track.durationMs,
+                    sourceName: "AMLL 逐字歌词",
+                    lines: lines,
+                    plainLines: plainLines,
+                    credit: credit
+                )
+            }
+            return nil
+        }()
+
+        var combined: [OnlineLyricCandidate] = []
+        if let amllHit = await amllSingle { combined.append(amllHit) }
+        combined.append(contentsOf: await netEaseList)
+        combined.append(contentsOf: await lrclibList)
+
+        return combined.sorted { lhs, rhs in
+            if lhs.hasWordTiming != rhs.hasWordTiming { return lhs.hasWordTiming && !rhs.hasWordTiming }
+            return lhs.lines.count > rhs.lines.count
+        }
+    }
+
+    // MARK: - Concurrent Race with 3.8s Line Grace Window
+
+    func raceSources(
+        sources: [(name: String, lookup: LyricSourceLookup)],
+        key: OnlineLyricKey,
+        localFallback: OnlineLyricResult? = nil,
+        onProvisionalLines: (@Sendable ([TimedLyric], [String], OnlineLyricCredit?) -> Void)? = nil
+    ) async -> OnlineLyricResult {
+        if case let .found(lines, _, _) = localFallback, lines.hasWordTiming {
+            return localFallback!
+        }
+
+        var outcomes: [OnlineLyricResult?] = Array(repeating: nil, count: sources.count)
+        var wordWinner: OnlineLyricResult?
+
+        await withTaskGroup(of: (Int, OnlineLyricResult)?.self) { group in
+            for (index, entry) in sources.enumerated() {
+                group.addTask { [self] in
+                    let res = await self.runBoundedSource(name: entry.name, lookup: entry.lookup, key: key)
+                    return (index, res)
+                }
+            }
+
+            // Provisional line preview timer (3.8s): never aborts word-timing search.
+            var previewTask: Task<Void, Never>?
+            func schedulePreviewIfNeeded(_ candidate: OnlineLyricResult?) {
+                guard previewTask == nil,
+                      let onProvisionalLines,
+                      case let .found(lines, plainLines, credit) = candidate,
+                      lines.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                    return
+                }
+                let graceNs = UInt64(max(0, lineGraceMs)) * 1_000_000
+                previewTask = Task {
+                    try? await Task.sleep(nanoseconds: graceNs)
+                    if !Task.isCancelled {
+                        onProvisionalLines(lines, plainLines, credit)
+                    }
+                }
+            }
+
+            schedulePreviewIfNeeded(localFallback)
+
+            for await item in group {
+                guard let (idx, value) = item else { continue }
+                outcomes[idx] = value
+                if case let .found(lines, _, _) = value, lines.hasWordTiming {
+                    wordWinner = value
+                    previewTask?.cancel()
+                    group.cancelAll()
+                    break
+                }
+                if case .found = value {
+                    schedulePreviewIfNeeded(value)
+                }
+            }
+            previewTask?.cancel()
+        }
+
+        if let wordWinner { return wordWinner }
+
+        var plainFallback: OnlineLyricResult?
+        var uncertain: OnlineLyricResult?
+        var definitive: OnlineLyricResult?
+        let retryableSet: Set<OnlineLyricIssue> = [.network, .timeout, .provider]
+
+        func collect(_ value: OnlineLyricResult) -> OnlineLyricResult? {
+            switch value {
+            case let .found(lines, plainLines, _):
+                if lines.contains(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    return value
+                }
+                if plainLines.contains(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    if plainFallback == nil { plainFallback = value }
+                } else if uncertain == nil {
+                    uncertain = .unavailable(.invalidResponse)
+                }
+            case let .unavailable(issue):
+                if issue.isDefinitive {
+                    if definitive == nil { definitive = value }
+                } else {
+                    let shouldReplace: Bool
+                    if case let .unavailable(prev) = uncertain {
+                        shouldReplace = prev == .mismatch || prev == .ambiguous ||
+                            (retryableSet.contains(issue) && !retryableSet.contains(prev) && prev != .throttled)
+                    } else {
+                        shouldReplace = true
+                    }
+                    if shouldReplace { uncertain = value }
+                }
+            }
+            return nil
+        }
+
+        if let localFallback, let hit = collect(localFallback) { return hit }
+        for outcome in outcomes.compactMap({ $0 }) {
+            if let hit = collect(outcome) { return hit }
+        }
+        return plainFallback ?? uncertain ?? definitive ?? .unavailable(.provider)
+    }
+
+    private func runBoundedSource(
+        name: String,
+        lookup: @escaping LyricSourceLookup,
+        key: OnlineLyricKey
+    ) async -> OnlineLyricResult {
+        let startedAt = monotonicMillis()
+        let timeoutNs = UInt64(max(100, sourceTimeoutMs)) * 1_000_000
+        let result: OnlineLyricResult = await withTaskGroup(of: OnlineLyricResult?.self) { group in
+            group.addTask {
+                await lookup(key)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNs)
+                return .unavailable(.timeout)
+            }
+            let first = await group.next() ?? .unavailable(.timeout)
+            group.cancelAll()
+            return first ?? .unavailable(.timeout)
+        }
+
+        let failure: OnlineLookupFailure
+        let parse: String
+        switch result {
+        case .found:
+            failure = .none
+            parse = "valid"
+        case .unavailable(let issue):
+            parse = issue == .invalidResponse ? "invalid" : "n/a"
+            switch issue {
+            case .notFound, .instrumental, .notSynchronized: failure = .noMatch
+            case .accessDenied: failure = .permission
+            case .throttled: failure = .rateLimit
+            case .invalidResponse: failure = .parse
+            case .network, .timeout, .provider: failure = .transient
+            case .mismatch, .ambiguous: failure = .other
+            }
+        }
+        OnlineLookupDiagnostics.shared.record(OnlineLookupDiagnostic(
+            provider: name,
+            parse: parse,
+            cache: "bypass",
+            retry: failure == .transient ? "scheduled" : "none",
+            elapsedMs: max(0, monotonicMillis() - startedAt),
+            failure: failure
+        ))
+        return result
+    }
+}

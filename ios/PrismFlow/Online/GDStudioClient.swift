@@ -1,0 +1,347 @@
+import Foundation
+
+// MARK: - GDStudio Music API Client (Mainland China Multi-Source Search, Stream, Cover & Lyrics)
+
+public struct GDStudioTrack: Equatable, Hashable, Sendable {
+    public let provider: String
+    public let id: String
+    public let title: String
+    public let artist: String
+    public let album: String
+    public let picId: String?
+    public let lyricId: String?
+    public let coverUrl: String?
+
+    public func toCatalogTrack() -> CatalogTrack {
+        CatalogTrack(
+            id: "\(provider):\(id)",
+            title: title,
+            artist: artist,
+            album: album,
+            durationMs: 0,
+            artworkUri: coverUrl,
+            playbackUri: "online://\(provider)/\(id)",
+            provider: provider,
+            providerTrackId: id,
+            isLocal: false,
+            sourceLabel: "GDStudio (\(provider))"
+        )
+    }
+}
+
+public func parseGDStudioSearchResponse(data: Data, provider: String) -> [GDStudioTrack] {
+    guard let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+        return []
+    }
+    var results: [GDStudioTrack] = []
+    var seen = Set<String>()
+    for item in array.prefix(20) {
+        let urlId = jsonStringOrNumber(item["url_id"])
+        let rawId = jsonStringOrNumber(item["id"])
+        let id = !urlId.isEmpty ? urlId : rawId
+        let title = htmlDecodeMinimal(jsonString(item["name"]))
+        guard !id.isEmpty, !title.isEmpty, seen.insert(id).inserted else { continue }
+
+        let artist: String
+        if let arr = item["artist"] as? [Any] {
+            artist = arr.compactMap { $0 as? String }
+                .map { htmlDecodeMinimal($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .filter { !$0.isEmpty }
+                .joined(separator: ", ")
+        } else {
+            artist = htmlDecodeMinimal(jsonString(item["artist"]))
+        }
+
+        let album = htmlDecodeMinimal(jsonString(item["album"]))
+        let picId = {
+            let s = jsonStringOrNumber(item["pic_id"])
+            return s.isEmpty ? nil : s
+        }()
+        let lyricId = {
+            let s = jsonStringOrNumber(item["lyric_id"])
+            return s.isEmpty ? nil : s
+        }()
+        let rawCover = [item["pic"], item["pic_url"], item["cover"]]
+            .map(jsonString)
+            .first(where: { !$0.isEmpty })
+        let coverUrl = normalizeOnlineMediaURL(rawCover)
+
+        results.append(GDStudioTrack(
+            provider: provider,
+            id: id,
+            title: title,
+            artist: artist,
+            album: album,
+            picId: picId,
+            lyricId: lyricId,
+            coverUrl: coverUrl
+        ))
+    }
+    return results
+}
+
+public func parseGDStudioURLResponse(data: Data) -> String? {
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return nil
+    }
+    let raw = htmlDecodeMinimal(jsonString(json["url"]))
+    return normalizeOnlineMediaURL(raw)
+}
+
+public func parseGDStudioPicResponse(data: Data) -> String? {
+    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        let raw = [json["url"], json["pic"], json["cover"]].map(jsonString).first(where: { !$0.isEmpty })
+        return normalizeOnlineMediaURL(raw)
+    }
+    if let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+       str.hasPrefix("\"") && str.hasSuffix("\"") {
+        let unquoted = String(str.dropFirst().dropLast())
+        return normalizeOnlineMediaURL(unquoted)
+    }
+    return nil
+}
+
+public func parseGDStudioLyricResponse(data: Data) -> LocalLyricText {
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return LocalLyricText()
+    }
+    let rawLyric = jsonString(json["lyric"])
+    guard !rawLyric.isEmpty else { return LocalLyricText() }
+    let parsed = parseLocalLyricText(rawLyric)
+    let rawTrans = jsonString(json["tlyric"])
+    if !rawTrans.isEmpty && !parsed.lines.isEmpty {
+        let transLines = parseLrc(rawTrans)
+        if !transLines.isEmpty {
+            let transByStart = Dictionary(transLines.map { ($0.startMs, $0.text) }, uniquingKeysWith: { first, _ in first })
+            let merged = parsed.lines.map { line -> TimedLyric in
+                var copy = line
+                if let t = transByStart[line.startMs], !t.isEmpty {
+                    copy.translation = t
+                }
+                return copy
+            }
+            return LocalLyricText(lines: merged, plainLines: parsed.plainLines)
+        }
+    }
+    return parsed
+}
+
+public func normalizeOnlineMediaURL(_ value: String?) -> String? {
+    guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return nil
+    }
+    let decoded = htmlDecodeMinimal(raw)
+    let upgraded = decoded.lowercased().hasPrefix("http://")
+        ? "https://" + decoded.dropFirst(7)
+        : decoded
+    return isPublicHTTPSURL(upgraded) ? upgraded : nil
+}
+
+public func htmlDecodeMinimal(_ value: String) -> String {
+    value
+        .replacingOccurrences(of: "&amp;", with: "&")
+        .replacingOccurrences(of: "&quot;", with: "\"")
+        .replacingOccurrences(of: "&#39;", with: "'")
+        .replacingOccurrences(of: "&apos;", with: "'")
+        .replacingOccurrences(of: "&lt;", with: "<")
+        .replacingOccurrences(of: "&gt;", with: ">")
+}
+
+public actor GDStudioClient {
+    public static let shared = GDStudioClient()
+
+    public static let baseEndpoint = "https://music-api.gdstudio.xyz/api.php"
+    public static let headers: [String: String] = [
+        "Referer": "https://music.gdstudio.xyz/",
+        "Accept": "application/json"
+    ]
+    public static let defaultSearchSources: [String] = ["netease", "kuwo", "joox"]
+
+    private let client: ChinaWeakNetworkClient
+    private let slots = AsyncSemaphore(value: 2)
+    private var globalRetryAfterMs: Int64 = 0
+    private var deferredSources: [String: Int64] = [:]
+
+    public init(client: ChinaWeakNetworkClient = .shared) {
+        self.client = client
+    }
+
+    public func isDeferred(types: String, source: String) -> Bool {
+        let now = monotonicMillis()
+        if now < globalRetryAfterMs { return true }
+        let key = "\(types):\(source)"
+        return (deferredSources[key] ?? 0) > now
+    }
+
+    private func deferSource(types: String, source: String, cooldownMs: Int64) {
+        let until = monotonicMillis() + cooldownMs
+        deferredSources["\(types):\(source)"] = max(deferredSources["\(types):\(source)"] ?? 0, until)
+    }
+
+    private func deferGlobal(cooldownMs: Int64) {
+        globalRetryAfterMs = max(globalRetryAfterMs, monotonicMillis() + cooldownMs)
+    }
+
+    private func request(types: String, source: String, queryItems: [(String, String)], timeout: NetworkTimeoutBudget = .onlineResolve) async -> Data? {
+        guard OnlineMaterialsPolicy.isEnabled(), !isDeferred(types: types, source: source) else {
+            return nil
+        }
+        return try? await slots.withPermit { [self] () async -> Data? in
+            if await self.isDeferred(types: types, source: source) { return nil }
+            var pairs = [("types", types), ("source", source)]
+            pairs.append(contentsOf: queryItems)
+            let qs = pairs.map { "\($0.0)=\(urlEncodeQueryComponent($0.1))" }.joined(separator: "&")
+            guard let url = URL(string: "\(Self.baseEndpoint)?\(qs)") else { return nil }
+            do {
+                let response = try await client.get(
+                    url: url,
+                    headers: Self.headers,
+                    timeout: timeout,
+                    maxBytes: 1_048_576,
+                    maxRetries: 0
+                )
+                if response.status == 429 {
+                    let wait = parseRetryAfterMilliseconds(response.retryAfter) ?? 60_000
+                    await self.deferGlobal(cooldownMs: min(max(wait, 10_000), 300_000))
+                    return nil
+                }
+                if response.status == 403 || response.status == 400 {
+                    await self.deferSource(types: types, source: source, cooldownMs: 120_000)
+                    return nil
+                }
+                guard (200...299).contains(response.status) else { return nil }
+                return response.data
+            } catch {
+                return nil
+            }
+        }
+    }
+
+    public func search(query: String, sources: [String] = defaultSearchSources, count: Int = 10) async -> [GDStudioTrack] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        return await withTaskGroup(of: [GDStudioTrack].self) { group in
+            for source in sources {
+                group.addTask { [self] in
+                    await self.searchSingleSource(source: source, query: trimmed, count: count)
+                }
+            }
+            var combined: [GDStudioTrack] = []
+            var seen = Set<String>()
+            for await batch in group {
+                for item in batch where seen.insert("\(item.provider):\(item.id)").inserted {
+                    combined.append(item)
+                }
+            }
+            return combined
+        }
+    }
+
+    public func searchSingleSource(source: String, query: String, count: Int = 10) async -> [GDStudioTrack] {
+        guard let data = await request(
+            types: "search",
+            source: source,
+            queryItems: [("name", query), ("count", String(min(max(count, 1), 20))), ("pages", "1")],
+            timeout: .publicSearch
+        ) else {
+            return []
+        }
+        return parseGDStudioSearchResponse(data: data, provider: source)
+    }
+
+    /// Resolves a playable HTTPS audio stream URL using the requested quality preference with automatic bitrate fallback.
+    public func resolveStreamURL(
+        source: String,
+        trackId: String,
+        quality: OnlineQualityPreference = .high320
+    ) async -> String? {
+        let gdSource = Self.mapProviderToGDSource(source)
+        for bitrate in quality.fallbackBitrates {
+            if Task.isCancelled { return nil }
+            guard let data = await request(
+                types: "url",
+                source: gdSource,
+                queryItems: [("id", trackId), ("br", String(bitrate))],
+                timeout: .onlineResolve
+            ) else {
+                continue
+            }
+            if let url = parseGDStudioURLResponse(data: data) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    public func resolveCoverURL(source: String, picOrTrackId: String) async -> String? {
+        let gdSource = Self.mapProviderToGDSource(source)
+        guard let data = await request(
+            types: "pic",
+            source: gdSource,
+            queryItems: [("id", picOrTrackId), ("size", "500")],
+            timeout: .publicSearch
+        ) else {
+            return nil
+        }
+        return parseGDStudioPicResponse(data: data)
+    }
+
+    public func fetchLyrics(
+        for key: OnlineLyricKey,
+        preferredProvider: String? = nil,
+        trackId: String? = nil
+    ) async -> OnlineLyricResult {
+        guard OnlineMaterialsPolicy.isEnabled() else { return .unavailable(.accessDenied) }
+
+        if let provider = preferredProvider, let id = trackId, !id.isEmpty {
+            let gdSource = Self.mapProviderToGDSource(provider)
+            if let data = await request(types: "lyric", source: gdSource, queryItems: [("id", id)], timeout: .lyrics) {
+                let parsed = parseGDStudioLyricResponse(data: data)
+                if !parsed.lines.isEmpty || !parsed.plainLines.isEmpty {
+                    return .found(lines: parsed.lines, plainLines: parsed.plainLines)
+                }
+            }
+        }
+
+        let query = [key.title, primaryArtistHint(key.artist)].compactMap { $0 }.joined(separator: " ")
+        let hits = await search(query: query, sources: ["netease", "kuwo"], count: 6)
+        let localWantsCover = isCoverOrTributeNoise(title: key.title, album: key.album ?? "", artist: key.artist ?? "")
+        let targetTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(key.title))
+
+        let matched = hits.filter { hit in
+            if !localWantsCover && isCoverOrTributeNoise(title: hit.title, album: hit.album, artist: hit.artist) {
+                return false
+            }
+            let hitTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(hit.title))
+            guard hitTitle == targetTitle else { return false }
+            if let artist = key.artist {
+                return sameArtistEntity(artist, hit.artist)
+            }
+            return true
+        }
+
+        for candidate in matched.prefix(2) {
+            let id = candidate.lyricId ?? candidate.id
+            if let data = await request(types: "lyric", source: candidate.provider, queryItems: [("id", id)], timeout: .lyrics) {
+                let parsed = parseGDStudioLyricResponse(data: data)
+                if !parsed.lines.isEmpty || !parsed.plainLines.isEmpty {
+                    return .found(lines: parsed.lines, plainLines: parsed.plainLines)
+                }
+            }
+        }
+        return .unavailable(.notFound)
+    }
+
+    public static func mapProviderToGDSource(_ provider: String) -> String {
+        switch provider.lowercased() {
+        case "netease", "wy", "pyncmd", "net-ease": return "netease"
+        case "kuwo", "kw": return "kuwo"
+        case "joox": return "joox"
+        case "kugou", "kg": return "kugou"
+        case "migu", "mg": return "migu"
+        case "qq", "tx", "qqmusic": return "tencent"
+        default: return "netease"
+        }
+    }
+}

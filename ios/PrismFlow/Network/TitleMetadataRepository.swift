@@ -1,0 +1,1140 @@
+import Foundation
+
+// MARK: - Lookup Result Types
+
+public struct TrackMetadataLookup: Sendable {
+    public let rows: [TrackMetadataCandidate]
+    public let providerAvailable: Bool
+    public let retryableFailure: Bool
+    public let retryAfterMillis: Int64?
+    public let failure: OnlineLookupFailure
+    public let status: Int?
+
+    public init(
+        rows: [TrackMetadataCandidate],
+        providerAvailable: Bool,
+        retryableFailure: Bool = false,
+        retryAfterMillis: Int64? = nil,
+        failure: OnlineLookupFailure = .none,
+        status: Int? = nil
+    ) {
+        self.rows = rows
+        self.providerAvailable = providerAvailable
+        self.retryableFailure = retryableFailure
+        self.retryAfterMillis = retryAfterMillis
+        self.failure = failure
+        self.status = status
+    }
+}
+
+public struct TrackMetadataCoverLookup: Sendable {
+    public let uri: String?
+    public let retryableFailure: Bool
+    public let retryAfterMillis: Int64?
+    public let failure: OnlineLookupFailure
+    public let status: Int?
+
+    public init(
+        uri: String? = nil,
+        retryableFailure: Bool = false,
+        retryAfterMillis: Int64? = nil,
+        failure: OnlineLookupFailure = .none,
+        status: Int? = nil
+    ) {
+        self.uri = uri
+        self.retryableFailure = retryableFailure
+        self.retryAfterMillis = retryAfterMillis
+        self.failure = failure
+        self.status = status
+    }
+}
+
+// MARK: - MusicBrainz Rate-Limit Slot Actor
+
+private actor MusicBrainzRateGate {
+    static let shared = MusicBrainzRateGate()
+    private var lastSlotMs: Int64 = 0
+
+    func reserveWaitMillis() -> Int64 {
+        let now = monotonicMillis()
+        let slot = max(now, lastSlotMs + 1_050)
+        lastSlotMs = slot
+        return max(0, slot - now)
+    }
+}
+
+// MARK: - TheAudioDB Rate Limiter & Parser
+
+private actor TheAudioDBRateGate {
+    static let shared = TheAudioDBRateGate()
+    private var calls: [Int64] = []
+    private var blockedUntilMs: Int64 = 0
+
+    func permit() -> Bool {
+        let now = monotonicMillis()
+        calls.removeAll { now - $0 >= 60_000 }
+        if calls.count >= 28 || now < blockedUntilMs { return false }
+        calls.append(now)
+        return true
+    }
+
+    func markRateLimited() {
+        blockedUntilMs = monotonicMillis() + 60_000
+    }
+}
+
+public func parseAudioDbImage(root: [String: Any], artist: String, album: String?) -> String? {
+    guard let rows = root[album == nil ? "artists" : "album"] as? [[String: Any]] else { return nil }
+    let artistKey = artistPortraitKey(artist)
+    guard !artistKey.isEmpty else { return nil }
+    let artistMatchKeys = artistPortraitMatchKeys(artist)
+    let albumKey = album.map(artistPortraitKey)
+    let items = Array(rows.prefix(20))
+
+    let exact = items.filter { row in
+        let rowArtist = jsonString(row["strArtist"])
+        let matchesArtist = artistPortraitKey(rowArtist) == artistKey ||
+            (album == nil && !artistPortraitMatchKeys(rowArtist).isDisjoint(with: artistMatchKeys))
+        let matchesAlbum = albumKey == nil || artistPortraitKey(jsonString(row["strAlbum"])) == albumKey
+        return matchesArtist && matchesAlbum
+    }
+    let chosen: [String: Any]?
+    if exact.count == 1 {
+        chosen = exact[0]
+    } else if album == nil && exact.isEmpty {
+        let altMatches = items.filter { row in
+            let alt = jsonString(row["strArtistAlternate"])
+            return alt.split(whereSeparator: { ",;/|".contains($0) })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .contains { !$0.isEmpty && !artistPortraitMatchKeys($0).isDisjoint(with: artistMatchKeys) }
+        }
+        chosen = altMatches.count == 1 ? altMatches[0] : nil
+    } else {
+        chosen = nil
+    }
+    guard let chosen else { return nil }
+    let rawThumb = jsonString(chosen[album == nil ? "strArtistThumb" : "strAlbumThumb"])
+    return publicImageUrl(rawThumb, audioDb: true)
+}
+
+// MARK: - TitleMetadataRepository
+
+public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @unchecked Sendable {
+    public static let shared = TitleMetadataRepository()
+
+    private static let earlyReturnGraceMs: Int64 = 100
+    private static let itunesTimeoutMs: Int64 = 5_500
+    private static let degradedProviderTimeoutMs: Int64 = 2_200
+    private static let providerDegradedCooldownMs: Int64 = 120_000
+
+    private let client: ChinaWeakNetworkClient
+    private let artworkCache: ArtworkCacheManager
+    private let dataFileURL: URL
+
+    private let lock = NSLock()
+    private var albumCovers: [String: String] = [:]
+    private var albumCoverOrder: [String] = []
+    private var providerFailures: [MetadataSource: Int] = [:]
+    private var providerDegradedUntil: [MetadataSource: Int64] = [:]
+
+    public init(
+        client: ChinaWeakNetworkClient = .shared,
+        artworkCache: ArtworkCacheManager = .shared,
+        storageDirectory: URL? = nil
+    ) {
+        self.client = client
+        self.artworkCache = artworkCache
+        let base = storageDirectory
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        self.dataFileURL = base.appendingPathComponent("metadata-enrichment-v1.json")
+    }
+
+    // MARK: - Session Album Cover Cache
+
+    private func albumCacheKey(artist: String?, album: String?) -> String? {
+        guard let primary = primaryArtistHint(artist),
+              let rawAlbum = usefulTag(album) else { return nil }
+        let a = normalizeTrackTag(primary)
+        let b = normalizeTrackTag(stripTitleBracketsAndSuffixes(rawAlbum))
+        guard !a.isEmpty, !b.isEmpty else { return nil }
+        return "\(a)|\(b)"
+    }
+
+    public func cachedAlbumCover(artist: String?, album: String?) -> String? {
+        guard let key = albumCacheKey(artist: artist, album: album) else { return nil }
+        lock.lock()
+        let uri = albumCovers[key]
+        lock.unlock()
+        guard let uri, let url = URL(string: uri), ArtworkCacheManager.usableArtworkFile(at: url) else {
+            if uri != nil {
+                lock.lock()
+                albumCovers.removeValue(forKey: key)
+                albumCoverOrder.removeAll { $0 == key }
+                lock.unlock()
+            }
+            return nil
+        }
+        return uri
+    }
+
+    public func rememberAlbumCover(artist: String?, album: String?, uri: String?) {
+        guard let uri, !uri.isEmpty, let key = albumCacheKey(artist: artist, album: album) else { return }
+        lock.lock()
+        albumCovers[key] = uri
+        if let idx = albumCoverOrder.firstIndex(of: key) {
+            albumCoverOrder.remove(at: idx)
+        }
+        albumCoverOrder.append(key)
+        while albumCoverOrder.count > 512 {
+            let oldest = albumCoverOrder.removeFirst()
+            albumCovers.removeValue(forKey: oldest)
+        }
+        lock.unlock()
+    }
+
+    public func clearAlbumCoverCache() {
+        lock.lock()
+        albumCovers.removeAll()
+        albumCoverOrder.removeAll()
+        lock.unlock()
+    }
+
+    public func resetProviderHealth() {
+        lock.lock()
+        providerFailures.removeAll()
+        providerDegradedUntil.removeAll()
+        lock.unlock()
+    }
+
+    private func isProviderDegraded(_ provider: MetadataSource, now: Int64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return (providerDegradedUntil[provider] ?? 0) > now
+    }
+
+    private func recordProviderSuccess(_ provider: MetadataSource) {
+        lock.lock()
+        providerFailures.removeValue(forKey: provider)
+        providerDegradedUntil.removeValue(forKey: provider)
+        lock.unlock()
+    }
+
+    private func recordProviderTransientFailure(_ provider: MetadataSource, now: Int64) {
+        lock.lock()
+        let count = (providerFailures[provider] ?? 0) + 1
+        providerFailures[provider] = count
+        if count >= 2 {
+            providerDegradedUntil[provider] = now + Self.providerDegradedCooldownMs
+        }
+        lock.unlock()
+    }
+
+    // MARK: - Persistence of Auto-Enriched Patches
+
+    public func readPersistedPatches() -> [String: TrackMetadataPatch] {
+        guard let data = try? Data(contentsOf: dataFileURL),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return [:]
+        }
+        var result: [String: TrackMetadataPatch] = [:]
+        for row in rows.prefix(4096) {
+            let id = jsonString(row["id"])
+            guard !id.isEmpty else { continue }
+            let artist = usefulTag(jsonString(row["artist"]))
+            let album = usefulTag(jsonString(row["album"]))
+            let coverName = jsonString(row["cover"])
+            var coverUri: String?
+            if coverName.range(of: #"^[a-f0-9]{64}\.jpg$"#, options: .regularExpression) != nil {
+                let file = artworkCache.autoAlbumDirectory.appendingPathComponent(coverName)
+                if ArtworkCacheManager.usableArtworkFile(at: file) {
+                    coverUri = file.absoluteString
+                }
+            }
+            if artist != nil || album != nil || coverUri != nil {
+                result[id] = TrackMetadataPatch(artist: artist, album: album, coverUri: coverUri)
+            }
+        }
+        return result
+    }
+
+    public func writePersistedPatches(_ rows: [String: TrackMetadataPatch]) {
+        let entries = Array(rows.suffix(4096))
+        let payload: [[String: String]] = entries.map { (id, patch) in
+            let coverName = patch.coverUri.flatMap { URL(string: $0)?.lastPathSegment } ?? ""
+            return [
+                "id": id,
+                "artist": patch.artist ?? "",
+                "album": patch.album ?? "",
+                "cover": coverName
+            ]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let dir = dataFileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: dataFileURL, options: .atomic)
+    }
+
+    // MARK: - MetadataEnrichmentServiceProtocol
+
+    public func searchMetadata(
+        title: String,
+        artist: String?,
+        album: String?,
+        durationMs: Int64
+    ) async -> [TrackMetadataCandidate] {
+        let lookupResult = await lookup(
+            title: title,
+            artist: artist,
+            album: album,
+            durationMs: durationMs,
+            needCover: true,
+            stopOnFirstMatch: false
+        )
+        return lookupResult.rows
+    }
+
+    public func searchCovers(
+        title: String,
+        artist: String?,
+        album: String?
+    ) async -> [TrackMetadataCandidate] {
+        let lookupResult = await lookup(
+            title: title,
+            artist: artist,
+            album: album,
+            durationMs: 0,
+            needCover: true,
+            stopOnFirstMatch: false
+        )
+        return lookupResult.rows.filter { !coverUrls($0).isEmpty }
+    }
+
+    public func enrichTrack(_ track: CatalogTrack) async -> TrackMetadataPatch? {
+        guard OnlineMaterialsPolicy.isEnabled() else { return nil }
+        let hasArtist = usefulTag(track.artist) != nil
+        let hasAlbum = usefulTag(track.album) != nil
+        let hasCover = track.artworkUri != nil && !(track.artworkUri ?? "").isEmpty
+        if hasArtist && hasAlbum && hasCover { return nil }
+
+        // Reuse session album cover cache when artist + album are already known.
+        if hasArtist && hasAlbum && !hasCover,
+           let cached = cachedAlbumCover(artist: track.artist, album: track.album) {
+            return TrackMetadataPatch(coverUri: cached)
+        }
+
+        let result = await lookup(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationMs: track.durationMs,
+            needCover: !hasCover,
+            stopOnFirstMatch: true
+        )
+        guard let best = bestAutomaticMatch(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationMs: track.durationMs,
+            rows: result.rows
+        ) else {
+            return nil
+        }
+
+        let patchedArtist = hasArtist ? nil : usefulTag(best.artist)
+        let patchedAlbum = hasAlbum ? nil : usefulTag(best.album)
+        let resolvedArtist = patchedArtist ?? usefulTag(track.artist)
+        let resolvedAlbum = patchedAlbum ?? usefulTag(track.album)
+
+        var coverUri: String?
+        if !hasCover {
+            if let cached = cachedAlbumCover(artist: resolvedArtist, album: resolvedAlbum) {
+                coverUri = cached
+            } else {
+                let matching = [best] + matchingTracks(
+                    title: track.title,
+                    artist: resolvedArtist,
+                    album: resolvedAlbum,
+                    durationMs: track.durationMs,
+                    candidates: result.rows
+                ).filter { sameArtistEntity($0.artist, best.artist) }
+                let coverLookup = await fetchCover(options: matching)
+                coverUri = coverLookup.uri
+                if let coverUri {
+                    rememberAlbumCover(artist: resolvedArtist, album: resolvedAlbum, uri: coverUri)
+                }
+            }
+        }
+
+        let patch = TrackMetadataPatch(artist: patchedArtist, album: patchedAlbum, coverUri: coverUri)
+        return patch.isEmpty ? nil : patch
+    }
+
+    public func clearAutoCache() async {
+        clearAlbumCoverCache()
+        artworkCache.clearAutoAlbumCache()
+    }
+
+    // MARK: - Two-Wave Concurrent Provider Race
+
+    public func lookup(
+        title: String,
+        artist: String?,
+        album: String?,
+        durationMs: Int64 = 0,
+        needCover: Bool = true,
+        stopOnFirstMatch: Bool = true
+    ) async -> TrackMetadataLookup {
+        guard OnlineMaterialsPolicy.isEnabled() else {
+            return TrackMetadataLookup(rows: [], providerAvailable: false, failure: .permission)
+        }
+        guard let queryTitle = networkTitle(title) else {
+            return TrackMetadataLookup(rows: [], providerAvailable: true, failure: .noMatch)
+        }
+        let queryArtist = networkHint(artist)
+        let queryAlbum = networkHint(album)
+        let baseTitle = {
+            let s = stripTitleBracketsAndSuffixes(queryTitle)
+            return s.isEmpty ? queryTitle : s
+        }()
+        let primaryArtist = primaryArtistHint(queryArtist)
+        let supplementalEnabled = OnlineMaterialsPolicy.isSupplementalArtEnabled()
+        let nowStart = monotonicMillis()
+        let countryCode = Locale.current.region?.identifier ?? ""
+        let cnPreferred = countryCode.caseInsensitiveCompare("CN") == .orderedSame ||
+            containsCjk(queryTitle) || containsCjk(queryArtist)
+
+        var fastWave: [MetadataSource] = []
+        if supplementalEnabled { fastWave.append(.netEase) }
+        fastWave.append(.itunes)
+        if !cnPreferred { fastWave.append(.deezer) }
+
+        let allProviders: [MetadataSource] = [.netEase, .itunes, .musicBrainz, .deezer, .theAudioDB]
+        let slowWave = allProviders.filter { !fastWave.contains($0) }
+
+        var outcomes: [MetadataSourceOutcome] = []
+        var allRows: [TrackMetadataCandidate] = []
+        var earlyMatched = false
+
+        func runWave(_ providers: [MetadataSource]) async {
+            guard !providers.isEmpty, !(stopOnFirstMatch && earlyMatched) else { return }
+            let nowWave = monotonicMillis()
+            let hasHealthy = providers.contains { !isProviderDegraded($0, now: nowWave) }
+
+            await withTaskGroup(of: MetadataSourceOutcome.self) { group in
+                for provider in providers {
+                    let tight = hasHealthy && isProviderDegraded(provider, now: nowStart)
+                    group.addTask { [self] in
+                        await self.queryProvider(
+                            provider: provider,
+                            queryTitle: queryTitle,
+                            baseTitle: baseTitle,
+                            queryArtist: queryArtist,
+                            primaryArtist: primaryArtist,
+                            queryAlbum: queryAlbum,
+                            tightTimeout: tight
+                        )
+                    }
+                }
+
+                for await outcome in group {
+                    outcomes.append(outcome)
+                    if !outcome.rows.isEmpty {
+                        allRows.append(contentsOf: outcome.rows)
+                        if stopOnFirstMatch && !earlyMatched {
+                            if let best = bestAutomaticMatch(
+                                title: queryTitle,
+                                artist: queryArtist,
+                                album: queryAlbum,
+                                durationMs: durationMs,
+                                rows: allRows
+                            ) {
+                                let coverReady = !needCover || !safeCoverCandidates(
+                                    [best] + matchingTracks(
+                                        title: queryTitle,
+                                        artist: queryArtist,
+                                        album: queryAlbum,
+                                        durationMs: durationMs,
+                                        candidates: allRows
+                                    ).filter { sameArtistEntity($0.artist, best.artist) }
+                                ).isEmpty
+                                if coverReady {
+                                    earlyMatched = true
+                                    // Brief grace window to let already-arriving Wave 1 partner finish, then cancel slow stragglers.
+                                    group.cancelAll()
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Wave 1: fastest CN-friendly & official sources (NetEase + iTunes HK/TW/US).
+        await runWave(fastWave)
+
+        // Wave 2: fallback sources (MusicBrainz, Deezer, TheAudioDB) ONLY if Wave 1 didn't complete match + cover.
+        if (!earlyMatched || !stopOnFirstMatch) && OnlineMaterialsPolicy.isEnabled() {
+            await runWave(slowWave)
+        }
+
+        guard OnlineMaterialsPolicy.isEnabled() else {
+            return TrackMetadataLookup(rows: [], providerAvailable: false, failure: .permission)
+        }
+
+        let extraAllowed = OnlineMaterialsPolicy.isSupplementalArtEnabled()
+        let permitted = outcomes.flatMap(\.rows).filter { cand in
+            extraAllowed || (cand.source != .netEase && cand.source != .theAudioDB)
+        }
+        let failure = strongestMetadataFailure(outcomes.map { MetadataFailureSignal(failure: $0.failure, status: $0.status) })
+        let resolvedFailure: OnlineLookupFailure
+        if earlyMatched {
+            resolvedFailure = .none
+        } else if failure.failure != .none {
+            resolvedFailure = failure.failure
+        } else {
+            resolvedFailure = permitted.isEmpty ? .noMatch : .none
+        }
+
+        return TrackMetadataLookup(
+            rows: permitted,
+            providerAvailable: outcomes.contains { $0.attempted && $0.available },
+            retryableFailure: earlyMatched ? false : metadataHasRetryableFailure(outcomes),
+            retryAfterMillis: outcomes.compactMap(\.retryAfterMillis).max(),
+            failure: resolvedFailure,
+            status: earlyMatched ? 200 : failure.status
+        )
+    }
+
+    // MARK: - Cover Download & Caching
+
+    public func fetchCover(options: [TrackMetadataCandidate]) async -> TrackMetadataCoverLookup {
+        func permitted(_ url: String) -> Bool {
+            OnlineMaterialsPolicy.isEnabled() &&
+                ((publicImageUrl(url) == nil && publicImageUrl(url, audioDb: true) == nil) ||
+                    OnlineMaterialsPolicy.isSupplementalArtEnabled())
+        }
+
+        let deadline = monotonicMillis() + metadataCoverLookupTimeoutMs
+        let urls = safeCoverCandidates(options).filter(permitted)
+
+        for url in urls {
+            if Task.isCancelled { return TrackMetadataCoverLookup(failure: .transient) }
+            if let cached = artworkCache.cachedAutoAlbumURI(forRemoteURL: url) {
+                return TrackMetadataCoverLookup(uri: cached)
+            }
+        }
+
+        var retryableFailure = false
+        var retryAfterMillis: Int64?
+        var failures: [MetadataFailureSignal] = []
+        var failedHosts: Set<String> = []
+
+        for urlString in urls {
+            if Task.isCancelled { break }
+            guard permitted(urlString), let url = allowedMetadataUrl(urlString, image: true) else { continue }
+            let host = url.host?.lowercased() ?? ""
+            if !host.isEmpty && failedHosts.contains(host) { continue }
+            if remainingOperationTimeout(deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil { break }
+
+            do {
+                let response = try await client.get(
+                    url: url,
+                    headers: ["Accept": "image/*"],
+                    timeout: .metadataImage,
+                    maxBytes: 3 * 1024 * 1024,
+                    maxRetries: 0,
+                    followSafeRedirects: { sourceURL, targetURL in
+                        guard let allowedTarget = allowedMetadataUrl(targetURL.absoluteString, image: true) else {
+                            return false
+                        }
+                        return Self.imageOrigin(allowedTarget) == Self.imageOrigin(sourceURL)
+                    },
+                    deadlineElapsedMs: deadline
+                )
+                if response.status != 200 {
+                    let failure = onlineLookupFailure(status: response.status)
+                    retryableFailure = retryableFailure || metadataFailureRetryable(failure)
+                    if let ra = metadataRetryAfter(status: response.status, header: response.retryAfter) {
+                        retryAfterMillis = max(retryAfterMillis ?? 0, ra)
+                    }
+                    failures.append(MetadataFailureSignal(failure: failure, status: response.status))
+                    continue
+                }
+                guard let storedURI = artworkCache.storeAutoAlbumCover(data: response.data, forRemoteURL: urlString) else {
+                    retryableFailure = true
+                    failures.append(MetadataFailureSignal(failure: .parse))
+                    continue
+                }
+                return TrackMetadataCoverLookup(uri: storedURI)
+            } catch is CancellationError {
+                break
+            } catch {
+                retryableFailure = true
+                if !host.isEmpty { failedHosts.insert(host) }
+                failures.append(MetadataFailureSignal(failure: .transient))
+            }
+        }
+
+        let strongest = strongestMetadataFailure(failures)
+        return TrackMetadataCoverLookup(
+            uri: nil,
+            retryableFailure: retryableFailure,
+            retryAfterMillis: retryAfterMillis,
+            failure: strongest.failure != .none ? strongest.failure : .noMatch,
+            status: strongest.status
+        )
+    }
+
+    public func downloadManualCover(from candidate: TrackMetadataCandidate, forTrackId trackId: String) async -> String? {
+        for urlString in coverUrls(candidate) {
+            guard let url = allowedMetadataUrl(urlString, image: true) else { continue }
+            guard let response = try? await client.get(
+                url: url,
+                headers: ["Accept": "image/*"],
+                timeout: .metadataImage,
+                maxBytes: 4 * 1024 * 1024,
+                maxRetries: 1,
+                followSafeRedirects: { src, dst in
+                    guard let allowed = allowedMetadataUrl(dst.absoluteString, image: true) else { return false }
+                    return Self.imageOrigin(allowed) == Self.imageOrigin(src)
+                }
+            ), response.status == 200 else { continue }
+            if let uri = artworkCache.storeManualAlbumCover(data: response.data, trackId: trackId) {
+                return uri
+            }
+        }
+        return nil
+    }
+
+    private static func imageOrigin(_ url: URL) -> String {
+        let s = url.absoluteString
+        if publicImageUrl(s) != nil { return "netease" }
+        if publicImageUrl(s, audioDb: true) != nil { return "audiodb" }
+        let host = url.host?.lowercased() ?? ""
+        if host.hasSuffix("mzstatic.com") { return "itunes" }
+        if host.hasSuffix("dzcdn.net") { return "deezer" }
+        if host.hasSuffix("y.gtimg.cn") { return "qq" }
+        return "archive"
+    }
+
+    // MARK: - Per-Provider Queries
+
+    private func queryProvider(
+        provider: MetadataSource,
+        queryTitle: String,
+        baseTitle: String,
+        queryArtist: String?,
+        primaryArtist: String?,
+        queryAlbum: String?,
+        tightTimeout: Bool
+    ) async -> MetadataSourceOutcome {
+        let startedAt = monotonicMillis()
+        func report(status: Int? = nil, parse: String = "n/a", failure: OnlineLookupFailure = .none) {
+            OnlineLookupDiagnostics.shared.record(OnlineLookupDiagnostic(
+                provider: provider.rawValue.lowercased(),
+                status: status,
+                parse: parse,
+                cache: "bypass",
+                elapsedMs: max(0, monotonicMillis() - startedAt),
+                failure: failure
+            ))
+        }
+
+        if Task.isCancelled { return MetadataSourceOutcome() }
+        guard OnlineMaterialsPolicy.isEnabled() else {
+            report(failure: .permission)
+            return MetadataSourceOutcome(failure: .permission)
+        }
+
+        switch provider {
+        case .netEase:
+            guard OnlineMaterialsPolicy.isSupplementalArtEnabled() else {
+                report(failure: .permission)
+                return MetadataSourceOutcome(failure: .permission)
+            }
+            return await queryNetEase(
+                queryTitle: queryTitle,
+                baseTitle: baseTitle,
+                queryArtist: queryArtist,
+                primaryArtist: primaryArtist,
+                report: report
+            )
+
+        case .itunes:
+            return await queryITunes(
+                queryTitle: queryTitle,
+                baseTitle: baseTitle,
+                queryArtist: queryArtist,
+                primaryArtist: primaryArtist,
+                queryAlbum: queryAlbum,
+                tightTimeout: tightTimeout,
+                report: report
+            )
+
+        case .musicBrainz:
+            return await queryMusicBrainz(
+                queryTitle: queryTitle,
+                baseTitle: baseTitle,
+                queryArtist: queryArtist,
+                primaryArtist: primaryArtist,
+                tightTimeout: tightTimeout,
+                report: report
+            )
+
+        case .deezer:
+            return await queryDeezer(
+                queryTitle: queryTitle,
+                queryArtist: queryArtist,
+                queryAlbum: queryAlbum,
+                tightTimeout: tightTimeout,
+                report: report
+            )
+
+        case .theAudioDB:
+            return await queryTheAudioDB(
+                queryTitle: queryTitle,
+                queryArtist: queryArtist,
+                primaryArtist: primaryArtist,
+                queryAlbum: queryAlbum,
+                report: report
+            )
+
+        case .qqMusic:
+            return MetadataSourceOutcome()
+        }
+    }
+
+    private func queryNetEase(
+        queryTitle: String,
+        baseTitle: String,
+        queryArtist: String?,
+        primaryArtist: String?,
+        report: (Int?, String, OnlineLookupFailure) -> Void
+    ) async -> MetadataSourceOutcome {
+        let dashPair = queryArtist == nil ? splitDashArtistTitle(queryTitle) : nil
+        var rawQueries: [String] = []
+        if let (left, right) = dashPair {
+            rawQueries.append("\(stripTitleBracketsAndSuffixes(left)) \(stripTitleBracketsAndSuffixes(right))")
+        }
+        if !baseTitle.isEmpty && baseTitle != queryTitle {
+            rawQueries.append([baseTitle, primaryArtist].compactMap { $0 }.joined(separator: " "))
+            rawQueries.append([queryTitle, queryArtist].compactMap { $0 }.joined(separator: " "))
+        } else {
+            rawQueries.append([queryTitle, primaryArtist].compactMap { $0 }.joined(separator: " "))
+            if let queryArtist, queryArtist != primaryArtist {
+                rawQueries.append([queryTitle, queryArtist].joined(separator: " "))
+            }
+        }
+        let queries = Array(deduplicatedOrdered(
+            rawQueries
+                .map { String($0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines).prefix(100)) }
+                .filter { !$0.isEmpty }
+        ).prefix(2))
+
+        var collected: [TrackMetadataCandidate] = []
+        var seenIds: Set<String> = []
+        var lastError: (status: Int, failure: OnlineLookupFailure, retryAfter: Int64?)?
+
+        for term in queries {
+            if Task.isCancelled { return MetadataSourceOutcome() }
+            guard let url = URL(string: "https://music.163.com/api/cloudsearch/pc?s=\(urlEncodeQueryComponent(term))&type=1&limit=15") else {
+                continue
+            }
+            do {
+                let response = try await client.get(
+                    url: url,
+                    headers: [
+                        "Accept": "application/json",
+                        "Referer": "https://music.163.com/"
+                    ],
+                    timeout: .publicSearch,
+                    maxBytes: 1_048_576,
+                    maxRetries: 1
+                )
+                if !(200...299).contains(response.status) {
+                    let failure = onlineLookupFailure(status: response.status)
+                    let ra = metadataRetryAfter(status: response.status, header: response.retryAfter)
+                    lastError = (response.status, failure, ra)
+                    if collected.isEmpty { break } else { continue }
+                }
+                guard let root = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+                      jsonInt(root["code"]) == 200 else {
+                    lastError = (response.status, .parse, nil)
+                    if collected.isEmpty { break } else { continue }
+                }
+                let songs = ((root["result"] as? [String: Any])?["songs"] as? [[String: Any]]) ?? []
+                var batch: [TrackMetadataCandidate] = []
+                for row in songs.prefix(20) {
+                    let id = jsonStringOrNumber(row["id"])
+                    let title = jsonString(row["name"])
+                    guard !id.isEmpty, !title.isEmpty else { continue }
+                    let ar = (row["ar"] as? [[String: Any]]) ?? (row["artists"] as? [[String: Any]]) ?? []
+                    let artist = ar.map { jsonString($0["name"]) }.filter { !$0.isEmpty }.joined(separator: ", ")
+                    let al = (row["al"] as? [String: Any]) ?? (row["album"] as? [String: Any])
+                    let album = jsonString(al?["name"])
+                    let rawArt = jsonString(al?["picUrl"]).replacingOccurrences(of: "http://", with: "https://")
+                    let art = publicImageUrl(rawArt)
+                    let durationMs = max(0, jsonInt64(row["dt"], default: jsonInt64(row["duration"])))
+                    if seenIds.insert(id).inserted {
+                        let cand = TrackMetadataCandidate(
+                            id: id, title: title, artist: artist, album: album,
+                            durationMs: durationMs, source: .netEase, coverRef: art
+                        )
+                        batch.append(cand)
+                        collected.append(cand)
+                    }
+                }
+                if hasExactMetadataCandidate(title: queryTitle, artist: queryArtist, candidates: batch) {
+                    break
+                }
+            } catch is CancellationError {
+                return MetadataSourceOutcome()
+            } catch {
+                recordProviderTransientFailure(.netEase, now: monotonicMillis())
+                lastError = (0, .transient, nil)
+                if collected.isEmpty { break }
+            }
+        }
+
+        if collected.isEmpty, let err = lastError {
+            if err.failure == .transient {
+                recordProviderTransientFailure(.netEase, now: monotonicMillis())
+            }
+            report(err.status > 0 ? err.status : nil, err.failure == .parse ? "invalid" : "n/a", err.failure)
+            return MetadataSourceOutcome(
+                attempted: true,
+                retryableFailure: metadataFailureRetryable(err.failure),
+                retryAfterMillis: err.retryAfter,
+                failure: err.failure,
+                status: err.status > 0 ? err.status : nil
+            )
+        }
+
+        recordProviderSuccess(.netEase)
+        let failure: OnlineLookupFailure = collected.isEmpty ? .noMatch : .none
+        report(200, "valid", failure)
+        return MetadataSourceOutcome(
+            rows: collected,
+            attempted: true,
+            available: true,
+            failure: failure,
+            status: 200
+        )
+    }
+
+    private func queryITunes(
+        queryTitle: String,
+        baseTitle: String,
+        queryArtist: String?,
+        primaryArtist: String?,
+        queryAlbum: String?,
+        tightTimeout: Bool,
+        report: (Int?, String, OnlineLookupFailure) -> Void
+    ) async -> MetadataSourceOutcome {
+        let budgetMs = tightTimeout ? Self.degradedProviderTimeoutMs : Self.itunesTimeoutMs
+        let deadline = monotonicMillis() + budgetMs
+        let dashPair = queryArtist == nil ? splitDashArtistTitle(queryTitle) : nil
+        let rawTerm: String
+        if let (left, right) = dashPair {
+            rawTerm = "\(stripTitleBracketsAndSuffixes(left)) \(stripTitleBracketsAndSuffixes(right))"
+        } else {
+            rawTerm = [baseTitle, primaryArtist].compactMap { $0 }.joined(separator: " ")
+        }
+        let cleanTerm = String(
+            rawTerm.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(100)
+        )
+        let isCjk = containsCjk(queryTitle) || containsCjk(queryArtist)
+        // NEVER use country=CN (Apple disabled public iTunes search on CN storefront).
+        let storefronts = isCjk ? ["HK", "TW", "US"] : ["US", "HK"]
+        let maxStores = tightTimeout ? 1 : 2
+
+        var found: [TrackMetadataCandidate] = []
+        var seenIds: Set<String> = []
+        var invalid = false
+
+        for country in storefronts.prefix(maxStores) {
+            if Task.isCancelled { return MetadataSourceOutcome() }
+            if remainingTimeoutBudget(base: .metadataJSON, deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil {
+                break
+            }
+            guard let url = URL(string: "https://itunes.apple.com/search?term=\(urlEncodeQueryComponent(cleanTerm))&country=\(country)&media=music&entity=song&limit=12") else {
+                continue
+            }
+            do {
+                let response = try await client.get(
+                    url: url,
+                    headers: ["Accept": "application/json"],
+                    timeout: .metadataJSON,
+                    maxBytes: 640 * 1024,
+                    maxRetries: 0,
+                    deadlineElapsedMs: deadline
+                )
+                if response.status != 200 {
+                    let failure = onlineLookupFailure(status: response.status)
+                    if failure == .transient { recordProviderTransientFailure(.itunes, now: monotonicMillis()) }
+                    if !found.isEmpty { break }
+                    report(response.status, "n/a", failure)
+                    return MetadataSourceOutcome(
+                        attempted: true,
+                        retryableFailure: metadataFailureRetryable(failure),
+                        retryAfterMillis: metadataRetryAfter(status: response.status, header: response.retryAfter),
+                        failure: failure,
+                        status: response.status
+                    )
+                }
+                guard let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+                      let parsed = titleMetadataRows(json: json, source: .itunes) else {
+                    invalid = true
+                    continue
+                }
+                for cand in parsed where seenIds.insert(cand.id).inserted {
+                    found.append(cand)
+                }
+                if hasExactMetadataCandidate(title: queryTitle, artist: queryArtist, candidates: parsed) ||
+                    (dashPair != nil && !matchingTracks(title: queryTitle, artist: queryArtist, album: queryAlbum, durationMs: 0, candidates: parsed).isEmpty) {
+                    break
+                }
+            } catch is CancellationError {
+                return MetadataSourceOutcome()
+            } catch {
+                recordProviderTransientFailure(.itunes, now: monotonicMillis())
+                if !found.isEmpty { break }
+                report(nil, "n/a", .transient)
+                return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .transient)
+            }
+        }
+
+        if found.isEmpty && invalid {
+            report(200, "invalid", .parse)
+            return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .parse, status: 200)
+        }
+        recordProviderSuccess(.itunes)
+        let failure: OnlineLookupFailure = found.isEmpty ? .noMatch : .none
+        report(200, "valid", failure)
+        return MetadataSourceOutcome(rows: found, attempted: true, available: true, failure: failure, status: 200)
+    }
+
+    private func queryMusicBrainz(
+        queryTitle: String,
+        baseTitle: String,
+        queryArtist: String?,
+        primaryArtist: String?,
+        tightTimeout: Bool,
+        report: (Int?, String, OnlineLookupFailure) -> Void
+    ) async -> MetadataSourceOutcome {
+        let budgetMs = tightTimeout ? Self.degradedProviderTimeoutMs : Int64(NetworkTimeoutBudget.metadataJSON.totalMillis)
+        let dashPair = queryArtist == nil ? splitDashArtistTitle(queryTitle) : nil
+        let mbTitle: String = {
+            if let right = dashPair?.1 {
+                let s = stripTitleBracketsAndSuffixes(right)
+                return s.isEmpty ? baseTitle : s
+            }
+            return baseTitle
+        }()
+        let mbArtist = primaryArtist ?? dashPair.flatMap { primaryArtistHint($0.0) }
+        func literal(_ v: String) -> String {
+            "\"" + v.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        let expr = "recording:\(literal(mbTitle))" + (mbArtist.map { " AND artist:\(literal($0))" } ?? "")
+        guard let url = URL(string: "https://musicbrainz.org/ws/2/recording/?query=\(urlEncodeQueryComponent(expr))&fmt=json&limit=18") else {
+            return MetadataSourceOutcome()
+        }
+
+        let waitMs = await MusicBrainzRateGate.shared.reserveWaitMillis()
+        if waitMs > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(waitMs) * 1_000_000)
+        }
+        if Task.isCancelled || !OnlineMaterialsPolicy.isEnabled() { return MetadataSourceOutcome() }
+
+        let deadline = monotonicMillis() + budgetMs
+        do {
+            let response = try await client.get(
+                url: url,
+                headers: ["Accept": "application/json"],
+                timeout: .metadataJSON,
+                maxBytes: 640 * 1024,
+                maxRetries: 0,
+                deadlineElapsedMs: deadline
+            )
+            if response.status != 200 {
+                let failure = onlineLookupFailure(status: response.status)
+                if failure == .transient { recordProviderTransientFailure(.musicBrainz, now: monotonicMillis()) }
+                report(response.status, "n/a", failure)
+                return MetadataSourceOutcome(
+                    attempted: true,
+                    retryableFailure: metadataFailureRetryable(failure),
+                    retryAfterMillis: metadataRetryAfter(status: response.status, header: response.retryAfter),
+                    failure: failure,
+                    status: response.status
+                )
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+                  let rows = titleMetadataRows(json: json, source: .musicBrainz) else {
+                report(200, "invalid", .parse)
+                return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .parse, status: 200)
+            }
+            recordProviderSuccess(.musicBrainz)
+            let failure: OnlineLookupFailure = rows.isEmpty ? .noMatch : .none
+            report(200, "valid", failure)
+            return MetadataSourceOutcome(rows: rows, attempted: true, available: true, failure: failure, status: 200)
+        } catch is CancellationError {
+            return MetadataSourceOutcome()
+        } catch {
+            recordProviderTransientFailure(.musicBrainz, now: monotonicMillis())
+            report(nil, "n/a", .transient)
+            return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .transient)
+        }
+    }
+
+    private func queryDeezer(
+        queryTitle: String,
+        queryArtist: String?,
+        queryAlbum: String?,
+        tightTimeout: Bool,
+        report: (Int?, String, OnlineLookupFailure) -> Void
+    ) async -> MetadataSourceOutcome {
+        let budgetMs = tightTimeout ? Self.degradedProviderTimeoutMs : Int64(NetworkTimeoutBudget.metadataJSON.totalMillis)
+        let deadline = monotonicMillis() + budgetMs
+        let urls = metadataSearchTerms(title: queryTitle, artist: queryArtist, album: queryAlbum)
+            .compactMap { URL(string: "https://api.deezer.com/search?q=\(urlEncodeQueryComponent($0))&limit=18") }
+        let maxUrls = tightTimeout ? 1 : min(urls.count, 3)
+
+        var found: [TrackMetadataCandidate] = []
+        var seenIds: Set<String> = []
+        var invalid = false
+
+        for url in urls.prefix(maxUrls) {
+            if Task.isCancelled { return MetadataSourceOutcome() }
+            if remainingTimeoutBudget(base: .metadataJSON, deadlineElapsedMs: deadline, nowElapsedMs: monotonicMillis()) == nil {
+                break
+            }
+            do {
+                let response = try await client.get(
+                    url: url,
+                    headers: ["Accept": "application/json"],
+                    timeout: .metadataJSON,
+                    maxBytes: 640 * 1024,
+                    maxRetries: 0,
+                    deadlineElapsedMs: deadline
+                )
+                if response.status != 200 {
+                    let failure = onlineLookupFailure(status: response.status)
+                    if failure == .transient { recordProviderTransientFailure(.deezer, now: monotonicMillis()) }
+                    if !found.isEmpty { break }
+                    report(response.status, "n/a", failure)
+                    return MetadataSourceOutcome(
+                        attempted: true,
+                        retryableFailure: metadataFailureRetryable(failure),
+                        retryAfterMillis: metadataRetryAfter(status: response.status, header: response.retryAfter),
+                        failure: failure,
+                        status: response.status
+                    )
+                }
+                guard let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+                      let parsed = titleMetadataRows(json: json, source: .deezer) else {
+                    invalid = true
+                    // Fast-degrade when Deezer returns geo-blocked empty data=[] with total>0.
+                    recordProviderTransientFailure(.deezer, now: monotonicMillis())
+                    break
+                }
+                for cand in parsed where seenIds.insert(cand.id).inserted {
+                    found.append(cand)
+                }
+                if hasExactMetadataCandidate(title: queryTitle, artist: queryArtist, candidates: parsed) {
+                    break
+                }
+            } catch is CancellationError {
+                return MetadataSourceOutcome()
+            } catch {
+                recordProviderTransientFailure(.deezer, now: monotonicMillis())
+                if !found.isEmpty { break }
+                report(nil, "n/a", .transient)
+                return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .transient)
+            }
+        }
+
+        if found.isEmpty && invalid {
+            report(200, "invalid", .parse)
+            return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .parse, status: 200)
+        }
+        recordProviderSuccess(.deezer)
+        let failure: OnlineLookupFailure = found.isEmpty ? .noMatch : .none
+        report(200, "valid", failure)
+        return MetadataSourceOutcome(rows: found, attempted: true, available: true, failure: failure, status: 200)
+    }
+
+    private func queryTheAudioDB(
+        queryTitle: String,
+        queryArtist: String?,
+        primaryArtist: String?,
+        queryAlbum: String?,
+        report: (Int?, String, OnlineLookupFailure) -> Void
+    ) async -> MetadataSourceOutcome {
+        guard let queryArtist, let queryAlbum, OnlineMaterialsPolicy.isSupplementalArtEnabled() else {
+            return MetadataSourceOutcome()
+        }
+        guard await TheAudioDBRateGate.shared.permit() else {
+            report(nil, "n/a", .transient)
+            return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .transient)
+        }
+        let artist = primaryArtist ?? queryArtist
+        guard let url = URL(string: "https://www.theaudiodb.com/api/v1/json/123/searchalbum.php?s=\(urlEncodeQueryComponent(artist))&a=\(urlEncodeQueryComponent(queryAlbum))") else {
+            return MetadataSourceOutcome()
+        }
+        let deadline = monotonicMillis() + 3_400
+        do {
+            let response = try await client.get(
+                url: url,
+                headers: ["Accept": "application/json"],
+                timeout: NetworkTimeoutBudget(connectMillis: 2_000, readMillis: 2_500, totalMillis: 3_400),
+                maxBytes: 512 * 1024,
+                maxRetries: 0,
+                deadlineElapsedMs: deadline
+            )
+            if response.status == 429 {
+                await TheAudioDBRateGate.shared.markRateLimited()
+            }
+            if response.status != 200 {
+                let failure = onlineLookupFailure(status: response.status)
+                report(response.status, "n/a", failure)
+                return MetadataSourceOutcome(
+                    attempted: true,
+                    retryableFailure: metadataFailureRetryable(failure),
+                    retryAfterMillis: metadataRetryAfter(status: response.status, header: response.retryAfter),
+                    failure: failure,
+                    status: response.status
+                )
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any] else {
+                report(200, "invalid", .parse)
+                return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .parse, status: 200)
+            }
+            recordProviderSuccess(.theAudioDB)
+            if let imageUrl = parseAudioDbImage(root: json, artist: artist, album: queryAlbum) {
+                let candidate = TrackMetadataCandidate(
+                    id: "audiodb-album-art",
+                    title: queryTitle,
+                    artist: queryArtist,
+                    album: queryAlbum,
+                    durationMs: 0,
+                    source: .theAudioDB,
+                    coverRef: imageUrl
+                )
+                report(200, "valid", .none)
+                return MetadataSourceOutcome(rows: [candidate], attempted: true, available: true, failure: .none, status: 200)
+            }
+            report(200, "valid", .noMatch)
+            return MetadataSourceOutcome(rows: [], attempted: true, available: true, failure: .noMatch, status: 200)
+        } catch is CancellationError {
+            return MetadataSourceOutcome()
+        } catch {
+            recordProviderTransientFailure(.theAudioDB, now: monotonicMillis())
+            report(nil, "n/a", .transient)
+            return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .transient)
+        }
+    }
+}

@@ -237,9 +237,13 @@ internal class ArtistPortraitRepository(context: Context) {
         val collected = linkedSetOf<String>()
         var sawSuccess = false
         var lastFailure: PortraitLookupException? = null
+        var timedOut = false
         for (query in queries) {
             currentCoroutineContext().ensureActive()
-            if (remainingOperationTimeout(deadlineElapsedMs, android.os.SystemClock.elapsedRealtime()) == null) break
+            if (remainingOperationTimeout(deadlineElapsedMs, android.os.SystemClock.elapsedRealtime()) == null) {
+                timedOut = true
+                break
+            }
             try {
                 val matched = extractArtistPortraits(
                     readPortraitSearch(query, source, deadlineElapsedMs),
@@ -267,7 +271,9 @@ internal class ArtistPortraitRepository(context: Context) {
         }
         if (collected.isNotEmpty()) return collected.toList()
         if (sawSuccess) return emptyList()
-        throw lastFailure ?: PortraitLookupException(OnlineLookupFailure.PARSE)
+        throw lastFailure ?: PortraitLookupException(
+            if (timedOut) OnlineLookupFailure.TRANSIENT else OnlineLookupFailure.PARSE,
+        )
     }
     // Unlike a cell-local counter, this survives scroll, rotation and navigation. Coil's
     // memory cache has the same lifetime; disk contains the atomically replaced JPEG.
@@ -643,7 +649,7 @@ internal fun extractArtistPortraits(
     manual: Boolean = false,
 ): List<String>? {
     if (source == PortraitSource.TheAudioDB) {
-        return parseAudioDbImage(json, normalizedArtist, null)?.let { listOf(it) }
+        return parseAudioDbImage(json, normalizedArtist, null)?.let { listOf(it) } ?: emptyList()
     }
     val artists = when (source) {
         PortraitSource.NetEase -> {
@@ -667,7 +673,7 @@ internal fun extractArtistPortraits(
     val seenIds = hashSetOf<String>()
     for (index in 0 until minOf(artists.length(), 20)) {
         val artist = artists.optJSONObject(index) ?: continue
-        val id = artist.optNonNullString("id").ifBlank { artist.optNonNullString("mid") }
+        val id = artist.optIdString("id").ifBlank { artist.optNonNullString("mid") }
             .ifBlank { artist.toString() }
         if (!seenIds.add(id)) continue
 

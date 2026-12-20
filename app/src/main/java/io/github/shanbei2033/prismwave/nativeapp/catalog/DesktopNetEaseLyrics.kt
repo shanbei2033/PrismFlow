@@ -33,7 +33,7 @@ private const val MaxText = 96 * 1024
 private const val MaxLines = 2_000
 private val validId = Regex("[1-9][0-9]{0,19}")
 private val feat = Regex("""\b(?:feat(?:uring)?|ft)\b\.?""", RegexOption.IGNORE_CASE)
-private val yrcLine = Regex("""^\[([0-9]{1,8}),[0-9]{1,8}]""")
+private val yrcLine = Regex("""^\[([0-9]{1,8}),[0-9]{1,8}\]""")
 private val yrcTag = Regex("""\(([0-9]{1,8}),([0-9]{1,8}),[0-9]{1,8}\)""")
 
 
@@ -79,7 +79,8 @@ private data class Candidate(
         if (known != null) {
             val exactName = identity(known).isNotEmpty() && identity(known) == identity(artist)
             val knownArtists = artists(known)
-            if (!exactName && (knownArtists.isEmpty() || knownArtists != artists(artist))) return false
+            if (!exactName && (knownArtists.isEmpty() || knownArtists != artists(artist)) &&
+                !sameArtistEntity(known, artist)) return false
         }
         val hint = key.durationSeconds ?: return true
         // An untagged recording needs a tighter time window than an exact title + artist.
@@ -104,7 +105,7 @@ private data class Candidate(
 
 private fun JSONObject.text(name: String) = (opt(name) as? String)?.trim().orEmpty()
 private fun candidate(row: JSONObject): Candidate? {
-    val id = row.optString("id").takeIf(validId::matches) ?: return null
+    val id = row.optIdString("id").takeIf(validId::matches) ?: return null
     val title = row.text("name").takeIf { it.length in 1..512 } ?: return null
     val group = row.optJSONArray("artists") ?: row.optJSONArray("ar") ?: return null
     if (group.length() !in 1..64) return null
@@ -127,17 +128,31 @@ private fun selections(root: JSONObject, key: OnlineLyricKey): List<Candidate> {
     if (rows.length() > 30) throw Invalid()
     val decoded = (0 until rows.length()).mapNotNull { i -> rows.optJSONObject(i)?.let(::candidate) }
     if (decoded.isEmpty() && (rows.length() > 0 || result.optInt("songCount", 0) > 0)) throw Invalid()
-    val matches = decoded.filter { it.accepts(key) }.distinctBy { it.id }
-    if (matches.isEmpty()) return emptyList()
-    if (key.artist == null) {
-        val names = matches.map { artists(it.artist) }.distinct()
-        val durations = matches.mapNotNull { it.seconds }
-        if (names.size != 1 || names.first().isEmpty() ||
-            (matches.size > 1 && (durations.size != matches.size ||
-                durations.maxOrNull()!! - durations.minOrNull()!! > 2.0))) {
+    val rawMatches = decoded.filter { it.accepts(key) }.distinctBy { it.id }
+    if (rawMatches.isEmpty()) return emptyList()
+    val filtered = if (!isCoverOrTributeNoise(key.title, key.album.orEmpty())) {
+        val clean = rawMatches.filterNot { isCoverOrTributeNoise(it.title, it.album, it.artist) }
+        clean.ifEmpty { rawMatches }
+    } else rawMatches
+    val matches = if (key.artist == null) {
+        val clusters = mutableListOf<MutableList<Candidate>>()
+        for (item in filtered) {
+            val group = clusters.firstOrNull { sameArtistEntity(it.first().artist, item.artist) }
+            if (group != null) group += item else clusters += mutableListOf(item)
+        }
+        val selected = if (clusters.size > 1) {
+            val ranked = clusters.sortedByDescending { it.size }
+            if (ranked[0].size >= 2 && ranked[0].size > ranked[1].size && key.durationSeconds != null) {
+                ranked[0]
+            } else throw Invalid(OnlineLyricIssue.AMBIGUOUS)
+        } else clusters.first()
+        val durations = selected.mapNotNull { it.seconds }
+        if (key.durationSeconds == null && selected.size > 1 &&
+            (durations.size != selected.size || durations.maxOrNull()!! - durations.minOrNull()!! > 2.0)) {
             throw Invalid(OnlineLyricIssue.AMBIGUOUS)
         }
-    }
+        selected
+    } else filtered
     // With an exact title and artist, desktop's remaining tie-breakers are album and duration.
     // Limit lyric calls to two, serial, for the one current song on mobile.
     return matches.sortedWith(compareByDescending<Candidate> { it.score(key) }

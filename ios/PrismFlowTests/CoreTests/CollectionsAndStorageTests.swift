@@ -1,0 +1,228 @@
+import Combine
+import XCTest
+@testable import PrismFlow
+
+final class CollectionsAndStorageTests: XCTestCase {
+
+    private var tempDir: URL!
+    private var cancellables: Set<AnyCancellable> = []
+
+    override func setUpWithError() throws {
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismFlowStorageTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        cancellables.removeAll()
+        if let tempDir { try? FileManager.default.removeItem(at: tempDir) }
+    }
+
+    // MARK: - CollectionsStore & 2x2 Mosaic Policy
+
+    func testPlaylistMosaicRequiresFourUniqueEntriesAndResetsOnRemoval() throws {
+        let store = CollectionsStore(storageDirectory: tempDir)
+        let playlist = try XCTUnwrap(store.createPlaylist(name: "Night Vibes"))
+
+        let tracks = (1...5).map { i in
+            CatalogTrack(
+                id: "local-\(i)",
+                title: "Track \(i)",
+                artist: "Artist \(i)",
+                album: "Album",
+                durationMs: 180_000,
+                artworkUri: "file:///art/\(i).jpg",
+                playbackUri: "file:///music/\(i).mp3",
+                isLocal: true
+            )
+        }
+        for track in tracks {
+            XCTAssertTrue(store.append(track: track, to: playlist.id))
+        }
+        // Duplicate append should not duplicate entry
+        XCTAssertTrue(store.append(track: tracks[0], to: playlist.id))
+        let saved = try XCTUnwrap(store.playlists.first { $0.id == playlist.id })
+        XCTAssertEqual(saved.entries.count, 5)
+
+        // Auto collage returns first 4 distinct covers
+        let autoArt = store.resolveCollageArtwork(for: saved, local: tracks, online: [])
+        XCTAssertEqual(autoArt, ["file:///art/1.jpg", "file:///art/2.jpg", "file:///art/3.jpg", "file:///art/4.jpg"])
+
+        // Invalid collage selections rejected (3 items, duplicate items, unknown ID)
+        let ids = saved.entries.map(\.entryId)
+        XCTAssertFalse(store.setCollage(for: playlist.id, entryIds: Array(ids.prefix(3))))
+        XCTAssertFalse(store.setCollage(for: playlist.id, entryIds: [ids[0], ids[0], ids[1], ids[2]]))
+        XCTAssertFalse(store.setCollage(for: playlist.id, entryIds: [ids[0], ids[1], ids[2], "unknown"]))
+
+        // Valid 4-track manual mosaic selection in custom order
+        let chosen = [ids[4], ids[2], ids[0], ids[1]]
+        XCTAssertTrue(store.setCollage(for: playlist.id, entryIds: chosen))
+        let withCollage = try XCTUnwrap(store.playlists.first { $0.id == playlist.id })
+        let manualArt = store.resolveCollageArtwork(for: withCollage, local: tracks, online: [])
+        XCTAssertEqual(manualArt, ["file:///art/5.jpg", "file:///art/3.jpg", "file:///art/1.jpg", "file:///art/2.jpg"])
+
+        // Removing one of the 4 mosaic entries resets manual collage cleanly
+        XCTAssertTrue(store.removeEntry(entryId: ids[4], from: playlist.id))
+        let afterRemoval = try XCTUnwrap(store.playlists.first { $0.id == playlist.id })
+        XCTAssertTrue(afterRemoval.collageEntryIds.isEmpty)
+
+        // Verify persistence across reload
+        let reloaded = CollectionsStore(storageDirectory: tempDir)
+        XCTAssertEqual(reloaded.playlists.first?.entries.count, 4)
+    }
+
+    func testFavoritesAndRecentsLruOrder() {
+        let store = CollectionsStore(storageDirectory: tempDir)
+        XCTAssertTrue(store.toggleFavorite("t1"))
+        XCTAssertTrue(store.isFavorite("t1"))
+        XCTAssertFalse(store.toggleFavorite("t1"))
+        XCTAssertFalse(store.isFavorite("t1"))
+
+        let t1 = CatalogTrack(id: "t1", title: "One")
+        let t2 = CatalogTrack(id: "t2", title: "Two")
+        store.recordRecent(t1)
+        store.recordRecent(t2)
+        store.recordRecent(t1)
+        XCTAssertEqual(store.recentTracks.map(\.id), ["t1", "t2"])
+    }
+
+    // MARK: - AppSettingsStore
+
+    func testAppSettingsClampsBoundsAndPublishesChanges() {
+        let suiteName = "PrismFlowSettingsTest-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppSettingsStore(userDefaults: defaults)
+        var emitted: [AppSettings] = []
+        store.settingsPublisher.sink { emitted.append($0) }.store(in: &cancellables)
+
+        store.update { s in
+            s.lyricFontSizePt = 99
+            s.lyricOffsetMs = -99_999
+            s.liquidGlassEnabled = false
+            s.onlineQuality = .losslessFlac
+        }
+
+        XCTAssertEqual(store.settings.lyricFontSizePt, LyricSizeConstraints.maxPt)
+        XCTAssertEqual(store.settings.lyricOffsetMs, -15_000)
+        XCTAssertFalse(store.settings.liquidGlassEnabled)
+        XCTAssertEqual(store.settings.onlineQuality, .losslessFlac)
+        XCTAssertEqual(emitted.count, 2)
+
+        // Reload from same UserDefaults
+        let reloaded = AppSettingsStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.settings.lyricFontSizePt, 44)
+        XCTAssertEqual(reloaded.settings.onlineQuality, .losslessFlac)
+    }
+
+    // MARK: - MetadataOverridesStore
+
+    func testOverridesPreserveManualChoicesAcrossAutoCacheClear() {
+        let store = MetadataOverridesStore(storageDirectory: tempDir)
+
+        // Track 1: manual cover + manual metadata + manual lyrics
+        store.setManualCover(trackId: "t1", coverUri: "file:///manual/cover1.jpg")
+        store.setManualMetadata(trackId: "t1", title: "Custom Title", artist: "Avicii", album: "True")
+        store.setManualLyrics(trackId: "t1", content: "[00:01.00]Manual lyric", sourceName: "Manual")
+
+        // Auto enrichment must NOT clobber manual choices on t1
+        store.setAutoEnrichedMetadata(trackId: "t1", patch: TrackMetadataPatch(
+            title: "Auto Title", artist: "Wrong Artist", album: "Wrong Album", coverUri: "https://auto.example/x.jpg"
+        ))
+
+        // Track 2: purely auto-enriched
+        store.setAutoEnrichedMetadata(trackId: "t2", patch: TrackMetadataPatch(
+            artist: "Auto Artist", album: "Auto Album", coverUri: "file:///auto/cover2.jpg"
+        ))
+
+        store.clearAutoEnrichedKeepingManual()
+
+        // t1 manual picks survive; t2 auto picks cleared
+        let ov1 = store.override(for: "t1")
+        XCTAssertEqual(ov1?.coverUri, "file:///manual/cover1.jpg")
+        XCTAssertEqual(ov1?.artist, "Avicii")
+        XCTAssertEqual(ov1?.manualLyricContent, "[00:01.00]Manual lyric")
+        XCTAssertNil(store.override(for: "t2"))
+
+        // apply(to:) overlays cleanly onto rescanned track
+        let rescanned = CatalogTrack(id: "t1", title: "RawFilename", artist: "", album: "")
+        let applied = store.apply(to: rescanned)
+        XCTAssertEqual(applied.title, "Custom Title")
+        XCTAssertEqual(applied.artist, "Avicii")
+        XCTAssertEqual(applied.artworkUri, "file:///manual/cover1.jpg")
+    }
+
+    // MARK: - MusicSourcesStore
+
+    func testMusicSourcesValidationToggleAndPersistence() {
+        let store = MusicSourcesStore(storageDirectory: tempDir)
+        XCTAssertEqual(store.groups.count, MusicSourcesStore.builtInDefaults.count)
+        XCTAssertFalse(store.enabledGroups(for: "netease").isEmpty)
+
+        // Built-ins cannot be deleted
+        XCTAssertFalse(store.removeGroup(id: "builtin-gdstudio"))
+
+        // Invalid custom source (non-HTTPS or missing {id}) rejected
+        let badGroup = SourceGroup(
+            name: "Bad Source",
+            sources: [MusicSource(name: "Bad", provider: "netease", url: "http://localhost:8080/song?id={id}")]
+        )
+        XCTAssertFalse(store.upsertCustomGroup(badGroup))
+
+        // Valid custom LX JS script source accepted and persisted
+        let lxGroup = SourceGroup(
+            id: "custom-lx-1",
+            name: "My LX Source",
+            sources: [MusicSource(name: "LX NetEase", provider: "netease", url: "")],
+            enabled: true,
+            script: "globalThis.lx.on('request', () => {});"
+        )
+        XCTAssertTrue(store.upsertCustomGroup(lxGroup))
+
+        let reloaded = MusicSourcesStore(storageDirectory: tempDir)
+        XCTAssertTrue(reloaded.groups.contains(where: { $0.id == "custom-lx-1" && $0.isLxScript }))
+        XCTAssertTrue(reloaded.removeGroup(id: "custom-lx-1"))
+    }
+
+    // MARK: - AudioCacheManager & DiagnosticsStore
+
+    func testAudioCacheBudgetPruningAndLeaseProtection() throws {
+        let cacheDir = tempDir.appendingPathComponent("audio-cache", isDirectory: true)
+        let cache = AudioCacheManager(directory: cacheDir, limitBytes: AudioCacheManager.minimumLimitBytes)
+
+        let url1 = URL(string: "https://cdn.example.com/song1.mp3")!
+        let url2 = URL(string: "https://cdn.example.com/song2.mp3")!
+        XCTAssertTrue(AudioCacheManager.canCache(url: url1))
+        XCTAssertFalse(AudioCacheManager.canCache(url: URL(string: "https://cdn.example.com/live.m3u8")!))
+        XCTAssertFalse(AudioCacheManager.responseAllowsPrivateReplay(headers: ["Cache-Control": "private, no-store"]))
+        XCTAssertTrue(AudioCacheManager.responseAllowsPrivateReplay(headers: ["Cache-Control": "max-age=3600"]))
+
+        _ = try cache.store(data: Data(repeating: 0xAA, count: 4096), for: url1, fileExtension: "mp3")
+        _ = try cache.store(data: Data(repeating: 0xBB, count: 4096), for: url2, fileExtension: "mp3")
+        XCTAssertEqual(cache.currentUsageBytes(), 8192)
+        XCTAssertNotNil(cache.cachedURL(for: url1))
+
+        // Leased url1 survives clearAll until released
+        cache.acquireLease(for: url1)
+        cache.clearAll()
+        XCTAssertNotNil(cache.cachedURL(for: url1))
+        XCTAssertNil(cache.cachedURL(for: url2))
+
+        cache.releaseLease(for: url1)
+        XCTAssertNil(cache.cachedURL(for: url1))
+    }
+
+    func testDiagnosticsStoreRedactsUrlsAndExportsFile() throws {
+        let diag = DiagnosticsStore()
+        diag.record(.started)
+        diag.recordMessage(category: "Net", message: "Failed https://secret.example.com/token=abc")
+        let text = diag.exportLogText()
+        XCTAssertTrue(text.contains("[redacted-url]"))
+        XCTAssertFalse(text.contains("token=abc"))
+
+        let exported = try diag.exportLogToTempFile()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exported.path))
+        try? FileManager.default.removeItem(at: exported)
+    }
+}

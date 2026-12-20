@@ -1,0 +1,334 @@
+package io.github.shanbei2033.prismwave.nativeapp.catalog
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.URL
+import java.net.URLEncoder
+import java.util.Locale
+import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+internal data class GdStudioTrack(
+    val id: String,
+    val urlId: String,
+    val picId: String?,
+    val lyricId: String,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val source: String,
+    val coverUrl: String? = null,
+) {
+    fun toCatalogTrack(resolvedCover: String? = coverUrl): CatalogTrack {
+        val providerKey = gdStudioToProvider(source)
+        return CatalogTrack(
+            id = "$providerKey:$urlId",
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = 0L,
+            artworkUri = resolvedCover,
+            playbackUri = null,
+            provider = providerKey,
+            providerTrackId = urlId,
+        )
+    }
+}
+
+internal fun providerToGdStudioSource(provider: String?): String = when (provider?.lowercase(Locale.ROOT)) {
+    "netease", "wy" -> "netease"
+    "kuwo", "kw" -> "kuwo"
+    "joox" -> "joox"
+    "kugou", "kg" -> "kugou"
+    "qq", "tx", "tencent" -> "tencent"
+    "migu", "mg" -> "migu"
+    "tidal" -> "tidal"
+    else -> "netease"
+}
+
+internal fun gdStudioToProvider(source: String): String = when (source.lowercase(Locale.ROOT)) {
+    "tencent", "tx" -> "qq"
+    "wy" -> "netease"
+    "kw" -> "kuwo"
+    "kg" -> "kugou"
+    "mg" -> "migu"
+    else -> source.lowercase(Locale.ROOT)
+}
+
+internal fun htmlUnescapeUrl(raw: String): String = raw
+    .replace("&amp;", "&")
+    .replace("&#38;", "&")
+    .replace("&#x26;", "&", ignoreCase = true)
+    .trim()
+
+internal fun normalizeHttpsMediaUrl(raw: String?): String? {
+    val clean = raw?.let(::htmlUnescapeUrl)?.takeIf(String::isNotBlank) ?: return null
+    val upgraded = when {
+        clean.startsWith("//") -> "https:$clean"
+        clean.startsWith("http://", ignoreCase = true) -> "https://" + clean.substring(7)
+        else -> clean
+    }
+    return upgraded.takeIf(::isPublicHttpsUrl)
+}
+
+internal fun parseGdStudioSearch(body: String, source: String): List<GdStudioTrack> {
+    val trimmed = body.trimStart('\uFEFF').trim()
+    if (!trimmed.startsWith('[')) return emptyList()
+    val rows = runCatching { JSONArray(trimmed) }.getOrNull() ?: return emptyList()
+    return (0 until minOf(rows.length(), 25)).mapNotNull { index ->
+        val item = rows.optJSONObject(index) ?: return@mapNotNull null
+        val id = item.optIdString("id").takeIf(String::isNotBlank)
+        val urlId = item.optIdString("url_id").ifBlank { id.orEmpty() }.takeIf(String::isNotBlank)
+            ?: return@mapNotNull null
+        val title = item.optNonNullString("name").trim().takeIf(String::isNotBlank) ?: return@mapNotNull null
+        val artistArray = item.optJSONArray("artist")
+        val artist = if (artistArray != null) {
+            (0 until minOf(artistArray.length(), 16)).mapNotNull { i ->
+                artistArray.optNonNullString(i).trim().takeIf(String::isNotBlank)
+            }.joinToString(", ")
+        } else {
+            item.optNonNullString("artist").trim()
+        }
+        val album = item.optNonNullString("album").trim()
+        val picId = item.optIdString("pic_id").takeIf(String::isNotBlank)
+        val lyricId = item.optIdString("lyric_id").ifBlank { id ?: urlId }
+        val directCover = listOf("pic", "pic_url", "cover")
+            .firstNotNullOfOrNull { field -> normalizeHttpsMediaUrl(item.optNonNullString(field)) }
+        GdStudioTrack(
+            id = id ?: urlId,
+            urlId = urlId,
+            picId = picId,
+            lyricId = lyricId,
+            title = title,
+            artist = artist,
+            album = album,
+            source = source,
+            coverUrl = directCover,
+        )
+    }
+}
+
+internal fun parseGdStudioUrl(body: String): String? {
+    val trimmed = body.trimStart('\uFEFF').trim()
+    if (!trimmed.startsWith('{')) return null
+    val json = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+    return normalizeHttpsMediaUrl(json.optNonNullString("url"))
+}
+
+internal fun parseGdStudioPic(body: String): String? {
+    val trimmed = body.trimStart('\uFEFF').trim()
+    if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+        return normalizeHttpsMediaUrl(trimmed.removeSurrounding("\"").replace("\\/", "/"))
+    }
+    if (!trimmed.startsWith('{')) return null
+    val json = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+    return listOf("url", "pic", "cover").firstNotNullOfOrNull { field ->
+        normalizeHttpsMediaUrl(json.optNonNullString(field))
+    }
+}
+
+internal fun parseGdStudioLyric(body: String, maxDurationMs: Long = 3_602_000L): OnlineLyricResult {
+    val trimmed = body.trimStart('\uFEFF').trim()
+    if (!trimmed.startsWith('{')) return OnlineLyricResult.Unavailable(OnlineLyricIssue.INVALID_RESPONSE)
+    val json = runCatching { JSONObject(trimmed) }.getOrNull()
+        ?: return OnlineLyricResult.Unavailable(OnlineLyricIssue.INVALID_RESPONSE)
+    val lyricText = json.optNonNullString("lyric")
+    if (lyricText.isBlank()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+    val clean = lyricText.lineSequence()
+        .filterNot { it.trimStart().startsWith("{") }
+        .joinToString("\n")
+    val parsed = parseLocalLyricText(clean)
+    val timed = parsed.lines.filter { it.startMs in 0L..maxDurationMs }.take(2_000)
+    if (timed.isNotEmpty()) return OnlineLyricResult.Found(timed)
+    if (parsed.plainLines.isNotEmpty()) return OnlineLyricResult.Found(emptyList(), parsed.plainLines.take(2_000))
+    return OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+}
+
+internal class GdStudioApi(
+    private val transport: suspend (String) -> PublicSearchResponse = ::requestGdStudio,
+) {
+    suspend fun search(source: String, query: String, count: Int = 10): List<GdStudioTrack> {
+        val cleanQuery = query.trim().take(100)
+        if (cleanQuery.isEmpty()) return emptyList()
+        val encodedSource = URLEncoder.encode(source, "UTF-8")
+        val encodedQuery = URLEncoder.encode(cleanQuery, "UTF-8")
+        val url = "$API_BASE?types=search&source=$encodedSource&name=$encodedQuery&count=${count.coerceIn(1, 20)}&pages=1"
+        val reply = transport(url)
+        if (reply.status !in 200..299) return emptyList()
+        return parseGdStudioSearch(reply.body, source)
+    }
+
+    suspend fun resolveUrl(
+        source: String,
+        trackId: String,
+        quality: OnlineQualityPreference = OnlineQualityPreference.HIGH_320,
+    ): String? {
+        val cleanId = trackId.trim()
+        if (cleanId.isEmpty()) return null
+        val encodedSource = URLEncoder.encode(source, "UTF-8")
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+        for (bitrate in quality.fallbackBitrates) {
+            currentCoroutineContext().ensureActive()
+            val url = "$API_BASE?types=url&source=$encodedSource&id=$encodedId&br=$bitrate"
+            val reply = try {
+                transport(url)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                continue
+            }
+            if (reply.status !in 200..299) continue
+            val resolved = parseGdStudioUrl(reply.body)
+            if (resolved != null) return resolved
+        }
+        return null
+    }
+
+    suspend fun resolvePic(source: String, picId: String, size: Int = 500): String? {
+        val cleanId = picId.trim()
+        if (cleanId.isEmpty()) return null
+        val encodedSource = URLEncoder.encode(source, "UTF-8")
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+        val url = "$API_BASE?types=pic&source=$encodedSource&id=$encodedId&size=$size"
+        val reply = transport(url)
+        if (reply.status !in 200..299) return null
+        return parseGdStudioPic(reply.body)
+    }
+
+    suspend fun fetchLyric(source: String, lyricId: String, maxDurationMs: Long = 3_602_000L): OnlineLyricResult {
+        val cleanId = lyricId.trim()
+        if (cleanId.isEmpty()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+        val encodedSource = URLEncoder.encode(source, "UTF-8")
+        val encodedId = URLEncoder.encode(cleanId, "UTF-8")
+        val url = "$API_BASE?types=lyric&source=$encodedSource&id=$encodedId"
+        val reply = transport(url)
+        return when (reply.status) {
+            404 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+            401, 403 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.ACCESS_DENIED)
+            429 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
+            in 200..299 -> parseGdStudioLyric(reply.body, maxDurationMs)
+            else -> OnlineLyricResult.Unavailable(OnlineLyricIssue.PROVIDER)
+        }
+    }
+
+    suspend fun lookupLyrics(key: OnlineLyricKey): OnlineLyricResult {
+        val query = listOfNotNull(key.title, key.artist).joinToString(" ").trim()
+        if (query.isEmpty()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+        val maxMs = key.durationSeconds?.let { ((it + 2.0) * 1000L).toLong() } ?: 3_602_000L
+        val sources = listOf("netease", "kuwo")
+        var lastError: OnlineLyricIssue? = null
+        for (source in sources) {
+            currentCoroutineContext().ensureActive()
+            val hits = try {
+                search(source, query, count = 8)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: SocketTimeoutException) {
+                lastError = lastError ?: OnlineLyricIssue.TIMEOUT
+                continue
+            } catch (_: IOException) {
+                lastError = lastError ?: OnlineLyricIssue.NETWORK
+                continue
+            }
+            val matched = hits.filter { row ->
+                val cleanTitle = stripTitleBracketsAndSuffixes(row.title)
+                val targetClean = stripTitleBracketsAndSuffixes(key.title)
+                val titleOk = canonical(row.title) == canonical(key.title) ||
+                    (cleanTitle.isNotBlank() && canonical(cleanTitle) == canonical(targetClean))
+                if (!titleOk) return@filter false
+                if (!isCoverOrTributeNoise(key.title, key.album.orEmpty()) &&
+                    isCoverOrTributeNoise(row.title, row.album, row.artist)
+                ) return@filter false
+                val artistOk = key.artist == null || sameArtistEntity(key.artist, row.artist)
+                artistOk
+            }
+            val clusters = mutableListOf<MutableList<GdStudioTrack>>()
+            for (row in matched) {
+                val group = clusters.firstOrNull { sameArtistEntity(it.first().artist, row.artist) }
+                if (group != null) group += row else clusters += mutableListOf(row)
+            }
+            val chosenPool = when {
+                clusters.isEmpty() -> emptyList()
+                clusters.size == 1 -> clusters.first()
+                key.artist == null -> {
+                    val ranked = clusters.sortedByDescending { it.size }
+                    if (ranked[0].size >= 2 && ranked[0].size > ranked[1].size) ranked[0] else emptyList()
+                }
+                else -> clusters.first()
+            }
+            for (candidate in chosenPool.take(2)) {
+                currentCoroutineContext().ensureActive()
+                val res = try {
+                    fetchLyric(source, candidate.lyricId, maxMs)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    continue
+                }
+                if (res is OnlineLyricResult.Found) return res
+            }
+        }
+        return OnlineLyricResult.Unavailable(lastError ?: OnlineLyricIssue.NOT_FOUND)
+    }
+
+    companion object {
+        const val API_BASE = "https://music-api.gdstudio.xyz/api.php"
+        const val REFERER = "https://music.gdstudio.xyz/"
+        val shared by lazy { GdStudioApi() }
+    }
+}
+
+internal suspend fun requestGdStudio(endpoint: String): PublicSearchResponse = withContext(Dispatchers.IO) {
+    val uri = URI(endpoint)
+    require(uri.scheme == "https" && uri.host == "music-api.gdstudio.xyz" && uri.port in setOf(-1, 443) && uri.userInfo == null)
+    val startedAt = System.nanoTime()
+    val conn = URL(endpoint).openConnection() as HttpsURLConnection
+    try {
+        conn.connectTimeout = 4_000
+        conn.readTimeout = 5_500
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
+        conn.setRequestProperty("Referer", GdStudioApi.REFERER)
+        conn.setRequestProperty("Accept", "application/json, text/plain;q=0.8")
+        val status = conn.responseCode
+        val retryAfter = conn.getHeaderField("Retry-After")
+        OnlineLookupDiagnostics.record(
+            OnlineLookupDiagnostic(
+                provider = "gdstudio",
+                status = status,
+                parse = "n/a",
+                cache = "bypass",
+                elapsedMs = (System.nanoTime() - startedAt) / 1_000_000L,
+                failure = onlineLookupFailure(status),
+                phase = "transport",
+            ),
+        )
+        if (status !in 200..299) {
+            return@withContext PublicSearchResponse(status, "", retryAfter)
+        }
+        if (conn.contentLength > 1_048_576) throw IOException("GDStudio response too large")
+        val bytes = conn.inputStream.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val n = input.read(buf)
+                if (n < 0) break
+                if (out.size() + n > 1_048_576) throw IOException("GDStudio response exceeds limit")
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }
+        PublicSearchResponse(status, bytes.toString(Charsets.UTF_8), retryAfter)
+    } finally {
+        conn.disconnect()
+    }
+}

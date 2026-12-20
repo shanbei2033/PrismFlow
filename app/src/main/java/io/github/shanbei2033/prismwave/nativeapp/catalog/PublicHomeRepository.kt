@@ -5,12 +5,13 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.AtomicFile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import io.github.shanbei2033.prismwave.nativeapp.canAttemptOnlineLookups
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -56,12 +57,13 @@ class PublicHomeRepository(context: Context) {
     private val app = context.applicationContext
     private val cache = AtomicFile(File(app.filesDir, "public-home-v1.json"))
 
-    suspend fun load(language: String = "zh-Hans", explicitlyRetried: Boolean = false): PublicHomeResult = withContext(Dispatchers.IO) {
+    suspend fun load(language: String = "zh-Hans", @Suppress("UNUSED_PARAMETER") explicitlyRetried: Boolean = false): PublicHomeResult = withContext(Dispatchers.IO) {
         val monitor = app.getSystemService(ConnectivityManager::class.java)
         val caps = monitor?.activeNetwork?.let { monitor.getNetworkCapabilities(it) }
-        if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
-            (!explicitlyRetried && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) ||
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+        if (caps == null || !canAttemptOnlineLookups(
+                hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                captivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+            )) {
             return@withContext PublicHomeResult.Offline
         }
         try {
@@ -109,14 +111,16 @@ class PublicHomeRepository(context: Context) {
 
     private suspend fun firstOfficialFeed(language: String): Pair<ByteArray, PublicHomeFeed> = coroutineScope {
         val results = Channel<Result<Pair<ByteArray, PublicHomeFeed>>>(2)
+        val primaryFailed = CompletableDeferred<Unit>()
         val requests = listOf(FEED, API_FEED).mapIndexed { index, url -> launch {
-            if (index != 0) delay(1500)
+            if (index != 0) withTimeoutOrNull(1500) { primaryFailed.await() }
             try {
                 val bytes = requestOfficialFeed(url)
                 results.send(Result.success(bytes to parsePublicHome(bytes.decodeToString(throwOnInvalidSequence = true), language)))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                if (index == 0) primaryFailed.complete(Unit)
                 results.send(Result.failure(error))
             }
         } }
@@ -159,6 +163,7 @@ private suspend fun requestOfficialFeed(url: String): ByteArray = suspendCancell
             conn.connectTimeout = 9000
             conn.readTimeout = 12000
             conn.instanceFollowRedirects = false
+            conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
             conn.setRequestProperty("Accept", if (url == PublicHomeRepository.API_FEED)
                 "application/vnd.github.raw+json" else "application/json, text/plain;q=0.8")
             if (conn.responseCode != 200) throw HomeFeedFailure(PublicHomeIssue.HTTP)
@@ -210,7 +215,7 @@ internal fun parsePublicHome(raw: String, language: String): PublicHomeFeed {
             val row = records?.optJSONObject(i) ?: return@mapNotNull null
             val title = row.optNonNullString("title").takeIf(String::isNotBlank) ?: return@mapNotNull null
             val provider = row.optNonNullString("audioProvider").takeIf { it.isNotBlank() }
-            val trackId = row.optNonNullString("providerTrackId").takeIf { it.isNotBlank() }
+            val trackId = row.optIdString("providerTrackId").takeIf { it.isNotBlank() }
             val playback = uri(row.optNonNullString("audioUrl"))?.takeIf {
                 provider == "audius" && trackId?.matches(Regex("[A-Za-z0-9]{1,32}")) == true &&
                     it.host == "api.audius.co" && it.path == "/v1/tracks/$trackId/stream" && it.rawQuery == null
@@ -230,7 +235,7 @@ internal fun parsePublicHome(raw: String, language: String): PublicHomeFeed {
     val albumRows = (0 until (albums?.length()?.coerceAtMost(15) ?: 0)).mapNotNull { i ->
         val row = albums?.optJSONObject(i) ?: return@mapNotNull null
         val name = row.optNonNullString("title").ifBlank { row.optNonNullString("name") }.takeIf(String::isNotBlank) ?: return@mapNotNull null
-        PublicHomeAlbum(row.optNonNullString("albumId").ifBlank { row.optNonNullString("id") }, name, row.optNonNullString("artist"), uri(row.optNonNullString("coverUrl"))?.toString())
+        PublicHomeAlbum(row.optIdString("albumId").ifBlank { row.optIdString("id") }, name, row.optNonNullString("artist"), uri(row.optNonNullString("coverUrl"))?.toString())
     }
     return PublicHomeFeed(root.optNonNullString("editionDate"), trending, cards.filterNot { it.id.startsWith("style-") },
         cards.filter { it.id.startsWith("style-") }, albumRows)

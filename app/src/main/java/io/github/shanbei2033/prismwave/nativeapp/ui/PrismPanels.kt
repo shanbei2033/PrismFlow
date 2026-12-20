@@ -105,7 +105,12 @@ internal fun PrismTextEditor(
 }
 
 internal data class CoverPreview(
-    val album: String, val credit: String, val path: String, val image: Bitmap,
+    val album: String,
+    val credit: String,
+    val path: String,
+    val image: Bitmap,
+    val artistName: String = "",
+    val albumName: String = "",
 )
 
 /** This sheet owns the lookup job. A dismissed picker never reappears after an HTTP callback. */

@@ -1,0 +1,129 @@
+name: iOS Build & IPA
+
+on:
+  push:
+    branches:
+      - feat/ios-and-android-fixes
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test-ios:
+    name: Build, Test & Package iOS IPA
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Xcode & SDK environment
+        run: |
+          echo "Available Xcode installations:"
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+          swift --version
+          xcodebuild -showsdks
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Select available iOS Simulator
+        id: sim
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          ios_runtimes = sorted([k for k in data if 'iOS' in k], reverse=True)
+          for rt in ios_runtimes:
+              iphones = [d for d in data[rt] if d.get('isAvailable') and 'iPhone' in d.get('name', '')]
+              if iphones:
+                  print(iphones[0]['udid'])
+                  sys.exit(0)
+          sys.exit(1)
+          ")
+          echo "Selected iOS Simulator UDID: $SIM_UDID"
+          echo "udid=$SIM_UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Run PrismFlowTests on iOS Simulator
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project ios/PrismFlow.xcodeproj \
+            -scheme PrismFlow \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -derivedDataPath ios/build/DerivedDataSim \
+            -resultBundlePath ios/build/TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="-" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Build unsigned Release iOS app (generic/platform=iOS)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project ios/PrismFlow.xcodeproj \
+            -scheme PrismFlow \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath ios/build/DerivedDataDevice \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package PrismFlow-iOS.ipa
+        run: |
+          APP_PATH="ios/build/DerivedDataDevice/Build/Products/Release-iphoneos/PrismFlow.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: Built app not found at $APP_PATH"
+            find ios/build/DerivedDataDevice -maxdepth 5
+            exit 1
+          fi
+          rm -rf ios/build/Payload ios/build/PrismFlow-iOS.ipa
+          mkdir -p ios/build/Payload
+          cp -R "$APP_PATH" ios/build/Payload/PrismFlow.app
+          (cd ios/build && zip -qr PrismFlow-iOS.ipa Payload)
+          ls -lh ios/build/PrismFlow-iOS.ipa
+          shasum -a 256 ios/build/PrismFlow-iOS.ipa
+
+      - name: Upload PrismFlow-iOS.ipa workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrismFlow-iOS-ipa
+          path: ios/build/PrismFlow-iOS.ipa
+          retention-days: 30
+
+      - name: Publish ios-latest GitHub prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="ios-latest"
+          TITLE="PrismFlow iOS (Latest)"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES="Automated iOS unsigned IPA build from commit \`${SHORT_SHA}\` on \`${GITHUB_REF_NAME}\` (Xcode $(xcodebuild -version | head -n 1)).\n\nDirect download: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS.ipa"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ios/build/PrismFlow-iOS.ipa --clobber
+            gh release edit "$TAG" --target "${GITHUB_SHA}" --title "$TITLE" --notes "$(printf '%b' "$NOTES")" --prerelease
+          else
+            gh release create "$TAG" ios/build/PrismFlow-iOS.ipa --target "${GITHUB_SHA}" --title "$TITLE" --notes "$(printf '%b' "$NOTES")" --prerelease
+          fi
+          echo "Release URL: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          echo "Direct IPA URL: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PrismFlow-iOS.ipa"

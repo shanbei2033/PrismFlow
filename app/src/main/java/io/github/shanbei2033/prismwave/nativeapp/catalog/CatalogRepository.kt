@@ -263,7 +263,7 @@ class CatalogRepository(context: Context) {
         )
         val planned = ArrayList<PlannedDoc>(docs.size)
         var projectedCount = tracks.size
-        val plannedNewIds = HashSet<String>()
+        val plannedIds = HashSet<String>()
         for (doc in docs) {
             currentCoroutineContext().ensureActive()
             if (doc.uri.scheme != ContentResolver.SCHEME_CONTENT) {
@@ -271,13 +271,13 @@ class CatalogRepository(context: Context) {
                 continue
             }
             val id = stableId(doc.uri)
-            if (id !in tracks && id !in plannedNewIds) {
+            if (!plannedIds.add(id)) continue
+            if (id !in tracks) {
                 if (projectedCount >= MAX_TRACKS) {
                     failed++
                     continue
                 }
                 projectedCount++
-                plannedNewIds.add(id)
             }
             planned += PlannedDoc(doc, id, tracks[id], fileStamps[id])
         }
@@ -719,6 +719,9 @@ class CatalogRepository(context: Context) {
 
     private fun read(): CatalogSnapshot {
         saved?.let { return it }
+        roots.clear()
+        manualIds.clear()
+        fileStamps.clear()
         val snapshot = try {
             val json = JSONObject(stateFile.readFully().decodeToString())
             val tracks = json.getJSONArray("tracks")
@@ -727,12 +730,14 @@ class CatalogRepository(context: Context) {
             for (index in 0 until (savedRoots?.length() ?: 0)) {
                 val root = savedRoots?.optJSONObject(index) ?: continue
                 val owned = root.optJSONArray("ids")
-                val ids = (0 until (owned?.length()?.coerceAtMost(MAX_TRACKS) ?: 0)).mapNotNull { owned?.optString(it) }.toSet()
+                val ids = (0 until (owned?.length()?.coerceAtMost(MAX_TRACKS) ?: 0)).mapNotNull {
+                    owned?.optNonNullString(it)?.takeIf(String::isNotBlank)
+                }.toSet()
                 val locations = root.optJSONObject("lyricParents")
                 val indexed = ids.mapNotNull { id ->
                     val pair = locations?.optJSONArray(id) ?: return@mapNotNull null
-                    val uri = pair.optString(0)
-                    val parent = pair.optString(1)
+                    val uri = pair.optNonNullString(0)
+                    val parent = pair.optNonNullString(1)
                     if (uri.isBlank() || parent.isBlank()) null else id to TreeLyricLocation(uri, parent)
                 }.toMap()
                 roots[root.getString("id")] = StoredRoot(root.getString("uri"), root.getString("name"), ids, indexed)

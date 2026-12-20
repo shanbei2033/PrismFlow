@@ -159,6 +159,7 @@ internal class OnlineLyricSources(
             lrclib: LyricLookup = OfficialOnlineLyrics.shared::get,
             amll: AmllOnlineLyrics? = null,
             amllIds: AmllIds = AmllIds(),
+            gdStudio: GdStudioApi? = null,
         ): OnlineLyricSources {
             val primary = mutableListOf<LyricLookup>()
             val fallback = mutableListOf<LyricLookup>()
@@ -174,6 +175,7 @@ internal class OnlineLyricSources(
             }
             primary.add(lrclib)
             primaryNames.add("lrclib")
+            if (gdStudio != null) { fallback.add(gdStudio::lookupLyrics); fallbackNames.add("gdstudio-lyrics") }
             if (unison != null) { fallback.add(unison::get); fallbackNames.add("unison") }
             return OnlineLyricSources(primary, fallback, providerNames = primaryNames,
                 fallbackProviderNames = fallbackNames)

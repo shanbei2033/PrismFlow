@@ -1,0 +1,1447 @@
+import Combine
+import Foundation
+import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - Sheet Routing State
+
+public enum PrismActiveSheet: Identifiable {
+    case trackOptions(track: CatalogTrack, contextTracks: [CatalogTrack])
+    case editTrackMetadata(track: CatalogTrack)
+    case pickOnlineCover(track: CatalogTrack)
+    case pickArtistPortrait(artistName: String)
+    case pickLyrics(track: CatalogTrack)
+    case lyricTools(track: CatalogTrack)
+    case addToPlaylist(track: CatalogTrack)
+    case trackInfo(track: CatalogTrack)
+    case manageSources
+    case playlistCollage(playlist: SavedPlaylist)
+
+    public var id: String {
+        switch self {
+        case .trackOptions(let t, _): return "options:\(t.id)"
+        case .editTrackMetadata(let t): return "edit:\(t.id)"
+        case .pickOnlineCover(let t): return "cover:\(t.id)"
+        case .pickArtistPortrait(let name): return "portrait:\(name)"
+        case .pickLyrics(let t): return "pickLyrics:\(t.id)"
+        case .lyricTools(let t): return "lyricTools:\(t.id)"
+        case .addToPlaylist(let t): return "addToPlaylist:\(t.id)"
+        case .trackInfo(let t): return "info:\(t.id)"
+        case .manageSources: return "manageSources"
+        case .playlistCollage(let p): return "collage:\(p.id)"
+        }
+    }
+}
+
+public enum PrismMoreDestination: Hashable {
+    case albums
+    case radio
+    case search
+    case onlineSources
+    case settings
+}
+
+// MARK: - Reactive MainActor App State Container
+
+@MainActor
+public final class PrismAppState: ObservableObject {
+
+    // MARK: Dependencies
+
+    public let catalogRepository: LocalCatalogRepositoryProtocol
+    public let overridesStore: MetadataOverridesStoreProtocol
+    public let playbackEngine: PlaybackEngineProtocol
+    public let audioCache: AudioCacheManagerProtocol
+    public let collectionsStore: CollectionsStoreProtocol
+    public let settingsStore: AppSettingsStoreProtocol
+    public let diagnosticsStore: DiagnosticsStoreProtocol
+    public let musicSourcesStore: MusicSourcesStoreProtocol
+
+    public let homeService: PublicHomeServiceProtocol
+    public let searchService: OnlineSearchServiceProtocol
+    public let metadataService: MetadataEnrichmentServiceProtocol
+    public let portraitService: ArtistPortraitServiceProtocol
+    public let lyricsService: OnlineLyricsServiceProtocol
+    public let radioService: HitsRadioServiceProtocol
+    public let playbackResolver: OnlinePlaybackResolverProtocol
+
+    // MARK: Navigation & UI Presentation
+
+    @Published public var selectedPage: PrismPage = .home
+    @Published public var isFullPlayPresented: Bool = false
+    @Published public var activeSheet: PrismActiveSheet?
+    @Published public var notice: String?
+
+    // MARK: Settings & Sources
+
+    @Published public var settings: AppSettings
+    @Published public var sourceGroups: [SourceGroup] = []
+    @Published public var sourceCheckResults: [String: SourceCheckResult] = [:]
+    @Published public var testingSourceGroupIds: Set<String> = []
+    @Published public var cacheUsageText: String = ""
+
+    // MARK: Local Library & Collections
+
+    @Published public var snapshot: CatalogSnapshot = CatalogSnapshot()
+    @Published public var sources: [CatalogSource] = []
+    @Published public var playlists: [SavedPlaylist] = []
+    @Published public var recentTracks: [CatalogTrack] = []
+    @Published public var isImporting: Bool = false
+    @Published public var enrichmentStatus: EnrichmentStatus = .idle
+    @Published public var artworkRevision: Int = 0
+
+    // MARK: Artists & Portraits
+
+    @Published public var artistPortraits: [String: String] = [:]
+    @Published public var portraitRevision: Int = 0
+    @Published public var isRefreshingPortraits: Bool = false
+
+    // MARK: Home Discovery & Online Search
+
+    @Published public var homeFeed: PublicHomeFeed?
+    @Published public var dailyAlbum: DailyAlbumEdition?
+    @Published public var recommendations: [CatalogTrack] = []
+    @Published public var recommendationsFromLibrary: Bool = false
+    @Published public var homeLoading: Bool = false
+    @Published public var homeMessage: String?
+
+    @Published public var onlineSearchResults: [CatalogTrack] = []
+    @Published public var isSearchingOnline: Bool = false
+    @Published public var resolvingTrackId: String?
+
+    // MARK: Playback & Lyrics
+
+    @Published public var playbackState: PlaybackState = PlaybackState()
+    @Published public var availableOutputs: [AudioOutputRoute] = []
+    @Published public var fullPlayArtworkImage: UIImage?
+    @Published public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
+
+    @Published public var lyrics: [TimedLyric] = []
+    @Published public var plainLyrics: [String] = []
+    @Published public var lyricCredit: OnlineLyricCredit?
+    @Published public var lyricAvailability: LyricAvailability = .idle
+    @Published public var onlineLyricsLoading: Bool = false
+
+    // MARK: HITS Live Radio
+
+    @Published public var radioState: RadioState = RadioState()
+
+    // MARK: Internal Tasks & Subscriptions
+
+    private var cancellables = Set<AnyCancellable>()
+    private var lyricsTask: Task<Void, Never>?
+    private var fullPlayArtTask: Task<Void, Never>?
+    private var enrichmentTask: Task<Void, Never>?
+    private var radioTickerTask: Task<Void, Never>?
+    private var portraitTasks: [String: Task<Void, Never>] = [:]
+    private var enrichedTrackIds = Set<String>()
+    private var lastLyricsTrackId: String?
+    private var lastArtworkKey: String?
+    private var noticeDismissTask: Task<Void, Never>?
+    private var didBootstrap = false
+
+    public func bindLocalLibraryMirror(_ mirror: @escaping @Sendable ([CatalogTrack]) -> Void) {
+        $snapshot
+            .map(\.tracks)
+            .sink { tracks in
+                mirror(tracks)
+            }
+            .store(in: &cancellables)
+    }
+
+    public init(
+        catalogRepository: LocalCatalogRepositoryProtocol,
+        overridesStore: MetadataOverridesStoreProtocol,
+        playbackEngine: PlaybackEngineProtocol,
+        audioCache: AudioCacheManagerProtocol,
+        collectionsStore: CollectionsStoreProtocol,
+        settingsStore: AppSettingsStoreProtocol,
+        diagnosticsStore: DiagnosticsStoreProtocol,
+        musicSourcesStore: MusicSourcesStoreProtocol,
+        homeService: PublicHomeServiceProtocol,
+        searchService: OnlineSearchServiceProtocol,
+        metadataService: MetadataEnrichmentServiceProtocol,
+        portraitService: ArtistPortraitServiceProtocol,
+        lyricsService: OnlineLyricsServiceProtocol,
+        radioService: HitsRadioServiceProtocol,
+        playbackResolver: OnlinePlaybackResolverProtocol
+    ) {
+        self.catalogRepository = catalogRepository
+        self.overridesStore = overridesStore
+        self.playbackEngine = playbackEngine
+        self.audioCache = audioCache
+        self.collectionsStore = collectionsStore
+        self.settingsStore = settingsStore
+        self.diagnosticsStore = diagnosticsStore
+        self.musicSourcesStore = musicSourcesStore
+        self.homeService = homeService
+        self.searchService = searchService
+        self.metadataService = metadataService
+        self.portraitService = portraitService
+        self.lyricsService = lyricsService
+        self.radioService = radioService
+        self.playbackResolver = playbackResolver
+
+        self.settings = settingsStore.settings
+        OnlineMaterialsPolicy.setEnabled(settingsStore.settings.onlineMaterialsEnabled)
+        self.sourceGroups = musicSourcesStore.groups
+        self.playlists = collectionsStore.playlists
+        self.recentTracks = collectionsStore.recentTracks
+        self.playbackState = playbackEngine.state
+        self.availableOutputs = playbackEngine.availableOutputs
+        self.cacheUsageText = audioCache.formattedUsageText()
+
+        bindPublishers()
+    }
+
+    private func bindPublishers() {
+        settingsStore.settingsPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] updated in
+                guard let self else { return }
+                let onlineChanged = self.settings.onlineMaterialsEnabled != updated.onlineMaterialsEnabled
+                let cacheLimitChanged = self.settings.audioCacheLimitGB != updated.audioCacheLimitGB
+                self.settings = updated
+                if onlineChanged {
+                    OnlineMaterialsPolicy.setEnabled(updated.onlineMaterialsEnabled)
+                }
+                if cacheLimitChanged {
+                    self.audioCache.limitBytes = Int64(updated.audioCacheLimitGB * 1024 * 1024 * 1024)
+                }
+                if onlineChanged && updated.onlineMaterialsEnabled {
+                    Task { await self.refreshHome(explicitRetry: false) }
+                }
+            }
+            .store(in: &cancellables)
+
+        musicSourcesStore.groupsPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] updated in
+                self?.sourceGroups = updated
+            }
+            .store(in: &cancellables)
+
+        playbackEngine.statePublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] updated in
+                guard let self else { return }
+                let previousTrackId = self.playbackState.currentTrack?.id
+                let previousArtUri = self.playbackState.currentTrack?.artworkUri
+                self.playbackState = updated
+                self.availableOutputs = self.playbackEngine.availableOutputs
+
+                let current = updated.currentTrack
+                if current?.id != previousTrackId || current?.artworkUri != previousArtUri {
+                    self.refreshFullPlayArtwork(for: current)
+                }
+                if current?.id != previousTrackId {
+                    if let current {
+                        self.collectionsStore.recordRecent(current.toCatalogTrack())
+                        self.recentTracks = self.collectionsStore.recentTracks
+                    }
+                    self.loadLyricsForCurrentTrack(forceOnline: false)
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: - Bootstrap
+
+    public func bootstrapIfNeeded() async {
+        guard !didBootstrap else { return }
+        didBootstrap = true
+        diagnosticsStore.record(.started)
+        audioCache.limitBytes = Int64(settings.audioCacheLimitGB * 1024 * 1024 * 1024)
+        cacheUsageText = audioCache.formattedUsageText()
+
+        let loaded = await catalogRepository.loadSnapshot()
+        snapshot = applyOverrides(to: loaded)
+        sources = await catalogRepository.listSources()
+        syncCollectionsState()
+
+        if !playbackEngine.restoreSnapshot() {
+            diagnosticsStore.record(.localRoute)
+        } else {
+            refreshFullPlayArtwork(for: playbackEngine.state.currentTrack)
+            loadLyricsForCurrentTrack(forceOnline: false)
+        }
+
+        if settings.onlineMaterialsEnabled {
+            selectedPage = .home
+            await refreshHome(explicitRetry: false)
+        } else {
+            selectedPage = .library
+        }
+    }
+
+    // MARK: - Computed Collections (1:1 Parity with Android)
+
+    public var favoriteTracks: [CatalogTrack] {
+        let favIds = collectionsStore.favoriteIds
+        return snapshot.tracks.filter { favIds.contains($0.id) }
+    }
+
+    public func isFavorite(_ trackId: String) -> Bool {
+        collectionsStore.isFavorite(trackId)
+    }
+
+    public var artistGroups: [ArtistGroup] {
+        var bucket: [String: (name: String, tracks: [CatalogTrack], seenIds: Set<String>)] = [:]
+        let separators = CharacterSet(charactersIn: ",，、/;；&＆")
+        let ignored: Set<String> = ["", "unknown", "unknown artist", "未知", "未知艺人", "未知艺术家"]
+
+        for track in snapshot.tracks {
+            let names = track.artist
+                .components(separatedBy: separators)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !ignored.contains($0.lowercased()) }
+            for name in names {
+                let key = Self.artistKey(name)
+                if var existing = bucket[key] {
+                    if existing.seenIds.insert(track.id).inserted {
+                        existing.tracks.append(track)
+                        bucket[key] = existing
+                    }
+                } else {
+                    bucket[key] = (name: name, tracks: [track], seenIds: [track.id])
+                }
+            }
+        }
+
+        return bucket.map { key, entry in
+            ArtistGroup(
+                id: key,
+                name: entry.name,
+                tracks: entry.tracks,
+                portraitUri: artistPortraits[key],
+                fallbackArtworkUri: entry.tracks.first(where: { $0.artworkUri?.isEmpty == false })?.artworkUri
+            )
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    public var albumGroups: [AlbumGroup] {
+        let ignored: Set<String> = ["", "unknown", "unknown album", "未知专辑", "未知專輯"]
+        var grouped: [String: [CatalogTrack]] = [:]
+
+        for track in snapshot.tracks {
+            let trimmedAlbum = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ignored.contains(trimmedAlbum.lowercased()) else { continue }
+            let key = "\(trimmedAlbum.lowercased())\u{001F}\(track.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+            grouped[key, default: []].append(track)
+        }
+
+        return grouped.compactMap { key, tracks -> AlbumGroup? in
+            guard let first = tracks.first else { return nil }
+            let cover = tracks.first(where: { $0.artworkUri?.isEmpty == false })?.artworkUri
+            return AlbumGroup(
+                id: key,
+                title: first.album.trimmingCharacters(in: .whitespacesAndNewlines),
+                artist: first.artist.trimmingCharacters(in: .whitespacesAndNewlines),
+                tracks: tracks,
+                artworkUri: cover
+            )
+        }
+        .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    }
+
+    public static func artistKey(_ name: String) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    // MARK: - Notices
+
+    public func showNotice(_ text: String) {
+        notice = text
+        noticeDismissTask?.cancel()
+        noticeDismissTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_600_000_000)
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
+        }
+    }
+
+    public func dismissNotice() {
+        noticeDismissTask?.cancel()
+        notice = nil
+    }
+
+    // MARK: - Settings Mutations
+
+    public func updateSettings(_ transform: (inout AppSettings) -> Void) {
+        settingsStore.update(transform)
+    }
+
+    public func setLyricFontSize(_ pt: Int) {
+        let clamped = LyricSizeConstraints.clamp(pt)
+        settingsStore.update { $0.lyricFontSizePt = clamped }
+    }
+
+    public func adjustLyricOffset(by deltaMs: Int64) {
+        let next = min(max(settings.lyricOffsetMs + deltaMs, -15_000), 15_000)
+        settingsStore.update { $0.lyricOffsetMs = next }
+    }
+
+    public func resetLyricOffset() {
+        settingsStore.update { $0.lyricOffsetMs = 0 }
+    }
+
+    public func setCacheLimit(gb: Double) {
+        let clamped = min(max(gb, 0.25), 16.0)
+        settingsStore.update { $0.audioCacheLimitGB = clamped }
+        audioCache.limitBytes = Int64(clamped * 1024 * 1024 * 1024)
+        audioCache.pruneToBudget()
+        cacheUsageText = audioCache.formattedUsageText()
+        showNotice(PrismL10n.tr("缓存上限已更新", "Cache limit updated"))
+    }
+
+    public func clearAudioCache() {
+        audioCache.clearAll()
+        cacheUsageText = audioCache.formattedUsageText()
+        diagnosticsStore.record(.cacheCleared)
+        showNotice(PrismL10n.tr("已清除在线歌曲缓存", "Online song cache cleared"))
+    }
+
+    public func clearAutoArtworkCacheKeepingManual() async {
+        await catalogRepository.clearAutoCachedArtworkKeepingManual()
+        overridesStore.clearAutoEnrichedKeepingManual()
+        await metadataService.clearAutoCache()
+        await portraitService.clearAutoCache()
+        PrismArtworkLoader.shared.clearMemoryCache()
+        enrichedTrackIds.removeAll()
+        artistPortraits.removeAll()
+        artworkRevision += 1
+        portraitRevision += 1
+        let reloaded = await catalogRepository.loadSnapshot()
+        snapshot = applyOverrides(to: reloaded)
+        showNotice(PrismL10n.tr("已清除自动封面与头像缓存（保留手动选择）", "Cleared auto artwork cache (manual picks kept)"))
+    }
+
+    public func exportDiagnosticsFile() -> URL? {
+        do {
+            let url = try diagnosticsStore.exportLogToTempFile()
+            diagnosticsStore.record(.logExported)
+            return url
+        } catch {
+            showNotice(PrismL10n.tr("日志导出失败", "Failed to export diagnostics"))
+            return nil
+        }
+    }
+
+    // MARK: - Local Library Import & Management
+
+    public func importURLs(_ urls: [URL]) async {
+        guard !urls.isEmpty, !isImporting else { return }
+        isImporting = true
+        defer { isImporting = false }
+
+        let result = await catalogRepository.importURLs(urls)
+        snapshot = applyOverrides(to: result.snapshot)
+        sources = await catalogRepository.listSources()
+        diagnosticsStore.record(.catalogImported)
+        diagnosticsStore.recordCatalogMetadata(result.metadata)
+
+        if result.imported > 0 {
+            showNotice(
+                PrismL10n.tr(
+                    "已导入 \(result.imported) 首歌曲",
+                    "Imported \(result.imported) tracks"
+                )
+            )
+            if settings.autoEnrichmentEnabled && settings.onlineMaterialsEnabled {
+                enrichTracks(Array(snapshot.tracks.prefix(24)))
+            }
+        } else if let warning = result.warning, !warning.isEmpty {
+            showNotice(warning)
+        } else {
+            showNotice(PrismL10n.tr("未找到新的音频文件", "No new audio files found"))
+        }
+    }
+
+    public func rescanLibrary() async {
+        guard !isImporting else { return }
+        isImporting = true
+        defer { isImporting = false }
+
+        let result = await catalogRepository.rescanAll()
+        snapshot = applyOverrides(to: result.snapshot)
+        sources = await catalogRepository.listSources()
+        artworkRevision += 1
+        showNotice(PrismL10n.tr("曲库已重新扫描", "Library rescanned"))
+    }
+
+    public func removeSource(id: String) async {
+        let updated = await catalogRepository.removeSource(id: id)
+        snapshot = applyOverrides(to: updated)
+        sources = await catalogRepository.listSources()
+    }
+
+    public func removeTrackFromLibrary(_ track: CatalogTrack) async {
+        let updated = await catalogRepository.removeTrack(id: track.id)
+        snapshot = applyOverrides(to: updated)
+        showNotice(PrismL10n.tr("已从曲库移除", "Removed from library"))
+    }
+
+    // MARK: - Playback & Online Stream Resolution (NO "仅曲目信息" Dead Ends!)
+
+    private static func isDirectlyPlayableURI(_ uri: String?) -> Bool {
+        guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("online://") { return false }
+        return lower.hasPrefix("file://") || lower.hasPrefix("https://") || lower.hasPrefix("http://") || raw.hasPrefix("/")
+    }
+
+    public func playTrack(_ track: CatalogTrack, inContext context: [CatalogTrack] = []) {
+        if Self.isDirectlyPlayableURI(track.playbackUri), let playable = PlaybackTrack(catalogTrack: track) {
+            let queueTracks: [PlaybackTrack]
+            let startIdx: Int
+            if !context.isEmpty {
+                let playableContext = context
+                    .filter { Self.isDirectlyPlayableURI($0.playbackUri) }
+                    .compactMap(PlaybackTrack.init(catalogTrack:))
+                if let idx = playableContext.firstIndex(where: { $0.id == playable.id }) {
+                    queueTracks = playableContext
+                    startIdx = idx
+                } else {
+                    queueTracks = [playable]
+                    startIdx = 0
+                }
+            } else {
+                queueTracks = [playable]
+                startIdx = 0
+            }
+            stopRadioIfActive()
+            playbackEngine.playQueue(queueTracks, startIndex: startIdx, autoPlay: true)
+            diagnosticsStore.record(.playbackStarted)
+            return
+        }
+
+        // Resolve online track on-demand via OnlinePlaybackResolver (GDStudio / MusicSources / LX JS / Audius).
+        Task { await resolveAndPlayOnlineTrack(track, context: context) }
+    }
+
+    public func playAll(_ tracks: [CatalogTrack]) {
+        guard let first = tracks.first else { return }
+        let directPlayable = tracks
+            .filter { Self.isDirectlyPlayableURI($0.playbackUri) }
+            .compactMap(PlaybackTrack.init(catalogTrack:))
+        if !directPlayable.isEmpty && Self.isDirectlyPlayableURI(first.playbackUri) {
+            stopRadioIfActive()
+            playbackEngine.playQueue(directPlayable, startIndex: 0, autoPlay: true)
+            diagnosticsStore.record(.playbackStarted)
+        } else {
+            playTrack(first, inContext: tracks)
+        }
+    }
+
+    private func resolveAndPlayOnlineTrack(_ track: CatalogTrack, context: [CatalogTrack]) async {
+        guard settings.onlineMaterialsEnabled else {
+            if let localMatch = findMatchingLocalTrack(for: track) {
+                playTrack(localMatch)
+            } else {
+                showNotice(PrismL10n.tr("请先在设置中开启在线资料", "Enable online materials in Settings first"))
+            }
+            return
+        }
+
+        resolvingTrackId = track.id
+        defer { if resolvingTrackId == track.id { resolvingTrackId = nil } }
+
+        // 1. Primary resolver: races GDStudio, built-in MusicSources, enabled LX scripts, Audius.
+        if let resolution = await playbackResolver.resolve(track: track, quality: settings.onlineQuality) {
+            var enriched = track
+            enriched.playbackUri = resolution.playbackUrl
+            if (enriched.artworkUri?.isEmpty ?? true), let cover = resolution.coverUrl {
+                enriched.artworkUri = cover
+            }
+            if enriched.durationMs <= 0, let dur = resolution.durationMs {
+                enriched.durationMs = dur
+            }
+            if var playable = PlaybackTrack(catalogTrack: enriched) {
+                playable.headers = resolution.headers
+                stopRadioIfActive()
+                let otherPlayable = context.compactMap { item -> PlaybackTrack? in
+                    if item.id == enriched.id { return playable }
+                    guard Self.isDirectlyPlayableURI(item.playbackUri) else { return nil }
+                    return PlaybackTrack(catalogTrack: item)
+                }
+                if let idx = otherPlayable.firstIndex(where: { $0.id == playable.id }) {
+                    playbackEngine.playQueue(otherPlayable, startIndex: idx, autoPlay: true)
+                } else {
+                    playbackEngine.play(track: playable)
+                }
+                diagnosticsStore.record(.playbackStarted)
+                return
+            }
+        }
+
+        // 2. Fallback to provider-level playback resolution.
+        switch await searchService.resolvePlayback(for: track) {
+        case .ready(let mediaUri, let headers):
+            var readyTrack = track
+            readyTrack.playbackUri = mediaUri
+            if var playable = PlaybackTrack(catalogTrack: readyTrack) {
+                playable.headers = headers
+                stopRadioIfActive()
+                playbackEngine.play(track: playable)
+                diagnosticsStore.record(.playbackStarted)
+                return
+            }
+        case .failed:
+            break
+        }
+
+        // 3. Local library fallback if track already exists locally.
+        if let localMatch = findMatchingLocalTrack(for: track) {
+            playTrack(localMatch)
+            return
+        }
+
+        diagnosticsStore.record(.mediaUnavailable)
+        showNotice(PrismL10n.tr("暂时未能解析音源，可在「音源管理」切换或导入音源", "Could not resolve audio stream. Try switching sources in Online Sources."))
+    }
+
+    private func findMatchingLocalTrack(for remote: CatalogTrack) -> CatalogTrack? {
+        let titleKey = remote.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let artistKey = remote.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return snapshot.tracks.first { local in
+            Self.isDirectlyPlayableURI(local.playbackUri)
+                && local.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == titleKey
+                && (artistKey.isEmpty || local.artist.lowercased().contains(artistKey))
+        }
+    }
+
+    public func togglePlayPause() {
+        playbackEngine.togglePlayPause()
+    }
+
+    public func nextTrack() {
+        playbackEngine.next()
+    }
+
+    public func previousTrack() {
+        playbackEngine.previous()
+    }
+
+    public func seek(to ms: Int64) {
+        playbackEngine.seek(to: ms)
+    }
+
+    public func cyclePlaybackMode() {
+        playbackEngine.cyclePlaybackMode()
+    }
+
+    public func playNext(_ track: CatalogTrack) {
+        if Self.isDirectlyPlayableURI(track.playbackUri), let playable = PlaybackTrack(catalogTrack: track) {
+            playbackEngine.playNext(playable)
+            showNotice(PrismL10n.tr("已设为下一首播放", "Set to play next"))
+        } else {
+            Task {
+                if let res = await playbackResolver.resolve(track: track, quality: settings.onlineQuality) {
+                    var resolved = track
+                    resolved.playbackUri = res.playbackUrl
+                    if var p = PlaybackTrack(catalogTrack: resolved) {
+                        p.headers = res.headers
+                        playbackEngine.playNext(p)
+                        showNotice(PrismL10n.tr("已设为下一首播放", "Set to play next"))
+                    }
+                }
+            }
+        }
+    }
+
+    public func addToQueue(_ track: CatalogTrack) {
+        if Self.isDirectlyPlayableURI(track.playbackUri), let playable = PlaybackTrack(catalogTrack: track) {
+            playbackEngine.addToQueue(playable)
+            showNotice(PrismL10n.tr("已添加到播放队列", "Added to queue"))
+        } else {
+            Task {
+                if let res = await playbackResolver.resolve(track: track, quality: settings.onlineQuality) {
+                    var resolved = track
+                    resolved.playbackUri = res.playbackUrl
+                    if var p = PlaybackTrack(catalogTrack: resolved) {
+                        p.headers = res.headers
+                        playbackEngine.addToQueue(p)
+                        showNotice(PrismL10n.tr("已添加到播放队列", "Added to queue"))
+                    }
+                }
+            }
+        }
+    }
+
+    public func retryCurrentPlayback() {
+        guard let current = playbackState.currentTrack else { return }
+        playbackEngine.play(track: current)
+    }
+
+    // MARK: - Favorites & Playlists
+
+    public func toggleFavorite(_ track: CatalogTrack) {
+        let nowFav = collectionsStore.toggleFavorite(track.id)
+        Task {
+            let updated = await catalogRepository.toggleFavorite(trackId: track.id)
+            snapshot = applyOverrides(to: updated)
+        }
+        syncCollectionsState()
+        showNotice(nowFav ? PrismL10n.tr("已添加到我最爱的", "Added to Favorites") : PrismL10n.tr("已取消收藏", "Removed from Favorites"))
+    }
+
+    public func createPlaylist(name: String) {
+        guard collectionsStore.createPlaylist(name: name) != nil else { return }
+        syncCollectionsState()
+        showNotice(PrismL10n.tr("已创建歌单", "Playlist created"))
+    }
+
+    public func renamePlaylist(id: String, name: String) {
+        guard collectionsStore.renamePlaylist(id: id, name: name) else { return }
+        syncCollectionsState()
+    }
+
+    public func deletePlaylist(id: String) {
+        guard collectionsStore.deletePlaylist(id: id) else { return }
+        syncCollectionsState()
+        showNotice(PrismL10n.tr("已删除歌单", "Playlist deleted"))
+    }
+
+    public func addTrack(_ track: CatalogTrack, toPlaylist playlistId: String) {
+        guard collectionsStore.append(track: track, to: playlistId) else { return }
+        syncCollectionsState()
+        showNotice(PrismL10n.tr("已添加到歌单", "Added to playlist"))
+    }
+
+    public func removeTrack(entryId: String, fromPlaylist playlistId: String) {
+        guard collectionsStore.removeEntry(entryId: entryId, from: playlistId) else { return }
+        syncCollectionsState()
+    }
+
+    public func movePlaylistTrack(in playlistId: String, from: Int, to: Int) {
+        guard collectionsStore.moveEntry(in: playlistId, from: from, to: to) else { return }
+        syncCollectionsState()
+    }
+
+    public func setPlaylistCollage(playlistId: String, entryIds: [String]?) {
+        guard collectionsStore.setCollage(for: playlistId, entryIds: entryIds) else { return }
+        syncCollectionsState()
+    }
+
+    public func setPlaylistCustomCover(playlistId: String, coverUri: String?) {
+        guard collectionsStore.setCustomCover(for: playlistId, coverUri: coverUri) else { return }
+        artworkRevision += 1
+        syncCollectionsState()
+    }
+
+    public func resolvedEntries(for playlist: SavedPlaylist) -> [ResolvedPlaylistEntry] {
+        collectionsStore.resolveEntries(for: playlist, local: snapshot.tracks, online: onlineTracksPool)
+    }
+
+    public func collageArtwork(for playlist: SavedPlaylist) -> [String?] {
+        collectionsStore.resolveCollageArtwork(for: playlist, local: snapshot.tracks, online: onlineTracksPool)
+    }
+
+    private var onlineTracksPool: [CatalogTrack] {
+        var pool = onlineSearchResults
+        if let trending = homeFeed?.trending?.tracks { pool.append(contentsOf: trending) }
+        if let channels = homeFeed?.channels {
+            for s in channels { pool.append(contentsOf: s.tracks) }
+        }
+        if let explore = homeFeed?.explore {
+            for s in explore { pool.append(contentsOf: s.tracks) }
+        }
+        if let daily = dailyAlbum?.tracks { pool.append(contentsOf: daily) }
+        return pool
+    }
+
+    private func syncCollectionsState() {
+        playlists = collectionsStore.playlists
+        recentTracks = collectionsStore.recentTracks
+    }
+
+    // MARK: - Home Discovery & Online Search
+
+    public func refreshHome(explicitRetry: Bool) async {
+        guard settings.onlineMaterialsEnabled else {
+            homeLoading = false
+            homeMessage = PrismL10n.tr("在线资料已关闭，可前往设置开启。", "Online materials are turned off in Settings.")
+            return
+        }
+        homeLoading = true
+        homeMessage = nil
+        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+        let result = await homeService.loadHomeFeed(language: lang, explicitlyRetried: explicitRetry)
+        homeLoading = false
+
+        switch result {
+        case .loaded(let feed, let fromCache, let issue):
+            homeFeed = feed
+            rebuildRecommendations(from: feed)
+            if fromCache && issue != nil {
+                homeMessage = PrismL10n.tr("网络较慢，正在显示缓存内容", "Weak network — showing cached discovery")
+            }
+            diagnosticsStore.record(fromCache ? .homeCached : .homeLoaded)
+            if !feed.albums.isEmpty {
+                let edition = await homeService.loadDailyAlbum(candidates: feed.albums, online: true)
+                dailyAlbum = edition
+            }
+        case .offline:
+            diagnosticsStore.record(.homeOffline)
+            homeMessage = PrismL10n.tr("网络未连接，仍可播放本地曲库。", "Offline — your local library is still available.")
+        case .unavailable(let issue):
+            switch issue {
+            case .timeout: diagnosticsStore.record(.homeTimeout)
+            case .http: diagnosticsStore.record(.homeHttp)
+            case .tls: diagnosticsStore.record(.homeTls)
+            case .network: diagnosticsStore.record(.homeNetwork)
+            case .format: diagnosticsStore.record(.homeFormat)
+            case .schema: diagnosticsStore.record(.homeSchema)
+            case .size: diagnosticsStore.record(.homeSize)
+            }
+            homeMessage = PrismL10n.tr("暂时未能加载在线发现，请稍后重试。", "Couldn't load online feed. Please retry.")
+        }
+    }
+
+    public func refreshRecommendations() {
+        guard let feed = homeFeed else {
+            Task { await refreshHome(explicitRetry: true) }
+            return
+        }
+        rebuildRecommendations(from: feed, shuffle: true)
+    }
+
+    private func rebuildRecommendations(from feed: PublicHomeFeed, shuffle: Bool = false) {
+        let seeds = recentTracks + favoriteTracks + Array(snapshot.tracks.prefix(40))
+        var picks = feed.recommendFrom(seeds: seeds, limit: 20)
+        if !picks.isEmpty {
+            recommendationsFromLibrary = true
+        } else {
+            recommendationsFromLibrary = false
+            var fallback: [CatalogTrack] = []
+            if let trending = feed.trending?.tracks { fallback.append(contentsOf: trending) }
+            for section in feed.channels + feed.explore {
+                fallback.append(contentsOf: section.tracks.prefix(4))
+            }
+            picks = fallback
+        }
+        if shuffle { picks.shuffle() }
+        recommendations = Array(picks.prefix(10))
+    }
+
+    public func searchOnline(query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, settings.onlineMaterialsEnabled else {
+            onlineSearchResults = []
+            return
+        }
+        isSearchingOnline = true
+        defer { isSearchingOnline = false }
+        onlineSearchResults = await searchService.searchTracks(query: trimmed)
+    }
+
+    // MARK: - Metadata Enrichment & Manual Overrides
+
+    public func enrichVisibleTracks(ids: [String]) {
+        guard settings.onlineMaterialsEnabled, settings.autoEnrichmentEnabled else { return }
+        let candidates = ids.compactMap { id -> CatalogTrack? in
+            guard !enrichedTrackIds.contains(id) else { return nil }
+            guard let track = snapshot.tracks.first(where: { $0.id == id }), track.isLocal else { return nil }
+            let missingInfo = (track.artworkUri?.isEmpty ?? true)
+                || track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            return missingInfo ? track : nil
+        }
+        guard !candidates.isEmpty else { return }
+        enrichTracks(candidates)
+    }
+
+    public func enrichTracks(_ tracks: [CatalogTrack]) {
+        guard !tracks.isEmpty, settings.onlineMaterialsEnabled else { return }
+        enrichmentTask?.cancel()
+        enrichmentTask = Task { [weak self] in
+            guard let self else { return }
+            let total = tracks.count
+            var completed = 0
+            var updatedCount = 0
+            self.enrichmentStatus = .running(completed: 0, total: total)
+
+            for track in tracks {
+                if Task.isCancelled { break }
+                self.enrichedTrackIds.insert(track.id)
+                if let patch = await self.metadataService.enrichTrack(track), !patch.isEmpty {
+                    self.overridesStore.setAutoEnrichedMetadata(trackId: track.id, patch: patch)
+                    self.applyOverrideToState(trackId: track.id, retriggerLyricsIfCurrent: true)
+                    updatedCount += 1
+                }
+                completed += 1
+                self.enrichmentStatus = .running(completed: completed, total: total)
+            }
+
+            if !Task.isCancelled {
+                self.enrichmentStatus = .completed(updated: updatedCount)
+                if updatedCount > 0 {
+                    self.artworkRevision += 1
+                }
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if !Task.isCancelled {
+                    self.enrichmentStatus = .idle
+                }
+            }
+        }
+    }
+
+    public func retryAllMissingArtwork() {
+        enrichedTrackIds.removeAll()
+        let missing = snapshot.tracks.filter { $0.isLocal && ($0.artworkUri?.isEmpty ?? true) }
+        if missing.isEmpty {
+            showNotice(PrismL10n.tr("所有本地曲目均已有封面", "All local tracks already have artwork"))
+        } else {
+            enrichTracks(Array(missing.prefix(40)))
+            showNotice(PrismL10n.tr("正在重新匹配 \(missing.count) 首歌曲封面", "Retrying artwork for \(missing.count) tracks"))
+        }
+    }
+
+    public func saveManualMetadata(trackId: String, title: String?, artist: String?, album: String?) {
+        overridesStore.setManualMetadata(trackId: trackId, title: title, artist: artist, album: album)
+        applyOverrideToState(trackId: trackId, retriggerLyricsIfCurrent: true)
+        showNotice(PrismL10n.tr("已保存曲目信息", "Track metadata saved"))
+    }
+
+    public func saveManualCover(
+        trackId: String,
+        coverUri: String?,
+        backfillArtist: String? = nil,
+        backfillAlbum: String? = nil
+    ) {
+        overridesStore.setManualCover(trackId: trackId, coverUri: coverUri)
+        if let existing = snapshot.tracks.first(where: { $0.id == trackId }) {
+            let needsArtist = existing.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let needsAlbum = existing.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let newArtist = needsArtist ? backfillArtist?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            let newAlbum = needsAlbum ? backfillAlbum?.trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            if (newArtist?.isEmpty == false) || (newAlbum?.isEmpty == false) {
+                overridesStore.setManualMetadata(
+                    trackId: trackId,
+                    title: nil,
+                    artist: newArtist?.isEmpty == false ? newArtist : nil,
+                    album: newAlbum?.isEmpty == false ? newAlbum : nil
+                )
+            }
+        }
+        PrismArtworkLoader.shared.clearMemoryCache()
+        artworkRevision += 1
+        applyOverrideToState(trackId: trackId, retriggerLyricsIfCurrent: true)
+        showNotice(PrismL10n.tr("已更换封面", "Cover artwork updated"))
+    }
+
+    private func applyOverrides(to raw: CatalogSnapshot) -> CatalogSnapshot {
+        var updated = raw
+        updated.tracks = raw.tracks.map { overridesStore.apply(to: $0) }
+        return updated
+    }
+
+    private func applyOverrideToState(trackId: String, retriggerLyricsIfCurrent: Bool) {
+        if let idx = snapshot.tracks.firstIndex(where: { $0.id == trackId }) {
+            let updated = overridesStore.apply(to: snapshot.tracks[idx])
+            snapshot.tracks[idx] = updated
+            if playbackState.currentTrack?.id == trackId,
+               let updatedPlayback = PlaybackTrack(catalogTrack: updated) {
+                playbackEngine.updateTrackMetadata(updatedPlayback)
+                refreshFullPlayArtwork(for: updatedPlayback)
+                if retriggerLyricsIfCurrent {
+                    Task { [weak self] in
+                        await LyricCoordinator.shared.invalidateNegativeCaches()
+                        self?.loadLyricsForCurrentTrack(forceOnline: true)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Artist Portraits
+
+    public func ensureArtistPortrait(artistName: String) {
+        let key = Self.artistKey(artistName)
+        guard portraitTasks[key] == nil else { return }
+        portraitTasks[key] = Task { [weak self] in
+            guard let self else { return }
+            defer { self.portraitTasks[key] = nil }
+            if let cached = await self.portraitService.cachedPortraitURL(for: artistName) {
+                self.artistPortraits[key] = cached
+                return
+            }
+            guard self.settings.onlineMaterialsEnabled else { return }
+            if let fetched = await self.portraitService.fetchPortrait(for: artistName, forceRefresh: false) {
+                self.artistPortraits[key] = fetched
+            }
+        }
+    }
+
+    public func refreshVisibleArtistPortraits(_ artistNames: [String]) async {
+        guard !artistNames.isEmpty else { return }
+        isRefreshingPortraits = true
+        defer { isRefreshingPortraits = false }
+
+        let refreshed = await portraitService.resetBackoffAndRefresh(artists: artistNames)
+        for (artist, uri) in refreshed {
+            artistPortraits[Self.artistKey(artist)] = uri
+        }
+        PrismArtworkLoader.shared.clearMemoryCache()
+        portraitRevision += 1
+        showNotice(PrismL10n.tr("已刷新艺人头像", "Refreshed artist portraits"))
+    }
+
+    public func saveManualArtistPortrait(candidate: ArtistPortraitCandidate, for artistName: String) async {
+        let key = Self.artistKey(artistName)
+        do {
+            let storedURI = try await ArtistPortraitRepository.shared.replaceFromCandidate(candidate, for: artistName)
+            artistPortraits[key] = storedURI
+            PrismArtworkLoader.shared.clearMemoryCache()
+            portraitRevision += 1
+            showNotice(PrismL10n.tr("已保存艺人头像", "Artist portrait saved"))
+        } catch {
+            showNotice(PrismL10n.tr("保存头像失败，请重试", "Couldn't save portrait. Please try again."))
+        }
+    }
+
+    public func saveManualArtistPortrait(photoData: Data, for artistName: String) {
+        let key = Self.artistKey(artistName)
+        do {
+            let storedURI = try ArtistPortraitRepository.shared.replaceFromPhotoData(photoData, for: artistName)
+            artistPortraits[key] = storedURI
+            PrismArtworkLoader.shared.clearMemoryCache()
+            portraitRevision += 1
+            showNotice(PrismL10n.tr("已保存艺人头像", "Artist portrait saved"))
+        } catch {
+            showNotice(PrismL10n.tr("保存头像失败，请重试", "Couldn't save portrait. Please try again."))
+        }
+    }
+
+    public func restoreAutomaticArtistPortrait(for artistName: String) {
+        let key = Self.artistKey(artistName)
+        ArtistPortraitRepository.shared.discardManual(for: artistName)
+        artistPortraits.removeValue(forKey: key)
+        PrismArtworkLoader.shared.clearMemoryCache()
+        portraitRevision += 1
+        ensureArtistPortrait(artistName: artistName)
+        showNotice(PrismL10n.tr("已恢复自动头像", "Restored automatic portrait"))
+    }
+
+    // MARK: - Full Play Artwork & Flow Mesh
+
+    private func refreshFullPlayArtwork(for track: PlaybackTrack?) {
+        guard let track else {
+            fullPlayArtTask?.cancel()
+            fullPlayArtworkImage = nil
+            fullPlayMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
+            lastArtworkKey = nil
+            return
+        }
+        let key = "\(track.id)|\(track.artworkUri ?? "")|\(artworkRevision)"
+        guard key != lastArtworkKey else { return }
+        lastArtworkKey = key
+
+        fullPlayArtTask?.cancel()
+        let fallbackSeed = track.id
+        fullPlayArtTask = Task { [weak self] in
+            guard let self else { return }
+            var loadedImage = await PrismArtworkLoader.shared.loadImage(
+                uri: track.artworkUri,
+                targetPixelSize: 1024,
+                revision: self.artworkRevision,
+                onlineAllowed: self.settings.onlineMaterialsEnabled
+            )
+            if loadedImage == nil && track.isLocal,
+               let data = await self.catalogRepository.extractEmbeddedArtwork(for: track.toCatalogTrack()) {
+                loadedImage = UIImage(data: data)
+            }
+            guard !Task.isCancelled else { return }
+            self.fullPlayArtworkImage = loadedImage
+            let mesh = await PrismArtworkLoader.shared.extractMesh(
+                for: loadedImage,
+                cacheIdentity: "\(fallbackSeed)|\(track.artworkUri ?? "")|\(self.artworkRevision)"
+            )
+            guard !Task.isCancelled else { return }
+            self.fullPlayMesh = mesh
+        }
+    }
+
+    // MARK: - Lyrics Loading & Manual Picking
+
+    public func loadLyricsForCurrentTrack(forceOnline: Bool) {
+        lyricsTask?.cancel()
+        guard let playbackTrack = playbackState.currentTrack else {
+            lyrics = []
+            plainLyrics = []
+            lyricCredit = nil
+            lyricAvailability = .idle
+            onlineLyricsLoading = false
+            lastLyricsTrackId = nil
+            return
+        }
+
+        let track = snapshot.tracks.first(where: { $0.id == playbackTrack.id }) ?? playbackTrack.toCatalogTrack()
+        lastLyricsTrackId = track.id
+        lyrics = []
+        plainLyrics = []
+        lyricCredit = nil
+        lyricAvailability = .checkingLocal
+
+        lyricsTask = Task { [weak self] in
+            guard let self else { return }
+
+            // 1. Check manual lyric override first.
+            if !forceOnline,
+               let override = self.overridesStore.override(for: track.id),
+               let manual = override.manualLyricContent,
+               !manual.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let parsed = parseLocalLyricText(manual)
+                if !parsed.isEmpty {
+                    self.lyrics = parsed.lines
+                    self.plainLyrics = parsed.plainLines
+                    self.lyricAvailability = .idle
+                    self.onlineLyricsLoading = false
+                    return
+                }
+            }
+
+            // 2. Check embedded & local sidecar lyrics.
+            let local = await self.catalogRepository.readLocalLyrics(for: track)
+            guard !Task.isCancelled, self.lastLyricsTrackId == track.id else { return }
+            if !local.isEmpty {
+                self.lyrics = local.lines
+                self.plainLyrics = local.plainLines
+            }
+            // If local already has word-by-word timing and user didn't force online refresh, stop here.
+            if local.quality >= 3 && !forceOnline {
+                self.lyricAvailability = .idle
+                self.onlineLyricsLoading = false
+                return
+            }
+
+            guard self.settings.onlineMaterialsEnabled else {
+                self.lyricAvailability = local.isEmpty ? .offline : .idle
+                self.onlineLyricsLoading = false
+                return
+            }
+
+            guard let key = OnlineLyricKey.from(
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                durationMs: track.durationMs
+            ) else {
+                self.lyricAvailability = local.isEmpty ? .ambiguous : .idle
+                self.onlineLyricsLoading = false
+                return
+            }
+
+            self.onlineLyricsLoading = true
+            self.lyricAvailability = .searching
+            let result: OnlineLyricResult
+            if let coordinator = self.lyricsService as? LyricCoordinator {
+                let targetTrackId = track.id
+                let resolved = await coordinator.resolveLyrics(
+                    for: track,
+                    key: key,
+                    manualLyricContent: nil,
+                    localFallback: local.isEmpty ? nil : local,
+                    automatic: !forceOnline,
+                    isCurrent: { true },
+                    onProvisionalLines: { [weak self] provisionalLines, provisionalPlain, provisionalCredit in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.lastLyricsTrackId == targetTrackId else { return }
+                            if !provisionalLines.isEmpty || !provisionalPlain.isEmpty {
+                                self.lyrics = provisionalLines
+                                self.plainLyrics = provisionalPlain
+                                self.lyricCredit = provisionalCredit
+                            }
+                        }
+                    }
+                )
+                result = resolved ?? .unavailable(.network)
+            } else {
+                result = await self.lyricsService.fetchLyrics(for: track, key: key, localFallback: local.isEmpty ? nil : local)
+            }
+            guard !Task.isCancelled, self.lastLyricsTrackId == track.id else { return }
+            self.onlineLyricsLoading = false
+
+            switch result {
+            case .found(let foundLines, let foundPlain, let credit):
+                if !foundLines.isEmpty || !foundPlain.isEmpty {
+                    self.lyrics = foundLines
+                    self.plainLyrics = foundPlain
+                    self.lyricCredit = credit
+                    self.lyricAvailability = .idle
+                } else if local.isEmpty {
+                    self.lyricAvailability = .notFound
+                } else {
+                    self.lyricAvailability = .idle
+                }
+            case .unavailable(let issue):
+                if local.isEmpty {
+                    self.lyricAvailability = Self.mapLyricIssue(issue)
+                } else {
+                    self.lyricAvailability = .idle
+                }
+            }
+        }
+    }
+
+    public func applyLyricCandidate(_ candidate: OnlineLyricCandidate, for track: CatalogTrack) {
+        lyrics = candidate.lines
+        plainLyrics = candidate.plainLines
+        lyricCredit = candidate.credit
+        lyricAvailability = .idle
+        let serialized = Self.serializeTimedLyrics(lines: candidate.lines, plain: candidate.plainLines)
+        overridesStore.setManualLyrics(trackId: track.id, content: serialized, sourceName: candidate.sourceName)
+        showNotice(PrismL10n.tr("已应用歌词（\(candidate.sourceName)）", "Applied lyrics (\(candidate.sourceName))"))
+    }
+
+    public func importLocalLyricFile(url: URL, for track: CatalogTrack) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            showNotice(PrismL10n.tr("无法读取歌词文件", "Couldn't read lyrics file"))
+            return
+        }
+        let parsed = decodeLocalLyricText(data)
+        let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) ?? Self.serializeTimedLyrics(lines: parsed.lines, plain: parsed.plainLines)
+        overridesStore.setManualLyrics(trackId: track.id, content: content, sourceName: url.lastPathComponent)
+        lyrics = parsed.lines
+        plainLyrics = parsed.plainLines
+        lyricCredit = nil
+        lyricAvailability = .idle
+        showNotice(PrismL10n.tr("已导入本地歌词", "Imported local lyrics"))
+    }
+
+    public func clearManualLyrics(for track: CatalogTrack) {
+        overridesStore.clearManualLyrics(trackId: track.id)
+        loadLyricsForCurrentTrack(forceOnline: true)
+    }
+
+    private static func mapLyricIssue(_ issue: OnlineLyricIssue) -> LyricAvailability {
+        switch issue {
+        case .notFound, .instrumental, .notSynchronized, .mismatch: return .notFound
+        case .ambiguous: return .ambiguous
+        case .throttled: return .rateLimited
+        case .accessDenied: return .permissionDenied
+        case .timeout, .network, .provider: return .retryable
+        case .invalidResponse: return .parseFailure
+        }
+    }
+
+    private static func serializeTimedLyrics(lines: [TimedLyric], plain: [String]) -> String {
+        if !lines.isEmpty {
+            return lines.map { line -> String in
+                let totalSec = Double(line.startMs) / 1000.0
+                let mins = Int(totalSec) / 60
+                let secs = totalSec - Double(mins * 60)
+                let stamp = String(format: "[%02d:%05.2f]", mins, secs)
+                if let tr = line.translation, !tr.isEmpty {
+                    return "\(stamp)\(line.text)\n\(stamp)\(tr)"
+                }
+                return "\(stamp)\(line.text)"
+            }.joined(separator: "\n")
+        }
+        return plain.joined(separator: "\n")
+    }
+
+    // MARK: - HITS Radio
+
+    public func refreshRadioSchedule(forceRefresh: Bool) async {
+        guard settings.onlineMaterialsEnabled else {
+            radioState.phase = .offline
+            radioState.canStart = false
+            return
+        }
+        radioState.phase = .loading
+        if let schedule = await radioService.fetchSchedule(forceRefresh: forceRefresh) {
+            radioState.schedule = schedule
+            updateRadioPosition(now: Date())
+            startRadioTicker()
+        } else {
+            radioState.phase = .error
+            radioState.canStart = false
+        }
+    }
+
+    public func startRadio() {
+        guard let schedule = radioState.schedule else {
+            Task {
+                await refreshRadioSchedule(forceRefresh: true)
+                if radioState.canStart { startRadio() }
+            }
+            return
+        }
+        let pos = schedule.position(at: Date())
+        guard let program = pos.current, let audioUrl = program.audioUrl, !audioUrl.isEmpty else {
+            radioState.phase = .unavailable
+            return
+        }
+        radioState.active = true
+        radioState.buffering = true
+        updateRadioPosition(now: Date())
+        startRadioTicker()
+
+        if Self.isDirectlyPlayableURI(audioUrl) {
+            let track = PlaybackTrack(
+                id: "hits:\(program.id)",
+                title: program.title,
+                artist: program.artist,
+                album: "HITS Radio",
+                uri: audioUrl,
+                artworkUri: program.coverUrl,
+                durationMs: program.durationMs,
+                isLocal: false,
+                provider: program.provider
+            )
+            playbackEngine.playStream(track: track, offsetMs: pos.elapsedMs, headers: [:])
+            diagnosticsStore.record(.radioStarted)
+            return
+        }
+
+        // Resolve virtual online:// HITS program URI on-demand via OnlinePlaybackResolver
+        let quality = settings.onlineQuality
+        let programCatalogTrack = CatalogTrack(
+            id: "hits:\(program.id)",
+            title: program.title,
+            artist: program.artist,
+            album: program.album.isEmpty ? "HITS Radio" : program.album,
+            durationMs: program.durationMs,
+            artworkUri: program.coverUrl,
+            playbackUri: audioUrl,
+            provider: program.provider,
+            providerTrackId: program.id,
+            isLocal: false
+        )
+        Task { [weak self] in
+            guard let self else { return }
+            guard let resolution = await self.playbackResolver.resolve(track: programCatalogTrack, quality: quality) else {
+                guard self.radioState.active else { return }
+                self.radioState.active = false
+                self.radioState.buffering = false
+                self.radioState.phase = .unavailable
+                self.showNotice(PrismL10n.tr("当前电台节目暂时没有可用音源", "No playable audio source for this broadcast"))
+                return
+            }
+            guard self.radioState.active else { return }
+            let freshPos = schedule.position(at: Date())
+            let elapsedMs = freshPos.current?.id == program.id ? freshPos.elapsedMs : pos.elapsedMs
+            let resolvedTrack = PlaybackTrack(
+                id: "hits:\(program.id)",
+                title: program.title,
+                artist: program.artist,
+                album: "HITS Radio",
+                uri: resolution.playbackUrl,
+                artworkUri: program.coverUrl ?? resolution.coverUrl,
+                durationMs: program.durationMs > 0 ? program.durationMs : (resolution.durationMs ?? 0),
+                isLocal: false,
+                provider: resolution.provider,
+                headers: resolution.headers
+            )
+            self.playbackEngine.playStream(track: resolvedTrack, offsetMs: elapsedMs, headers: resolution.headers)
+            self.diagnosticsStore.record(.radioStarted)
+        }
+    }
+
+    public func stopRadio() {
+        guard radioState.active else { return }
+        radioState.active = false
+        radioState.buffering = false
+        playbackEngine.stop()
+        diagnosticsStore.record(.radioStopped)
+    }
+
+    private func stopRadioIfActive() {
+        if radioState.active {
+            radioState.active = false
+            radioState.buffering = false
+        }
+    }
+
+    private func startRadioTicker() {
+        radioTickerTask?.cancel()
+        radioTickerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { break }
+                self.updateRadioPosition(now: Date())
+            }
+        }
+    }
+
+    private func updateRadioPosition(now: Date) {
+        guard let schedule = radioState.schedule else { return }
+        let pos = schedule.position(at: now)
+        switch pos.status {
+        case .live: radioState.phase = .live
+        case .sourceUnavailable: radioState.phase = .unavailable
+        case .standby: radioState.phase = .standby
+        case .offAir: radioState.phase = .offAir
+        case .scheduleExpired: radioState.phase = .expired
+        case .playbackFailed: radioState.phase = .playbackFailed
+        }
+        radioState.title = pos.current?.title
+        radioState.subtitle = pos.current?.artist
+        radioState.nextTitle = pos.next.map { "\($0.title) · \($0.artist)" }
+        radioState.artworkUri = pos.current?.coverUrl
+        radioState.elapsedMs = pos.elapsedMs
+        radioState.durationMs = pos.current?.durationMs ?? 0
+        radioState.canStart = (pos.status == .live && pos.current?.audioUrl != nil)
+        if radioState.active {
+            radioState.buffering = playbackState.isBuffering
+        }
+    }
+
+    // MARK: - Online Music Sources Manager (GDStudio / MusicSources / LX JS)
+
+    public func toggleSourceGroup(id: String) {
+        musicSourcesStore.toggleGroup(id: id)
+        sourceGroups = musicSourcesStore.groups
+    }
+
+    public func removeSourceGroup(id: String) {
+        guard musicSourcesStore.removeGroup(id: id) else { return }
+        sourceGroups = musicSourcesStore.groups
+        sourceCheckResults.removeValue(forKey: id)
+        showNotice(PrismL10n.tr("已删除音源", "Source removed"))
+    }
+
+    public func importSourceFile(url: URL) async {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try Data(contentsOf: url)
+            let group = try await playbackResolver.importSource(data: data, subscriptionUrl: nil)
+            sourceGroups = musicSourcesStore.groups
+            showNotice(PrismL10n.tr("已导入音源「\(group.name)」", "Imported source \"\(group.name)\""))
+        } catch {
+            showNotice(PrismL10n.tr("音源导入失败：\(error.localizedDescription)", "Source import failed: \(error.localizedDescription)"))
+        }
+    }
+
+    public func subscribeSource(urlString: String) async {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), url.scheme?.lowercased() == "https" else {
+            showNotice(PrismL10n.tr("请输入有效的 HTTPS 音源订阅链接", "Enter a valid HTTPS source subscription URL"))
+            return
+        }
+        do {
+            let group = try await playbackResolver.subscribeSource(url: url)
+            sourceGroups = musicSourcesStore.groups
+            showNotice(PrismL10n.tr("已订阅音源「\(group.name)」", "Subscribed to \"\(group.name)\""))
+        } catch {
+            showNotice(PrismL10n.tr("音源订阅失败：\(error.localizedDescription)", "Subscription failed: \(error.localizedDescription)"))
+        }
+    }
+
+    public func testSourceGroup(_ group: SourceGroup) async {
+        testingSourceGroupIds.insert(group.id)
+        defer { testingSourceGroupIds.remove(group.id) }
+        let sample = snapshot.tracks.first ?? recommendations.first
+        let result = await playbackResolver.checkSourceGroup(group, sampleTrack: sample)
+        sourceCheckResults[group.id] = result
+    }
+}

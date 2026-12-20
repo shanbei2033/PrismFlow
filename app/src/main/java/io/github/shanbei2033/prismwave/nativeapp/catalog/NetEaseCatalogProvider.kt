@@ -75,15 +75,15 @@ class NetEaseCatalogProvider(private val client: AuthorizedNetEaseClient) : Cata
             val rows = root.optJSONArray("data") ?: return fail(ProviderPlaybackFailure.UNAVAILABLE)
             for (index in 0 until rows.length()) {
                 val row = rows.optJSONObject(index) ?: continue
-                if (row.optString("id") != expectedId) continue
+                if (row.optIdString("id") != expectedId) continue
                 when (row.optInt("code")) {
                     301, 401 -> return fail(ProviderPlaybackFailure.SIGN_IN)
                     403 -> return fail(ProviderPlaybackFailure.ACCESS_DENIED)
                     in 500..599 -> return fail(ProviderPlaybackFailure.NETWORK)
                 }
                 if (row.optJSONObject("freeTrialInfo") != null) return fail(ProviderPlaybackFailure.PREVIEW_ONLY)
-                val value = row.optString("url")
-                if (value.isBlank() || value == "null") continue
+                val value = row.optNonNullString("url")
+                if (value.isBlank()) continue
                 val normalized = when {
                     value.startsWith("//") -> "https:$value"
                     value.startsWith("http://") -> "https://" + value.removePrefix("http://")
