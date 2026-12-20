@@ -178,11 +178,28 @@ final class Round6CoreTests: XCTestCase {
         XCTAssertEqual(state.coverJPEGData?.count, PrismLiveActivityAttributes.ContentState.maxCoverJPEGBytes)
         XCTAssertEqual(state.lyricLine, "如果那两个字没有颤抖")
 
-        // Codable round-trip
+        // Codable round-trip (Base64URL eliminates `\/` JSON escaping even for 100% 0xFF bytes)
         let encoded = try JSONEncoder().encode(state)
         XCTAssertLessThanOrEqual(encoded.count, 4_096)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("\\/"))
         let decoded = try JSONDecoder().decode(PrismLiveActivityAttributes.ContentState.self, from: encoded)
         XCTAssertEqual(decoded, state)
+
+        // Base64URL padding round-trip for non-multiple-of-3 byte lengths (remainder 1 and 2)
+        for length in [2_398, 2_399] {
+            let oddBytes = Data((0..<length).map { UInt8(($0 * 37) & 0xFF) })
+            let oddState = PrismLiveActivityAttributes.ContentState(
+                trackTitle: "Odd \(length)",
+                artist: "Artist",
+                isPlaying: true,
+                coverJPEGData: oddBytes,
+                updatedAt: baseTime
+            )
+            let oddEncoded = try JSONEncoder().encode(oddState)
+            XCTAssertLessThanOrEqual(oddEncoded.count, 4_096)
+            let oddDecoded = try JSONDecoder().decode(PrismLiveActivityAttributes.ContentState.self, from: oddEncoded)
+            XCTAssertEqual(oddDecoded.coverJPEGData, oddBytes)
+        }
 
         // Worst-case CJK title/artist/lyric + max 2,400B JPEG MUST encode strictly <= 4,096 bytes (ActivityKit ceiling)
         let worstCaseCJK = PrismLiveActivityAttributes.ContentState(
