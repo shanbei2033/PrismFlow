@@ -239,9 +239,9 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
             Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 defer {
-                    self.lock.lock()
-                    self.inFlightPrefetchKeys.remove(cacheKey)
-                    self.lock.unlock()
+                    self.lock.withLock {
+                        _ = self.inFlightPrefetchKeys.remove(cacheKey)
+                    }
                 }
                 _ = try? await self.prefetchSemaphore.withPermit { [self] () async -> Bool in
                     _ = await self.resolve(track: track, quality: quality)
@@ -864,12 +864,14 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
     ) async -> (OnlinePlaybackResolution?, String, Int?) {
         let routeKey = "\(provider):\(group.name)"
         let matchingSources = group.sources.filter { $0.provider == provider }
+        var outcome = "unavailable"
+        var httpStatus: Int?
 
         for source in matchingSources {
-            if Task.isCancelled { return (nil, "cancelled", nil) }
+            if Task.isCancelled { return (nil, "cancelled", httpStatus) }
             let startedAt = monotonicMillis()
-            var outcome = "invalid-url"
-            var httpStatus: Int?
+            outcome = "invalid-url"
+            httpStatus = nil
 
             do {
                 let rawAudioURL: String?
@@ -969,7 +971,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
             }
         }
 
-        return (nil, "unavailable", nil)
+        return (nil, outcome, httpStatus)
     }
 
     /// Fast 2.0s streaming audio probe using `URLSession.bytes(for:)` + `Range: bytes=0-127`.

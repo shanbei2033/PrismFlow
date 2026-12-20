@@ -401,7 +401,7 @@ final class OnlineAndLxSourceTests: XCTestCase {
 
         // Case 2: Fast pinned VIP miss (< delay returning nil) launches speculative IMMEDIATELY without waiting full delay.
         let startMiss = monotonicMillis()
-        let missWinner = await OnlinePlaybackResolver.racePinnedAndSpeculative(
+        let missWinner: String? = await OnlinePlaybackResolver.racePinnedAndSpeculative(
             delayMs: 500,
             pinned: {
                 try? await Task.sleep(nanoseconds: 15_000_000)

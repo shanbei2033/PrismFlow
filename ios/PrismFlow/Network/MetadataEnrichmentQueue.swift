@@ -273,14 +273,14 @@ public final class MetadataEnrichmentQueue: @unchecked Sendable {
                 uri: coverUri
             )
         }
-        lock.lock()
-        if var existing = tracksById[track.id] {
-            if let a = patch.artist { existing.artist = a }
-            if let al = patch.album { existing.album = al }
-            if let c = patch.coverUri { existing.artworkUri = c }
-            tracksById[track.id] = existing
+        lock.withLock {
+            if var existing = tracksById[track.id] {
+                if let a = patch.artist { existing.artist = a }
+                if let al = patch.album { existing.album = al }
+                if let c = patch.coverUri { existing.artworkUri = c }
+                tracksById[track.id] = existing
+            }
         }
-        lock.unlock()
         patchSubject.send((trackId: track.id, patch: patch))
         onPatchApplied?(track.id, patch)
         if backfilledArtist != nil || backfilledAlbum != nil {
@@ -544,9 +544,7 @@ public final class MetadataEnrichmentQueue: @unchecked Sendable {
         persistTask = Task.detached(priority: .background) { [weak self] in
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard let self, !Task.isCancelled else { return }
-            self.lock.lock()
-            let snapshot = self.pendingPersistedPatches
-            self.lock.unlock()
+            let snapshot = self.lock.withLock { self.pendingPersistedPatches }
             self.repository.writePersistedPatches(snapshot)
         }
         lock.unlock()
