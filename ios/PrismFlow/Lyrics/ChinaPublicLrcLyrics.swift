@@ -224,7 +224,7 @@ public func parseKugouPublicLrcDownloadResponse(data: Data) -> OnlineLyricResult
         return .unavailable(.notFound)
     }
     guard let decodedData = Data(base64Encoded: contentB64, options: .ignoreUnknownCharacters),
-          decodedData.count <= maxLyricBytes else {
+          decodedData.count <= 256 * 1024 else {
         return .unavailable(.invalidResponse)
     }
     let parsed = decodeLocalLyricText(decodedData)

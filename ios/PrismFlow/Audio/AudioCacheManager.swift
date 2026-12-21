@@ -42,9 +42,8 @@ private actor AudioPrecacheCoordinator {
         }
         let task = Task<URL?, Never> {
             await self.acquireSlot()
-            let output = await operation()
-            await self.releaseSlot()
-            return output
+            defer { self.releaseSlot() }
+            return await operation()
         }
         inFlightTasks[key] = task
         let result = await task.value

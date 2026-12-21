@@ -453,7 +453,7 @@ public actor CommunityTtmlHubLyrics {
         } else {
             let trimmed = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             guard !trimmed.isEmpty, !trimmed.contains("..") else { return .unavailable(.invalidResponse) }
-            targetURLString = Self.lunaBeatBaseURL + encodePathSegments(trimmed)
+            targetURLString = Self.lunaBeatBaseURL + Self.encodePathSegments(trimmed)
         }
         guard let url = URL(string: targetURLString),
               let host = url.host?.lowercased(),
@@ -478,7 +478,7 @@ public actor CommunityTtmlHubLyrics {
         }
         let trimmedPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmedPath.isEmpty, !trimmedPath.contains("..") else { return .unavailable(.invalidResponse) }
-        let encodedRel = encodePathSegments(trimmedPath)
+        let encodedRel = Self.encodePathSegments(trimmedPath)
         let credit = OnlineLyricCredit(
             sourceUrl: "https://github.com/Zennmn/am-lyrics",
             contributor: "Zennmn",
@@ -551,7 +551,7 @@ public actor CommunityTtmlHubLyrics {
             }
             let indexURLString = relativePath.lowercased().hasPrefix("https://")
                 ? relativePath
-                : Self.lunaBeatBaseURL + encodePathSegments(relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+                : Self.lunaBeatBaseURL + Self.encodePathSegments(relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
             guard Self.isTrustedTtmlURL(indexURLString),
                   !relativePath.contains(".."),
                   let indexURL = URL(string: indexURLString),
@@ -629,7 +629,7 @@ public actor CommunityTtmlHubLyrics {
         }.value
     }
 
-    private func encodePathSegments(_ path: String) -> String {
+    private static func encodePathSegments(_ path: String) -> String {
         path.split(separator: "/").map { seg in
             urlEncodeQueryComponent(String(seg))
         }.joined(separator: "/")
