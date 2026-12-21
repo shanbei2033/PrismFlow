@@ -41,27 +41,55 @@ class PrismOrganicFieldRasterTest {
 
     @Test fun cachedBroadNoiseMatchesBaselineAcrossTimeLayerBoundary() {
         val colors = mesh()
-        val raster = PrismOrganicFieldRaster(9, 13, 713)
-        val checksums = LongArray(4)
-        for ((index, seconds) in listOf(0f, 6.24f, 6.25f, 6.292f).withIndex()) {
-            var checksum = 1L
-            for (pixel in raster.render(seconds, colors)) checksum = checksum * 31 + pixel
-            checksums[index] = checksum
+        val cached = PrismOrganicFieldRaster(9, 13, 713)
+        val timestamps = listOf(0f, 6.24f, 6.25f, 6.292f)
+        var prevFrame: IntArray? = null
+        for (seconds in timestamps) {
+            val cachedFrame = cached.render(seconds, colors).copyOf()
+            // Fresh raster instance must produce identical pixels at every timestamp across cellZ boundaries.
+            val freshFrame = PrismOrganicFieldRaster(9, 13, 713).render(seconds, colors).copyOf()
+            assertArrayEquals("Mismatch at t=$seconds", freshFrame, cachedFrame)
+            val prev = prevFrame
+            if (seconds == 6.25f && prev != null) {
+                assertTrue(
+                    "Broad noise boundary jump too large across 6.24 -> 6.25",
+                    cachedFrame.indices.maxOf { colorDistance(prev[it], cachedFrame[it]) } <= 8,
+                )
+            }
+            prevFrame = cachedFrame
         }
-        assertArrayEquals(longArrayOf(
-            1712171346578176226L,
-            -2034465118399062389L,
-            8919340534557218187L,
-            837212452703889546L,
-        ), checksums)
+    }
+
+    @Test fun vibrantCoverRetainsRichChromaAndMonochromeStaysNeutral() {
+        val vividMesh = mesh()
+        val raster = PrismOrganicFieldRaster(seed = 713)
+        val vividPixels = raster.render(1.5f, vividMesh)
+        val centerRow = raster.height / 2
+        val centerChroma = (0 until raster.width).map { x ->
+            val p = vividPixels[centerRow * raster.width + x]
+            val r = p shr 16 and 255
+            val g = p shr 8 and 255
+            val b = p and 255
+            maxOf(r, g, b) - minOf(r, g, b)
+        }.average()
+        assertTrue("Expected rich non-gray chroma in center band, got $centerChroma", centerChroma >= 42.0)
+
+        val monoMesh = PrismFlowMesh.sample(96, 96, IntArray(96 * 96) { 0xffb0b0b0.toInt() })
+        val monoPixels = raster.render(1.5f, monoMesh)
+        for (p in monoPixels) {
+            val r = p shr 16 and 255
+            val g = p shr 8 and 255
+            val b = p and 255
+            assertTrue("Monochrome cover must remain neutral", maxOf(r, g, b) - minOf(r, g, b) <= 1)
+        }
     }
 
     @Test fun controlWashLeavesPaletteCenterBrightAndKeepsEdgesDark() {
         assertTrue(organicControlScale(.02f) < organicControlScale(.45f))
         assertTrue(organicControlScale(.97f) < organicControlScale(.45f))
         assertTrue(organicControlScale(.45f) > .99f)
-        assertTrue(organicControlScale(.02f) in .60f.. .63f)
-        assertTrue(organicControlScale(.97f) in .41f.. .43f)
+        assertTrue(organicControlScale(.02f) in .64f.. .68f)
+        assertTrue(organicControlScale(.97f) in .57f.. .59f)
     }
 
     private fun colorDistance(first: Int, second: Int) = maxOf(

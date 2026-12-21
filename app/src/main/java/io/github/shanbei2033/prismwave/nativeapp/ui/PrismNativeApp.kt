@@ -1,7 +1,11 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
+import androidx.core.view.WindowCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
@@ -38,6 +42,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -52,6 +57,8 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.imageLoader
+import coil.memory.MemoryCache
 
 internal val LocalPrismDark = staticCompositionLocalOf { true }
 internal val LocalPrismChinese = staticCompositionLocalOf { true }
@@ -68,7 +75,7 @@ fun PrismNativeApp(
     val dark = when (state.themeMode) {
         PrismThemeMode.Light -> false
         PrismThemeMode.Dark -> true
-        PrismThemeMode.System -> (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_NO
+        PrismThemeMode.System -> (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
     val animateTheme = rememberSystemAnimationsEnabled()
     MaterialTheme(colorScheme = animatedPrismColorScheme(dark, animateTheme)) {
@@ -123,16 +130,29 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     val fullOpen = fullscreen && state.current != null
     val favorite = builtInFavorites(state)
     val dark = LocalPrismDark.current
+    val hostView = LocalView.current
+    DisposableEffect(hostView, dark, fullOpen) {
+        val window = hostView.context.findHostActivity()?.window
+        if (window != null) {
+            WindowCompat.getInsetsController(window, hostView).isAppearanceLightStatusBars = !dark && !fullOpen
+        }
+        onDispose {
+            if (window != null && fullOpen) {
+                WindowCompat.getInsetsController(window, hostView).isAppearanceLightStatusBars = !dark
+            }
+        }
+    }
     val glassScene = rememberPrismGlassScene(state.liquidGlass)
     val glass = glassScene.backdrop
     val density = LocalDensity.current
-    val keyboard = WindowInsets.ime.getBottom(density) > 0
+    val imeInsets = WindowInsets.ime
+    val keyboard by remember(imeInsets, density) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
     val animateMotion = rememberSystemAnimationsEnabled()
     LaunchedEffect(keyboard, state.current?.id) {
         if (keyboard || state.current == null) dockCoverBounds = Rect.Zero
     }
-    val safeDrawing = WindowInsets.safeDrawing
-    val systemBottom = with(density) { safeDrawing.getBottom(this).toDp() }
+    val navInsets = WindowInsets.navigationBars
+    val systemBottom = with(density) { navInsets.getBottom(this).toDp() }
     val navigate: (PrismPage) -> Unit = { target ->
         if (target == PrismPage.Settings && page != PrismPage.Settings && page != PrismPage.OnlineSources && page != PrismPage.Equalizer) settingsReturn = when (page) {
             PrismPage.Home -> PrismPage.Home
@@ -329,13 +349,13 @@ private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, onArtw
                     fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Box(Modifier.size(46.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
             Box(Modifier.size(36.dp).background(chrome.copy(alpha = .14f), CircleShape))
             IconTap(if (state.playing) Glyph.Pause else Glyph.Play,
                 if (state.playing) tr("暂停", "Pause") else tr("播放", "Play"),
-                enabled = track != null, size = 46.dp) { action(PrismAction.TogglePlay) }
+                enabled = track != null, size = 48.dp) { action(PrismAction.TogglePlay) }
         }
-        IconTap(Glyph.Next, tr("下一首", "Next"), enabled = state.canSkipNext, size = 46.dp) { action(PrismAction.Next) }
+        IconTap(Glyph.Next, tr("下一首", "Next"), enabled = state.canSkipNext, size = 48.dp) { action(PrismAction.Next) }
     }
 }
 
@@ -373,6 +393,12 @@ private fun PrismNavigation(page: PrismPage, onSelect: (PrismPage) -> Unit) {
     }
 }
 
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
+
 @Composable
 internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: Dp = 14.dp, variant: Int = 0) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -382,29 +408,36 @@ internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: D
     val localRequest = remember(context, cleanUri, isRemote, cacheRevision) {
         if (cleanUri == null || isRemote) null
         else {
-            val parsed = android.net.Uri.parse(cleanUri)
-            val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let { java.io.File(it) }
-            val stamp = file?.let { "${it.lastModified()}:${it.length()}" } ?: cacheRevision.toString()
+            val isFile = cleanUri.startsWith("file:", ignoreCase = true)
             coil.request.ImageRequest.Builder(context)
                 .data(cleanUri)
-                .memoryCacheKey("prism-art:$cleanUri:$stamp")
-                .diskCachePolicy(if (file != null) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
+                .memoryCacheKey("prism-art:$cleanUri:$cacheRevision")
+                .diskCachePolicy(if (isFile) coil.request.CachePolicy.DISABLED else coil.request.CachePolicy.ENABLED)
                 .build()
         }
     }
-    var loaded by remember(cleanUri, localRequest) { mutableStateOf(false) }
+    var loaded by remember(cleanUri, localRequest) {
+        val memoryHit = cleanUri != null && !isRemote &&
+            context.imageLoader.memoryCache?.get(MemoryCache.Key("prism-art:$cleanUri:$cacheRevision")) != null
+        mutableStateOf(memoryHit)
+    }
     Box(modifier.clip(RoundedCornerShape(radius))) {
-        if (!loaded) AbstractCover(Modifier.matchParentSize(), variant)
-        if (cleanUri != null) {
-            if (isRemote) RemoteArtwork(listOf(cleanUri), Modifier.matchParentSize())
-            else AsyncImage(
-                model = localRequest,
-                contentDescription = null,
-                modifier = Modifier.matchParentSize(),
-                contentScale = ContentScale.Crop,
-                onSuccess = { loaded = true },
-                onError = { loaded = false },
-            )
+        when {
+            cleanUri == null -> AbstractCover(Modifier.matchParentSize(), variant)
+            isRemote -> RemoteArtwork(listOf(cleanUri), Modifier.matchParentSize()) {
+                AbstractCover(Modifier.matchParentSize(), variant)
+            }
+            else -> {
+                if (!loaded) AbstractCover(Modifier.matchParentSize(), variant)
+                AsyncImage(
+                    model = localRequest,
+                    contentDescription = null,
+                    modifier = Modifier.matchParentSize(),
+                    contentScale = ContentScale.Crop,
+                    onSuccess = { loaded = true },
+                    onError = { loaded = false },
+                )
+            }
         }
     }
 }

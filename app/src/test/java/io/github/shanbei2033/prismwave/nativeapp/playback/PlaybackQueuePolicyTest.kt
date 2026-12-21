@@ -118,5 +118,67 @@ class PlaybackQueuePolicyTest {
         assertEquals(PlaybackMode.REPEAT_ONE, PlaybackMode.fromFlags(Player.REPEAT_MODE_ONE, shuffle = false))
     }
 
+    @Test fun mixedForYouContextPreservesAllVirtualOnlineAndLocalSiblingTracks() {
+        val local1 = PlaybackTrack("saf:1", "Local One", "Artist A", "Album A", "content://test/1", durationMs = 210_000L)
+        val online1 = PlaybackTrack(
+            "netease:65528", "十年", "陈奕迅", "黑白灰",
+            virtualOnlineUri("netease:65528", "netease", "65528"), durationMs = 205_000L,
+        )
+        val editorial1 = PlaybackTrack(
+            "editorial:today:0", "Trending Song", "Artist B", "Album B",
+            virtualOnlineUri("editorial:today:0"), durationMs = 195_000L,
+        )
+        val local2 = PlaybackTrack("saf:2", "Local Two", "Artist C", "Album C", "content://test/2", durationMs = 180_000L)
+        val online2 = PlaybackTrack(
+            "qq:001OyHbk2MSIi4", "演员", "薛之谦", "绅士",
+            virtualOnlineUri("qq:001OyHbk2MSIi4", "qq", "001OyHbk2MSIi4"), durationMs = 261_000L,
+        )
+        val all = listOf(local1, online1, editorial1, local2, online2)
+        val byId = all.associateBy(PlaybackTrack::id)
+
+        assertTrue(online1.isVirtualOnline)
+        assertTrue(editorial1.isVirtualOnline)
+        assertFalse(local1.isVirtualOnline)
+        assertEquals("netease:65528", extractVirtualOnlineTrackId(online1.uri))
+        assertEquals("editorial:today:0", extractVirtualOnlineTrackId(editorial1.uri))
+
+        // Tapping local1 MUST keep all 4 upcoming online + local tracks in Up Next!
+        val fromLocal = contextPlaybackQueue(all.map(PlaybackTrack::id), local1.id, byId::get) { true }!!
+        assertEquals(5, fromLocal.tracks.size)
+        assertEquals(0, fromLocal.startIndex)
+        assertEquals(listOf("saf:1", "netease:65528", "editorial:today:0", "saf:2", "qq:001OyHbk2MSIi4"), fromLocal.tracks.map(PlaybackTrack::id))
+
+        // Tapping middle online track preserves BOTH previous and upcoming tracks!
+        val fromMiddle = contextPlaybackQueue(all.map(PlaybackTrack::id), editorial1.id, byId::get) { true }!!
+        assertEquals(5, fromMiddle.tracks.size)
+        assertEquals(2, fromMiddle.startIndex)
+        assertEquals(1, distinctQueueNeighbor(fromMiddle.startIndex, 1, fromMiddle.tracks.size))
+        assertEquals(3, distinctQueueNeighbor(fromMiddle.startIndex, 3, fromMiddle.tracks.size))
+
+        // Local resume snapshot still excludes virtual online:// tracks safely!
+        val snap = snapshotLocalQueue(all, currentIndex = 0, positionMs = 5_000L, shuffle = false, repeatMode = Player.REPEAT_MODE_OFF)
+        assertEquals(listOf("saf:1", "saf:2"), snap.tracks.map(PlaybackTrack::id))
+
+        // OnlineMediaResolverBridge remembers per-stream Referer headers cleanly
+        OnlineMediaResolverBridge.clearHeaders()
+        OnlineMediaResolverBridge.rememberHeaders("https://m7.music.126.net/song.mp3", mapOf("Referer" to "https://music.163.com/"))
+        assertEquals(mapOf("Referer" to "https://music.163.com/"), OnlineMediaResolverBridge.headersFor("https://m7.music.126.net/song.mp3"))
+
+        // OnlineQueueCatalogRegistry uses LRU eviction (retains recently accessed Up Next tracks past 512)
+        io.github.shanbei2033.prismwave.nativeapp.OnlineQueueCatalogRegistry.clearForTests()
+        val pinned = io.github.shanbei2033.prismwave.nativeapp.catalog.CatalogTrack("pinned:0", "Pinned", "Artist", "", 200_000L, provider = "netease", providerTrackId = "1")
+        io.github.shanbei2033.prismwave.nativeapp.OnlineQueueCatalogRegistry.remember(pinned)
+        for (i in 1..600) {
+            // Re-touch pinned mid-way so LRU keeps it while evicting cold entries
+            if (i == 400) assertNotNull(io.github.shanbei2033.prismwave.nativeapp.OnlineQueueCatalogRegistry.get("pinned:0"))
+            io.github.shanbei2033.prismwave.nativeapp.OnlineQueueCatalogRegistry.remember(
+                io.github.shanbei2033.prismwave.nativeapp.catalog.CatalogTrack("cold:$i", "Song $i", "Artist", "", 180_000L),
+            )
+        }
+        assertNotNull("LRU must retain recently accessed Up Next track", io.github.shanbei2033.prismwave.nativeapp.OnlineQueueCatalogRegistry.get("pinned:0"))
+        assertNull("LRU must evict oldest cold entry", io.github.shanbei2033.prismwave.nativeapp.OnlineQueueCatalogRegistry.get("cold:1"))
+        io.github.shanbei2033.prismwave.nativeapp.OnlineQueueCatalogRegistry.clearForTests()
+    }
+
     private fun track(id: String) = PlaybackTrack(id, id, "Example artist", "Example album", "content://test/$id")
 }

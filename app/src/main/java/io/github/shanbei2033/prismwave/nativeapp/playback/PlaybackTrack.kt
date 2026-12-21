@@ -5,6 +5,10 @@ import android.os.Bundle
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.Locale
 
 data class PlaybackTrack(
     val id: String,
@@ -31,7 +35,8 @@ data class PlaybackUiState(
     val connected: Boolean = false,
     val canSeek: Boolean = false,
     val canSkipPrevious: Boolean = false,
-    val canSkipNext: Boolean = false
+    val canSkipNext: Boolean = false,
+    val nextMediaItemIndex: Int = -1,
 ) {
     val currentTrack: PlaybackTrack? get() = queue.getOrNull(currentIndex)
     val mode: PlaybackMode
@@ -43,10 +48,85 @@ data class PlaybackUiState(
 }
 
 private const val DurationMetadataKey = "io.github.shanbei2033.prismwave.nativeapp.duration_ms"
+internal const val VIRTUAL_ONLINE_SCHEME = "online"
+
+internal fun isVirtualOnlineUri(uri: String?): Boolean =
+    uri?.startsWith("$VIRTUAL_ONLINE_SCHEME://", ignoreCase = true) == true
+
+internal val PlaybackTrack.isVirtualOnline: Boolean
+    get() = isVirtualOnlineUri(uri)
+
+internal fun virtualOnlineUri(
+    trackId: String,
+    provider: String? = null,
+    providerTrackId: String? = null,
+): String {
+    val safeHost = provider?.trim()?.lowercase(Locale.ROOT)
+        ?.takeIf { it.matches(Regex("[a-z0-9-]+")) }
+        ?: "resolve"
+    val safeSegment = providerTrackId?.trim()?.takeIf(String::isNotBlank)
+        ?.let { URLEncoder.encode(it, "UTF-8") }
+        ?: "track"
+    val encodedId = URLEncoder.encode(trackId, "UTF-8")
+    return "$VIRTUAL_ONLINE_SCHEME://$safeHost/$safeSegment?tid=$encodedId"
+}
+
+internal fun extractVirtualOnlineTrackId(uriString: String): String? {
+    val parsed = runCatching { URI(uriString) }.getOrNull() ?: return null
+    if (!parsed.scheme.equals(VIRTUAL_ONLINE_SCHEME, ignoreCase = true)) return null
+    val query = parsed.rawQuery ?: return null
+    for (pair in query.split('&')) {
+        val eq = pair.indexOf('=')
+        if (eq > 0 && pair.substring(0, eq) == "tid") {
+            return runCatching { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }.getOrNull()
+                ?.takeIf(String::isNotBlank)
+        }
+    }
+    return null
+}
+
+internal data class ResolvedOnlineMedia(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+)
+
+/**
+ * Process-wide bridge allowing Media3's [NativeAudioCache] DataSource to transparently resolve
+ * queued `online://` tracks on-demand (on skip, Up Next tap, auto-advance, or lock-screen Next).
+ */
+internal object OnlineMediaResolverBridge {
+    private val streamHeaders = object : LinkedHashMap<String, Map<String, String>>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean = size > 256
+    }
+
+    @Volatile
+    var resolver: (suspend (trackId: String, virtualUri: String) -> ResolvedOnlineMedia?)? = null
+
+    fun rememberHeaders(url: String, headers: Map<String, String>) {
+        if (url.isBlank() || headers.isEmpty()) return
+        synchronized(streamHeaders) {
+            streamHeaders[url] = LinkedHashMap(headers)
+        }
+    }
+
+    fun headersFor(url: String): Map<String, String> = synchronized(streamHeaders) {
+        streamHeaders[url]?.let(::LinkedHashMap) ?: emptyMap()
+    }
+
+    fun clearHeaders() {
+        synchronized(streamHeaders) { streamHeaders.clear() }
+    }
+
+    suspend fun resolve(trackId: String, virtualUri: String): ResolvedOnlineMedia? =
+        resolver?.invoke(trackId, virtualUri)?.also { resolved ->
+            rememberHeaders(resolved.url, resolved.headers)
+        }
+}
 
 internal fun isSupportedMediaUri(uri: Uri): Boolean = when (uri.scheme) {
     "content" -> !uri.authority.isNullOrBlank()
     "https" -> !uri.host.isNullOrBlank() && uri.userInfo == null
+    VIRTUAL_ONLINE_SCHEME -> !uri.host.isNullOrBlank()
     else -> false
 }
 
@@ -57,7 +137,9 @@ internal fun PlaybackTrack.toMediaItem(): MediaItem {
         .setAlbumTitle(album)
         .setExtras(Bundle().apply { putLong(DurationMetadataKey, durationMs.coerceAtLeast(0L)) })
         .apply {
-            artworkUri?.let(Uri::parse)?.takeIf(::isSupportedMediaUri)?.let { setArtworkUri(it) }
+            artworkUri?.let(Uri::parse)
+                ?.takeIf { !it.scheme.equals(VIRTUAL_ONLINE_SCHEME, ignoreCase = true) && isSupportedMediaUri(it) }
+                ?.let { setArtworkUri(it) }
         }
         .build()
     return MediaItem.Builder().setMediaId(id).setUri(uri).setMediaMetadata(metadata).build()

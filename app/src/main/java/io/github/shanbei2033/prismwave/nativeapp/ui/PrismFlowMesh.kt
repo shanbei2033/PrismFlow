@@ -65,8 +65,8 @@ internal class PrismFlowMesh private constructor(val rgb: FloatArray) {
                 val l = (hi + lo) * .5f
                 val d = hi - lo
                 val s = if (d == 0f) 0f else d / (1f - abs(2f * l - 1f))
-                val newS = if (s < .08f || l < .04f || l > .96f) 0f else minOf(.88f, s * 1.25f)
-                val newL = (.16f + l * .7f).coerceIn(.18f, .65f)
+                val newS = if (s < .08f || l < .04f || l > .96f) 0f else minOf(.94f, maxOf(s * 1.38f, s + .16f))
+                val newL = (.18f + l * .68f).coerceIn(.20f, .66f)
                 val scale = if (d == 0f) 0f else (1f - abs(2f * newL - 1f)) * newS / d
                 bins[j] = ((newL + (r - l) * scale) * 255f).roundToInt().toFloat()
                 bins[j + 1] = ((newL + (g - l) * scale) * 255f).roundToInt().toFloat()
@@ -91,7 +91,7 @@ internal class PrismFlowMesh private constructor(val rgb: FloatArray) {
                     }
                     val chroma = maxOf(r, g, b) - minOf(r, g, b)
                     val weight = local[region * BINS + i] + counts[i] * .06f
-                    val score = sqrt(weight) * (.075f + distance) * (1f + chroma / 145f)
+                    val score = sqrt(weight) * (.075f + distance) * (1f + chroma / 110f)
                     if (score > bestScore) { bestScore = score; pick = j }
                 }
                 if (pick >= 0) bins.copyInto(result, region * 3, pick, pick + 3)

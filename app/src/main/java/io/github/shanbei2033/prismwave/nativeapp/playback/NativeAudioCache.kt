@@ -9,6 +9,7 @@ import androidx.media3.datasource.DataSink
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSink
@@ -19,10 +20,14 @@ import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.SimpleCache
 import java.io.File
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class OnlineAudioClearResult(val freedBytes: Long, val pendingActiveTracks: Int)
 
@@ -46,7 +51,11 @@ object NativeAudioCache {
 
     fun dataSourceFactory(context: Context): DataSource.Factory {
         val app = context.applicationContext
-        val upstream = DefaultDataSource.Factory(app)
+        val httpUpstream = DefaultHttpDataSource.Factory()
+            .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(12_000)
+        val upstream = DefaultDataSource.Factory(app, httpUpstream)
         return DataSource.Factory { AudioSource(app, upstream) }
     }
 
@@ -179,30 +188,67 @@ object NativeAudioCache {
         }
 
         override fun open(spec: DataSpec): Long {
-            val uri = spec.uri
+            val baseSpec = if (spec.uri.scheme.equals(VIRTUAL_ONLINE_SCHEME, ignoreCase = true)) {
+                val virtualUri = spec.uri.toString()
+                val trackId = extractVirtualOnlineTrackId(virtualUri)
+                    ?: spec.uri.lastPathSegment.orEmpty()
+                val resolved = try {
+                    runBlocking {
+                        withTimeoutOrNull(14_000L) {
+                            OnlineMediaResolverBridge.resolve(trackId, virtualUri)
+                        }
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw InterruptedIOException("Online stream resolution interrupted")
+                } ?: throw IOException("Online stream unavailable for $trackId")
+                val targetUri = Uri.parse(resolved.url)
+                if (targetUri.scheme.equals(VIRTUAL_ONLINE_SCHEME, ignoreCase = true) ||
+                    !isSupportedMediaUri(targetUri)
+                ) {
+                    throw IOException("Unsupported resolved stream URI")
+                }
+                val mergedHeaders = if (resolved.headers.isEmpty()) spec.httpRequestHeaders
+                    else LinkedHashMap(spec.httpRequestHeaders).apply { putAll(resolved.headers) }
+                spec.buildUpon()
+                    .setUri(targetUri)
+                    .setHttpRequestHeaders(mergedHeaders)
+                    .build()
+            } else {
+                spec
+            }
+            val effectiveSpec = if (baseSpec.uri.scheme.equals("https", ignoreCase = true)) {
+                val extraHeaders = OnlineMediaResolverBridge.headersFor(baseSpec.uri.toString())
+                if (extraHeaders.isEmpty()) baseSpec
+                else {
+                    val merged = LinkedHashMap(extraHeaders).apply { putAll(baseSpec.httpRequestHeaders) }
+                    baseSpec.buildUpon().setHttpRequestHeaders(merged).build()
+                }
+            } else baseSpec
+            val uri = effectiveSpec.uri
             val path = uri.path.orEmpty().lowercase()
             val isPlaylist = path.endsWith(".m3u8") || path.endsWith(".m3u") ||
                 path.endsWith(".mpd") || path.contains(".ism/")
-            val explicitlyAuthenticated = spec.httpRequestHeaders.keys.any {
+            val explicitlyAuthenticated = effectiveSpec.httpRequestHeaders.keys.any {
                 it.equals("Authorization", ignoreCase = true) || it.equals("Cookie", ignoreCase = true)
             }
             val canCache = uri.scheme == "https" && isSupportedMediaUri(uri) && !isPlaylist &&
-                spec.httpMethod == DataSpec.HTTP_METHOD_GET &&
-                !spec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP) && !explicitlyAuthenticated
+                effectiveSpec.httpMethod == DataSpec.HTTP_METHOD_GET &&
+                !effectiveSpec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP) && !explicitlyAuthenticated
             val holder = if (canCache) runCatching {
                 getHolder(context).also { it.cache.checkInitialization() }
             }.getOrNull() else null
             val request: DataSpec
             if (holder != null) {
-                val key = hashedAudioCacheKey(spec.key ?: uri.toString())
+                val key = hashedAudioCacheKey(effectiveSpec.key ?: uri.toString())
                 cache = holder
                 openedKey = key
                 holder.leases.acquire(key)
-                request = spec.buildUpon().setKey(key)
-                    .setFlags(spec.flags or DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
+                request = effectiveSpec.buildUpon().setKey(key)
+                    .setFlags(effectiveSpec.flags or DataSpec.FLAG_ALLOW_CACHE_FRAGMENTATION)
                     .build()
             } else {
-                request = spec
+                request = effectiveSpec
             }
             return try {
                 val selected = holder?.source(upstream) ?: upstream.createDataSource()

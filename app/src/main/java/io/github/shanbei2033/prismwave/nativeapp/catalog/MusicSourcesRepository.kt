@@ -128,7 +128,7 @@ internal val BuiltInSourceGroups: List<SourceGroup> = listOf(
             MusicSource(
                 name = "NetEase Direct",
                 provider = "netease",
-                url = "https://music.163.com/api/song/enhance/player/url?id={id}&ids=[{id}]&br=320000",
+                url = "https://music.163.com/api/song/enhance/player/url?id={id}&ids=%5B{id}%5D&br=320000",
                 urlPath = "data.0.url",
             ),
         ),
@@ -793,7 +793,7 @@ internal class MusicSourcesRepository(
     }
 }
 
-/** Rejects NetEase 30s VIP trial clips via `freeTrialInfo` or truncated `time` duration. */
+/** Rejects NetEase 30s VIP trial clips via `freeTrialInfo`, `freeTrialPrivilege`, or truncated `time` duration. */
 internal fun isNetEaseVipTrialResponse(root: JSONObject, trackDurationMs: Long): Boolean {
     val dataArr = root.optJSONArray("data") ?: return false
     val first = dataArr.optJSONObject(0) ?: return false
@@ -806,18 +806,22 @@ internal fun isNetEaseVipTrialResponse(root: JSONObject, trackDurationMs: Long):
     val returnedMs = first.optLong("time", 0L)
     if (returnedMs > 0L) {
         if (trackDurationMs >= 90_000L && returnedMs <= 45_000L) return true
-        if (trackDurationMs == 0L && returnedMs <= 35_000L) return true
+        if (trackDurationMs == 0L && returnedMs <= 45_000L) return true
+        val fee = first.optInt("fee", 0)
+        val payed = first.optInt("payed", -1)
+        val hasTrialPriv = !first.isNull("freeTrialPrivilege") && first.optJSONObject("freeTrialPrivilege") != null
+        if (hasTrialPriv && fee == 1 && payed == 0 && returnedMs <= 60_000L) return true
     }
     return false
 }
 
-/** Rejects truncated / 30s VIP trial streams (< 520 KB for full songs or unknown duration, or < 4 KB/s). */
+/** Rejects truncated / 30s VIP trial streams (< 520 KB floor when duration unknown, or < 8.5 KB/s for known full songs). */
 internal fun isShortVipTrialProbe(contentSize: Long?, trackDurationMs: Long): Boolean {
     val size = contentSize ?: return false
     if (size <= 0L) return false
     if (size < 520_000L && (trackDurationMs == 0L || trackDurationMs >= 90_000L)) return true
     val durationSec = trackDurationMs / 1000.0
-    return durationSec > 0.0 && size < (durationSec * 4_000.0).toLong()
+    return durationSec >= 60.0 && size < (durationSec * 8_500.0).toLong()
 }
 
 internal fun providerPlaybackHeaders(provider: String?): Map<String, String> = when (provider?.lowercase(Locale.ROOT)) {

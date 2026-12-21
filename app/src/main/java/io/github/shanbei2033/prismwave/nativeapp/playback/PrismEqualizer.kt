@@ -171,6 +171,9 @@ internal class PrismEqualizerStore(
                 it.name.equals(trimmed.name, ignoreCase = true)
             }
             if (exists) throw IllegalArgumentException("名称已存在，请换一个名称。")
+            if (current.saved.size >= MAX_SAVED_PRESETS) {
+                throw IllegalArgumentException("最多可保存 $MAX_SAVED_PRESETS 个自定义预设。")
+            }
             current.copy(saved = current.saved + trimmed, gains = trimmed.gains)
         }
     }
@@ -190,7 +193,8 @@ internal class PrismEqualizerStore(
                 current.copy(enabled = true, gains = parsed.gains)
             } else {
                 val filtered = current.saved.filterNot { it.name.equals(parsed.name, ignoreCase = true) }
-                current.copy(enabled = true, gains = parsed.gains, saved = filtered + parsed)
+                val capped = if (filtered.size >= MAX_SAVED_PRESETS) filtered.drop(filtered.size - MAX_SAVED_PRESETS + 1) else filtered
+                current.copy(enabled = true, gains = parsed.gains, saved = capped + parsed)
             }
         }
         return parsed to updated
@@ -268,5 +272,14 @@ internal class PrismEqualizerStore(
 
     companion object {
         const val FILE_NAME = "equalizer-v1.json"
+        const val MAX_SAVED_PRESETS = 64
+
+        @Volatile
+        private var sharedInstance: PrismEqualizerStore? = null
+
+        fun shared(context: Context): PrismEqualizerStore =
+            sharedInstance ?: synchronized(this) {
+                sharedInstance ?: PrismEqualizerStore(context.applicationContext).also { sharedInstance = it }
+            }
     }
 }

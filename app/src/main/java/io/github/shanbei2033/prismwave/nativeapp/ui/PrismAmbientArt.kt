@@ -126,7 +126,7 @@ internal fun PrismSwatch.color() = Color.hsl(hue, saturation, lightness)
 internal fun prismAmbientSurfaceColor(mesh: PrismFlowMesh): Color {
     // Lower centre of the actual field, not the app's theme color.
     val colors = mesh.rgb
-    return lerp(Color(0xFF111114), Color(colors[12] / 255f, colors[13] / 255f, colors[14] / 255f), .48f)
+    return lerp(Color(0xFF111114), Color(colors[12] / 255f, colors[13] / 255f, colors[14] / 255f), .68f)
 }
 
 @Composable

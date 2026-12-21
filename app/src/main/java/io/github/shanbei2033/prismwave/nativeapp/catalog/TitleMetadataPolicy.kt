@@ -311,10 +311,14 @@ internal fun hasExactMetadataCandidate(
         titleOk && (safeArtist == null || artistMatchScore(safeArtist, it.artist) != null)
     }
 }
+private val normalizeTrackDashSpaceRegex = Regex("""[\s\p{Pd}]+""")
+private val normalizeTrackPunctRegex = Regex("""[\p{Punct}\p{P}&&[^+&]]""")
+private val normalizeTrackWhitespaceRegex = Regex("\\s+")
+
 internal fun normalizeTrackTag(value: String): String =
     foldChineseToSimplified(Normalizer.normalize(value.trim(), Normalizer.Form.NFKC))
-        .lowercase(Locale.ROOT).replace(Regex("""[\s\p{Pd}]+"""), " ")
-        .replace(Regex("""[\p{Punct}\p{P}&&[^+&]]"""), "").trim().replace(Regex("\\s+"), " ")
+        .lowercase(Locale.ROOT).replace(normalizeTrackDashSpaceRegex, " ")
+        .replace(normalizeTrackPunctRegex, "").trim().replace(normalizeTrackWhitespaceRegex, " ")
 
 private data class RankedMatch(val hit: TrackMetadataCandidate, val value: Int)
 internal fun matchingTracks(

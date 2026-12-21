@@ -1,6 +1,9 @@
 package io.github.shanbei2033.prismwave.nativeapp.catalog
 
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -366,9 +369,65 @@ class OnlinePlaybackAndSourcesTest {
         )
         assertFalse(isNetEaseVipTrialResponse(fullJson, trackDurationMs = 205_000L))
 
-        // Probe size floor rejects 30s VIP clips (< 520 KB) even when trackDurationMs == 0
+        // Probe size floor rejects 30s VIP clips (< 520 KB unknown duration, AND 1.2 MB 320k 30s clip on 4-min song!)
         assertTrue(isShortVipTrialProbe(contentSize = 480_000L, trackDurationMs = 0L))
         assertTrue(isShortVipTrialProbe(contentSize = 480_000L, trackDurationMs = 240_000L))
+        assertTrue(isShortVipTrialProbe(contentSize = 1_200_000L, trackDurationMs = 240_000L))
         assertFalse(isShortVipTrialProbe(contentSize = 4_200_000L, trackDurationMs = 240_000L))
+
+        // GDStudio br + size trial rejection (both KB and bytes units)
+        assertNull(parseGdStudioUrl("""{"url":"https://m7.music.126.net/trial320.mp3","br":320,"size":1200}"""))
+        assertNull(parseGdStudioUrl("""{"url":"https://m7.music.126.net/trial320b.mp3","br":320,"size":1200000}"""))
+        assertEquals(
+            "https://m7.music.126.net/full320.mp3",
+            parseGdStudioUrl("""{"url":"https://m7.music.126.net/full320.mp3","br":320,"size":9600}"""),
+        )
+        // Hi-Res >= 50 MB FLAC reported in KB (55,000 KB ~= 55 MB) MUST NOT be rejected as VIP trial!
+        assertEquals(
+            "https://m7.music.126.net/hires_flac.flac",
+            parseGdStudioUrl("""{"url":"https://m7.music.126.net/hires_flac.flac","br":999,"size":55000}"""),
+        )
+
+        // NetEase freeTrialPrivilege + fee=1, payed=0, time<=60s rejected
+        val privTrial = org.json.JSONObject(
+            """{"data":[{"id":1,"url":"https://m7.music.126.net/t.mp3","time":45000,"fee":1,"payed":0,"freeTrialPrivilege":{"resConsumable":true}}]}""",
+        )
+        assertTrue(isNetEaseVipTrialResponse(privTrial, trackDurationMs = 0L))
+    }
+
+    @Test fun onlinePlaybackResolverRecoversWhenForeignPrefetchIsCancelled() = runBlocking {
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val calls = java.util.concurrent.atomic.AtomicInteger(0)
+        val gdApi = GdStudioApi { url ->
+            if (url.contains("types=url")) {
+                val n = calls.incrementAndGet()
+                if (n == 1) {
+                    started.complete(Unit)
+                    kotlinx.coroutines.delay(5_000L)
+                }
+                PublicSearchResponse(200, """{"url":"https://m7.music.126.net/recovered.mp3"}""")
+            } else PublicSearchResponse(404, "")
+        }
+        val repo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { PublicSearchResponse(404, "") },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mpeg", 4_500_000L, 64) },
+        )
+        val resolver = OnlinePlaybackResolver(sources = repo, gdStudio = gdApi)
+        val track = CatalogTrack("netease:65528", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "netease", providerTrackId = "65528")
+
+        val prefetchJob = launch(Dispatchers.Default) {
+            resolver.resolve(track)
+        }
+        started.await()
+        val userDeferred = async(Dispatchers.Default) {
+            resolver.resolve(track)
+        }
+        kotlinx.coroutines.delay(40L)
+        prefetchJob.cancel()
+        val result = userDeferred.await()
+        assertNotNull(result)
+        assertEquals("https://m7.music.126.net/recovered.mp3", result!!.playbackUrl)
     }
 }

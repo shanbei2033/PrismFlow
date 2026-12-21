@@ -320,9 +320,9 @@ internal object LxSourceEngine {
     internal val defaultHttpClient = LxHttpClient { req ->
         val uri = runCatching { URI(req.url) }.getOrNull() ?: return@LxHttpClient null
         val host = uri.host ?: return@LxHttpClient null
-        // Verify public DNS resolution (blocks SSRF against loopback/LAN/private IPs).
+        // Verify EVERY resolved IP is public (blocks dual-record DNS rebinding SSRF against loopback/LAN).
         val resolved = runCatching { InetAddress.getAllByName(host) }.getOrNull() ?: return@LxHttpClient null
-        if (resolved.none(::isPublicIpAddress)) return@LxHttpClient null
+        if (resolved.isEmpty() || !resolved.all(::isPublicIpAddress)) return@LxHttpClient null
 
         val conn = URL(req.url).openConnection() as HttpsURLConnection
         try {

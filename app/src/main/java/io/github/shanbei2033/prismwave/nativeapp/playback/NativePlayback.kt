@@ -304,6 +304,29 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
             it.moveMediaItem(from, to)
     }
 
+    /**
+     * Upgrades a queued virtual `online://` track in-place once background prefetch resolves its
+     * HTTPS stream URL, without interrupting the currently playing item.
+     */
+    fun updateQueuedTrack(track: PlaybackTrack) = command { player ->
+        if (NativeStation.state.value.active) return@command
+        if (!isSupportedMediaUri(Uri.parse(track.uri))) return@command
+        knownTracks[track.id] = track
+        val currentIdx = player.currentMediaItemIndex
+        var changed = false
+        for (i in 0 until player.mediaItemCount) {
+            if (i == currentIdx) continue
+            val existing = player.getMediaItemAt(i)
+            if (existing.mediaId == track.id &&
+                isVirtualOnlineUri(existing.localConfiguration?.uri?.toString())
+            ) {
+                player.replaceMediaItem(i, track.toMediaItem())
+                changed = true
+            }
+        }
+        if (changed) publish(rebuildQueue = true)
+    }
+
     fun stop() = command { player ->
         if (NativeStation.state.value.active) {
             NativeStation.controller?.stop()
@@ -360,7 +383,8 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
             connected = true,
             canSeek = player.isCurrentMediaItemSeekable,
             canSkipPrevious = previousTarget(player) != null,
-            canSkipNext = nextTarget(player) != null
+            canSkipNext = nextTarget(player) != null,
+            nextMediaItemIndex = nextTarget(player) ?: -1,
         )
     }
 

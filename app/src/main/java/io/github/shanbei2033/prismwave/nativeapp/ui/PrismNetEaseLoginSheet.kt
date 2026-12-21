@@ -157,7 +157,7 @@ internal fun NetEaseAccountSettingsCard(
                 FilledTonalButton(
                     onClick = { action(PrismAction.RefreshNetEaseAccount) },
                     enabled = !account.refreshing,
-                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                 ) {
                     if (account.refreshing) {
@@ -172,7 +172,7 @@ internal fun NetEaseAccountSettingsCard(
                 }
                 OutlinedButton(
                     onClick = { confirmSignOut = true },
-                    modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) {
@@ -238,6 +238,7 @@ internal fun PrismNetEaseLoginSheet(
     val context = LocalContext.current
     val latestAction by rememberUpdatedState(action)
     val latestDismiss by rememberUpdatedState(dismiss)
+    val latestAuthenticated by rememberUpdatedState(account.isAuthenticated)
     val isChinese = LocalPrismChinese.current
 
     // Auto-dismiss as soon as authentication succeeds.
@@ -249,28 +250,34 @@ internal fun PrismNetEaseLoginSheet(
 
     // Start/stop QR polling cleanly on tab changes.
     LaunchedEffect(selectedTab) {
-        if (selectedTab == 0 && !account.isAuthenticated) {
+        if (selectedTab == 0 && !latestAuthenticated) {
             latestAction(PrismAction.StartNetEaseQrLogin)
         } else if (selectedTab == 1) {
             latestAction(PrismAction.CancelNetEaseQrLogin)
         }
     }
 
-    // Always stop QR polling when the sheet leaves composition.
+    // Always stop QR polling when the sheet leaves composition (unless authenticated).
     DisposableEffect(Unit) {
         onDispose {
-            if (!account.isAuthenticated) {
+            if (!latestAuthenticated) {
                 latestAction(PrismAction.CancelNetEaseQrLogin)
             }
         }
     }
 
-    // Render crisp QR bitmap off the main thread whenever qrUrl updates.
+    // Render crisp QR bitmap off the main thread whenever qrUrl updates; retain last bitmap for Expired dim state.
+    var lastQrBitmap by remember { mutableStateOf<Bitmap?>(null) }
     val qrBitmap by produceState<Bitmap?>(initialValue = null, key1 = account.qrUrl) {
         val url = account.qrUrl?.takeIf { it.isNotBlank() }
-        value = if (url == null) null else withContext(Dispatchers.Default) {
+        val rendered = if (url == null) null else withContext(Dispatchers.Default) {
             PrismQrCodeEncoder.renderBitmap(url, targetSizePx = 560, quietZoneModules = 4)
         }
+        if (rendered != null) lastQrBitmap = rendered
+        value = rendered
+    }
+    LaunchedEffect(account.status) {
+        if (account.status == NetEaseAccountStatus.SignedOut) lastQrBitmap = null
     }
 
     PrismSimpleSheet(
@@ -331,6 +338,7 @@ internal fun PrismNetEaseLoginSheet(
                     Box(
                         Modifier
                             .weight(1f)
+                            .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(11.dp))
                             .background(if (active) MaterialTheme.colorScheme.surface else Color.Transparent)
                             .clickable(role = Role.Tab) { selectedTab = tabIdx }
@@ -361,8 +369,9 @@ internal fun PrismNetEaseLoginSheet(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     val expired = account.status == NetEaseAccountStatus.Expired
+                    val displayBitmap = qrBitmap ?: if (expired) lastQrBitmap else null
                     val loading = account.status == NetEaseAccountStatus.QrLoading ||
-                        (qrBitmap == null && account.status != NetEaseAccountStatus.Error && !expired)
+                        (displayBitmap == null && account.status != NetEaseAccountStatus.Error && !expired)
                     Box(
                         Modifier
                             .size(220.dp)
@@ -373,10 +382,9 @@ internal fun PrismNetEaseLoginSheet(
                         contentAlignment = Alignment.Center,
                     ) {
                         when {
-                            qrBitmap != null -> {
-                                val bmp = qrBitmap!!
+                            displayBitmap != null -> {
                                 Image(
-                                    bitmap = remember(bmp) { bmp.asImageBitmap() },
+                                    bitmap = remember(displayBitmap) { displayBitmap.asImageBitmap() },
                                     contentDescription = tr("网易云音乐登录二维码", "NetEase login QR code"),
                                     modifier = Modifier
                                         .fillMaxSize()
@@ -393,7 +401,7 @@ internal fun PrismNetEaseLoginSheet(
                                     color = MaterialTheme.colorScheme.primary,
                                 )
                             }
-                            else -> {
+                            !expired -> {
                                 Column(
                                     Modifier.padding(16.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -461,7 +469,7 @@ internal fun PrismNetEaseLoginSheet(
                     FilledTonalButton(
                         onClick = { action(PrismAction.StartNetEaseQrLogin) },
                         enabled = account.status != NetEaseAccountStatus.QrLoading,
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp).testTag("prism_netease_qr_refresh"),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp).testTag("prism_netease_qr_refresh"),
                         shape = RoundedCornerShape(14.dp),
                     ) {
                         PrismGlyph(Glyph.Refresh, Modifier.size(16.dp), MaterialTheme.colorScheme.onSecondaryContainer)
@@ -492,8 +500,10 @@ internal fun PrismNetEaseLoginSheet(
                         )
                         TextButton(
                             onClick = {
-                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                val pasted = clipboard?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                                val pasted = runCatching {
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                                }.getOrNull()
                                 if (!pasted.isNullOrEmpty()) cookieInput = pasted
                             },
                         ) {

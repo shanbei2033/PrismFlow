@@ -1,15 +1,17 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.TweenSpec
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 
 internal const val PRISM_THEME_TRANSITION_MS = 360
 
@@ -71,64 +73,79 @@ internal fun prismThemeTransitionDurationMs(animationsEnabled: Boolean): Int =
 internal fun prismThemeColorSpec(animationsEnabled: Boolean): TweenSpec<Color> =
     tween(durationMillis = prismThemeTransitionDurationMs(animationsEnabled), easing = FastOutSlowInEasing)
 
+internal fun lerpPrismColorScheme(start: ColorScheme, stop: ColorScheme, fraction: Float): ColorScheme {
+    val t = fraction.coerceIn(0f, 1f)
+    if (t <= 0f) return start
+    if (t >= 1f) return stop
+    return start.copy(
+        primary = lerp(start.primary, stop.primary, t),
+        onPrimary = lerp(start.onPrimary, stop.onPrimary, t),
+        primaryContainer = lerp(start.primaryContainer, stop.primaryContainer, t),
+        onPrimaryContainer = lerp(start.onPrimaryContainer, stop.onPrimaryContainer, t),
+        inversePrimary = lerp(start.inversePrimary, stop.inversePrimary, t),
+        secondary = lerp(start.secondary, stop.secondary, t),
+        onSecondary = lerp(start.onSecondary, stop.onSecondary, t),
+        secondaryContainer = lerp(start.secondaryContainer, stop.secondaryContainer, t),
+        onSecondaryContainer = lerp(start.onSecondaryContainer, stop.onSecondaryContainer, t),
+        tertiary = lerp(start.tertiary, stop.tertiary, t),
+        onTertiary = lerp(start.onTertiary, stop.onTertiary, t),
+        tertiaryContainer = lerp(start.tertiaryContainer, stop.tertiaryContainer, t),
+        onTertiaryContainer = lerp(start.onTertiaryContainer, stop.onTertiaryContainer, t),
+        background = lerp(start.background, stop.background, t),
+        onBackground = lerp(start.onBackground, stop.onBackground, t),
+        surface = lerp(start.surface, stop.surface, t),
+        onSurface = lerp(start.onSurface, stop.onSurface, t),
+        surfaceVariant = lerp(start.surfaceVariant, stop.surfaceVariant, t),
+        onSurfaceVariant = lerp(start.onSurfaceVariant, stop.onSurfaceVariant, t),
+        surfaceTint = lerp(start.surfaceTint, stop.surfaceTint, t),
+        inverseSurface = lerp(start.inverseSurface, stop.inverseSurface, t),
+        inverseOnSurface = lerp(start.inverseOnSurface, stop.inverseOnSurface, t),
+        error = lerp(start.error, stop.error, t),
+        onError = lerp(start.onError, stop.onError, t),
+        errorContainer = lerp(start.errorContainer, stop.errorContainer, t),
+        onErrorContainer = lerp(start.onErrorContainer, stop.onErrorContainer, t),
+        outline = lerp(start.outline, stop.outline, t),
+        outlineVariant = lerp(start.outlineVariant, stop.outlineVariant, t),
+        scrim = lerp(start.scrim, stop.scrim, t),
+        surfaceBright = lerp(start.surfaceBright, stop.surfaceBright, t),
+        surfaceDim = lerp(start.surfaceDim, stop.surfaceDim, t),
+        surfaceContainer = lerp(start.surfaceContainer, stop.surfaceContainer, t),
+        surfaceContainerHigh = lerp(start.surfaceContainerHigh, stop.surfaceContainerHigh, t),
+        surfaceContainerHighest = lerp(start.surfaceContainerHighest, stop.surfaceContainerHighest, t),
+        surfaceContainerLow = lerp(start.surfaceContainerLow, stop.surfaceContainerLow, t),
+        surfaceContainerLowest = lerp(start.surfaceContainerLowest, stop.surfaceContainerLowest, t),
+        primaryFixed = lerp(start.primaryFixed, stop.primaryFixed, t),
+        primaryFixedDim = lerp(start.primaryFixedDim, stop.primaryFixedDim, t),
+        onPrimaryFixed = lerp(start.onPrimaryFixed, stop.onPrimaryFixed, t),
+        onPrimaryFixedVariant = lerp(start.onPrimaryFixedVariant, stop.onPrimaryFixedVariant, t),
+        secondaryFixed = lerp(start.secondaryFixed, stop.secondaryFixed, t),
+        secondaryFixedDim = lerp(start.secondaryFixedDim, stop.secondaryFixedDim, t),
+        onSecondaryFixed = lerp(start.onSecondaryFixed, stop.onSecondaryFixed, t),
+        onSecondaryFixedVariant = lerp(start.onSecondaryFixedVariant, stop.onSecondaryFixedVariant, t),
+        tertiaryFixed = lerp(start.tertiaryFixed, stop.tertiaryFixed, t),
+        tertiaryFixedDim = lerp(start.tertiaryFixedDim, stop.tertiaryFixedDim, t),
+        onTertiaryFixed = lerp(start.onTertiaryFixed, stop.onTertiaryFixed, t),
+        onTertiaryFixedVariant = lerp(start.onTertiaryFixedVariant, stop.onTertiaryFixedVariant, t),
+    )
+}
+
 /**
- * Silky 360ms FastOutSlowIn theme cross-fade across all Material3 surface, backdrop,
- * primary, foreground, container, and outline tokens so Light <-> Dark <-> System switches
- * glide seamlessly with zero 1-frame snap. Respects system Reduce Animations.
+ * Silky 360ms FastOutSlowIn theme cross-fade driven by a single float animation that
+ * interpolates every Material3 ColorScheme token seamlessly with zero 1-frame snap.
  */
 @Composable
 internal fun animatedPrismColorScheme(dark: Boolean, animationsEnabled: Boolean): ColorScheme {
-    val target = if (dark) PrismDarkColorScheme else PrismLightColorScheme
-    val spec = prismThemeColorSpec(animationsEnabled)
-    val primary by animateColorAsState(target.primary, spec, label = "theme_primary")
-    val onPrimary by animateColorAsState(target.onPrimary, spec, label = "theme_onPrimary")
-    val primaryContainer by animateColorAsState(target.primaryContainer, spec, label = "theme_primaryContainer")
-    val onPrimaryContainer by animateColorAsState(target.onPrimaryContainer, spec, label = "theme_onPrimaryContainer")
-    val secondary by animateColorAsState(target.secondary, spec, label = "theme_secondary")
-    val onSecondary by animateColorAsState(target.onSecondary, spec, label = "theme_onSecondary")
-    val secondaryContainer by animateColorAsState(target.secondaryContainer, spec, label = "theme_secondaryContainer")
-    val onSecondaryContainer by animateColorAsState(target.onSecondaryContainer, spec, label = "theme_onSecondaryContainer")
-    val background by animateColorAsState(target.background, spec, label = "theme_background")
-    val onBackground by animateColorAsState(target.onBackground, spec, label = "theme_onBackground")
-    val surface by animateColorAsState(target.surface, spec, label = "theme_surface")
-    val onSurface by animateColorAsState(target.onSurface, spec, label = "theme_onSurface")
-    val surfaceVariant by animateColorAsState(target.surfaceVariant, spec, label = "theme_surfaceVariant")
-    val onSurfaceVariant by animateColorAsState(target.onSurfaceVariant, spec, label = "theme_onSurfaceVariant")
-    val surfaceContainerLowest by animateColorAsState(target.surfaceContainerLowest, spec, label = "theme_surfaceLowest")
-    val surfaceContainerLow by animateColorAsState(target.surfaceContainerLow, spec, label = "theme_surfaceLow")
-    val surfaceContainer by animateColorAsState(target.surfaceContainer, spec, label = "theme_surfaceContainer")
-    val surfaceContainerHigh by animateColorAsState(target.surfaceContainerHigh, spec, label = "theme_surfaceHigh")
-    val surfaceContainerHighest by animateColorAsState(target.surfaceContainerHighest, spec, label = "theme_surfaceHighest")
-    val outline by animateColorAsState(target.outline, spec, label = "theme_outline")
-    val outlineVariant by animateColorAsState(target.outlineVariant, spec, label = "theme_outlineVariant")
-    val error by animateColorAsState(target.error, spec, label = "theme_error")
-    val onError by animateColorAsState(target.onError, spec, label = "theme_onError")
-
-    return target.copy(
-        primary = primary,
-        onPrimary = onPrimary,
-        primaryContainer = primaryContainer,
-        onPrimaryContainer = onPrimaryContainer,
-        secondary = secondary,
-        onSecondary = onSecondary,
-        secondaryContainer = secondaryContainer,
-        onSecondaryContainer = onSecondaryContainer,
-        background = background,
-        onBackground = onBackground,
-        surface = surface,
-        onSurface = onSurface,
-        surfaceVariant = surfaceVariant,
-        onSurfaceVariant = onSurfaceVariant,
-        surfaceContainerLowest = surfaceContainerLowest,
-        surfaceContainerLow = surfaceContainerLow,
-        surfaceContainer = surfaceContainer,
-        surfaceContainerHigh = surfaceContainerHigh,
-        surfaceContainerHighest = surfaceContainerHighest,
-        outline = outline,
-        outlineVariant = outlineVariant,
-        error = error,
-        onError = onError,
+    val progress by animateFloatAsState(
+        targetValue = if (dark) 1f else 0f,
+        animationSpec = tween(
+            durationMillis = prismThemeTransitionDurationMs(animationsEnabled),
+            easing = FastOutSlowInEasing,
+        ),
+        label = "prism_theme_progress",
     )
+    return remember(progress) {
+        lerpPrismColorScheme(PrismLightColorScheme, PrismDarkColorScheme, progress)
+    }
 }
 
 internal data class PrismSwatch(val hue: Float, val saturation: Float, val lightness: Float)

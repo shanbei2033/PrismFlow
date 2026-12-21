@@ -124,4 +124,38 @@ class NetEaseAccountRepositoryTest {
         assertFalse(profile.isVip)
         assertTrue(runCatching { repo.loginWithCookie("short") }.isFailure)
     }
+
+    @Test fun cookieCollectorPreservesValidMusicUAlongsideExpiredSiblingAndHandles301Expiry() = runBlocking {
+        val merged = LinkedHashMap<String, String>()
+        collectNetEaseCookies(
+            "OLD_TOKEN=gone; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; MUSIC_U=valid_vip_cookie_999; Path=/; __csrf=csrf_ok",
+            merged,
+        )
+        assertEquals("valid_vip_cookie_999", merged["MUSIC_U"])
+        assertEquals("csrf_ok", merged["__csrf"])
+
+        val expired = LinkedHashMap<String, String>()
+        collectNetEaseCookies("MUSIC_U=stale_dead; Max-Age=0; Path=/", expired)
+        assertFalse("MUSIC_U" in expired)
+
+        val commaJoined = LinkedHashMap<String, String>()
+        collectNetEaseCookies("NMTID=x; Max-Age=0; Path=/, MUSIC_U=valid_token; HttpOnly, __csrf=ok", commaJoined)
+        assertFalse("NMTID" in commaJoined)
+        assertEquals("valid_token", commaJoined["MUSIC_U"])
+        assertEquals("ok", commaJoined["__csrf"])
+
+        val storage = NetEaseAccountRepository.InMemoryAccountStorage().apply {
+            write(NetEaseAccountProfile("VIP", null, true, 11, mapOf("MUSIC_U" to "valid_vip_cookie_999")))
+        }
+        val repo = NetEaseAccountRepository(
+            storage = storage,
+            transport = NetEaseHttpTransport { _, url, _, _ ->
+                if (url == NetEaseAccountRepository.ACCOUNT_INFO_URL) NetEaseHttpReply(200, """{"code":301,"msg":"Need login"}""")
+                else NetEaseHttpReply(404, "")
+            },
+            syncGlobalSession = false,
+        )
+        assertNull(repo.refreshProfile())
+        assertNull(repo.currentProfile)
+    }
 }

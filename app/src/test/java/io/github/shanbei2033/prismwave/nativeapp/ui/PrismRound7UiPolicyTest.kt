@@ -31,6 +31,18 @@ class PrismRound7UiPolicyTest {
     }
 
     @Test
+    fun neighborPrewarmIndicesCoverLinearAndRepeatAllWrapAround() {
+        assertEquals(emptyList<Int>(), prismNeighborTrackIndices(0, 0, wrapAround = true))
+        assertEquals(emptyList<Int>(), prismNeighborTrackIndices(0, 1, wrapAround = true))
+        assertEquals(listOf(1), prismNeighborTrackIndices(0, 4, wrapAround = false))
+        assertEquals(listOf(1, 3), prismNeighborTrackIndices(0, 4, wrapAround = true))
+        assertEquals(listOf(2), prismNeighborTrackIndices(3, 4, wrapAround = false))
+        assertEquals(listOf(0, 2), prismNeighborTrackIndices(3, 4, wrapAround = true))
+        assertEquals(listOf(2, 0), prismNeighborTrackIndices(1, 4, wrapAround = false))
+        assertEquals(listOf(1), prismNeighborTrackIndices(0, 2, wrapAround = true))
+    }
+
+    @Test
     fun themeTransitionDurationAndColorSchemesRespectAnimations() {
         assertEquals(360, PRISM_THEME_TRANSITION_MS)
         assertEquals(360, prismThemeTransitionDurationMs(animationsEnabled = true))
@@ -41,6 +53,13 @@ class PrismRound7UiPolicyTest {
         assertNotEquals(PrismDarkColorScheme.surface, PrismLightColorScheme.surface)
         assertNotEquals(PrismDarkColorScheme.onSurface, PrismLightColorScheme.onSurface)
         assertNotEquals(PrismDarkColorScheme.primary, PrismLightColorScheme.primary)
+        assertEquals(PrismLightColorScheme, lerpPrismColorScheme(PrismLightColorScheme, PrismDarkColorScheme, 0f))
+        assertEquals(PrismDarkColorScheme, lerpPrismColorScheme(PrismLightColorScheme, PrismDarkColorScheme, 1f))
+        val mid = lerpPrismColorScheme(PrismLightColorScheme, PrismDarkColorScheme, 0.5f)
+        assertNotEquals(PrismLightColorScheme.background, mid.background)
+        assertNotEquals(PrismDarkColorScheme.background, mid.background)
+        assertNotEquals(PrismLightColorScheme.inverseSurface, mid.inverseSurface)
+        assertNotEquals(PrismDarkColorScheme.inverseSurface, mid.inverseSurface)
     }
 
     @Test

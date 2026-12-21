@@ -3,24 +3,20 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.RectF
-import android.os.Build
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlin.math.floor
 import kotlin.math.max
-import kotlin.math.sin
 
 internal class PrismOrganicFieldRaster(
     val width: Int = 72,
@@ -81,11 +77,15 @@ internal class PrismOrganicFieldRaster(
                     val fieldColor = sample(palette, left * 3 + channel, 9, horizontal, vertical)
                     val textureColor = sample(palette, texel + channel, stride,
                         pixelX - textureX, pixelY - textureY)
-                    color[channel] = fieldColor + (textureColor - fieldColor) * .18f
+                    color[channel] = fieldColor + (textureColor - fieldColor) * .12f
+                }
+                val mean = (color[0] + color[1] + color[2]) / 3f
+                for (channel in 0..2) {
+                    color[channel] = (mean + (color[channel] - mean) * 1.15f).coerceIn(0f, 255f)
                 }
 
                 val luminance = (.213f * color[0] + .715f * color[1] + .072f * color[2]) / 255f
-                val highlightCompression = .76f / (1f + max(0f, luminance - .42f) * 1.7f)
+                val highlightCompression = .88f / (1f + max(0f, luminance - .38f) * 2.05f)
                 val light = highlightCompression * (.985f + lower * .025f) * organicControlScale(normalizedY)
                 val shimmer = 255f * .006f * (.5f + .5f * lower)
                 var packed = 0xff000000.toInt()
@@ -170,8 +170,8 @@ internal class PrismOrganicFieldRaster(
 }
 
 internal fun organicControlScale(normalizedY: Float): Float {
-    val top = .42f * (1f - (normalizedY / .24f).coerceIn(0f, 1f))
-    val bottom = .58f * ((normalizedY - .58f) / .30f).coerceIn(0f, 1f)
+    val top = .38f * (1f - (normalizedY / .22f).coerceIn(0f, 1f))
+    val bottom = .42f * ((normalizedY - .60f) / .30f).coerceIn(0f, 1f)
     return 1f - max(top, bottom)
 }
 
@@ -203,15 +203,14 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
     }
     val scrimBrush = remember {
         Brush.verticalGradient(colorStops = arrayOf(
-            0f to Color.Black.copy(alpha = .38f),
-            .11f to Color.Black.copy(alpha = .20f),
-            .27f to Color.Transparent,
-            .57f to Color.Transparent,
-            .76f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
+            0f to Color.Black.copy(alpha = .24f),
+            .10f to Color.Black.copy(alpha = .10f),
+            .22f to Color.Transparent,
+            .66f to Color.Transparent,
+            .86f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA * .72f),
             1f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
         ))
     }
-    val transitionBlur = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG) }
     val destination = remember { RectF() }
     val clock = remember { mutableLongStateOf(0L) }
@@ -221,7 +220,6 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
     }
     LaunchedEffect(mesh, moving, movingAllowed, landscape, frameBitmaps) {
         if (!movingAllowed) {
-            transitionBlur.floatValue = 0f
             if (frame.value != null) return@LaunchedEffect
         }
         suspend fun present(colors: PrismFlowMesh, elapsed: Long) {
@@ -240,32 +238,25 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
             }
         }
         if (!moving) {
-            transitionBlur.floatValue = 0f
             present(mesh, clock.longValue)
             return@LaunchedEffect
         }
-        val base = withFrameNanos { it }
+        val base = System.nanoTime()
         val start = clock.longValue
         val prior = presented.value
-        var previous = base - 42_000_000L
         while (isActive) {
-            val now = withFrameNanos { it }
-            val progress = ((now - base) / 680_000_000f).coerceIn(0f, 1f)
-            val minFrameInterval = if (progress < 1f) 24_000_000L else 42_000_000L
-            if (now - previous < minFrameInterval) continue
+            val frameStart = System.nanoTime()
+            val progress = ((frameStart - base) / 680_000_000f).coerceIn(0f, 1f)
             val blend = progress * progress * (3f - 2f * progress)
             val colors = prior.blend(mesh, blend)
-            transitionBlur.floatValue = if (progress < 1f) sin(Math.PI * progress).toFloat() * 1.1f else 0f
-            val elapsed = start + now - base
+            val elapsed = start + (frameStart - base)
             present(colors, elapsed)
-            previous = now
+            val targetMs = if (progress < 1f) 24L else 42L
+            val spentMs = (System.nanoTime() - frameStart) / 1_000_000L
+            delay((targetMs - spentMs).coerceAtLeast(8L))
         }
     }
-    Canvas(modifier.graphicsLayer {
-        val radius = transitionBlur.floatValue
-        renderEffect = if (Build.VERSION.SDK_INT >= 31 && radius > .05f)
-            BlurEffect(radius, radius, TileMode.Clamp) else null
-    }) {
+    Canvas(modifier) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
         frameRevision.longValue
         val image = frame.value

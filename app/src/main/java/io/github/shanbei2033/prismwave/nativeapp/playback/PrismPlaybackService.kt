@@ -70,8 +70,8 @@ class PrismPlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         snapshots = SessionSnapshotStore(this)
-        // Load persisted 10-band equalizer settings into the lock-free audio bridge before creating ExoPlayer.
-        PrismEqualizerStore(this)
+        // Load persisted 10-band equalizer settings via shared process singleton before creating ExoPlayer.
+        PrismEqualizerStore.shared(this)
         val equalizerProcessor = PrismEqualizerAudioProcessor()
         val renderersFactory = object : DefaultRenderersFactory(this) {
             override fun buildAudioSink(

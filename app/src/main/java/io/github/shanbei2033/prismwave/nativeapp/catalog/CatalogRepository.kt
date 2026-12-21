@@ -763,7 +763,13 @@ class CatalogRepository(context: Context) {
                     track.getLong("durationMs"), if (cover.isFile) Uri.fromFile(cover).toString() else null,
                     track.getString("source"))
             }, List(favorites.length().coerceAtMost(MAX_TRACKS), favorites::getString).toSet())
-        } catch (_: FileNotFoundException) { CatalogSnapshot() }
+        } catch (_: FileNotFoundException) {
+            CatalogSnapshot()
+        } catch (_: org.json.JSONException) {
+            roots.clear(); manualIds.clear(); fileStamps.clear(); CatalogSnapshot()
+        } catch (_: java.io.IOException) {
+            roots.clear(); manualIds.clear(); fileStamps.clear(); CatalogSnapshot()
+        }
         saved = snapshot
         return snapshot
     }

@@ -8,6 +8,9 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -134,6 +137,7 @@ fun PrismGlassSurface(
 ) {
     val animationsEnabled = rememberSystemAnimationsEnabled()
     val colorSpec = prismThemeColorSpec(animationsEnabled)
+    val floatSpec = tween<Float>(prismThemeTransitionDurationMs(animationsEnabled), easing = FastOutSlowInEasing)
     val canRefract = preferenceEnabled && backdrop != null && !reducedTransparency && shape is CornerBasedShape
     val rawTint = prismGlassTint(dark, kind, reducedTransparency, refracted = canRefract)
     val tint by animateColorAsState(rawTint, colorSpec, label = "glass_tint")
@@ -148,6 +152,9 @@ fun PrismGlassSurface(
         // Reveal clear refracted shoulders, but keep the central strip under labels/buttons readable.
         Brush.verticalGradient(0f to shoulderTint, .13f to tint, .87f to tint, 1f to shoulderTint)
     }
+    val highlightAlpha by animateFloatAsState(if (dark) 0.66f else 0.82f, floatSpec, label = "glass_highlight_alpha")
+    val shadowAlpha by animateFloatAsState(if (dark) 0.30f else 0.13f, floatSpec, label = "glass_shadow_alpha")
+    val bottomSheenAlpha by animateFloatAsState(if (dark) 0.055f else 0.04f, floatSpec, label = "glass_bottom_sheen")
     val topSheen by animateColorAsState(
         Color.White.copy(alpha = if (dark) 0.09f else 0.40f),
         colorSpec,
@@ -183,10 +190,10 @@ fun PrismGlassSurface(
                 }
             },
             highlight = {
-                Highlight(width = 1.dp, alpha = if (dark) 0.66f else 0.82f)
+                Highlight(width = 1.dp, alpha = highlightAlpha)
             },
             shadow = {
-                Shadow(radius = 14.dp, color = Color.Black.copy(alpha = if (dark) 0.30f else 0.13f))
+                Shadow(radius = 14.dp, color = Color.Black.copy(alpha = shadowAlpha))
             },
             onDrawSurface = { drawRect(opticalTint) },
         )
@@ -198,7 +205,7 @@ fun PrismGlassSurface(
                 .background(Brush.verticalGradient(listOf(
                     topSheen,
                     Color.Transparent,
-                    Color.Black.copy(alpha = if (dark) 0.055f else 0.04f),
+                    Color.Black.copy(alpha = bottomSheenAlpha),
                 )))
                 .border(0.65.dp, Brush.verticalGradient(listOf(borderShoulder, borderLower)), shape)
         }

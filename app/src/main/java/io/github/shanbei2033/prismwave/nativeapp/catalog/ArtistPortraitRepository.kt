@@ -876,7 +876,7 @@ private fun matchesNetEaseTrans(artist: JSONObject, queryKeys: Set<String>): Boo
     if (trans.isNotBlank() && artistDirectKeys(trans).any { it in queryKeys }) return true
     val tns = artist.optJSONArray("tns") ?: return false
     for (i in 0 until minOf(tns.length(), 8)) {
-        val entry = tns.optString(i).takeIf { !tns.isNull(i) }?.trim().orEmpty()
+        val entry = tns.optNonNullString(i).trim()
         if (entry.isNotBlank() && artistDirectKeys(entry).any { it in queryKeys }) return true
     }
     return false
@@ -896,7 +896,7 @@ private fun matchesNetEaseAlias(
     if (!manual && count > 4 && mvSize == 0L) return false
     if (!manual && mvSize == 0L && albumSize < 5L) return false
     for (i in 0 until minOf(count, 10)) {
-        val entry = aliases.optString(i).takeIf { !aliases.isNull(i) }?.trim().orEmpty()
+        val entry = aliases.optNonNullString(i).trim()
         if (entry.isNotBlank() && artistDirectKeys(entry).any { it in queryKeys }) return true
     }
     return false

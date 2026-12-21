@@ -123,11 +123,6 @@ internal fun PrismOnlineCovers(
 ) {
     var attempt by remember { mutableIntStateOf(0) }
     val previews = remember(attempt) { mutableStateListOf<CoverPreview>() }
-    DisposableEffect(previews) {
-        onDispose {
-            previews.forEach { if (!it.image.isRecycled) it.image.recycle() }
-        }
-    }
     var loading by remember(attempt) { mutableStateOf(true) }
     var available by remember(attempt) { mutableStateOf(false) }
     var selected by remember { mutableStateOf(false) }

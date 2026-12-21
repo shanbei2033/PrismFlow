@@ -10,12 +10,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal fun prismEqualizerHeadroomDb(gains: List<Int>): Int =
@@ -120,10 +121,14 @@ internal fun PrismEqualizerScreen(
     val eq = state.equalizer
     val normalizedFromState = remember(eq.gains) { EqualizerDefaults.normalizedGains(eq.gains) }
     var draftGains by remember { mutableStateOf(normalizedFromState) }
-    LaunchedEffect(normalizedFromState) {
-        if (draftGains != normalizedFromState) {
+    var activeDragCount by remember { mutableIntStateOf(0) }
+    LaunchedEffect(normalizedFromState, activeDragCount) {
+        if (activeDragCount == 0 && draftGains != normalizedFromState) {
             draftGains = normalizedFromState
         }
+    }
+    val onDragStateChange: (Boolean) -> Unit = { active ->
+        activeDragCount = if (active) activeDragCount + 1 else (activeDragCount - 1).coerceAtLeast(0)
     }
 
     val animationsEnabled = rememberSystemAnimationsEnabled()
@@ -277,6 +282,7 @@ internal fun PrismEqualizerScreen(
                     enabled = eq.enabled,
                     animationsEnabled = animationsEnabled,
                     onScrubBand = updateBand,
+                    onDraggingChanged = onDragStateChange,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(142.dp)
@@ -297,9 +303,9 @@ internal fun PrismEqualizerScreen(
             }
         }
 
-        // 10-Band Vertical Sliders Card
+        // 10-Band Vertical Sliders Card (responsive: equal-weight >=400dp, horizontalScroll 44dp bands on narrow screens)
         item("eq-sliders-card") {
-            Row(
+            BoxWithConstraints(
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp)
@@ -307,18 +313,26 @@ internal fun PrismEqualizerScreen(
                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
                     .padding(horizontal = 8.dp, vertical = 14.dp)
                     .testTag("prism_eq_sliders"),
-                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                EqualizerDefaults.FREQUENCIES_HZ.forEachIndexed { index, hz ->
-                    val gain = draftGains[index]
-                    val freqLabel = prismEqualizerFrequencyLabel(hz)
-                    EqualizerBandSliderColumn(
-                        freqLabel = freqLabel,
-                        gainDb = gain,
-                        enabled = eq.enabled,
-                        onGainChanged = { updateBand(index, it) },
-                        modifier = Modifier.weight(1f),
-                    )
+                val wideEnough = maxWidth >= 400.dp
+                val rowModifier = if (wideEnough) Modifier.fillMaxWidth()
+                else Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                Row(
+                    rowModifier,
+                    horizontalArrangement = if (wideEnough) Arrangement.SpaceBetween else Arrangement.spacedBy(2.dp),
+                ) {
+                    EqualizerDefaults.FREQUENCIES_HZ.forEachIndexed { index, hz ->
+                        val gain = draftGains[index]
+                        val freqLabel = prismEqualizerFrequencyLabel(hz)
+                        EqualizerBandSliderColumn(
+                            freqLabel = freqLabel,
+                            gainDb = gain,
+                            enabled = eq.enabled,
+                            onGainChanged = { updateBand(index, it) },
+                            onDraggingChanged = onDragStateChange,
+                            modifier = if (wideEnough) Modifier.weight(1f) else Modifier.width(44.dp),
+                        )
+                    }
                 }
             }
         }
@@ -358,7 +372,7 @@ internal fun PrismEqualizerScreen(
             ) {
                 FilledTonalButton(
                     onClick = { showSaveDialog = true },
-                    modifier = Modifier.weight(1f).heightIn(min = 46.dp).testTag("prism_eq_save_preset"),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("prism_eq_save_preset"),
                     shape = RoundedCornerShape(14.dp),
                 ) {
                     PrismGlyph(Glyph.Add, Modifier.size(16.dp), MaterialTheme.colorScheme.onSecondaryContainer)
@@ -368,7 +382,7 @@ internal fun PrismEqualizerScreen(
                 OutlinedButton(
                     onClick = { matchedCustom?.let { deleteTarget = it.name } },
                     enabled = matchedCustom != null,
-                    modifier = Modifier.weight(1f).heightIn(min = 46.dp).testTag("prism_eq_delete_preset"),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("prism_eq_delete_preset"),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = if (matchedCustom != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -423,14 +437,14 @@ internal fun PrismEqualizerScreen(
                                 statusMessage = if (isChinese) "无法访问剪贴板。" else "Clipboard unavailable."
                             }
                         },
-                        modifier = Modifier.weight(1f).heightIn(min = 46.dp).testTag("prism_eq_copy_code"),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("prism_eq_copy_code"),
                         shape = RoundedCornerShape(14.dp),
                     ) {
                         Text(tr("复制分享码", "Copy code"), fontSize = 13.sp, maxLines = 1)
                     }
                     Button(
                         onClick = { showImportSheet = true },
-                        modifier = Modifier.weight(1f).heightIn(min = 46.dp).testTag("prism_eq_import_code"),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("prism_eq_import_code"),
                         shape = RoundedCornerShape(14.dp),
                     ) {
                         Text(tr("导入分享码", "Import code"), fontSize = 13.sp, maxLines = 1)
@@ -491,10 +505,13 @@ private fun EqualizerBezierCurveCanvas(
     enabled: Boolean,
     animationsEnabled: Boolean,
     onScrubBand: (Int, Int) -> Unit,
+    onDraggingChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val latestScrub by rememberUpdatedState(onScrubBand)
-    val animatedGains = List(EqualizerDefaults.BAND_COUNT) { idx ->
+    val latestDragging by rememberUpdatedState(onDraggingChanged)
+    // Keep State<Float> references and defer .value reads to draw phase so animations never recompose.
+    val animatedBandStates = List(EqualizerDefaults.BAND_COUNT) { idx ->
         animateFloatAsState(
             targetValue = (gains.getOrNull(idx) ?: 0).toFloat(),
             animationSpec = tween(
@@ -502,7 +519,7 @@ private fun EqualizerBezierCurveCanvas(
                 easing = FastOutSlowInEasing,
             ),
             label = "eq_band_$idx",
-        ).value
+        )
     }
 
     val curveColor = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
@@ -511,6 +528,11 @@ private fun EqualizerBezierCurveCanvas(
     val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
     val baselineColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
     val surfaceColor = MaterialTheme.colorScheme.surface
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
+    val gridLevels = remember { floatArrayOf(12f, 6f, 0f, -6f, -12f) }
+    val strokePath = remember { Path() }
+    val fillPath = remember { Path() }
+    val points = remember { Array(EqualizerDefaults.BAND_COUNT) { Offset.Zero } }
 
     Canvas(
         modifier
@@ -521,6 +543,9 @@ private fun EqualizerBezierCurveCanvas(
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val padX = 12.dp.toPx()
                     val padY = 14.dp.toPx()
+                    val slop = viewConfiguration.touchSlop
+                    var scrubbing = false
+                    var moved = false
                     fun applyPoint(pos: Offset) {
                         val innerW = (size.width - padX * 2).coerceAtLeast(1f)
                         val innerH = (size.height - padY * 2).coerceAtLeast(1f)
@@ -528,14 +553,39 @@ private fun EqualizerBezierCurveCanvas(
                         val db = prismEqualizerSliderValueForY(pos.y - padY, innerH)
                         latestScrub(band, db)
                     }
-                    applyPoint(down.position)
-                    do {
-                        val event = awaitPointerEvent()
-                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                        if (!change.pressed) break
-                        applyPoint(change.position)
-                        change.consume()
-                    } while (true)
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (!scrubbing && !moved && !change.isConsumed) {
+                                    change.consume()
+                                    applyPoint(change.position)
+                                }
+                                break
+                            }
+                            if (scrubbing) {
+                                change.consume()
+                                applyPoint(change.position)
+                            } else {
+                                val delta = change.position - down.position
+                                if (abs(delta.x) > slop || abs(delta.y) > slop) {
+                                    moved = true
+                                    // Yield predominantly vertical scrolls to LazyColumn; capture horizontal/diagonal curve scrubs.
+                                    if (abs(delta.x) >= abs(delta.y) * 0.6f) {
+                                        scrubbing = true
+                                        latestDragging(true)
+                                        change.consume()
+                                        applyPoint(change.position)
+                                    } else {
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        if (scrubbing) latestDragging(false)
+                    }
                 }
             },
     ) {
@@ -545,59 +595,48 @@ private fun EqualizerBezierCurveCanvas(
         val innerH = (size.height - padY * 2).coerceAtLeast(1f)
         val zeroY = padY + innerH * 0.5f
 
-        // Horizontal dB gridlines (+12, +6, 0, -6, -12)
-        val dash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
-        listOf(12f, 6f, 0f, -6f, -12f).forEach { db ->
+        for (db in gridLevels) {
             val y = padY + innerH * (1f - (db + 12f) / 24f)
             drawLine(
                 color = if (db == 0f) baselineColor else gridColor,
                 start = Offset(padX, y),
                 end = Offset(size.width - padX, y),
                 strokeWidth = if (db == 0f) 1.4.dp.toPx() else 0.75.dp.toPx(),
-                pathEffect = if (db == 0f) null else dash,
+                pathEffect = if (db == 0f) null else dashEffect,
             )
         }
 
-        // Compute 10 band screen points
-        val points = List(EqualizerDefaults.BAND_COUNT) { i ->
+        for (i in 0 until EqualizerDefaults.BAND_COUNT) {
             val x = padX + innerW * (i.toFloat() / (EqualizerDefaults.BAND_COUNT - 1))
-            val y = padY + innerH * (1f - (animatedGains[i] + 12f) / 24f)
-            Offset(x, y)
-        }
-
-        // Vertical subtle band guides
-        points.forEach { pt ->
+            val y = padY + innerH * (1f - (animatedBandStates[i].value + 12f) / 24f)
+            points[i] = Offset(x, y)
             drawLine(
                 color = gridColor.copy(alpha = 0.45f),
-                start = Offset(pt.x, padY),
-                end = Offset(pt.x, size.height - padY),
+                start = Offset(x, padY),
+                end = Offset(x, size.height - padY),
                 strokeWidth = 0.7.dp.toPx(),
             )
         }
 
-        // Smooth Catmull-Rom -> Cubic Bezier path through all 10 frequency bands
-        val strokePath = Path().apply {
-            moveTo(points.first().x, points.first().y)
-            for (i in 0 until points.lastIndex) {
-                val p0 = points[maxOf(0, i - 1)]
-                val p1 = points[i]
-                val p2 = points[i + 1]
-                val p3 = points[minOf(points.lastIndex, i + 2)]
-                val c1x = p1.x + (p2.x - p0.x) / 6f
-                val c1y = (p1.y + (p2.y - p0.y) / 6f).coerceIn(padY - 4f, size.height - padY + 4f)
-                val c2x = p2.x - (p3.x - p1.x) / 6f
-                val c2y = (p2.y - (p3.y - p1.y) / 6f).coerceIn(padY - 4f, size.height - padY + 4f)
-                cubicTo(c1x, c1y, c2x, c2y, p2.x, p2.y)
-            }
+        strokePath.reset()
+        strokePath.moveTo(points[0].x, points[0].y)
+        for (i in 0 until points.lastIndex) {
+            val p0 = points[maxOf(0, i - 1)]
+            val p1 = points[i]
+            val p2 = points[i + 1]
+            val p3 = points[minOf(points.lastIndex, i + 2)]
+            val c1x = p1.x + (p2.x - p0.x) / 6f
+            val c1y = (p1.y + (p2.y - p0.y) / 6f).coerceIn(padY - 4f, size.height - padY + 4f)
+            val c2x = p2.x - (p3.x - p1.x) / 6f
+            val c2y = (p2.y - (p3.y - p1.y) / 6f).coerceIn(padY - 4f, size.height - padY + 4f)
+            strokePath.cubicTo(c1x, c1y, c2x, c2y, p2.x, p2.y)
         }
 
-        // Translucent area fill between curve and 0 dB center line
-        val fillPath = Path().apply {
-            addPath(strokePath)
-            lineTo(points.last().x, zeroY)
-            lineTo(points.first().x, zeroY)
-            close()
-        }
+        fillPath.reset()
+        fillPath.addPath(strokePath)
+        fillPath.lineTo(points[points.lastIndex].x, zeroY)
+        fillPath.lineTo(points[0].x, zeroY)
+        fillPath.close()
         drawPath(
             path = fillPath,
             brush = Brush.verticalGradient(
@@ -609,17 +648,15 @@ private fun EqualizerBezierCurveCanvas(
             ),
         )
 
-        // Curve stroke
         drawPath(
             path = strokePath,
             color = curveColor,
             style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
 
-        // Band nodes
         val outerRadius = 4.2.dp.toPx()
         val innerRadius = 2.0.dp.toPx()
-        points.forEach { pt ->
+        for (pt in points) {
             drawCircle(color = curveColor, radius = outerRadius, center = pt)
             drawCircle(color = surfaceColor, radius = innerRadius, center = pt)
         }
@@ -632,9 +669,11 @@ private fun EqualizerBandSliderColumn(
     gainDb: Int,
     enabled: Boolean,
     onGainChanged: (Int) -> Unit,
+    onDraggingChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val latestChange by rememberUpdatedState(onGainChanged)
+    val latestDragging by rememberUpdatedState(onDraggingChanged)
     val gainText = prismEqualizerFormatGain(gainDb)
     val activeColor = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
     val trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
@@ -666,20 +705,55 @@ private fun EqualizerBandSliderColumn(
                 .height(156.dp)
                 .pointerInput(freqLabel) {
                     val padY = 10.dp.toPx()
-                    detectTapGestures(
-                        onDoubleTap = { latestChange(0) },
-                        onTap = { offset ->
+                    val slop = viewConfiguration.touchSlop
+                    var lastTapUptime = 0L
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var dragging = false
+                        var moved = false
+                        fun applyY(y: Float) {
                             val trackH = (size.height - padY * 2f).coerceAtLeast(1f)
-                            latestChange(prismEqualizerSliderValueForY(offset.y - padY, trackH))
-                        },
-                    )
-                }
-                .pointerInput(freqLabel) {
-                    val padY = 10.dp.toPx()
-                    detectVerticalDragGestures { change, _ ->
-                        change.consume()
-                        val trackH = (size.height - padY * 2f).coerceAtLeast(1f)
-                        latestChange(prismEqualizerSliderValueForY(change.position.y - padY, trackH))
+                            latestChange(prismEqualizerSliderValueForY(y - padY, trackH))
+                        }
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    if (!dragging && !moved && !change.isConsumed) {
+                                        change.consume()
+                                        val now = change.uptimeMillis
+                                        if (lastTapUptime > 0L && now - lastTapUptime <= 280L) {
+                                            lastTapUptime = 0L
+                                            latestChange(0)
+                                        } else {
+                                            lastTapUptime = now
+                                            applyY(change.position.y)
+                                        }
+                                    }
+                                    break
+                                }
+                                if (dragging) {
+                                    change.consume()
+                                    applyY(change.position.y)
+                                } else {
+                                    val delta = change.position - down.position
+                                    if (abs(delta.y) > slop || abs(delta.x) > slop) {
+                                        moved = true
+                                        if (abs(delta.y) >= abs(delta.x)) {
+                                            dragging = true
+                                            latestDragging(true)
+                                            change.consume()
+                                            applyY(change.position.y)
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            if (dragging) latestDragging(false)
+                        }
                     }
                 },
         ) {
@@ -773,11 +847,7 @@ private fun ImportEqualizerCodeSheet(
     onImport: (String, EqualizerPresetUi) -> Unit,
 ) {
     val context = LocalContext.current
-    var codeText by rememberSaveable {
-        val clip = (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
-            ?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-        mutableStateOf(if (clip.startsWith(EqualizerDefaults.SHARE_PREFIX)) clip else "")
-    }
+    var codeText by rememberSaveable { mutableStateOf("") }
     val parsed = remember(codeText) { EqualizerDefaults.parseShareCode(codeText) }
     val hasInput = codeText.trim().isNotEmpty()
 
@@ -798,8 +868,10 @@ private fun ImportEqualizerCodeSheet(
                 )
                 TextButton(
                     onClick = {
-                        val clip = (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
-                            ?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                        val clip = runCatching {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                        }.getOrNull()
                         if (!clip.isNullOrEmpty()) codeText = clip
                     },
                 ) {

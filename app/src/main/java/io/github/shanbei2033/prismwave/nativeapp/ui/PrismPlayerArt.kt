@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.core.graphics.drawable.toBitmap
 import androidx.lifecycle.compose.LifecycleStartEffect
 import coil.imageLoader
+import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import coil.size.Scale
@@ -53,6 +54,58 @@ private val recentPlayerArtCache = LruCache<String, PrismPlayerArt>(16)
 
 private fun recentPlayerArtKey(trackId: String, uri: String?, edge: Int, cacheRevision: Int): String =
     "$trackId|${uri.orEmpty()}|$edge|$cacheRevision"
+
+private fun quantizedPlayerArtEdge(widthPx: Int): Int =
+    ((widthPx + 127) / 128 * 128).coerceIn(384, 1536)
+
+internal fun fallbackPlayerArt(trackId: String): PrismPlayerArt {
+    val ink = identityPalette(trackId).colors.map { it.color().toArgb() }
+    return PrismPlayerArt(null, PrismFlowMesh.sample(24, 16, IntArray(384) { ink[(it % 24) / 8] }))
+}
+
+internal fun lookupCachedPlayerArtSync(track: PrismTrack, widthPx: Int): PrismPlayerArt? {
+    val edge = quantizedPlayerArtEdge(widthPx)
+    val key = recentPlayerArtKey(track.id, track.artworkUri, edge, ArtworkCache.revision.value)
+    return recentPlayerArtCache.get(key)?.takeUnless { it.bitmap?.isRecycled == true }
+}
+
+/**
+ * Pre-warms neighbor queue tracks (both remote HTTPS and local file/content artwork) into
+ * [recentPlayerArtCache] off the main thread for zero-flash Next/Prev skips.
+ */
+internal suspend fun prewarmPlayerArt(context: Context, track: PrismTrack, widthPx: Int, online: Boolean) {
+    val uri = track.artworkUri?.takeIf(String::isNotBlank) ?: return
+    val edge = quantizedPlayerArtEdge(widthPx)
+    val key = recentPlayerArtKey(track.id, uri, edge, ArtworkCache.revision.value)
+    if (recentPlayerArtCache.get(key)?.bitmap?.isRecycled == false) return
+    val parsed = Uri.parse(uri)
+    if (parsed.scheme.equals("https", ignoreCase = true)) {
+        // ArtworkLookup.load checks RemoteCoverDiskCache + Coil disk cache even when offline.
+        val remote = ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge) ?: return
+        val resolved = withContext(Dispatchers.Default) {
+            PrismPlayerArt(remote, bitmapPalette(remote))
+        }
+        recentPlayerArtCache.put(key, resolved)
+        return
+    }
+    val resolved = withContext(Dispatchers.IO) {
+        val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
+        val revision = file?.let {
+            if (it.isFile) "${it.lastModified()}:${it.length()}" else return@withContext null
+        }.orEmpty()
+        val audio = track.embeddedArtSource
+        val original = if (audio != null) tryLoad {
+            readOriginal(context, audio, "$audio|$uri|$revision|$edge", edge)
+        } else null
+        val bitmap = original ?: withTimeoutOrNull(5_000L) {
+            tryLoad { decodeUri(context, uri, edge, revision) }
+        }
+        bitmap?.let { PrismPlayerArt(it, bitmapPalette(it)) }
+    }
+    if (resolved != null) {
+        recentPlayerArtCache.put(key, resolved)
+    }
+}
 
 private suspend fun readOriginal(context: Context, source: String, key: String, edge: Int): Bitmap? {
     embeddedCache.get(key)?.let { return it }
@@ -110,7 +163,7 @@ private fun bitmapPalette(bitmap: Bitmap): PrismFlowMesh {
 @Composable
 internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlayerArt> {
     val context = LocalContext.current.applicationContext
-    val edge = ((widthPx + 127) / 128 * 128).coerceIn(384, 1536)
+    val edge = quantizedPlayerArtEdge(widthPx)
     val online = LocalArtworkOnline.current
     val cacheRevision by ArtworkCache.revision.collectAsState()
     var foreground by remember { mutableStateOf(true) }
@@ -123,28 +176,69 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
     val memoryKey = remember(track.id, uri, edge, cacheRevision) {
         recentPlayerArtKey(track.id, uri, edge, cacheRevision)
     }
-    val fallback = remember(track.id) {
-        val ink = identityPalette(track.id).colors.map { it.color().toArgb() }
-        PrismPlayerArt(null, PrismFlowMesh.sample(24, 16, IntArray(384) { ink[(it % 24) / 8] }))
-    }
-    val initialArt = remember(memoryKey) {
-        recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true } ?: fallback
-    }
-    // Reset the visible bitmap synchronously on a song or cover change, hitting the memory cache on Frame 0.
-    return key(track.id, uri, audio, edge, cacheRevision) {
-        produceState(initialArt, online, foreground, cacheRevision) {
-            if (uri.isNullOrBlank()) return@produceState
+    val fallback = remember(track.id) { fallbackPlayerArt(track.id) }
+    // Key strictly on track.id so same-track artworkUri/edge/cacheRevision updates NEVER wipe
+    // the visible cover back to AbstractCover while the replacement bitmap decodes.
+    return key(track.id) {
+        val loadedUri = remember(track.id) { mutableStateOf<String?>(null) }
+        val initialArt = remember(track.id) {
+            recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true }
+                ?.also { loadedUri.value = uri }
+                ?: uri?.takeIf(String::isNotBlank)?.let { targetUri ->
+                    if (targetUri.startsWith("https://", ignoreCase = true)) {
+                        // Allow HARDWARE bitmaps for Frame-0 render; bitmapPalette copies off-main safely.
+                        val mem = RemoteCoverDiskCache.getMemorySync(fullQualityArtwork(targetUri), requireSoftware = false)
+                            ?: RemoteCoverDiskCache.getMemorySync(targetUri, requireSoftware = false)
+                        mem?.let { PrismPlayerArt(it, fallback.mesh) }
+                    } else {
+                        val coilMem = context.imageLoader.memoryCache
+                            ?.get(MemoryCache.Key("prism-art:$targetUri:$cacheRevision"))
+                            ?.bitmap
+                            ?.takeUnless { it.isRecycled }
+                        coilMem?.let { PrismPlayerArt(it, fallback.mesh) }
+                    }
+                }
+                ?: fallback
+        }
+        produceState(initialArt, uri, audio, edge, online, foreground, cacheRevision) {
+            if (uri.isNullOrBlank()) {
+                loadedUri.value = null
+                value = fallback
+                return@produceState
+            }
+            val exactHit = recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true }
+            if (exactHit != null) {
+                loadedUri.value = uri
+                value = exactHit
+                return@produceState
+            }
             val parsed = Uri.parse(uri)
             val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
             if (parsed.scheme.equals("https", ignoreCase = true)) {
-                if (value.bitmap != null && !value.bitmap!!.isRecycled) return@produceState
-                // Resolve the same verified alternate and disk entry as the genre grid.
-                // A small in-memory thumbnail is not the final full-screen bitmap.
-                val remote = ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge)
-                if (remote != null) {
-                    val resolved = withContext(Dispatchers.Default) {
-                        PrismPlayerArt(remote, bitmapPalette(remote))
+                val seedBitmap = value.bitmap?.takeUnless { it.isRecycled }
+                // If seeded from a thumbnail/hardware cache hit, compute palette immediately while keeping it displayed.
+                if (seedBitmap != null && value.mesh === fallback.mesh) {
+                    val seeded = withContext(Dispatchers.Default) {
+                        PrismPlayerArt(seedBitmap, bitmapPalette(seedBitmap))
                     }
+                    value = seeded
+                }
+                val sameUri = loadedUri.value == uri
+                val needsFullRes = !sameUri || seedBitmap == null || maxOf(seedBitmap.width, seedBitmap.height) < edge
+                val fullRes = if (needsFullRes) {
+                    ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge) ?: seedBitmap
+                } else {
+                    seedBitmap
+                }
+                if (fullRes != null && !fullRes.isRecycled) {
+                    val resolved = if (fullRes === value.bitmap && value.mesh !== fallback.mesh) {
+                        value
+                    } else {
+                        withContext(Dispatchers.Default) {
+                            PrismPlayerArt(fullRes, bitmapPalette(fullRes))
+                        }
+                    }
+                    loadedUri.value = uri
                     recentPlayerArtCache.put(memoryKey, resolved)
                     value = resolved
                 }
@@ -210,16 +304,11 @@ internal fun PlayerForeground(content: @Composable () -> Unit) {
 
 @Composable
 internal fun PlayerArtwork(art: PrismPlayerArt, track: PrismTrack, modifier: Modifier, radius: Dp) {
-    val bitmap = art.bitmap
+    val bitmap = art.bitmap?.takeUnless { it.isRecycled }
     if (bitmap == null) {
-        val uri = track.artworkUri
-        // Avoid launching a competing RemoteArtwork fetch on the same ArtworkLookup mutex
-        // while rememberPlayerArt is already loading the full-resolution bitmap.
-        if (uri != null && uri.startsWith("https://", ignoreCase = true)) {
-            AbstractCover(modifier.clip(RoundedCornerShape(radius)), track.title.hashCode())
-        } else {
-            PrismArtwork(uri, modifier, radius, track.title.hashCode())
-        }
+        // Avoid launching a competing AsyncImage/RemoteArtwork fetch while rememberPlayerArt
+        // is already loading the full-resolution bitmap (prevents cold-cache double-swap flash).
+        AbstractCover(modifier.clip(RoundedCornerShape(radius)), track.title.hashCode())
     } else {
         Image(remember(bitmap) { bitmap.asImageBitmap() }, contentDescription = null,
             modifier = modifier.clip(RoundedCornerShape(radius)), contentScale = ContentScale.Crop,

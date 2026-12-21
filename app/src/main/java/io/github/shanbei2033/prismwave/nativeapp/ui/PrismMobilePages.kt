@@ -136,6 +136,7 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                     Box(Modifier.padding(horizontal = 20.dp)) {
                         EditorialCard(today, Modifier.fillMaxWidth().heightIn(min = 186.dp, max = 240.dp).aspectRatio(1.60f, matchHeightConstraintsFirst = true),
                             variant = 1,
+                            allowSyncDiskLookup = true,
                             onOpen = { onFeature(today.id) },
                             onPlay = if (today.tracks.any { it.isPlayable }) ({ action(PrismAction.PlayAll(today.tracks.filter { it.isPlayable })) }) else null)
                     }
@@ -182,6 +183,7 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                 item("daily-card") {
                     Box(Modifier.padding(horizontal = 20.dp)) {
                         EditorialCard(daily, Modifier.fillMaxWidth().height(172.dp), variant = 2, label = album,
+                            allowSyncDiskLookup = true,
                             onOpen = { onFeature(daily.id) },
                             onPlay = if (daily.tracks.any { it.isPlayable }) ({ action(PrismAction.PlayAll(daily.tracks.filter { it.isPlayable })) }) else null)
                     }
@@ -220,13 +222,14 @@ private fun FeatureRail(features: List<PrismFeature>, onFeature: (String) -> Uni
 
 @Composable
 private fun EditorialCard(feature: PrismFeature, modifier: Modifier, variant: Int, label: String? = null,
+    allowSyncDiskLookup: Boolean = false,
     onOpen: () -> Unit, onPlay: (() -> Unit)? = null) {
     val shape = RoundedCornerShape(18.dp)
     val candidates = remember(feature.artworkUri, feature.tracks) {
         variedArtworkCandidates(feature.artworkUri, feature.tracks.mapNotNull { it.artworkUri })
     }
     Box(modifier.clip(shape).clickable(role = Role.Button, onClick = onOpen)) {
-        PrismEditorialArtwork(feature.id, candidates, Modifier.matchParentSize(), variant)
+        PrismEditorialArtwork(feature.id, candidates, Modifier.matchParentSize(), variant, allowSyncDiskLookup = allowSyncDiskLookup)
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(
             Color.Transparent, Color.Transparent, Color(0xBB080B13), Color(0xF8060810)
         ))))
@@ -480,9 +483,9 @@ internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp,
     val order = remember(tracks) { tracks.playContextIds() }
     val relatedCover = tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
     val listState = rememberLazyListState()
-    val visibleLocalIds by remember(listState, tracks) {
+    val byId = remember(tracks) { tracks.associateBy(PrismTrack::id) }
+    val visibleLocalIds by remember(listState, byId) {
         derivedStateOf {
-            val byId = tracks.associateBy(PrismTrack::id)
             listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
                 val rawKey = info.key as? String ?: return@mapNotNull null
                 val trackId = rawKey.substringAfter("track:", "")

@@ -124,7 +124,16 @@ internal class OnlinePlaybackResolver(
 
         if (excludedUrls.isEmpty()) {
             inFlight[cacheKey]?.let { running ->
-                val awaited = try { running.await() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { null }
+                val awaited = try {
+                    running.await()
+                } catch (_: CancellationException) {
+                    // Only abort if OUR coroutine was cancelled; if a foreign background prefetch was cancelled,
+                    // fall through cleanly to resolveUncached so active user playback never aborts!
+                    currentCoroutineContext().ensureActive()
+                    null
+                } catch (_: Exception) {
+                    null
+                }
                 if (awaited != null) return@withContext awaited
             }
         }
@@ -164,7 +173,8 @@ internal class OnlinePlaybackResolver(
                     results.trySend(hit)
                 }
                 val crossJob = launch {
-                    delay(300L)
+                    val speculativeDelayMs = if (provider == "netease" && NetEaseSessionProvider.hasSession()) 950L else 300L
+                    delay(speculativeDelayMs)
                     val hit = try {
                         searchAndResolve(track, excludedUrls)
                     } catch (cancelled: CancellationException) {

@@ -8,8 +8,10 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -88,24 +90,60 @@ internal fun collectNetEaseCookies(
 ) {
     if (raw.isNullOrBlank()) return
     val sanitized = sanitizeCookieValue(raw)
-    // Skip single Set-Cookie headers that explicitly expire/clear a cookie (Max-Age=0 or 1970 epoch).
-    if (!sanitized.contains(";;")) {
-        val lower = sanitized.lowercase(Locale.ROOT)
-        if (lower.contains("max-age=0") || lower.contains("1970 00:00:00")) return
-    }
-    // NetEase JSON `cookie` concatenates multiple Set-Cookie entries with `;;` or `;` or `,`.
-    val segments = sanitized.split(';', ',')
-    for (segment in segments) {
-        val part = segment.trim()
-        val eq = part.indexOf('=')
-        if (eq <= 0) continue
-        val key = part.substring(0, eq).trim()
-        val value = part.substring(eq + 1).trim()
-        if (key.isEmpty() || value.isEmpty()) continue
-        if (value.equals("deleted", ignoreCase = true) || value.equals("null", ignoreCase = true)) continue
-        if (key.lowercase(Locale.ROOT) in NetEaseCookieAttributes) continue
-        val canonical = NetEaseAllowedCookieNames.firstOrNull { it.equals(key, ignoreCase = true) } ?: continue
-        target[canonical] = value
+    // Split multi-cookie NetEase payloads cleanly on `;;` first, then track attributes per cookie entry
+    // so an expired sibling cookie (`Max-Age=0` / `1970`) never wipes a valid `MUSIC_U` in the same payload.
+    val entries = sanitized.split(";;")
+    for (entry in entries) {
+        var currentKey: String? = null
+        var currentVal: String? = null
+        var expired = false
+        fun flushCurrent() {
+            val k = currentKey
+            val v = currentVal
+            if (k != null && v != null && !expired) {
+                target[k] = v
+            }
+            currentKey = null
+            currentVal = null
+            expired = false
+        }
+        for (rawSegment in entry.split(';')) {
+            val trimmedSegment = rawSegment.trim()
+            if (trimmedSegment.isEmpty()) continue
+            val subParts = if (!trimmedSegment.startsWith("expires=", ignoreCase = true) && ',' in trimmedSegment) {
+                trimmedSegment.split(',')
+            } else {
+                listOf(trimmedSegment)
+            }
+            for (sub in subParts) {
+                val part = sub.trim()
+                if (part.isEmpty()) continue
+                val eq = part.indexOf('=')
+                if (eq <= 0) continue
+                val rawKey = part.substring(0, eq).trim()
+                val rawVal = part.substring(eq + 1).trim()
+                val lowerKey = rawKey.lowercase(Locale.ROOT)
+                if (lowerKey in NetEaseCookieAttributes) {
+                    if ((lowerKey == "max-age" && rawVal == "0") ||
+                        (lowerKey == "expires" && rawVal.contains("1970"))
+                    ) {
+                        expired = true
+                    }
+                    continue
+                }
+                // Start of a new cookie pair; flush the preceding one first.
+                flushCurrent()
+                if (rawVal.isEmpty() || rawVal.equals("deleted", ignoreCase = true) || rawVal.equals("null", ignoreCase = true)) {
+                    continue
+                }
+                val canonical = NetEaseAllowedCookieNames.firstOrNull { it.equals(rawKey, ignoreCase = true) }
+                if (canonical != null) {
+                    currentKey = canonical
+                    currentVal = rawVal
+                }
+            }
+        }
+        flushCurrent()
     }
 }
 
@@ -287,11 +325,22 @@ internal class NetEaseAccountRepository(
                 val fallbackAvatar = normalizeAvatarUrl(extractProfileString(root, "avatarUrl"))
                 // Fetch full profile & VIP status (with 1 fast 350ms retry on transient hiccup);
                 // NEVER discard a verified 803 login if the profile endpoint is unavailable!
-                val fetched = runCatching { fetchAccountProfile(cookies) }.getOrNull()
-                    ?: run {
-                        kotlinx.coroutines.delay(350L)
-                        runCatching { fetchAccountProfile(cookies) }.getOrNull()
+                val fetched = try {
+                    fetchAccountProfile(cookies)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                } ?: run {
+                    delay(350L)
+                    try {
+                        fetchAccountProfile(cookies)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
                     }
+                }
                 val profile = fetched ?: NetEaseAccountProfile(
                     nickname = fallbackNickname,
                     avatarUrl = fallbackAvatar,
@@ -328,7 +377,7 @@ internal class NetEaseAccountRepository(
         val existing = cached ?: return@withContext null
         val activeCookies = LinkedHashMap(existing.cookies)
         // Attempt token refresh silently; merge any returned cookies if valid.
-        runCatching {
+        try {
             val refreshReply = transport.execute(
                 method = "POST",
                 url = REFRESH_TOKEN_URL,
@@ -344,6 +393,10 @@ internal class NetEaseAccountRepository(
                     activeCookies.putAll(refreshed)
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Silent refresh is best-effort.
         }
         return@withContext try {
             val reply = transport.execute(
@@ -352,6 +405,10 @@ internal class NetEaseAccountRepository(
                 headers = baseHeaders(buildNetEaseCookieHeader(activeCookies)),
                 formBody = null,
             )
+            if (reply.statusCode == 401) {
+                saveProfile(null)
+                return@withContext null
+            }
             if (reply.statusCode !in 200..299) {
                 // Transient network/server issue: preserve cached VIP profile!
                 return@withContext existing
@@ -361,10 +418,11 @@ internal class NetEaseAccountRepository(
                 saveProfile(parsed)
                 parsed
             } else {
-                // Explicit code=200 with null account & null profile -> session expired.
+                // Explicit code=301/401 or code=200 with null account & null profile -> session expired.
                 val root = runCatching { JSONObject(reply.body) }.getOrNull()
-                if (root != null && root.optInt("code") == 200 &&
-                    root.optJSONObject("account") == null && root.optJSONObject("profile") == null
+                val code = root?.optInt("code", -1) ?: -1
+                if (code == 301 || code == 401 ||
+                    (code == 200 && root?.optJSONObject("account") == null && root?.optJSONObject("profile") == null)
                 ) {
                     saveProfile(null)
                     null
@@ -372,6 +430,8 @@ internal class NetEaseAccountRepository(
                     existing
                 }
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             // Offline or transient timeout: preserve cached session & VIP state!
             existing

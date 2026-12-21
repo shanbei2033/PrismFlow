@@ -97,16 +97,20 @@ internal object RemoteCoverDiskCache {
         choices: List<String>,
         section: String?,
         allowDiskDecode: Boolean,
-        maxEdge: Int = 1024,
+        maxEdge: Int = 512,
         requireSoftware: Boolean = false,
     ): Bitmap? {
         if (choices.isEmpty()) return null
-        val prefs = app.getSharedPreferences(ArtworkLookup.STORE, Context.MODE_PRIVATE)
-        val sectionKey = section?.let { "section:" + ArtworkLookup.shortHash(it) }
-        val winner = sectionKey?.let { prefs.getString(it, null) }
-        val ranked = if (winner == null) choices else choices.sortedByDescending { ArtworkLookup.shortHash(it) == winner }
+        val ranked = if (section != null) {
+            val prefs = app.getSharedPreferences(ArtworkLookup.STORE, Context.MODE_PRIVATE)
+            val sectionKey = "section:" + ArtworkLookup.shortHash(section)
+            val winner = prefs.getString(sectionKey, null)
+            if (winner == null) choices else choices.sortedByDescending { ArtworkLookup.shortHash(it) == winner }
+        } else {
+            choices
+        }
 
-        // Pass 1: O(1) in-memory LRU hit (all callers, zero disk I/O)
+        // Pass 1: O(1) in-memory LRU hit (all callers, zero disk or SharedPreferences I/O on rows)
         for (url in ranked) {
             val full = fullQualityArtwork(url)
             getMemorySync(full, requireSoftware)?.let { return it }
@@ -115,7 +119,7 @@ internal object RemoteCoverDiskCache {
 
         if (!allowDiskDecode) return null
 
-        // Pass 2: Frame-0 synchronous disk hit strictly for editorial/hero cards (or FullPlay cover)
+        // Pass 2: Frame-0 synchronous disk hit strictly for Hero cards (today / daily album)
         val dir = directory(app)
         for (url in ranked) {
             val full = fullQualityArtwork(url)
@@ -260,19 +264,28 @@ internal fun fullQualityArtwork(uri: String): String {
 }
 
 @Composable
-internal fun RemoteArtwork(urls: List<String>, modifier: Modifier, section: String? = null) {
-    if (urls.isEmpty()) return
+internal fun RemoteArtwork(
+    urls: List<String>,
+    modifier: Modifier,
+    section: String? = null,
+    allowSyncDiskLookup: Boolean = false,
+    fallback: @Composable () -> Unit = {},
+) {
+    if (urls.isEmpty()) {
+        fallback()
+        return
+    }
     val app = LocalContext.current.applicationContext
     val online = LocalArtworkOnline.current
     val cacheRevision by ArtworkCache.revision.collectAsState()
     key(urls, section, cacheRevision) {
-        val initialBitmap = remember(app, urls, section, cacheRevision) {
+        val initialBitmap = remember(app, urls, section, allowSyncDiskLookup, cacheRevision) {
             RemoteCoverDiskCache.getCachedBitmapSync(
                 app = app,
                 choices = urls,
                 section = section,
-                allowDiskDecode = section != null,
-                maxEdge = if (section != null) 1024 else 384,
+                allowDiskDecode = allowSyncDiskLookup,
+                maxEdge = if (allowSyncDiskLookup) 512 else 384,
             )
         }
         val art by produceState<Bitmap?>(initialBitmap, online, cacheRevision) {
@@ -284,8 +297,11 @@ internal fun RemoteArtwork(urls: List<String>, modifier: Modifier, section: Stri
             }
             if (loaded != null || value == null) value = loaded
         }
-        art?.takeUnless { it.isRecycled }?.let { bitmap ->
-            val imageBitmap = remember(bitmap) { bitmap.asImageBitmap() }
+        val ready = art?.takeUnless { it.isRecycled }
+        if (ready == null) {
+            fallback()
+        } else {
+            val imageBitmap = remember(ready) { ready.asImageBitmap() }
             Image(imageBitmap, null, modifier, contentScale = ContentScale.Crop)
         }
     }

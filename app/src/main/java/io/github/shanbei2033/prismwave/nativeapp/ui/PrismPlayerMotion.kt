@@ -45,3 +45,27 @@ internal fun prismTrackSwitchDirection(
     }
     return 1
 }
+
+/**
+ * Returns the distinct neighbor queue indices (next first, then previous) to pre-warm
+ * FullPlay cover bitmaps & ambient palettes for zero-flash Next/Prev track switching,
+ * including wrap-around neighbors when [wrapAround] (e.g. REPEAT_ALL) is active.
+ */
+internal fun prismNeighborTrackIndices(
+    currentIndex: Int,
+    queueSize: Int,
+    wrapAround: Boolean,
+): List<Int> {
+    if (queueSize <= 1 || currentIndex !in 0 until queueSize) return emptyList()
+    val nextIdx = when {
+        currentIndex + 1 < queueSize -> currentIndex + 1
+        wrapAround -> 0
+        else -> null
+    }
+    val prevIdx = when {
+        currentIndex - 1 >= 0 -> currentIndex - 1
+        wrapAround -> queueSize - 1
+        else -> null
+    }
+    return listOfNotNull(nextIdx, prevIdx).filter { it != currentIndex }.distinct()
+}

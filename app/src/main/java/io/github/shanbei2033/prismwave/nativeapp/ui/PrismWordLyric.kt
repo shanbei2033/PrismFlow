@@ -34,11 +34,11 @@ import java.util.Locale
  * disconnected player, a pause or a seek continue an old animation indefinitely.
  */
 @Composable
-internal fun rememberLyricClock(state: PrismUiState, wordTimed: Boolean): LongState {
+internal fun rememberLyricClock(state: PrismUiState, wordTimed: Boolean, active: Boolean = true): LongState {
     val trackId = state.current?.id
     val position = state.positionMs
     val offset = state.lyricOffsetMs
-    val running = wordTimed && state.playing && !state.buffering
+    val running = active && wordTimed && state.playing && !state.buffering
     val clock = remember(trackId) { mutableLongStateOf(position - offset) }
     val latestPosition = remember { mutableLongStateOf(position) }
     val latestOffset = remember { mutableLongStateOf(offset) }

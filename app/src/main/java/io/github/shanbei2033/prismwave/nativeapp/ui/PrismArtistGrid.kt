@@ -72,10 +72,12 @@ import io.github.shanbei2033.prismwave.nativeapp.catalog.resetPortraitBackoff
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class ArtistGroup(val key:String,val name:String,val tracks: List<PrismTrack>)
 private data class ArtistLift(val group: ArtistGroup, val photo: String?, val photoRevision: Int,
@@ -107,8 +109,15 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
     var refresh by remember { mutableIntStateOf(0) }
     var refreshScope by remember { mutableStateOf(emptySet<String>()) }
     val lastRefreshByKey = remember { mutableMapOf<String, Int>() }
-    val preloadedPortraits = remember(groups, portraitLookup, revision) {
-        portraitLookup.preloadCachedPortraits(groups.map { it.name })
+    val preloadedPortraits by produceState<Map<String, Pair<String?, Int>>>(
+        initialValue = emptyMap(),
+        groups,
+        portraitLookup,
+        revision,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            portraitLookup.preloadCachedPortraits(groups.map { it.name })
+        }
     }
     val resolvedPortraits = remember { mutableStateMapOf<String, Pair<String?, Int>>() }
     val inFlightResolutions = remember { mutableMapOf<String, Job>() }
@@ -235,7 +244,9 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                         InlineState(tr("还没有艺人","No artists yet"),tr("从曲库已导入歌曲的艺人标签整理。","Artists appear from the tags in your library."),Glyph.Artist)
                     }
                     gridItems(groups,key={it.key}){ group ->
-                        val shown = group.key in visibleKeys && artist == null
+                        val shown by remember(group.key, artist) {
+                            derivedStateOf { group.key in visibleKeys && artist == null }
+                        }
                         val cachedEntry = resolvedPortraits[group.key] ?: preloadedPortraits[group.key]
                         val supplied = state.artistArtwork[group.key] ?: state.artistArtwork[group.name]
                         val displayedPhoto = cachedEntry?.first ?: supplied
@@ -430,7 +441,8 @@ private fun ArtistPortrait(
             var imageShown by remember(model) { mutableStateOf(false) }
             if (!imageShown) {
                 PrismGeneratedCover(Modifier.matchParentSize(), "artist:" + group.key, source, subdued = true)
-                val initial = group.name.substring(0, group.name.offsetByCodePoints(0, 1)).uppercase(Locale.ROOT)
+                val initial = if (group.name.isEmpty()) "?"
+                    else group.name.substring(0, group.name.offsetByCodePoints(0, 1)).uppercase(Locale.ROOT)
                 Text(initial, color = Color(0xFFF6F5FF), fontSize = 37.sp, fontWeight = FontWeight.SemiBold)
             }
             if (model != null) key(photo, photoRevision) {

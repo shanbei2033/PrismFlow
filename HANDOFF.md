@@ -1,24 +1,40 @@
-# PrismFlow 当前交接｜2026-12-21（`v0.2.0-beta.1`：iOS 液态玻璃原生版 + Android 全量对齐）
+# PrismFlow 当前交接｜2026-12-21（`v0.2.0-beta.2`：双端 6 轨深审 + 切歌封面零闪 + 液态玻璃底栏与完整在线播放队列）
 
-> 本节是当前唯一有效交接摘要。其后保留 v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
+> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
 
-## 当前状态（`v0.2.0-beta.1` Pre-Release 准备就绪）
+## 当前状态（`v0.2.0-beta.2` Pre-Release 准备就绪）
 
 - **活跃开发目录与分支**：`F:\Project\PrismFlow-ios`，分支 `feat/ios-and-android-fixes`（基于 `origin/main` v18 `c9966dd` 演进）。
-- **iOS 产物与云构建（Round 7 终版）**：
-  - 提交：`106be3dd1c182a46839496054fc07dd4143068be`（`ios/` + `.github/workflows/ios-build.yml`）
-  - GitHub Actions：`macos-26` · Xcode 26.6 · Swift 6.3.3 · iOS 26.5 SDK · [Run #50656473355](https://github.com/shanbei2033/PrismFlow/actions/runs/50656473355)（**0 Swift 警告**）
-  - 单测基线：**91 / 91 XCTest 通过，0 失败**（覆盖 10 组测试套件：标签、侧边歌词、队列与音频引擎、10 段 EQ DSP 与 `PW-EQ1:`、存储与收藏、元数据策略、艺人头像、歌词解析、在线音源/LX JS/网易云 VIP 登录）。
-  - 单一纯净包：`PrismFlow-iOS.ipa`（`3,564,516` bytes，SHA-256：`6f6c68a79328e38b993b4263eb637138e09e11ef20f26805ac5789f2f1b23e5e`；已按需求彻底移除沉浸式灵动岛 Widget Extension 及 App 内灵动岛胶囊）。
-- **Android 产物、单测与真模拟器验收（Round 7 终版）**：
+- **iOS 产物与云构建（Round 8 终版）**：
+  - 提交：`42a88cbaa55394c9f68668565214f9589c0b311b`（`ios/`）
+  - GitHub Actions：`macos-26` · Xcode 26.6 · Swift 6.3.3 · iOS 26.5 SDK · [Run #50729581076](https://github.com/shanbei2033/PrismFlow/actions/runs/50729581076)（**0 Swift 警告**）
+  - 单测基线：**94 / 94 XCTest 通过，0 失败**（覆盖 10 组测试套件：艺人头像、收藏与存储、内嵌标签、10 段 EQ DSP 与 `PW-EQ1:`、侧边歌词、歌词解析与协调、在线音源/LX JS/网易云 VIP、虚拟 `online://` 队列与音频引擎、Round 6 核心策略、元数据策略）。
+  - 单一纯净包：`PrismFlow-iOS.ipa`（`3,649,462` bytes，SHA-256：`d8aacb12e8ff27e1cbc2845d4457fe1340338e86f401aa53d80ba1004ef938e8`；不含灵动岛 Extension）。
+- **Android 产物、单测与真模拟器验收（Round 8 终版）**：
   - 最新构建产物：`F:\Project\PrismFlow-ios\app\build\outputs\apk\localtest\app-localtest.apk`
-  - 大小：`45,184,908` bytes｜SHA-256：`3069adb1f26dbad0dfdfc721c65283cddd442e2c15668c08faa826b37f60079e`
-  - 宿主测试基线（Gradle 8.13 `--rerun-tasks` + 4 个 owner 属性）：**247 / 247 活跃测试通过，0 失败、0 错误、1 项可选跳过（缺外部大样本目录），0 Kotlin 编译警告**。
+  - 大小：`45,283,212` bytes｜SHA-256：`1357411373216e3a779b412e54a610ff6d5d0ac2e8af2d729bfe6dc21c078c2d`
+  - 宿主测试基线（Gradle 8.13 `--rerun-tasks` + 4 个 owner 属性）：**253 / 253 活跃测试通过（254 项总计，1 项缺外部大样本目录的可选跳过 `EmbeddedAudioTagsTest`），0 失败、0 错误、0 Kotlin 编译警告**。
   - **真模拟器验收（`Pixel_8_API_35`，Android 15 `zh-Hans-CN`，同签名 `adb install -r` 保留用户数据）**：
-    - 冷启动 `1407ms`，全程 `logcat` **0 闪退 / 0 ANR / 0 `PatternSyntaxException` / 0 `UnhandledAudioFormatException`**。
-    - 实测通过：首页「首页」标题与趋势真封面 + 23 张 `no_backup/remote-covers-v1` 持久化零闪烁缓存；设置浅色 ↔ 深色平滑动画切换；网易云 `type=3` 实时二维码生成与 `等待网易云音乐 App 扫码` 轮询；8/8 预设大陆音源；10 段 EQ 滑块/曲线/防削波与 `PW-EQ1:` 复制导入 + FullPlay 菜单往返；搜 `Eason` 并在线实播 `陈奕迅 - 葡萄成熟时`（完整 4:37 播过 0:41，Media3 10 段 EQ DSP 实时生效）与 FullPlay 上/下一首切歌。
+    - 冷启动 `1497ms`，全程 `logcat` **0 闪退 / 0 ANR / 0 异常**。
+    - 实测通过：「为你推荐」7 首与纯在线「趋势」100 首虚拟 `online://` 完整「接下来播放」队列且可连切自动解析；FullPlay 鲜活高饱和流光背景与浅色模式白色状态栏图标；快速连切 `Next -> Next -> Prev -> Prev` 与本地曲目切歌封面零闪烁；网易云 `type=3` 实时扫码；10 段 EQ 贝塞尔曲线手势让渡与剪贴板隐私保护。
 
-## 本轮双端（iOS + Android）核心交付清单
+## Round 8（`v0.2.0-beta.2`）核心修复与双端深审清单
+
+1. **iOS 液态玻璃底栏、迷你 Dock 与底部贴合打磨**
+   - 恢复真 iOS 26 `.glassEffect(.clear.interactive(), in: Capsule())` 透明可拖拽玻璃折射滑块，同时保持 5 枚底栏图标位于前景最上层清晰锐利无模糊。
+   - 移除首页/曲库底部迷你播放 Dock 下方进度条（FullPlay 全屏进度条完整保留）。
+   - 底栏下移贴近底部小白条（Face ID 机型 `17pt` / 紧凑机型 `10pt`），底部增补渐变遮罩防止页面内容从底栏下方硬露。
+2. **双端 FullPlay 沉浸式背景提鲜**
+   - 在保持 WCAG AA/AAA 白色文字可读性前提下，提升流光色板与 Mesh 色彩鲜艳度，修复背景偏灰发闷的问题。
+3. **双端「为你推荐」& 纯在线歌单完整「接下来播放」队列**
+   - 引入虚拟 `online://` 队列占位项：点击「为你推荐」、趋势榜、频道/流派或在线搜索歌曲时，整组曲目立即完整进入「接下来播放」队列；切歌或自动连播到下一首时按需自动解析真实流地址，同时后台静默预热未来 2 首流地址与相邻 1024px 高清封面。
+4. **双端 FullPlay 切歌封面零闪烁根治**
+   - **iOS (`FullPlayView.swift` / `PrismAppState.swift`)**：解耦前景封面/歌名/艺人展示到独立本地 `@State presented*`，彻底消除 SwiftUI `body`-before-`onChange` 造成的「切歌先闪 1 帧新歌/占位 -> 再闪回旧歌 -> 再滑切」双闪 Bug；保持离场视图在整段弹簧期间常驻以实现完整反向滑出；修复 `refreshFullPlayArtwork` 同曲刷新误清 `nil` 并统一 `resolvedArtworkURI`、`repeatAll` 环形预热与离线本地预热。
+   - **Android (`PrismPlayerArt.kt` / `PrismFullPlay.kt` / `PrismNativeApp.kt`)**：修复 API 26+ `HARDWARE` 位图缓存误拒导致的 `AbstractCover` 闪屏；补齐本地曲目、离线磁盘封面及 `REPEAT_ALL` 环形预热；`key(track.id)` 杜绝同曲刷新闪烁；离场封面防串图、流光回退宽限提至 `650ms`、Dock 本地切歌首帧零闪。
+5. **双端 6 轨专家代码深审加固**
+   - 修复 Android Activity 泄漏（`OnlineQueueCatalogRegistry`）、Media3 `BaseAudioProcessor.isActive()` 与无缝立体声→单声道 `pendingBank`、320k 30s VIP 试听探测下限（`8_500 B/s`）与 ≥50MB Hi-Res FLAC 阈值、逗号拼接 `Set-Cookie` 解析、`LxSourceEngine` 双记录 DNS SSRF 防护与仅限 HTTPS 重定向，以及 iOS 并发安全与零警告清理。
+
+## `v0.2.0-beta.1` 双端基础能力基线（已完整保留）
 
 1. **全新原生 iOS 液态玻璃版（`ios/`，69 个 App 文件 + 10 组测试）**
    - 完整对齐 Android 五标签（首页 / 艺人 / 曲库 / 歌单 / 更多）+ 悬浮 Liquid Glass Dock 与 Apple Music 风格可拖动玻璃滑块底栏（iOS 26 原生 `.glassEffect` + iOS 17/18 `.ultraThinMaterial` 回退，图标严格置于前景最上层无白雾遮挡）。

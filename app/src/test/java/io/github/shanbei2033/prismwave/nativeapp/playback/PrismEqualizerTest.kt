@@ -1,6 +1,10 @@
 package io.github.shanbei2033.prismwave.nativeapp.playback
 
+import androidx.media3.common.C
+import androidx.media3.common.audio.AudioProcessor
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -150,5 +154,36 @@ class PrismEqualizerTest {
         assertTrue(afterNan.isFinite())
         val nextValid = bank.processSample(0, 0.5)
         assertTrue(nextValid.isFinite() && abs(nextValid) > 0.01)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun audioProcessorFollowsMedia3IsActiveContractAndSurvivesGaplessChannelChange() {
+        val snapshot = PrismEqualizerBridge.Snapshot(true, intArrayOf(4, 3, 2, 0, -1, 0, 2, 3, 4, 2), 1L)
+        val processor = PrismEqualizerAudioProcessor { snapshot }
+        val stereo = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_PCM_16BIT)
+        val mono = AudioProcessor.AudioFormat(44_100, 1, C.ENCODING_PCM_16BIT)
+
+        // configure() MUST return stereo (NOT_SET would mean broken isActive() contract!) before flush()
+        val configured = processor.configure(stereo)
+        assertEquals(stereo, configured)
+        assertTrue(processor.isActive())
+        processor.flush()
+
+        // Gapless stereo -> mono reconfigure while draining final stereo buffer BEFORE flush() must NOT throw AIOOBE!
+        assertEquals(mono, processor.configure(mono))
+        val stereoBuf = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder())
+        repeat(32) { stereoBuf.putShort(10_000) }
+        stereoBuf.flip()
+        processor.queueInput(stereoBuf)
+        val out = processor.output
+        assertEquals(64, out.remaining())
+
+        // After flush(), mono processing runs cleanly too
+        processor.flush()
+        val monoBuf = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder())
+        repeat(16) { monoBuf.putShort(8_000) }
+        monoBuf.flip()
+        processor.queueInput(monoBuf)
+        assertEquals(32, processor.output.remaining())
     }
 }

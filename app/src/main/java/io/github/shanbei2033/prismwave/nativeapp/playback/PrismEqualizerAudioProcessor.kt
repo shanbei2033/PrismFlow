@@ -103,11 +103,23 @@ internal class EqualizerBiquadBank(
             if (!active[band]) continue
             val idx = base + band
             val y = b0[band] * x + z1[idx]
-            z1[idx] = b1[band] * x - a1[band] * y + z2[idx]
-            z2[idx] = b2[band] * x - a2[band] * y
+            if (!y.isFinite()) {
+                z1[idx] = 0.0
+                z2[idx] = 0.0
+                return 0.0
+            }
+            val nextZ1 = b1[band] * x - a1[band] * y + z2[idx]
+            val nextZ2 = b2[band] * x - a2[band] * y
+            if (!nextZ1.isFinite() || !nextZ2.isFinite()) {
+                z1[idx] = 0.0
+                z2[idx] = 0.0
+                return 0.0
+            }
+            z1[idx] = nextZ1
+            z2[idx] = nextZ2
             x = y
         }
-        return x
+        return if (x.isFinite()) x else 0.0
     }
 
     fun processInterleavedFloats(samples: FloatArray, frameCount: Int) {
@@ -139,6 +151,7 @@ internal class PrismEqualizerAudioProcessor(
 ) : BaseAudioProcessor() {
 
     private var bank: EqualizerBiquadBank? = null
+    private var pendingBank: EqualizerBiquadBank? = null
     private var appliedGeneration: Long = -1L
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
@@ -147,14 +160,12 @@ internal class PrismEqualizerAudioProcessor(
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
         if (inputAudioFormat.channelCount <= 0 || inputAudioFormat.sampleRate <= 0) {
+            pendingBank = null
             return AudioProcessor.AudioFormat.NOT_SET
         }
-        bank = EqualizerBiquadBank(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
-        appliedGeneration = -1L
+        pendingBank = EqualizerBiquadBank(inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
         return inputAudioFormat
     }
-
-    override fun isActive(): Boolean = inputAudioFormat != AudioProcessor.AudioFormat.NOT_SET
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
@@ -183,7 +194,8 @@ internal class PrismEqualizerAudioProcessor(
                     for (ch in 0 until channels) {
                         val s = inputBuffer.short.toDouble() / 32768.0
                         val processed = currentBank.processSample(ch, s)
-                        val quantized = (processed * 32767.0).roundToInt().coerceIn(-32768, 32767)
+                        val safe = if (processed.isFinite()) processed.coerceIn(-1.0, 1.0) else 0.0
+                        val quantized = (safe * 32767.0).roundToInt().coerceIn(-32768, 32767)
                         out.putShort(quantized.toShort())
                     }
                 }
@@ -195,8 +207,9 @@ internal class PrismEqualizerAudioProcessor(
                 for (frame in 0 until frameCount) {
                     for (ch in 0 until channels) {
                         val s = inputBuffer.float.toDouble()
-                        val processed = currentBank.processSample(ch, s).coerceIn(-1.0, 1.0)
-                        out.putFloat(processed.toFloat())
+                        val processed = currentBank.processSample(ch, s)
+                        val safe = if (processed.isFinite()) processed.coerceIn(-1.0, 1.0) else 0.0
+                        out.putFloat(safe.toFloat())
                     }
                 }
                 while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
@@ -207,11 +220,17 @@ internal class PrismEqualizerAudioProcessor(
     }
 
     override fun onFlush() {
+        val next = pendingBank
+        if (next != null) {
+            bank = next
+            appliedGeneration = -1L
+        }
         bank?.resetState()
     }
 
     override fun onReset() {
         bank = null
+        pendingBank = null
         appliedGeneration = -1L
     }
 }

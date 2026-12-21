@@ -120,6 +120,15 @@ internal fun parseGdStudioUrl(body: String): String? {
     val trimmed = body.trimStart('\uFEFF').trim()
     if (!trimmed.startsWith('{')) return null
     val json = runCatching { JSONObject(trimmed) }.getOrNull() ?: return null
+    val brKbps = json.optLong("br", 0L)
+    val rawSize = json.optLong("size", 0L)
+    if (brKbps > 0L && rawSize > 0L) {
+        // GDStudio may report `size` in KB (<200_000, supporting up to 200 MB Hi-Res FLAC) or bytes;
+        // reject 30s VIP trial clips (< 45s estimated duration).
+        val sizeBytes = if (rawSize < 200_000L) rawSize * 1024L else rawSize
+        val estimatedDurationMs = (sizeBytes * 8L) / brKbps
+        if (estimatedDurationMs in 1L..44_999L) return null
+    }
     return normalizeHttpsMediaUrl(json.optNonNullString("url"))
 }
 

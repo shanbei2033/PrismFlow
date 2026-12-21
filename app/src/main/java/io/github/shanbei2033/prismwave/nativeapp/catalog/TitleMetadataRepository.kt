@@ -350,25 +350,30 @@ internal class TitleMetadataRepository(context: Context) {
                     else -> listOfNotNull(baseTitle, primaryArtist).joinToString(" ")
                 }.replace(Regex("\\s+"), " ").trim().take(100)
                 try {
-                    val hits = withTimeoutOrNull(budgetMs) {
-                        GdStudioApi.shared.search("netease", cleanTerm, count = 8)
+                    val candidates = withTimeoutOrNull(budgetMs) {
+                        val hits = GdStudioApi.shared.search("netease", cleanTerm, count = 8)
+                        var picBudgetLeft = 3
+                        val targetNorm = normalizeTrackTag(baseTitle)
+                        hits.map { hit ->
+                            val titleMatches = targetNorm.isNotBlank() &&
+                                normalizeTrackTag(stripTitleBracketsAndSuffixes(hit.title)) == targetNorm
+                            val resolvedCover = hit.coverUrl ?: if (titleMatches && picBudgetLeft > 0 && hit.picId != null) {
+                                picBudgetLeft--
+                                withTimeoutOrNull(1_500L) { GdStudioApi.shared.resolvePic("netease", hit.picId, 500) }
+                            } else null
+                            TrackMetadataCandidate(
+                                id = hit.urlId,
+                                title = hit.title,
+                                artist = hit.artist,
+                                album = hit.album,
+                                durationMs = 0L,
+                                source = provider,
+                                coverRef = resolvedCover?.let { publicImageUrl(it) ?: it.takeIf { u -> allowedMetadataUrl(u, true) != null } },
+                            )
+                        }
                     } ?: return MetadataSourceOutcome(
                         attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT,
                     )
-                    val candidates = hits.map { hit ->
-                        val resolvedCover = hit.coverUrl ?: hit.picId?.let { pic ->
-                            withTimeoutOrNull(2_000L) { GdStudioApi.shared.resolvePic("netease", pic, 500) }
-                        }
-                        TrackMetadataCandidate(
-                            id = hit.urlId,
-                            title = hit.title,
-                            artist = hit.artist,
-                            album = hit.album,
-                            durationMs = 0L,
-                            source = provider,
-                            coverRef = resolvedCover?.let { publicImageUrl(it) ?: it.takeIf { u -> allowedMetadataUrl(u, true) != null } },
-                        )
-                    }
                     recordProviderSuccess(provider)
                     report(200, "valid", failure = if (candidates.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                     MetadataSourceOutcome(

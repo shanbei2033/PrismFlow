@@ -6,9 +6,10 @@ import org.junit.Test
 class PrismFullPlayContrastTest {
     @Test fun transportInkMeetsContrastOnDarkAndBrightArtwork() {
         for (coverLuminance in listOf(0f, .015f, .18f, .5f, 1f)) {
+            val ambient = prismOrganicCompressedLuminance(coverLuminance)
             assertTrue(
                 "control contrast on cover luminance $coverLuminance",
-                whiteInkContrastRatio(coverLuminance, PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA) >= 4.5f,
+                whiteInkContrastRatio(ambient, PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA) >= 4.5f,
             )
         }
     }

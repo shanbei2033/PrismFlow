@@ -26,11 +26,15 @@ import io.github.shanbei2033.prismwave.nativeapp.playback.StationState
 import io.github.shanbei2033.prismwave.nativeapp.hits.HitsStatus
 import io.github.shanbei2033.prismwave.nativeapp.playback.EqualizerPreset
 import io.github.shanbei2033.prismwave.nativeapp.playback.NativeAudioCache
+import io.github.shanbei2033.prismwave.nativeapp.playback.OnlineMediaResolverBridge
 import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackTrack
 import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackMode
 import io.github.shanbei2033.prismwave.nativeapp.playback.PlaybackRepeatMode
 import io.github.shanbei2033.prismwave.nativeapp.playback.PrismEqualizerBridge
 import io.github.shanbei2033.prismwave.nativeapp.playback.PrismEqualizerStore
+import io.github.shanbei2033.prismwave.nativeapp.playback.ResolvedOnlineMedia
+import io.github.shanbei2033.prismwave.nativeapp.playback.isVirtualOnline
+import io.github.shanbei2033.prismwave.nativeapp.playback.virtualOnlineUri
 import io.github.shanbei2033.prismwave.nativeapp.ui.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -45,6 +49,82 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+
+/**
+ * Process-scoped registry & shared resolver for queued virtual `online://` tracks so Media3's
+ * background DataSource resolves upcoming tracks even when MainActivity is backgrounded or recreated
+ * (zero Activity leak, LRU eviction, never pins expired signed CDN URLs onto CatalogTrack).
+ */
+internal object OnlineQueueCatalogRegistry {
+    private const val MAX_ENTRIES = 512
+    private val tracks = object : LinkedHashMap<String, CatalogTrack>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CatalogTrack>?): Boolean =
+            size > MAX_ENTRIES
+    }
+    @Volatile
+    private var localTracks: List<CatalogTrack> = emptyList()
+    @Volatile
+    private var sharedSources: MusicSourcesRepository? = null
+    @Volatile
+    private var sharedResolver: OnlinePlaybackResolver? = null
+
+    fun musicSources(appContext: Context): MusicSourcesRepository =
+        sharedSources ?: synchronized(this) {
+            sharedSources ?: MusicSourcesRepository(appContext.applicationContext).also { sharedSources = it }
+        }
+
+    fun resolver(appContext: Context): OnlinePlaybackResolver =
+        sharedResolver ?: synchronized(this) {
+            sharedResolver ?: OnlinePlaybackResolver(
+                sources = musicSources(appContext.applicationContext),
+                localTracksProvider = { localTracks },
+            ).also { sharedResolver = it }
+        }
+
+    fun updateLocalTracks(items: List<CatalogTrack>) {
+        localTracks = items
+    }
+
+    fun ensureBridge(appContext: Context) {
+        val ctx = appContext.applicationContext
+        val activeResolver = resolver(ctx)
+        OnlineMediaResolverBridge.resolver = { trackId, _ ->
+            val target = get(trackId)
+            if (target != null) {
+                activeResolver.resolve(target)?.let { res ->
+                    // Never bake expiring signed CDN URLs onto CatalogTrack.playbackUri; only backfill cover/duration.
+                    remember(
+                        target.copy(
+                            artworkUri = target.artworkUri ?: res.coverUrl,
+                            durationMs = target.durationMs.takeIf { it > 0L } ?: res.durationMs,
+                        ),
+                    )
+                    OnlineMediaResolverBridge.rememberHeaders(res.playbackUrl, res.headers)
+                    ResolvedOnlineMedia(res.playbackUrl, res.headers)
+                }
+            } else null
+        }
+    }
+
+    fun remember(track: CatalogTrack) {
+        synchronized(tracks) {
+            tracks[track.id] = track
+        }
+    }
+
+    fun rememberAll(items: Iterable<CatalogTrack>) {
+        synchronized(tracks) {
+            for (item in items) tracks[item.id] = item
+        }
+    }
+
+    fun get(id: String): CatalogTrack? = synchronized(tracks) { tracks[id] }
+
+    internal fun clearForTests() {
+        synchronized(tracks) { tracks.clear() }
+        localTracks = emptyList()
+    }
+}
 
 class MainActivity : ComponentActivity() {
     private val BYTES_PER_GB = 1024.0 * 1024 * 1024
@@ -146,15 +226,13 @@ class MainActivity : ComponentActivity() {
     private var lastSearch = ""
     private val searchRemote = LinkedHashMap<String, CatalogTrack>()
     private val publicSearch = PublicSearchRepository()
-    private val musicSources by lazy { MusicSourcesRepository(applicationContext) }
-    private val equalizerStore by lazy { PrismEqualizerStore(applicationContext) }
+    private val musicSources by lazy { OnlineQueueCatalogRegistry.musicSources(applicationContext) }
+    private val equalizerStore by lazy { PrismEqualizerStore.shared(applicationContext) }
     private val netEaseAccount by lazy { NetEaseAccountRepository(applicationContext) }
-    private val onlinePlaybackResolver by lazy {
-        OnlinePlaybackResolver(
-            sources = musicSources,
-            localTracksProvider = { snapshot.tracks },
-        )
-    }
+    private val onlinePlaybackResolver by lazy { OnlineQueueCatalogRegistry.resolver(applicationContext) }
+    private val equalizerPersistMutex = kotlinx.coroutines.sync.Mutex()
+    private var equalizerDirty = false
+    private var lastPrefetchedQueueKey: String? = null
     private var playbackResolveJob: Job? = null
     private var onlineQueuePrefetchJob: Job? = null
     private var onlinePrefetchJob: Job? = null
@@ -190,6 +268,19 @@ class MainActivity : ComponentActivity() {
         artworkAuditJob?.cancel()
         artworkAuditJob = null
         artworkCheckedAt.clear()
+        if (equalizerDirty) {
+            equalizerPersistJob?.cancel()
+            equalizerDirty = false
+            val eq = ui.value.equalizer
+            lifecycleScope.launch(Dispatchers.IO + NonCancellable) {
+                equalizerPersistMutex.lock()
+                try {
+                    runCatching { equalizerStore.apply(eq.enabled, EqualizerPreset.clampedGains(eq.gains)) }
+                } finally {
+                    equalizerPersistMutex.unlock()
+                }
+            }
+        }
         runCatching { audioManager.unregisterAudioDeviceCallback(audioDevices) }
         super.onStop()
     }
@@ -268,6 +359,7 @@ class MainActivity : ComponentActivity() {
             PrismNativeApp(state = state, onAction = ::handle, overlays = { panels.Render() })
         }
         diagnostics.record(NativeEvent.Started)
+        OnlineQueueCatalogRegistry.ensureBridge(applicationContext)
         publishMusicSources()
         publishEqualizer()
         publishNetEaseProfile(netEaseAccount.currentProfile)
@@ -361,6 +453,13 @@ class MainActivity : ComponentActivity() {
                 if (projectedQueueSource !== player.queue) {
                     projectedQueueSource = player.queue
                     projectedQueue = player.queue.map(::playbackUiTrack)
+                }
+                if (ui.value.onlineEnabled && player.currentIndex >= 0 && player.queue.size > 1) {
+                    val queueKey = "${player.currentIndex}:${player.currentTrack?.id}:${player.nextMediaItemIndex}:${player.queue.size}"
+                    if (queueKey != lastPrefetchedQueueKey) {
+                        lastPrefetchedQueueKey = queueKey
+                        prefetchUpcomingVirtualQueue(player.queue, player.currentIndex, player.nextMediaItemIndex)
+                    }
                 }
                 ui.update { it.copy(
                     current = track?.let(::playbackUiTrack), queue = projectedQueue,
@@ -475,6 +574,7 @@ class MainActivity : ComponentActivity() {
         projectedQueueSource = player.queue
         projectedQueue = player.queue.map(::playbackUiTrack)
         val local = snapshot.tracks.map(::uiTrack)
+        OnlineQueueCatalogRegistry.updateLocalTracks(snapshot.tracks)
         val resolver = PlaylistTrackResolver(snapshot.tracks,
             if (ui.value.onlineEnabled) remote.values + searchRemote.values else emptyList())
         ui.update { it.copy(library = local, current = player.currentTrack?.let(::playbackUiTrack),
@@ -511,7 +611,9 @@ class MainActivity : ComponentActivity() {
                         else -> NativeEvent.HomeLoaded
                     })
                     homeFeed = result.data
+                    val existingDailyTracks = dayAlbum?.tracks.orEmpty()
                     remote.clear()
+                    existingDailyTracks.forEach { track -> remote[track.id] = track }
                     val homeTracks = listOfNotNull(result.data.trending).plus(result.data.channels).plus(result.data.explore)
                         .flatMap(PublicHomeSection::tracks)
                     homeTracks.forEach { track -> remote[track.id] = track }
@@ -656,7 +758,15 @@ class MainActivity : ComponentActivity() {
         PrismTrack(track.id, track.title, usefulTag(track.artist).orEmpty(),
             usefulTag(track.album).orEmpty(), track.artworkUri, track.durationMs)
 
-    private fun lookup(id: String): CatalogTrack? = localTracksById[id] ?: searchRemote[id] ?: remote[id]
+    private fun lookup(id: String): CatalogTrack? =
+        localTracksById[id]
+            ?: searchRemote[id]
+            ?: remote[id]
+            ?: OnlineQueueCatalogRegistry.get(id)
+            ?: collections.playlists.asSequence()
+                .flatMap { it.entries.asSequence() }
+                .firstOrNull { it.trackId == id }
+                ?.metadataOnly()
 
     private fun search(query: String) {
         searchJob?.cancel()
@@ -695,14 +805,34 @@ class MainActivity : ComponentActivity() {
             publishCatalog(snapshot)
         }
     }
-    private fun playbackTrack(track: PrismTrack): PlaybackTrack? = lookup(track.id)?.let(::asPlaybackTrack)
-
     private fun asPlaybackTrack(original: CatalogTrack): PlaybackTrack? {
         val uri = original.playbackUri ?: return null
         if (uri.startsWith("https:") && !ui.value.onlineEnabled) return null
         val displayed = uiTrack(original)
         return PlaybackTrack(original.id, displayed.title, displayed.artist, displayed.album, uri,
             displayed.artworkUri, original.durationMs)
+    }
+
+    /**
+     * Converts any local, resolved online, or unresolved online track into a queueable [PlaybackTrack].
+     * Unresolved online tracks receive a virtual `online://` URI so Up Next NEVER drops sibling songs.
+     */
+    private fun asQueuePlaybackTrack(original: CatalogTrack): PlaybackTrack? {
+        asPlaybackTrack(original)?.let { return it }
+        if (!ui.value.onlineEnabled) return null
+        val canResolveOnline = original.provider != null || original.id.startsWith("editorial:")
+        if (!canResolveOnline) return null
+        OnlineQueueCatalogRegistry.remember(original)
+        val displayed = uiTrack(original)
+        return PlaybackTrack(
+            id = original.id,
+            title = displayed.title,
+            artist = displayed.artist,
+            album = displayed.album,
+            uri = virtualOnlineUri(original.id, original.provider, original.providerTrackId),
+            artworkUri = displayed.artworkUri,
+            durationMs = original.durationMs,
+        )
     }
 
     private fun publishRadio(state: StationState) {
@@ -743,7 +873,10 @@ class MainActivity : ComponentActivity() {
                 }
                 publishRadio(NativeStation.state.value)
             }
-            PrismAction.RadioStart -> if (ui.value.onlineEnabled) controller?.start() else Unit
+            PrismAction.RadioStart -> {
+                cancelPendingOnlinePlayback()
+                if (ui.value.onlineEnabled) controller?.start()
+            }
             PrismAction.RadioStop -> controller?.stop()
             PrismAction.RadioRetry -> if (ui.value.onlineEnabled) controller?.retry() else Unit
             else -> Unit
@@ -1011,42 +1144,60 @@ class MainActivity : ComponentActivity() {
         track: CatalogTrack,
         resolution: OnlinePlaybackResolution,
     ): PlaybackTrack {
-        val updated = track.copy(
-            playbackUri = resolution.playbackUrl,
+        // Never overwrite CatalogTrack.playbackUri with expiring signed CDN URLs; let OnlinePlaybackResolver's
+        // 5-min quality-keyed cache own stream URLs, and only backfill cover/duration metadata.
+        val updatedMeta = track.copy(
             artworkUri = track.artworkUri ?: resolution.coverUrl,
             durationMs = track.durationMs.takeIf { it > 0L } ?: resolution.durationMs,
         )
-        if (track.id in searchRemote) searchRemote[track.id] = updated
-        if (track.id in remote || track.id !in localTracksById) remote[track.id] = updated
-        val displayed = uiTrack(updated)
+        if (track.id in searchRemote) searchRemote[track.id] = updatedMeta
+        if (track.id in remote || track.id !in localTracksById) remote[track.id] = updatedMeta
+        OnlineQueueCatalogRegistry.remember(updatedMeta)
+        OnlineMediaResolverBridge.rememberHeaders(resolution.playbackUrl, resolution.headers)
+        val displayed = uiTrack(updatedMeta)
         return PlaybackTrack(
-            updated.id, displayed.title, displayed.artist, displayed.album,
-            resolution.playbackUrl, displayed.artworkUri, updated.durationMs,
+            updatedMeta.id, displayed.title, displayed.artist, displayed.album,
+            resolution.playbackUrl, displayed.artworkUri, updatedMeta.durationMs,
         )
     }
 
-    private fun resolveAndPlay(primary: CatalogTrack, upcoming: List<CatalogTrack> = emptyList()) {
+    private fun cancelPendingOnlinePlayback() {
+        playbackResolveJob?.cancel()
+        playbackResolveJob = null
+        onlineQueuePrefetchJob?.cancel()
+        onlineQueuePrefetchJob = null
+        if (ui.value.resolvingPlayback || ui.value.resolvingTrackId != null) {
+            ui.update { it.copy(resolvingPlayback = false, resolvingTrackId = null) }
+        }
+    }
+
+    private fun resolveAndPlay(
+        primary: CatalogTrack,
+        contextTracks: List<CatalogTrack> = listOf(primary),
+        selectedIndexInContext: Int = 0,
+    ) {
+        val queueSeed = contextTracks.ifEmpty { listOf(primary) }
+        OnlineQueueCatalogRegistry.rememberAll(queueSeed)
+        val builtQueue = queueSeed.mapNotNull(::asQueuePlaybackTrack)
+        val resolvedIndex = builtQueue.indexOfFirst { it.id == primary.id }
+            .takeIf { it >= 0 }
+            ?: selectedIndexInContext.coerceIn(0, (builtQueue.size - 1).coerceAtLeast(0))
+
         val direct = asPlaybackTrack(primary)
         if (direct != null) {
-            playbackResolveJob?.cancel()
-            onlineQueuePrefetchJob?.cancel()
-            ui.update { it.copy(resolvingPlayback = false, resolvingTrackId = null) }
-            if (upcoming.isEmpty()) {
-                playback.play(direct)
-            } else {
-                val readyUpcoming = upcoming.mapNotNull(::asPlaybackTrack)
-                playback.replaceQueue(listOf(direct) + readyUpcoming, startIndex = 0, play = true)
-                val unresolved = upcoming.filter { asPlaybackTrack(it) == null }.take(4)
-                if (unresolved.isNotEmpty() && ui.value.onlineEnabled) prefetchOnlineQueue(unresolved)
-            }
+            cancelPendingOnlinePlayback()
+            val finalQueue = if (builtQueue.isNotEmpty()) {
+                builtQueue.toMutableList().apply { this[resolvedIndex] = direct }
+            } else listOf(direct)
+            playback.replaceQueue(finalQueue, startIndex = resolvedIndex, play = true)
+            if (ui.value.onlineEnabled) prefetchUpcomingVirtualQueue(finalQueue, resolvedIndex)
             return
         }
         if (!ui.value.onlineEnabled) {
             unavailable()
             return
         }
-        playbackResolveJob?.cancel()
-        onlineQueuePrefetchJob?.cancel()
+        cancelPendingOnlinePlayback()
         ui.update { it.copy(resolvingPlayback = true, resolvingTrackId = primary.id) }
         playbackResolveJob = lifecycleScope.launch {
             try {
@@ -1056,10 +1207,11 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
                 val firstTrack = resolveTrackForPlayback(primary, resolved)
-                val readyUpcoming = upcoming.mapNotNull(::asPlaybackTrack)
-                playback.replaceQueue(listOf(firstTrack) + readyUpcoming, startIndex = 0, play = true)
-                val unresolved = upcoming.filter { asPlaybackTrack(it) == null }.take(4)
-                if (unresolved.isNotEmpty() && ui.value.onlineEnabled) prefetchOnlineQueue(unresolved)
+                val finalQueue = if (builtQueue.isNotEmpty()) {
+                    builtQueue.toMutableList().apply { this[resolvedIndex] = firstTrack }
+                } else listOf(firstTrack)
+                playback.replaceQueue(finalQueue, startIndex = resolvedIndex, play = true)
+                if (ui.value.onlineEnabled) prefetchUpcomingVirtualQueue(finalQueue, resolvedIndex)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -1074,35 +1226,51 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun prefetchOnlineQueue(tracks: List<CatalogTrack>) {
+    private fun prefetchUpcomingVirtualQueue(
+        queue: List<PlaybackTrack>,
+        currentIndex: Int,
+        nextMediaItemIndex: Int = -1,
+    ) {
+        if (!ui.value.onlineEnabled || queue.isEmpty()) return
+        val candidateIndices = linkedSetOf<Int>()
+        if (nextMediaItemIndex in queue.indices && nextMediaItemIndex != currentIndex) {
+            candidateIndices += nextMediaItemIndex
+        }
+        for (offset in 1..2) {
+            val idx = currentIndex + offset
+            if (idx in queue.indices) candidateIndices += idx
+        }
+        val upcomingVirtual = candidateIndices.mapNotNull { idx ->
+            queue.getOrNull(idx)?.takeIf { it.isVirtualOnline }
+        }.take(2)
+        if (upcomingVirtual.isEmpty()) return
         onlineQueuePrefetchJob?.cancel()
         onlineQueuePrefetchJob = lifecycleScope.launch {
-            for (next in tracks) {
+            for (virtual in upcomingVirtual) {
                 if (!ui.value.onlineEnabled) break
-                val res = try { onlinePlaybackResolver.resolve(next) }
+                val catalogTrack = lookup(virtual.id) ?: continue
+                val res = try { onlinePlaybackResolver.resolve(catalogTrack) }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: Exception) { null } ?: continue
-                playback.addToQueue(resolveTrackForPlayback(next, res))
+                playback.updateQueuedTrack(resolveTrackForPlayback(catalogTrack, res))
             }
         }
     }
 
     private fun resolveAndAddToQueue(track: CatalogTrack) {
-        val direct = asPlaybackTrack(track)
-        if (direct != null) {
-            playback.addToQueue(direct)
-            return
-        }
-        if (!ui.value.onlineEnabled) {
+        val queued = asQueuePlaybackTrack(track)
+        if (queued == null) {
             unavailable()
             return
         }
-        lifecycleScope.launch {
-            val resolved = try { onlinePlaybackResolver.resolve(track) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { null }
-            if (resolved == null) unavailable()
-            else playback.addToQueue(resolveTrackForPlayback(track, resolved))
+        playback.addToQueue(queued)
+        if (queued.isVirtualOnline && ui.value.onlineEnabled) {
+            lifecycleScope.launch {
+                val res = try { onlinePlaybackResolver.resolve(track) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null } ?: return@launch
+                playback.updateQueuedTrack(resolveTrackForPlayback(track, res))
+            }
         }
     }
 
@@ -1110,8 +1278,10 @@ class MainActivity : ComponentActivity() {
         when (action) {
             is PrismAction.Play -> {
                 val existing = playback.state.value.queue.indexOfFirst { it.id == action.track.id }
-                if (existing >= 0) playback.playAt(existing)
-                else {
+                if (existing >= 0) {
+                    cancelPendingOnlinePlayback()
+                    playback.playAt(existing)
+                } else {
                     val catalogTrack = lookup(action.track.id) ?: CatalogTrack(
                         action.track.id, action.track.title, action.track.artist,
                         action.track.album, action.track.durationMs, action.track.artworkUri,
@@ -1121,35 +1291,39 @@ class MainActivity : ComponentActivity() {
                 }
             }
             is PrismAction.PlayFromContext -> {
-                val local = localTracksById
-                val allResolved = action.orderedTrackIds.mapNotNull { id -> local[id] ?: searchRemote[id] ?: remote[id] }
-                val selected = allResolved.firstOrNull { it.id == action.selectedId }
-                if (selected != null && asPlaybackTrack(selected) == null && ui.value.onlineEnabled) {
-                    val idx = allResolved.indexOfFirst { it.id == action.selectedId }
-                    val after = if (idx >= 0) allResolved.drop(idx + 1) else emptyList()
-                    resolveAndPlay(selected, after)
+                val contextCatalog = action.orderedTrackIds.mapNotNull(::lookup)
+                val selectedIdx = contextCatalog.indexOfFirst { it.id == action.selectedId }
+                val selected = contextCatalog.getOrNull(selectedIdx)
+                if (selected != null) {
+                    resolveAndPlay(selected, contextCatalog, selectedIdx)
                 } else {
+                    cancelPendingOnlinePlayback()
                     playback.playFromContext(action.orderedTrackIds, action.selectedId) { id ->
-                        (local[id] ?: searchRemote[id] ?: remote[id])?.let(::asPlaybackTrack)
+                        lookup(id)?.let(::asQueuePlaybackTrack)
                     }
                 }
             }
             is PrismAction.PlayAll -> {
-                val direct = action.tracks.mapNotNull(::playbackTrack)
-                if (direct.isNotEmpty()) {
-                    playback.replaceQueue(direct)
-                } else {
-                    val resolvedList = action.tracks.mapNotNull { lookup(it.id) }
-                    val first = resolvedList.firstOrNull()
-                    if (first != null && ui.value.onlineEnabled) resolveAndPlay(first, resolvedList.drop(1))
-                    else unavailable()
+                val resolvedList = action.tracks.mapNotNull { row ->
+                    lookup(row.id) ?: row.takeIf { it.isPlayable }?.let {
+                        CatalogTrack(
+                            it.id, it.title, it.artist, it.album, it.durationMs,
+                            it.artworkUri, provider = it.sourceLabel,
+                        )
+                    }
                 }
+                val first = resolvedList.firstOrNull()
+                if (first != null) resolveAndPlay(first, resolvedList, selectedIndexInContext = 0)
+                else unavailable()
             }
             is PrismAction.AddToQueue -> {
                 val track = lookup(action.track.id)
                 if (track != null) resolveAndAddToQueue(track) else unavailable()
             }
-            is PrismAction.PlayQueueIndex -> playback.playAt(action.index)
+            is PrismAction.PlayQueueIndex -> {
+                cancelPendingOnlinePlayback()
+                playback.playAt(action.index)
+            }
             is PrismAction.RemoveQueueIndex -> playback.removeAt(action.index)
             is PrismAction.MoveQueueEntry -> playback.move(action.from, action.to)
             is PrismAction.Seek -> playback.seekTo(action.positionMs)
@@ -1201,8 +1375,8 @@ class MainActivity : ComponentActivity() {
                 ui.update { it.copy(lyricOffsetMs = offset) }
             }
             PrismAction.TogglePlay -> playback.togglePlayPause()
-            PrismAction.Next -> playback.next()
-            PrismAction.Previous -> playback.previous()
+            PrismAction.Next -> { cancelPendingOnlinePlayback(); playback.next() }
+            PrismAction.Previous -> { cancelPendingOnlinePlayback(); playback.previous() }
             PrismAction.CyclePlaybackMode -> playback.cyclePlaybackMode()
             PrismAction.ToggleShuffle -> playback.setShuffle(!playback.state.value.shuffleEnabled)
             PrismAction.CycleRepeat -> playback.cycleRepeat()
@@ -1299,13 +1473,13 @@ class MainActivity : ComponentActivity() {
                 publishMusicSources()
                 notice("在线音质已切换为 ${pref.labelZh}")
             }
-            is PrismAction.ToggleMusicSource -> {
-                musicSources.toggle(action.name)
+            is PrismAction.ToggleMusicSource -> lifecycleScope.launch {
+                withContext(Dispatchers.IO) { musicSources.toggle(action.name) }
                 onlinePlaybackResolver.clearCache()
                 publishMusicSources()
             }
-            is PrismAction.RemoveMusicSource -> {
-                musicSources.remove(action.name)
+            is PrismAction.RemoveMusicSource -> lifecycleScope.launch {
+                withContext(Dispatchers.IO) { musicSources.remove(action.name) }
                 sourceTestStatus.remove(action.name)
                 onlinePlaybackResolver.clearCache()
                 publishMusicSources()
@@ -1376,11 +1550,20 @@ class MainActivity : ComponentActivity() {
             }
             is PrismAction.SetEqualizerEnabled -> {
                 equalizerPersistJob?.cancel()
-                val currentGains = ui.value.equalizer.gains
+                val currentGains = EqualizerPreset.clampedGains(ui.value.equalizer.gains)
                 PrismEqualizerBridge.update(action.enabled, currentGains)
                 ui.update { it.copy(equalizer = it.equalizer.copy(enabled = action.enabled)) }
-                lifecycleScope.launch(Dispatchers.IO) {
-                    runCatching { equalizerStore.apply(action.enabled, EqualizerPreset.clampedGains(currentGains)) }
+                equalizerDirty = true
+                equalizerPersistJob = lifecycleScope.launch {
+                    withContext(Dispatchers.IO) {
+                        equalizerPersistMutex.lock()
+                        try {
+                            runCatching { equalizerStore.apply(action.enabled, currentGains) }
+                        } finally {
+                            equalizerPersistMutex.unlock()
+                        }
+                    }
+                    equalizerDirty = false
                 }
             }
             is PrismAction.SetEqualizerGains -> {
@@ -1388,40 +1571,86 @@ class MainActivity : ComponentActivity() {
                 val enabled = ui.value.equalizer.enabled
                 PrismEqualizerBridge.update(enabled, clamped)
                 ui.update { it.copy(equalizer = it.equalizer.copy(gains = clamped)) }
+                equalizerDirty = true
                 equalizerPersistJob?.cancel()
                 equalizerPersistJob = lifecycleScope.launch {
                     delay(120L)
+                    val targetEnabled = ui.value.equalizer.enabled
+                    val targetGains = EqualizerPreset.clampedGains(ui.value.equalizer.gains)
                     withContext(Dispatchers.IO) {
-                        runCatching { equalizerStore.apply(ui.value.equalizer.enabled, EqualizerPreset.clampedGains(ui.value.equalizer.gains)) }
+                        equalizerPersistMutex.lock()
+                        try {
+                            runCatching { equalizerStore.apply(targetEnabled, targetGains) }
+                        } finally {
+                            equalizerPersistMutex.unlock()
+                        }
                     }
+                    equalizerDirty = false
                 }
             }
             is PrismAction.SaveEqualizerPreset -> {
                 equalizerPersistJob?.cancel()
-                runCatching {
-                    equalizerStore.savePreset(EqualizerPreset(action.name.trim(), EqualizerPreset.clampedGains(action.gains)))
-                }.onSuccess {
-                    publishEqualizer()
-                    notice("已保存预设：${action.name.trim()}")
-                }.onFailure { err ->
-                    notice(err.message ?: "无法保存均衡器预设。")
+                equalizerDirty = false
+                val latestEnabled = ui.value.equalizer.enabled
+                val presetName = action.name.trim()
+                val presetGains = EqualizerPreset.clampedGains(action.gains)
+                lifecycleScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        equalizerPersistMutex.lock()
+                        try {
+                            runCatching {
+                                equalizerStore.apply(latestEnabled, presetGains)
+                                equalizerStore.savePreset(EqualizerPreset(presetName, presetGains))
+                            }
+                        } finally {
+                            equalizerPersistMutex.unlock()
+                        }
+                    }
+                    result.onSuccess {
+                        publishEqualizer()
+                        notice("已保存预设：$presetName")
+                    }.onFailure { err ->
+                        notice(err.message ?: "无法保存均衡器预设。")
+                    }
                 }
             }
             is PrismAction.DeleteEqualizerPreset -> {
                 equalizerPersistJob?.cancel()
-                equalizerStore.deletePreset(action.name)
-                publishEqualizer()
-                notice("已删除预设：${action.name}")
+                equalizerDirty = false
+                val latestEnabled = ui.value.equalizer.enabled
+                val latestGains = EqualizerPreset.clampedGains(ui.value.equalizer.gains)
+                lifecycleScope.launch {
+                    withContext(Dispatchers.IO) {
+                        equalizerPersistMutex.lock()
+                        try {
+                            runCatching { equalizerStore.apply(latestEnabled, latestGains) }
+                            equalizerStore.deletePreset(action.name)
+                        } finally {
+                            equalizerPersistMutex.unlock()
+                        }
+                    }
+                    publishEqualizer()
+                    notice("已删除预设：${action.name}")
+                }
             }
             is PrismAction.ImportEqualizerPresetCode -> {
                 equalizerPersistJob?.cancel()
-                runCatching {
-                    equalizerStore.importPresetCode(action.code)
-                }.onSuccess { (preset, _) ->
-                    publishEqualizer()
-                    notice("已导入并应用预设：${preset.name}")
-                }.onFailure { err ->
-                    notice(err.message ?: "分享码格式无效，请确认以 PW-EQ1: 开头。")
+                equalizerDirty = false
+                lifecycleScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        equalizerPersistMutex.lock()
+                        try {
+                            runCatching { equalizerStore.importPresetCode(action.code) }
+                        } finally {
+                            equalizerPersistMutex.unlock()
+                        }
+                    }
+                    result.onSuccess { (preset, _) ->
+                        publishEqualizer()
+                        notice("已导入并应用预设：${preset.name}")
+                    }.onFailure { err ->
+                        notice(err.message ?: "分享码格式无效，请确认以 PW-EQ1: 开头。")
+                    }
                 }
             }
             PrismAction.StartNetEaseQrLogin -> startNetEaseQrLogin()

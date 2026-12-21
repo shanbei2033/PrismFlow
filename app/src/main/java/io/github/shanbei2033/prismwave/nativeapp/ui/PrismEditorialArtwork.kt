@@ -41,10 +41,22 @@ internal fun variedArtworkCandidates(primary: String?, candidates: List<String>,
 }
 
 @Composable
-internal fun PrismEditorialArtwork(id: String, choices: List<String>, modifier: Modifier, variant: Int) {
+internal fun PrismEditorialArtwork(
+    id: String,
+    choices: List<String>,
+    modifier: Modifier,
+    variant: Int,
+    allowSyncDiskLookup: Boolean = false,
+) {
     Box(modifier.clip(RoundedCornerShape(18.dp))) {
-        AbstractCover(Modifier.matchParentSize(), variant)
-        RemoteArtwork(choices, Modifier.matchParentSize(), section = id)
+        RemoteArtwork(
+            urls = choices,
+            modifier = Modifier.matchParentSize(),
+            section = id,
+            allowSyncDiskLookup = allowSyncDiskLookup,
+        ) {
+            AbstractCover(Modifier.matchParentSize(), variant)
+        }
     }
 }
 

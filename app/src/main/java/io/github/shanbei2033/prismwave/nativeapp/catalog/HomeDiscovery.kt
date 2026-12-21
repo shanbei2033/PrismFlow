@@ -35,6 +35,9 @@ private fun distinctSongs(items: Iterable<CatalogTrack>): List<CatalogTrack> {
 private fun albumName(track: CatalogTrack) = normalized(track.album)
     .takeUnless { it in setOf("", "未知专辑", "未知專輯", "unknown album") }
 
+private fun isHomePlayable(track: CatalogTrack): Boolean =
+    track.playbackUri != null || track.provider in SupportedOnlineProviders || track.id.startsWith("editorial:")
+
 private data class HomeCandidate(val track: CatalogTrack, val score: Int, val fromLibrary: Boolean)
 
 /**
@@ -69,7 +72,7 @@ internal fun mixHomeRecommendations(
     val chart = feed?.trending?.tracks.orEmpty()
     val chartKeys = chart.flatMap(::trackKeys).toSet()
     val discovery = if (online) distinctSongs(
-        (feed?.explore.orEmpty() + feed?.channels.orEmpty()).flatMap { it.tracks }.filter { it.playbackUri != null }
+        (feed?.explore.orEmpty() + feed?.channels.orEmpty()).flatMap { it.tracks }.filter(::isHomePlayable)
     ).filter { row -> trackKeys(row).none { it in chartKeys || it in known } } else emptyList()
 
     val recent = history.take(15).flatMap(::trackKeys).toSet()
@@ -84,7 +87,7 @@ internal fun mixHomeRecommendations(
     // Last resort feeds may contain only the chart. Never show an empty section if a valid source exists.
     if (online && candidates.size < count) {
         val seen = candidates.flatMap { trackKeys(it.track) }.toSet() + known
-        candidates += distinctSongs(chart.filter { it.playbackUri != null }).filter { row ->
+        candidates += distinctSongs(chart.filter(::isHomePlayable)).filter { row ->
             trackKeys(row).none(seen::contains)
         }.map { HomeCandidate(it, -1, false) }
     }
@@ -130,13 +133,13 @@ private val channelThemes = mapOf(
 internal fun PublicHomeFeed.distinctRails(language: String): HomeRails {
     val claimed = HashSet<String>()
     val playable = LinkedHashMap<String, CatalogTrack>()
-    (explore + channels).flatMap { it.tracks }.filter { it.playbackUri != null }.forEach { track ->
+    (explore + channels).flatMap { it.tracks }.filter(::isHomePlayable).forEach { track ->
         trackKeys(track).forEach { key -> playable.putIfAbsent(key, track) }
     }
     fun take(section: PublicHomeSection): PublicHomeSection? {
         // Avoid losing a published playable copy when an earlier metadata-only card is allocated.
         val rows = section.tracks.map { row ->
-            if (row.playbackUri == null) trackKeys(row).firstNotNullOfOrNull(playable::get) ?: row else row
+            if (!isHomePlayable(row)) trackKeys(row).firstNotNullOfOrNull(playable::get) ?: row else row
         }
         val unique = distinctSongs(rows).filter { row -> trackKeys(row).none(claimed::contains) }
         if (unique.isEmpty()) return null
@@ -144,7 +147,7 @@ internal fun PublicHomeFeed.distinctRails(language: String): HomeRails {
         return section.copy(tracks = unique)
     }
     val themedSources = explore.filter { source ->
-        source.id in channelThemes && distinctSongs(source.tracks.filter { it.playbackUri != null }).size >= 2
+        source.id in channelThemes && distinctSongs(source.tracks.filter(::isHomePlayable)).size >= 2
     }
     val newChannels = themedSources.mapNotNull { source ->
         val theme = channelThemes.getValue(source.id)
