@@ -1,6 +1,21 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.compose.runtime.Immutable
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+@Immutable
+data class PrismRadioUpcomingProgram(
+    val id: String,
+    val title: String,
+    val artist: String = "",
+    val artworkUri: String? = null,
+    val startEpochMs: Long = 0L,
+    val startTimeLabel: String = "",
+    val durationMs: Long = 0L,
+)
 
 /** Radio window metadata. An active station session is not itself proof of audible playback. */
 @Immutable
@@ -14,8 +29,26 @@ data class PrismRadioState(
     val artworkUri: String? = null,
     val elapsedMs: Long = 0L,
     val durationMs: Long = 0L,
-    val buffering: Boolean = false
+    val buffering: Boolean = false,
+    val upcoming: List<PrismRadioUpcomingProgram> = emptyList(),
 )
+
+private val RadioBroadcastTimeFormatter: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
+internal fun formatRadioBroadcastTime(
+    startEpochMs: Long,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String {
+    if (startEpochMs <= 0L) return ""
+    return runCatching {
+        Instant.ofEpochMilli(startEpochMs).atZone(zoneId).format(RadioBroadcastTimeFormatter)
+    }.getOrDefault("")
+}
+
+internal fun PrismRadioUpcomingProgram.resolvedStartTimeLabel(
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): String = startTimeLabel.trim().ifEmpty { formatRadioBroadcastTime(startEpochMs, zoneId) }
 
 internal enum class RadioPhase {
     Idle, Loading, Offline, Error, Live, Unavailable, Standby, OffAir, Expired, PlaybackFailed

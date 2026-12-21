@@ -12,10 +12,19 @@ import java.net.URL
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -51,9 +60,22 @@ internal object PublicArtworkSeeds {
 
 internal object OnlineCoverFallback {
     private const val DIR_NAME = "online-cover-fallback-v1"
+    private const val HD_RESCUE_BUDGET_MS = 2_600L
+    private const val HD_RESCUE_GRACE_MS = 250L
+    private const val HD_NEGATIVE_TTL_MS = 60_000L
+    private val hdRescueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val negativeCache = object : LinkedHashMap<String, Long>(64, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 256
     }
+    private val hdUrlCache = object : LinkedHashMap<String, String>(64, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 256
+    }
+    private val hdNegativeCache = object : LinkedHashMap<String, Long>(64, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Long>?) = size > 256
+    }
+    private val hdInFlight = ConcurrentHashMap<String, Deferred<String?>>()
+
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
 
     private fun cacheKey(title: String, artist: String?): String {
         val raw = "${normalizeTrackTag(title)}|${artist?.let(::primaryArtistHint)?.let(::normalizeTrackTag).orEmpty()}"
@@ -61,8 +83,230 @@ internal object OnlineCoverFallback {
             .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 255) }
     }
 
+    private fun hdRescueKey(title: String, artist: String?): String {
+        val base = stripTitleBracketsAndSuffixes(title).ifBlank { title }
+        val versions = ttmlVersionTags(title).sorted().joinToString(",")
+        val raw = "${normalizeTrackTag(base)}|$versions|${artist?.let(::primaryArtistHint)?.let(::normalizeTrackTag).orEmpty()}"
+        return MessageDigest.getInstance("SHA-256").digest(raw.encodeToByteArray())
+            .joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 255) }
+    }
+
     fun clearNegativeCache() {
         synchronized(negativeCache) { negativeCache.clear() }
+        synchronized(hdNegativeCache) { hdNegativeCache.clear() }
+    }
+
+    fun clearHighResCache() {
+        synchronized(hdUrlCache) { hdUrlCache.clear() }
+        synchronized(hdNegativeCache) { hdNegativeCache.clear() }
+    }
+
+    /**
+     * China-fast HD cover rescue for overseas/Deezer/Trends tracks whose cover fails or decodes < 600px.
+     * Single-flight coalesced per normalized (title, artist) with a <= 2.6s concurrent race across:
+     * Apple iTunes (1200x1200bb.jpg) + NetEase (original >= 1000px) + QQ Music (800x800).
+     */
+    suspend fun resolveHighResCover(
+        track: CatalogTrack,
+        budgetMs: Long = HD_RESCUE_BUDGET_MS,
+        itunesLookup: suspend (PublicArtworkHint) -> String? = ::defaultItunesHighResCover,
+        netEaseLookup: suspend (PublicArtworkHint) -> String? = ::defaultNetEaseHighResCover,
+        qqLookup: suspend (PublicArtworkHint) -> String? = ::defaultQqHighResCover,
+    ): String? = resolveHighResCover(
+        title = track.title,
+        artist = track.artist,
+        album = track.album,
+        durationMs = track.durationMs,
+        budgetMs = budgetMs,
+        itunesLookup = itunesLookup,
+        netEaseLookup = netEaseLookup,
+        qqLookup = qqLookup,
+    )
+
+    suspend fun resolveHighResCover(
+        title: String,
+        artist: String?,
+        album: String? = null,
+        durationMs: Long = 0L,
+        budgetMs: Long = HD_RESCUE_BUDGET_MS,
+        itunesLookup: suspend (PublicArtworkHint) -> String? = ::defaultItunesHighResCover,
+        netEaseLookup: suspend (PublicArtworkHint) -> String? = ::defaultNetEaseHighResCover,
+        qqLookup: suspend (PublicArtworkHint) -> String? = ::defaultQqHighResCover,
+    ): String? {
+        val safeTitle = networkTitle(title) ?: return null
+        val safeArtist = networkHint(artist)
+        val safeAlbum = networkHint(album).orEmpty()
+        val key = hdRescueKey(safeTitle, safeArtist)
+        synchronized(hdUrlCache) { hdUrlCache[key] }?.let { return it }
+        val now = monotonicNowMs()
+        if (synchronized(hdNegativeCache) { (hdNegativeCache[key] ?: 0L) > now }) return null
+
+        val hint = PublicArtworkHint(safeTitle, safeArtist.orEmpty(), safeAlbum, durationMs.coerceAtLeast(0L))
+        val created = hdRescueScope.async(start = CoroutineStart.LAZY) {
+            val outcome = raceHighResCoverProvidersWithOutcome(
+                hint = hint,
+                budgetMs = budgetMs.coerceIn(250L, 4_000L),
+                itunesLookup = itunesLookup,
+                netEaseLookup = netEaseLookup,
+                qqLookup = qqLookup,
+            )
+            if (outcome.url != null) {
+                synchronized(hdUrlCache) { hdUrlCache[key] = outcome.url }
+                synchronized(hdNegativeCache) { hdNegativeCache.remove(key) }
+            } else if (!outcome.timedOut && !outcome.hadTransientError) {
+                synchronized(hdNegativeCache) { hdNegativeCache[key] = monotonicNowMs() + HD_NEGATIVE_TTL_MS }
+            }
+            outcome.url
+        }
+        val existing = hdInFlight.putIfAbsent(key, created)
+        if (existing != null) {
+            created.cancel()
+            return try {
+                existing.await()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+        }
+        created.invokeOnCompletion { hdInFlight.remove(key, created) }
+        created.start()
+        return try {
+            created.await()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal data class HighResCoverCandidate(val url: String, val confidence: Int)
+    internal data class HighResCoverRaceOutcome(
+        val url: String?,
+        val timedOut: Boolean,
+        val hadTransientError: Boolean = false,
+    )
+    private data class HighResProviderReply(
+        val isTopTier: Boolean,
+        val candidate: HighResCoverCandidate?,
+        val hadError: Boolean,
+    )
+
+    internal suspend fun raceHighResCoverProviders(
+        hint: PublicArtworkHint,
+        budgetMs: Long = HD_RESCUE_BUDGET_MS,
+        itunesLookup: suspend (PublicArtworkHint) -> String?,
+        netEaseLookup: suspend (PublicArtworkHint) -> String?,
+        qqLookup: suspend (PublicArtworkHint) -> String?,
+    ): String? = raceHighResCoverProvidersWithOutcome(
+        hint = hint,
+        budgetMs = budgetMs,
+        itunesLookup = itunesLookup,
+        netEaseLookup = netEaseLookup,
+        qqLookup = qqLookup,
+    ).url
+
+    private suspend fun raceHighResCoverProvidersWithOutcome(
+        hint: PublicArtworkHint,
+        budgetMs: Long,
+        itunesLookup: suspend (PublicArtworkHint) -> String?,
+        netEaseLookup: suspend (PublicArtworkHint) -> String?,
+        qqLookup: suspend (PublicArtworkHint) -> String?,
+    ): HighResCoverRaceOutcome {
+        val outcome = withTimeoutOrNull(budgetMs) {
+            coroutineScope {
+                val channel = Channel<HighResProviderReply>(3)
+                suspend fun runProvider(
+                    isTopTier: Boolean,
+                    confidence: Int,
+                    block: suspend (PublicArtworkHint) -> String?,
+                ) {
+                    var hadError = false
+                    val url = try {
+                        block(hint)?.let(::upgradeHdArtworkUrl)?.takeIf(::isChinaFastHdCoverUrl)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        hadError = true
+                        null
+                    }
+                    channel.trySend(HighResProviderReply(isTopTier, url?.let { HighResCoverCandidate(it, confidence) }, hadError))
+                }
+                val jobs = listOf(
+                    launch { runProvider(true, 100, itunesLookup) },
+                    launch { runProvider(false, 95, netEaseLookup) },
+                    launch { runProvider(false, 90, qqLookup) },
+                )
+                var best: HighResCoverCandidate? = null
+                var topTierDone = false
+                var hadTransientError = false
+                try {
+                    var received = 0
+                    while (received < jobs.size) {
+                        val reply = if (best != null) {
+                            withTimeoutOrNull(HD_RESCUE_GRACE_MS) { channel.receive() } ?: break
+                        } else {
+                            channel.receive()
+                        }
+                        received++
+                        if (reply.isTopTier) topTierDone = true
+                        if (reply.hadError) hadTransientError = true
+                        val next = reply.candidate
+                        if (next != null && (best == null || next.confidence > best.confidence)) {
+                            best = next
+                        }
+                        // Return immediately once top-tier (1200px Apple) hits, or once top-tier missed and NetEase (>=95) already won.
+                        if (best != null && (best.confidence >= 100 || (topTierDone && best.confidence >= 95))) break
+                    }
+                } finally {
+                    jobs.forEach { if (it.isActive) it.cancel() }
+                    channel.close()
+                }
+                HighResCoverRaceOutcome(best?.url, timedOut = false, hadTransientError = hadTransientError)
+            }
+        }
+        return outcome ?: HighResCoverRaceOutcome(null, timedOut = true, hadTransientError = true)
+    }
+
+    private suspend fun defaultItunesHighResCover(hint: PublicArtworkHint): String? {
+        val durationSec = if (hint.durationMs > 0L) hint.durationMs / 1000.0 else null
+        val key = OnlineLyricKey(
+            title = hint.title,
+            artist = hint.artist,
+            album = hint.album.takeIf(String::isNotBlank),
+            durationSeconds = durationSec,
+        )
+        return ItunesAppleMusicIdLookup.shared.lookupIdentity(key)?.artworkUrl1200
+    }
+
+    private suspend fun defaultNetEaseHighResCover(hint: PublicArtworkHint): String? {
+        val rows = netEaseArtRows(hint.title, hint.artist.takeIf(String::isNotBlank))
+        val expectedVersions = ttmlVersionTags(hint.title)
+        val targetBase = normalizeTrackTag(stripTitleBracketsAndSuffixes(hint.title))
+        if (targetBase.isBlank()) return null
+        val targetAlbum = normalizeTrackTag(hint.album)
+        val targetRaw = normalizeTrackTag(hint.title)
+        return rows.asSequence()
+            .filter { row ->
+                row.provider == "netease" &&
+                    !isCoverOrTributeNoise(row.title, row.album, row.artist) &&
+                    ttmlVersionTags(row.title) == expectedVersions &&
+                    (normalizeTrackTag(row.title) == targetRaw ||
+                        normalizeTrackTag(stripTitleBracketsAndSuffixes(row.title)) == targetBase) &&
+                    (hint.artist.isBlank() ||
+                        normalizeTrackTag(row.artist) == normalizeTrackTag(hint.artist) ||
+                        sameArtistEntity(hint.artist, row.artist)) &&
+                    (row.durationMs <= 0L || hint.durationMs <= 0L || abs(row.durationMs - hint.durationMs) <= 8_000L)
+            }
+            .sortedByDescending { targetAlbum.isNotBlank() && normalizeTrackTag(it.album) == targetAlbum }
+            .firstNotNullOfOrNull { row ->
+                row.artworkUri?.let(::upgradeHdArtworkUrl)?.takeIf(::isChinaFastHdCoverUrl)
+            }
+    }
+
+    private suspend fun defaultQqHighResCover(hint: PublicArtworkHint): String? {
+        val rows = qqArtRows(hint.title, hint.artist.takeIf(String::isNotBlank))
+        return matchingQqArtwork(hint, rows)
     }
 
     fun cachedFileUri(app: Context, title: String, artist: String?): String? {
@@ -305,6 +549,82 @@ internal fun publicImageUrl(value: String, audioDb: Boolean = false): String? {
         path.endsWith("/18686200114669622.jpg") || path.endsWith("/5639395138885805.jpg") ||
         !path.replace("%3D","=",ignoreCase=true).matches(Regex("""/[A-Za-z0-9/_=-]+\.(?:jpe?g|png|webp)""",RegexOption.IGNORE_CASE))) return null
     return value
+}
+
+internal fun isChinaFastHdCoverUrl(url: String): Boolean {
+    val uri = allowedMetadataUrl(url, image = true) ?: return false
+    val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+    val path = uri.rawPath.orEmpty()
+    if (path.endsWith("/109951165647004069.jpg") ||
+        path.endsWith("/18686200114669622.jpg") ||
+        path.endsWith("/5639395138885805.jpg") ||
+        path.endsWith("M000.jpg", ignoreCase = true) ||
+        path.endsWith("_0.jpg", ignoreCase = true)
+    ) return false
+    return (host.endsWith(".mzstatic.com") && path.startsWith("/image/thumb/")) ||
+        host.endsWith(".music.126.net") ||
+        host == "y.gtimg.cn" || host == "y.qq.com" || host.endsWith(".gtimg.cn")
+}
+
+internal fun isOverseasCoverUrl(url: String?): Boolean {
+    val trimmed = url?.trim()?.takeIf(String::isNotBlank) ?: return false
+    val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
+    return host == "api.deezer.com" || host.endsWith(".dzcdn.net") || host == "dzcdn.net" ||
+        host.endsWith(".coverartarchive.org") || host == "coverartarchive.org" ||
+        host.endsWith(".theaudiodb.com") || host == "theaudiodb.com"
+}
+
+internal fun matchingQqArtwork(hint: PublicArtworkHint, rows: List<CatalogTrack>): String? {
+    val targetRaw = normalizeTrackTag(hint.title)
+    val targetBase = normalizeTrackTag(stripTitleBracketsAndSuffixes(hint.title))
+    val targetArtist = normalizeTrackTag(hint.artist)
+    if (targetBase.isBlank()) return null
+    val targetAlbum = normalizeTrackTag(hint.album)
+    val expectedVersions = ttmlVersionTags(hint.title)
+    return rows.asSequence()
+        .filter { row ->
+            row.provider == "qq" &&
+                !isCoverOrTributeNoise(row.title, row.album, row.artist) &&
+                ttmlVersionTags(row.title) == expectedVersions &&
+                (normalizeTrackTag(row.title) == targetRaw ||
+                    normalizeTrackTag(stripTitleBracketsAndSuffixes(row.title)) == targetBase) &&
+                (targetArtist.isBlank() ||
+                    normalizeTrackTag(row.artist) == targetArtist ||
+                    sameArtistEntity(hint.artist, row.artist)) &&
+                (row.durationMs <= 0L || hint.durationMs <= 0L || abs(row.durationMs - hint.durationMs) <= 8_000L)
+        }
+        .sortedByDescending { targetAlbum.isNotBlank() && normalizeTrackTag(it.album) == targetAlbum }
+        .firstNotNullOfOrNull { row ->
+            row.artworkUri?.let(::upgradeHdArtworkUrl)?.takeIf(::isChinaFastHdCoverUrl)
+        }
+}
+
+internal suspend fun qqArtRows(title: String, artist: String?): List<CatalogTrack> {
+    val safe = networkTitle(title) ?: return emptyList()
+    val safeArtist = networkHint(artist)
+    val primaryArtist = primaryArtistHint(safeArtist)
+    val base = stripTitleBracketsAndSuffixes(safe).ifBlank { safe }
+    val term = listOfNotNull(base, primaryArtist).joinToString(" ")
+        .replace(Regex("\\s+"), " ").trim().take(100)
+    if (term.isBlank()) return emptyList()
+    val encoded = URLEncoder.encode(term, Charsets.UTF_8.name())
+    val endpoints = listOf(
+        "https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=8&format=json&new_json=1",
+        "https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=8&format=json&new_json=1",
+    )
+    for (endpoint in endpoints) {
+        val reply = try {
+            requestPublicSearchQuietly(endpoint)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            continue
+        }
+        if (reply.status !in 200..299) continue
+        val parsed = runCatching { parsePublicSearch(PublicSource.QQ, reply) }.getOrNull() ?: continue
+        if (parsed.items.isNotEmpty()) return parsed.items.map { it.track }
+    }
+    return emptyList()
 }
 
 internal fun matchingPublicArtwork(hint: PublicArtworkHint, rows: List<CatalogTrack>): String? {

@@ -15,8 +15,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 internal class PrismOrganicFieldRaster(
     val width: Int = 72,
@@ -50,26 +53,98 @@ internal class PrismOrganicFieldRaster(
         }
         val broadBlendZ = smooth(broadCoordinateZ - currentBroadCellZ)
 
+        // Pick two distinct vibrant cover accents once per frame (zero inner-loop allocation).
+        // Monochrome covers naturally produce neutral accents so monochrome neutrality is preserved.
+        var accentAIndex = 0
+        var bestAChroma = -1f
+        for (swatch in 0 until PrismFlowMesh.SAMPLES) {
+            val base = swatch * 3
+            val r = palette[base]
+            val g = palette[base + 1]
+            val b = palette[base + 2]
+            val chroma = maxOf(r, g, b) - minOf(r, g, b)
+            if (chroma > bestAChroma) {
+                bestAChroma = chroma
+                accentAIndex = swatch
+            }
+        }
+        val aR = palette[accentAIndex * 3]
+        val aG = palette[accentAIndex * 3 + 1]
+        val aB = palette[accentAIndex * 3 + 2]
+
+        var accentBIndex = (accentAIndex + 2) % PrismFlowMesh.SAMPLES
+        var bestBScore = -1f
+        for (swatch in 0 until PrismFlowMesh.SAMPLES) {
+            if (swatch == accentAIndex) continue
+            val base = swatch * 3
+            val r = palette[base]
+            val g = palette[base + 1]
+            val b = palette[base + 2]
+            val chroma = maxOf(r, g, b) - minOf(r, g, b)
+            val dr = r - aR
+            val dg = g - aG
+            val db = b - aB
+            val dist = sqrt(dr * dr + dg * dg + db * db)
+            val score = (chroma + 18f) * (0.35f + dist / 180f)
+            if (score > bestBScore) {
+                bestBScore = score
+                accentBIndex = swatch
+            }
+        }
+        val bR = palette[accentBIndex * 3]
+        val bG = palette[accentBIndex * 3 + 1]
+        val bB = palette[accentBIndex * 3 + 2]
+
+        // Non-periodic diagonal silk rotations & antipodal Lissajous accent light orbs
+        // (opposite-phase orbits prevent complementary hues from colliding into gray mud).
+        val fieldAngle = 0.50f + safeTime * 0.052f
+        val cosField = cos(fieldAngle)
+        val sinField = sin(fieldAngle)
+        val textureAngle = -0.38f - safeTime * 0.041f
+        val cosTex = cos(textureAngle)
+        val sinTex = sin(textureAngle)
+
+        val orbPhaseX = safeTime * 0.31f + 0.65f
+        val orbPhaseY = safeTime * 0.23f - 0.35f
+        val orbAX = 0.50f + 0.36f * sin(orbPhaseX)
+        val orbAY = 0.48f + 0.32f * cos(orbPhaseY)
+        val orbBX = 0.50f - 0.36f * sin(orbPhaseX + 0.42f)
+        val orbBY = 0.52f - 0.32f * cos(orbPhaseY + 0.38f)
+        val orbARadius = 0.48f + 0.03f * sin(safeTime * 0.19f)
+        val orbBRadius = 0.52f + 0.03f * cos(safeTime * 0.17f + 0.8f)
+
+        val aspectX = width.toFloat() / maxOf(width, height)
+        val aspectY = height.toFloat() / maxOf(width, height)
+
         for (row in 0 until height) {
             val normalizedY = (row + .5f) / height
+            val centeredY = normalizedY - .5f
             for (column in 0 until width) {
                 val normalizedX = (column + .5f) / width
+                val centeredX = normalizedX - .5f
                 val index = row * width + column
                 val broad = mix(broadFront[index], broadBack[index], broadBlendZ) * 2f - 1f
-                val detail = valueNoise(normalizedX * 3.2f + broad * .32f,
-                    normalizedY * 3.4f - broad * .22f, safeTime * .24f, 0x2468ace1)
+                val detail = valueNoise(normalizedX * 3.0f + broad * .30f,
+                    normalizedY * 3.2f - broad * .22f, safeTime * .22f, 0x2468ace1)
                 val lower = valueNoise(normalizedX * 1.35f + detail * .16f,
                     normalizedY * 1.55f + broad * .18f, safeTime * .11f, 0x7f4a7c15)
-                val flowX = normalizedX + broad * .12f + detail * .038f
-                val flowY = normalizedY + broad * .085f + lower * .065f
-                val across = flowX * 2.25f - .125f
+
+                // Diagonal non-columnar rotating flow field eliminates vertical striping while
+                // sweeping cleanly across rich cover swatches.
+                val rotX = centeredX * cosField - centeredY * sinField
+                val rotY = centeredX * sinField + centeredY * cosField
+                val flowX = (0.5f + rotX * 1.12f + broad * .13f + detail * .042f).coerceIn(0f, 1f)
+                val flowY = (0.5f + rotY * 1.08f + broad * .095f + lower * .068f).coerceIn(0f, 1f)
+                val across = flowX * 2.0f
                 val left = if (across < 1f) 0 else 1
                 val horizontal = ease(across - left)
-                val vertical = ease((flowY - .09f) / .82f)
-                val pixelX = ((.5f + (flowX - .5f) * width.toFloat() / maxOf(width, height))
-                    .coerceIn(0f, 1f) * last)
-                val pixelY = ((.5f + (flowY - .5f) * height.toFloat() / maxOf(width, height))
-                    .coerceIn(0f, 1f) * last)
+                val vertical = ease((flowY - .08f) / .84f)
+
+                // Counter-rotating zoomed blurred silk cover layer (Apple Music style).
+                val texRotX = (centeredX * aspectX) * cosTex - (centeredY * aspectY) * sinTex
+                val texRotY = (centeredX * aspectX) * sinTex + (centeredY * aspectY) * cosTex
+                val pixelX = ((.5f + texRotX * 0.82f + broad * .08f).coerceIn(0f, 1f) * last)
+                val pixelY = ((.5f + texRotY * 0.82f - lower * .07f).coerceIn(0f, 1f) * last)
                 val textureX = pixelX.toInt().coerceAtMost(last - 1)
                 val textureY = pixelY.toInt().coerceAtMost(last - 1)
                 val texel = PrismFlowMesh.OFFSET + textureY * stride + textureX * 3
@@ -77,11 +152,35 @@ internal class PrismOrganicFieldRaster(
                     val fieldColor = sample(palette, left * 3 + channel, 9, horizontal, vertical)
                     val textureColor = sample(palette, texel + channel, stride,
                         pixelX - textureX, pixelY - textureY)
-                    color[channel] = fieldColor + (textureColor - fieldColor) * .12f
+                    color[channel] = fieldColor + (textureColor - fieldColor) * .15f
                 }
+
+                // Focused jewel-toned accent orbs gliding along antipodal diagonal orbits.
+                val dAX = (normalizedX - orbAX) * aspectX
+                val dAY = (normalizedY - orbAY) * aspectY
+                val orbAFalloff = smooth((1f - sqrt(dAX * dAX + dAY * dAY) / orbARadius).coerceIn(0f, 1f))
+                val orbAWeight = orbAFalloff * orbAFalloff * .42f
+                val dBX = (normalizedX - orbBX) * aspectX
+                val dBY = (normalizedY - orbBY) * aspectY
+                val orbBFalloff = smooth((1f - sqrt(dBX * dBX + dBY * dBY) / orbBRadius).coerceIn(0f, 1f))
+                val orbBWeight = orbBFalloff * orbBFalloff * .36f
+
+                val orbNetA = (orbAWeight - orbBWeight * .75f).coerceAtLeast(0f)
+                val orbNetB = (orbBWeight - orbAWeight * .75f).coerceAtLeast(0f)
+                if (orbNetA > 0.001f) {
+                    color[0] = blendOrbChannel(color[0], aR, orbNetA)
+                    color[1] = blendOrbChannel(color[1], aG, orbNetA)
+                    color[2] = blendOrbChannel(color[2], aB, orbNetA)
+                }
+                if (orbNetB > 0.001f) {
+                    color[0] = blendOrbChannel(color[0], bR, orbNetB)
+                    color[1] = blendOrbChannel(color[1], bG, orbNetB)
+                    color[2] = blendOrbChannel(color[2], bB, orbNetB)
+                }
+
                 val mean = (color[0] + color[1] + color[2]) / 3f
                 for (channel in 0..2) {
-                    color[channel] = (mean + (color[channel] - mean) * 1.15f).coerceIn(0f, 255f)
+                    color[channel] = (mean + (color[channel] - mean) * 1.28f).coerceIn(0f, 255f)
                 }
 
                 val luminance = (.213f * color[0] + .715f * color[1] + .072f * color[2]) / 255f
@@ -97,6 +196,12 @@ internal class PrismOrganicFieldRaster(
             }
         }
         return output
+    }
+
+    private fun blendOrbChannel(base: Float, orb: Float, weight: Float): Float {
+        val mixed = base + (orb - base) * weight
+        val screenLift = (orb * (255f - base) / 255f) * (weight * .24f)
+        return (mixed + screenLift).coerceIn(0f, 255f)
     }
 
     private fun rebuildBroadNoiseLayers(cellZ: Int) {

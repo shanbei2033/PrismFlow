@@ -1,9 +1,12 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
+import android.os.Build
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.material3.ripple
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -34,15 +37,20 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -57,6 +65,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import java.util.Locale
 import androidx.compose.ui.text.font.FontWeight
@@ -134,11 +143,12 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
             when {
                 today != null -> item("today") {
                     Box(Modifier.padding(horizontal = 20.dp)) {
-                        EditorialCard(today, Modifier.fillMaxWidth().heightIn(min = 186.dp, max = 240.dp).aspectRatio(1.60f, matchHeightConstraintsFirst = true),
-                            variant = 1,
-                            allowSyncDiskLookup = true,
+                        TrendsHeroCard(
+                            feature = today,
+                            modifier = Modifier.fillMaxWidth().testTag("prism_trends_hero_card"),
                             onOpen = { onFeature(today.id) },
-                            onPlay = if (today.tracks.any { it.isPlayable }) ({ action(PrismAction.PlayAll(today.tracks.filter { it.isPlayable })) }) else null)
+                            onPlay = if (today.tracks.any { it.isPlayable }) ({ action(PrismAction.PlayAll(today.tracks.filter { it.isPlayable })) }) else null,
+                        )
                     }
                 }
                 state.home.loading -> item("hero-loading") {
@@ -220,6 +230,341 @@ private fun FeatureRail(features: List<PrismFeature>, onFeature: (String) -> Uni
     }
 }
 
+internal fun prismTrendsHeroFanUrls(feature: PrismFeature, maxCount: Int = 3): List<String> {
+    val cap = maxCount.coerceIn(0, 4)
+    if (cap == 0) return emptyList()
+    fun cleanUrl(raw: String?): String? {
+        val trimmed = raw?.trim()?.takeIf(String::isNotEmpty) ?: return null
+        return if (isRemoteArtworkUri(trimmed)) normalizeRemoteCoverUrl(trimmed) else trimmed
+    }
+    val fromTracks = feature.tracks.asSequence()
+        .mapNotNull { cleanUrl(it.artworkUri) }
+        .distinct()
+        .take(cap)
+        .toList()
+    if (fromTracks.size >= cap) return fromTracks
+    val fallback = variedArtworkCandidates(
+        primary = cleanUrl(feature.artworkUri),
+        candidates = feature.tracks.mapNotNull { cleanUrl(it.artworkUri) },
+        limit = cap,
+    )
+    return (fromTracks + fallback).distinct().take(cap)
+}
+
+internal fun prismTrendsHeroPreviewLines(feature: PrismFeature, maxCount: Int = 3): List<Pair<Int, String>> {
+    val cap = maxCount.coerceIn(0, 5)
+    if (cap == 0) return emptyList()
+    return feature.tracks
+        .asSequence()
+        .filter { it.title.isNotBlank() }
+        .take(cap)
+        .mapIndexed { idx, track ->
+            val cleanTitle = track.title.trim()
+            val cleanArtist = track.artist.trim().takeIf { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
+            val line = if (cleanArtist != null) "$cleanTitle - $cleanArtist" else cleanTitle
+            (idx + 1) to line
+        }
+        .toList()
+}
+
+/**
+ * Plan A Trends Hero Card (Apple Music Editorial Tilted Album Fan):
+ * Soft multi-cover glow backdrop, left TOP 100 badge + bold title + Top 3 live song preview,
+ * right 3D tilted overlapping album cover fan, and floating Play All button.
+ */
+@Composable
+private fun TrendsHeroCard(
+    feature: PrismFeature,
+    modifier: Modifier,
+    onOpen: () -> Unit,
+    onPlay: (() -> Unit)? = null,
+) {
+    val shape = RoundedCornerShape(22.dp)
+    val fanUrls = remember(feature.artworkUri, feature.tracks) { prismTrendsHeroFanUrls(feature, maxCount = 3) }
+    val previewLines = remember(feature.tracks) { prismTrendsHeroPreviewLines(feature, maxCount = 3) }
+    val leadCover = fanUrls.firstOrNull() ?: feature.artworkUri
+    val palette by rememberPrismPalette(leadCover, feature.id)
+    val glowColors = remember(palette) {
+        val base = Color(0xFF141827)
+        listOf(
+            lerp(base, palette.left.color(), .52f),
+            lerp(Color(0xFF101320), palette.right.color(), .48f),
+            lerp(Color(0xFF191B2E), palette.lower.color(), .44f),
+        )
+    }
+    val density = LocalDensity.current
+    val titleShadow = remember(density) {
+        Shadow(Color.Black.copy(alpha = .42f), Offset(0f, 2f), with(density) { 4.dp.toPx() })
+    }
+    val canBlurBackdrop = Build.VERSION.SDK_INT >= 31
+    Box(
+        modifier
+            .heightIn(min = 196.dp)
+            .clip(shape)
+            .background(Brush.linearGradient(glowColors))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
+            .clickable(role = Role.Button, onClick = onOpen),
+    ) {
+        // Soft blurred cover wash behind the card (384px memory-only hit; zero main-thread disk/prefs I/O).
+        val glowRemoteUrls = remember(fanUrls, leadCover) {
+            (fanUrls.ifEmpty { listOfNotNull(leadCover) }).filter(::isRemoteArtworkUri)
+        }
+        if (glowRemoteUrls.isNotEmpty()) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .graphicsLayer {
+                        alpha = if (canBlurBackdrop) 0.28f else 0.16f
+                        scaleX = 1.25f
+                        scaleY = 1.25f
+                    }
+                    .then(if (canBlurBackdrop) Modifier.blur(26.dp, BlurredEdgeTreatment.Unbounded) else Modifier),
+            ) {
+                RemoteArtwork(
+                    urls = glowRemoteUrls,
+                    modifier = Modifier.matchParentSize(),
+                    section = null,
+                    allowSyncDiskLookup = false,
+                )
+            }
+        }
+        // Proportional radial accent glow + editorial legibility scrim (density-independent).
+        val accentGlow = palette.right.color()
+        val secondaryGlow = palette.lower.color()
+        Canvas(Modifier.matchParentSize()) {
+            if (size.width <= 0f || size.height <= 0f) return@Canvas
+            val primaryCenter = Offset(size.width * 0.78f, size.height * 0.30f)
+            drawRect(
+                Brush.radialGradient(
+                    colors = listOf(accentGlow.copy(alpha = 0.38f), Color.Transparent),
+                    center = primaryCenter,
+                    radius = size.maxDimension * 0.72f,
+                ),
+            )
+            val secondaryCenter = Offset(size.width * 0.22f, size.height * 0.88f)
+            drawRect(
+                Brush.radialGradient(
+                    colors = listOf(secondaryGlow.copy(alpha = 0.26f), Color.Transparent),
+                    center = secondaryCenter,
+                    radius = size.maxDimension * 0.62f,
+                ),
+            )
+            drawRect(
+                Brush.horizontalGradient(
+                    colorStops = arrayOf(
+                        0f to Color(0xCC0A0D18),
+                        0.56f to Color(0x940D1120),
+                        1f to Color(0x4D0A0D18),
+                    ),
+                ),
+            )
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val isCompact = maxWidth < 332.dp
+            val frontEdge = when {
+                isCompact -> 82.dp
+                maxWidth >= 460.dp -> 112.dp
+                else -> 96.dp
+            }
+            val fanWidth = frontEdge + if (isCompact) 26.dp else 34.dp
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        start = 18.dp,
+                        end = 14.dp,
+                        top = 16.dp,
+                        bottom = if (onPlay != null) 20.dp else 16.dp,
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.White.copy(alpha = 0.16f))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
+                            .padding(horizontal = 9.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            tr("TOP 100 · 今日趋势", "TOP 100 · TODAY'S TRENDS"),
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp,
+                            maxLines = 1,
+                        )
+                    }
+                    Text(
+                        feature.title.ifBlank { tr("趋势", "Trending") },
+                        color = Color.White,
+                        fontSize = if (isCompact) 23.sp else 26.sp,
+                        lineHeight = if (isCompact) 27.sp else 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(shadow = titleShadow),
+                    )
+                    if (previewLines.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            previewLines.forEach { (rank, line) ->
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    Text(
+                                        "$rank.",
+                                        color = Color.White.copy(alpha = 0.64f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                    )
+                                    Text(
+                                        line,
+                                        color = Color.White.copy(alpha = 0.90f),
+                                        fontSize = 12.sp,
+                                        lineHeight = 16.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    } else if (feature.subtitle.isNotBlank()) {
+                        Text(
+                            feature.subtitle,
+                            color = Color(0xFFDBD8E8),
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Box(
+                    Modifier
+                        .width(fanWidth)
+                        .height(frontEdge + 26.dp)
+                        .padding(end = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (fanUrls.size >= 3) {
+                        TrendsFanCoverTile(
+                            url = fanUrls[2],
+                            variant = 2,
+                            size = frontEdge,
+                            rotationDeg = 12f,
+                            offsetX = 16.dp,
+                            offsetY = (-7).dp,
+                            scale = 0.82f,
+                            alpha = 0.80f,
+                            isFront = false,
+                            allowSyncDiskLookup = false,
+                        )
+                    }
+                    if (fanUrls.size >= 2) {
+                        TrendsFanCoverTile(
+                            url = fanUrls[1],
+                            variant = 1,
+                            size = frontEdge,
+                            rotationDeg = 5.5f,
+                            offsetX = 8.dp,
+                            offsetY = (-3).dp,
+                            scale = 0.91f,
+                            alpha = 0.92f,
+                            isFront = false,
+                            allowSyncDiskLookup = false,
+                        )
+                    }
+                    TrendsFanCoverTile(
+                        url = fanUrls.firstOrNull(),
+                        variant = 0,
+                        size = frontEdge,
+                        rotationDeg = -3.5f,
+                        offsetX = (-7).dp,
+                        offsetY = 3.dp,
+                        scale = 1.0f,
+                        alpha = 1.0f,
+                        isFront = true,
+                        allowSyncDiskLookup = true,
+                    )
+                }
+            }
+        }
+        if (onPlay != null) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 8.dp, bottom = 6.dp)
+                    .size(48.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = Color(0xF0FAF8FF),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier.size(40.dp).border(0.8.dp, Color.White, CircleShape),
+                ) {}
+                IconTap(Glyph.Play, tr("播放全部", "Play all"), tint = Color(0xFF171422), onClick = onPlay)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrendsFanCoverTile(
+    url: String?,
+    variant: Int,
+    size: Dp,
+    rotationDeg: Float,
+    offsetX: Dp,
+    offsetY: Dp,
+    scale: Float,
+    alpha: Float,
+    isFront: Boolean,
+    allowSyncDiskLookup: Boolean,
+) {
+    val tileShape = RoundedCornerShape(14.dp)
+    val density = LocalDensity.current
+    val elevationPx = with(density) { (if (isFront) 10.dp else 5.dp).toPx() }
+    Box(
+        Modifier
+            .offset(x = offsetX, y = offsetY)
+            .size(size)
+            .graphicsLayer {
+                rotationZ = rotationDeg
+                scaleX = scale
+                scaleY = scale
+                this.alpha = alpha
+                shadowElevation = elevationPx
+                shape = tileShape
+                clip = true
+            }
+            .border(
+                width = if (isFront) 1.dp else 0.75.dp,
+                color = Color.White.copy(alpha = if (isFront) 0.28f else 0.16f),
+                shape = tileShape,
+            ),
+    ) {
+        when {
+            url == null -> AbstractCover(Modifier.matchParentSize(), variant)
+            isRemoteArtworkUri(url) -> RemoteArtwork(
+                urls = listOf(url),
+                modifier = Modifier.matchParentSize(),
+                section = null,
+                allowSyncDiskLookup = allowSyncDiskLookup,
+            ) {
+                AbstractCover(Modifier.matchParentSize(), variant)
+            }
+            else -> PrismArtwork(url, Modifier.matchParentSize(), radius = 14.dp, variant = variant)
+        }
+    }
+}
+
 @Composable
 private fun EditorialCard(feature: PrismFeature, modifier: Modifier, variant: Int, label: String? = null,
     allowSyncDiskLookup: Boolean = false,
@@ -261,7 +606,8 @@ private val TrackRowShape = RoundedCornerShape(14.dp)
 
 @Composable
 internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit,
-    order: List<String> = emptyList(), relatedCover: String? = null, showInformationBadge: Boolean = true, resolving: Boolean = false) {
+    order: List<String> = emptyList(), relatedCover: String? = null, showInformationBadge: Boolean = true, resolving: Boolean = false,
+    showCloudBadge: Boolean = false) {
     val accent = MaterialTheme.colorScheme.primary
     val safeTitle=track.title.ifBlank { tr("未知曲目","Unknown track") }
     val menuLabel=tr("曲目操作","Track actions")
@@ -308,6 +654,14 @@ internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismA
             if(showInformationBadge && !track.isPlayable)Text(tr("仅曲目信息","Track information only"),style=MaterialTheme.typography.labelSmall,
                 color=MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        if (showCloudBadge) {
+            Spacer(Modifier.width(8.dp))
+            PrismGlyph(
+                glyph = Glyph.Cloud,
+                modifier = Modifier.size(16.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+            )
+        }
         if (resolving) {
             Spacer(Modifier.width(8.dp))
             CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = accent)
@@ -340,25 +694,96 @@ private fun PrismSearchField(query: String, onChange: (String) -> Unit, hint: St
 private fun PrismTrack.matches(query: String) = query.isBlank() ||
     title.contains(query, ignoreCase = true) || artist.contains(query, ignoreCase = true) || album.contains(query, ignoreCase = true)
 
+internal enum class PrismLibraryFilter { All, Local, Online }
+
+internal fun prismIsTrackSavedOnline(track: PrismTrack, savedOnlineIds: Set<String>): Boolean =
+    !track.isLocal && (track.isSavedOnline || track.id in savedOnlineIds)
+
+internal fun prismCanToggleSaveToLibrary(track: PrismTrack, radioActive: Boolean = false): Boolean =
+    !track.isLocal && !radioActive && track.id.isNotBlank() && !track.id.startsWith("hits:", ignoreCase = true)
+
+internal fun prismHasSavedOnlineTracks(library: List<PrismTrack>, savedOnlineIds: Set<String>): Boolean =
+    library.any { prismIsTrackSavedOnline(it, savedOnlineIds) }
+
+internal fun prismFilterLibraryTracks(
+    library: List<PrismTrack>,
+    filter: PrismLibraryFilter,
+    query: String,
+    savedOnlineIds: Set<String>,
+): List<PrismTrack> {
+    val trimmed = query.trim()
+    return library.filter { track ->
+        val matchesSource = when (filter) {
+            PrismLibraryFilter.All -> true
+            PrismLibraryFilter.Local -> track.isLocal
+            PrismLibraryFilter.Online -> prismIsTrackSavedOnline(track, savedOnlineIds)
+        }
+        matchesSource && track.matches(trimmed)
+    }
+}
+
+@Composable
+private fun LibraryPlayAllButton(onPlay: () -> Unit) {
+    Box(
+        Modifier.size(48.dp).testTag("prism_library_play_all_button"),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.secondaryContainer),
+        )
+        IconTap(
+            glyph = Glyph.Play,
+            label = tr("全部播放", "Play all"),
+            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+            size = 48.dp,
+            onClick = onPlay,
+        )
+    }
+}
+
 @Composable
 internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, onManage: () -> Unit, enrichThisViewport: Boolean = true) {
     var query by rememberSaveable { mutableStateOf("") }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf(PrismLibraryFilter.All) }
     val listState = rememberLazyListState()
+    val hasSavedOnline = remember(state.library, state.savedOnlineIds) {
+        prismHasSavedOnlineTracks(state.library, state.savedOnlineIds)
+    }
+    LaunchedEffect(hasSavedOnline) {
+        if (!hasSavedOnline && filter != PrismLibraryFilter.All) filter = PrismLibraryFilter.All
+    }
     val trimmed = query.trim()
-    val matches = remember(state.library, trimmed) { state.library.filter { it.matches(trimmed) } }
+    val matches = remember(state.library, filter, trimmed, state.savedOnlineIds) {
+        prismFilterLibraryTracks(state.library, filter, trimmed, state.savedOnlineIds)
+    }
     val playable = remember(matches) { matches.filter { it.isPlayable } }
     val order = remember(matches) { matches.playContextIds() }
-    val visibleIds by remember(listState) {
-        derivedStateOf { listState.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.takeIf { key -> key.startsWith("music:") }?.removePrefix("music:") } }
+    val localById = remember(matches) { matches.filter { it.isLocal }.map(PrismTrack::id).toHashSet() }
+    val visibleIds by remember(listState, localById) {
+        derivedStateOf {
+            listState.layoutInfo.visibleItemsInfo.mapNotNull { info ->
+                val rawKey = info.key as? String ?: return@mapNotNull null
+                val trackId = rawKey.takeIf { it.startsWith("music:") }?.removePrefix("music:") ?: return@mapNotNull null
+                trackId.takeIf { it in localById }
+            }
+        }
     }
     androidx.activity.compose.BackHandler(enabled = searchOpen) {
         searchOpen = false
         query = ""
     }
+    val subtitleText = if (filter == PrismLibraryFilter.All && trimmed.isEmpty()) {
+        tr("${state.library.size} 首歌曲", "${state.library.size} tracks")
+    } else {
+        tr("${matches.size} / ${state.library.size} 首歌曲", "${matches.size} of ${state.library.size} tracks")
+    }
     LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item("library-title") {
-            PageTitle(tr("曲库", "Library"), tr(state.library.size.toString() + " 首歌曲", state.library.size.toString() + " tracks")) {
+            PageTitle(tr("曲库", "Library"), subtitleText) {
                 IconTap(
                     if (searchOpen) Glyph.Close else Glyph.Search,
                     if (searchOpen) tr("关闭曲库搜索", "Close library search") else tr("搜索曲库", "Search library"),
@@ -367,7 +792,28 @@ internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction)
                     if (searchOpen) query = ""
                     searchOpen = !searchOpen
                 }
-                if (playable.isNotEmpty()) PlayPill { action(PrismAction.PlayAll(playable)) }
+                if (playable.isNotEmpty()) LibraryPlayAllButton { action(PrismAction.PlayAll(playable)) }
+            }
+        }
+        if (hasSavedOnline) item("library-filter") {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 2.dp)
+                    .testTag("prism_library_filter_row"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                listOf(
+                    PrismLibraryFilter.All to tr("全部", "All"),
+                    PrismLibraryFilter.Local to tr("本地", "Local"),
+                    PrismLibraryFilter.Online to tr("在线", "Online"),
+                ).forEach { (option, label) ->
+                    FilterChip(
+                        selected = filter == option,
+                        onClick = { filter = option },
+                        label = { Text(label, maxLines = 1) },
+                    )
+                }
             }
         }
         if (searchOpen) item("library-search") { PrismSearchField(query, { query = it }, tr("搜索曲库", "Search library")) }
@@ -377,7 +823,17 @@ internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction)
                 tr("打开设置", "Open Settings"), onManage)
             else InlineState(tr("没有找到匹配歌曲", "No matching songs"), tr("换个歌名、艺人或专辑试试。", "Try a different title, artist or album."), Glyph.Search)
         }
-        items(matches, key = { "music:" + it.id }, contentType = { "library_track" }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=order) }
+        items(matches, key = { "music:" + it.id }, contentType = { "library_track" }) {
+            PrismTrackRow(
+                track = it,
+                selected = state.current?.id == it.id,
+                action = action,
+                menu = menu,
+                order = order,
+                resolving = state.resolvingTrackId == it.id,
+                showCloudBadge = prismIsTrackSavedOnline(it, state.savedOnlineIds),
+            )
+        }
     }
     if (enrichThisViewport) PrismVisibleEnrichment(visibleIds, action)
 }
@@ -393,8 +849,9 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
     val localOrder=remember(local){local.playContextIds()}; val onlineOrder=remember(online){online.playContextIds()}
     val autoCollapseLocal = local.size > 3 && showingOnline && (online.isNotEmpty() || state.isSearching)
     val localCollapsed = userLocalExpanded?.let { !it } ?: autoCollapseLocal
+    val hasOnlineInLibraryMatches = remember(local) { local.any { !it.isLocal } }
     PrismVisibleEnrichment(remember(local, localCollapsed) {
-        if (localCollapsed) emptyList() else local.take(12).map(PrismTrack::id)
+        if (localCollapsed) emptyList() else local.asSequence().filter { it.isLocal }.take(12).map(PrismTrack::id).toList()
     }, action)
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         item("search-title") { PageTitle(tr("搜索","Search"),back=back) }
@@ -408,7 +865,8 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
         if (local.isNotEmpty()) {
             item("search-local-label") {
                 SectionTitle(
-                    tr("本地歌曲 (${local.size})", "On this device (${local.size})"),
+                    if (hasOnlineInLibraryMatches) tr("曲库歌曲 (${local.size})", "In your library (${local.size})")
+                    else tr("本地歌曲 (${local.size})", "On this device (${local.size})"),
                     if (localCollapsed) tr("展开 ▾", "Expand ▾") else tr("收起 ▴", "Collapse ▴"),
                 ) { userLocalExpanded = localCollapsed }
             }
@@ -423,7 +881,8 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            tr("已收起 ${local.size} 首本地匹配歌曲，轻触展开", "${local.size} local matches collapsed — tap to expand"),
+                            if (hasOnlineInLibraryMatches) tr("已收起 ${local.size} 首曲库匹配歌曲，轻触展开", "${local.size} library matches collapsed — tap to expand")
+                            else tr("已收起 ${local.size} 首本地匹配歌曲，轻触展开", "${local.size} local matches collapsed — tap to expand"),
                             Modifier.weight(1f),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -437,7 +896,17 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
                     }
                 }
             } else {
-                items(local, key = { "local:" + it.id }, contentType = { "local_track" }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=localOrder) }
+                items(local, key = { "local:" + it.id }, contentType = { "local_track" }) {
+                    PrismTrackRow(
+                        track = it,
+                        selected = state.current?.id == it.id,
+                        action = action,
+                        menu = menu,
+                        order = localOrder,
+                        resolving = state.resolvingTrackId == it.id,
+                        showCloudBadge = prismIsTrackSavedOnline(it, state.savedOnlineIds),
+                    )
+                }
             }
         }
         if (showingOnline) {
@@ -1137,6 +1606,7 @@ internal fun PrismSimpleSheet(title:String, dismiss:()->Unit, body:@Composable C
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
         containerColor = MaterialTheme.colorScheme.surface,
         contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 0.dp,
     ) {
         Column(
             Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(bottom = 20.dp),
@@ -1154,7 +1624,13 @@ internal fun PrismSimpleSheet(title:String, dismiss:()->Unit, body:@Composable C
 }
 
 @Composable
-internal fun PrismTrackMenu(request: PrismTrackMenuRequest, playlists: List<PrismPlaylist>, action: (PrismAction) -> Unit, dismiss: () -> Unit) {
+internal fun PrismTrackMenu(
+    request: PrismTrackMenuRequest,
+    playlists: List<PrismPlaylist>,
+    action: (PrismAction) -> Unit,
+    savedOnlineIds: Set<String> = emptySet(),
+    dismiss: () -> Unit,
+) {
     val track=request.track
     var selectList by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
@@ -1167,6 +1643,16 @@ internal fun PrismTrackMenu(request: PrismTrackMenuRequest, playlists: List<Pris
                 if(track.isFavorite)tr("取消收藏","Remove favorite") else tr("收藏","Favorite")){action(PrismAction.Favorite(track));dismiss()}
             OptionRow(Glyph.Add,tr("添加到队列","Add to queue"),enabled=track.isPlayable){action(PrismAction.AddToQueue(track));dismiss()}
             if(playlists.isNotEmpty())OptionRow(Glyph.List,tr("添加到歌单","Add to playlist")){selectList=true}
+            if (prismCanToggleSaveToLibrary(track)) {
+                val savedOnline = prismIsTrackSavedOnline(track, savedOnlineIds)
+                OptionRow(
+                    icon = if (savedOnline) Glyph.Trash else Glyph.Cloud,
+                    title = if (savedOnline) tr("从曲库移除", "Remove from library") else tr("添加到曲库", "Add to library"),
+                ) {
+                    action(PrismAction.ToggleSaveToLibrary(track))
+                    dismiss()
+                }
+            }
             OptionRow(Glyph.Lyrics,tr("曲目信息", "Track information")){action(PrismAction.ShowTrackInfo(track));dismiss()}
             if (track.isLocal) OptionRow(Glyph.Trash,tr("从曲库移除", "Remove from library")){confirmRemove=true}
         }

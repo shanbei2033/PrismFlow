@@ -94,6 +94,13 @@ internal class TitleMetadataRepository(context: Context) {
 
     fun clearAlbumCoverCache() {
         synchronized(albumCovers) { albumCovers.clear() }
+        OnlineCoverFallback.clearHighResCache()
+    }
+
+    /** China-fast HD cover rescue for overseas/Deezer/Trends tracks (`<= 2.6s`, iTunes 1200 + NetEase + QQ 800). */
+    suspend fun resolveHighResCover(track: CatalogTrack): String? {
+        if (!allowed()) return null
+        return OnlineCoverFallback.resolveHighResCover(track)
     }
 
     fun resetProviderHealth() {

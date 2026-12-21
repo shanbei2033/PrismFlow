@@ -7,6 +7,7 @@ import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.core.view.WindowCompat
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -352,31 +353,136 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             }
         }
     }
-    trackMenu?.let { PrismTrackMenu(it, staticState.playlists, action) { trackMenu = null } }
+    trackMenu?.let {
+        PrismTrackMenu(
+            request = it,
+            playlists = staticState.playlists,
+            action = action,
+            savedOnlineIds = staticState.savedOnlineIds,
+        ) { trackMenu = null }
+    }
+}
+
+private class DockSwitchTracker {
+    var lastTrackId: String? = null
+    var pendingHint: Int = 0
+    var direction: Int = 0
 }
 
 @Composable
 private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, onArtworkPosition: (Rect) -> Unit, onOpen: () -> Unit) {
     val track = state.current
     val chrome = MaterialTheme.colorScheme.onSurface
+    val animationsEnabled = rememberSystemAnimationsEnabled()
+    val density = LocalDensity.current
+    val coverSlidePx = with(density) { 14.dp.roundToPx() }
+    val textSlidePx = with(density) { 20.dp.roundToPx() }
+    val queueIds = remember(state.queue) { state.queue.map(PrismTrack::id) }
+    val switchTracker = remember { DockSwitchTracker() }
+    val currentTrackId = track?.id
+    if (switchTracker.lastTrackId != currentTrackId) {
+        switchTracker.direction = if (currentTrackId == null || switchTracker.lastTrackId == null) {
+            0
+        } else {
+            prismTrackSwitchDirection(
+                previousTrackId = switchTracker.lastTrackId,
+                currentTrackId = currentTrackId,
+                queueIds = queueIds,
+                explicitHint = switchTracker.pendingHint,
+            )
+        }
+        switchTracker.lastTrackId = currentTrackId
+        switchTracker.pendingHint = 0
+    }
+    val switchDirection = switchTracker.direction
     Row(Modifier.fillMaxSize().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Row(
             Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(16.dp))
                 .clickable(role = Role.Button, onClickLabel = tr("打开播放页", "Open now playing"), onClick = onOpen),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            PrismArtwork(track?.artworkUri, Modifier.size(43.dp).onGloballyPositioned { coordinates ->
-                if (track != null) {
-                    val origin = coordinates.positionInRoot()
-                    onArtworkPosition(Rect(origin.x, origin.y, origin.x + coordinates.size.width, origin.y + coordinates.size.height))
+            // Stationary outer frame preserves 0.00px Dock <-> FullPlay hero morph bounds during track switches.
+            Box(
+                Modifier.size(43.dp).clip(RoundedCornerShape(10.dp)).onGloballyPositioned { coordinates ->
+                    if (track != null) {
+                        val origin = coordinates.positionInRoot()
+                        onArtworkPosition(Rect(origin.x, origin.y, origin.x + coordinates.size.width, origin.y + coordinates.size.height))
+                    }
+                },
+                contentAlignment = Alignment.Center,
+            ) {
+                AnimatedContent(
+                    targetState = track,
+                    contentKey = { it?.id ?: "__empty__" },
+                    transitionSpec = {
+                        if (!animationsEnabled) {
+                            (fadeIn(tween(0)) togetherWith fadeOut(tween(0)))
+                                .using(SizeTransform(clip = false))
+                        } else if (switchDirection == 0) {
+                            (fadeIn(tween(180, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(tween(140, easing = FastOutSlowInEasing)))
+                                .using(SizeTransform(clip = false))
+                        } else {
+                            val dir = switchDirection
+                            val enter = slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { dir * coverSlidePx } +
+                                fadeIn(tween(200, easing = FastOutSlowInEasing))
+                            val exit = slideOutHorizontally(tween(170, easing = FastOutSlowInEasing)) { -dir * coverSlidePx } +
+                                fadeOut(tween(140, easing = FastOutSlowInEasing))
+                            (enter togetherWith exit).using(SizeTransform(clip = false))
+                        }
+                    },
+                    label = "prism_dock_cover_switch",
+                ) { slotTrack ->
+                    PrismArtwork(
+                        uri = slotTrack?.artworkUri,
+                        modifier = Modifier.fillMaxSize(),
+                        radius = 10.dp,
+                        variant = slotTrack?.title?.hashCode() ?: 0,
+                    )
                 }
-            }, radius = 10.dp, variant = track?.title?.hashCode() ?: 0)
+            }
             Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(track?.title?.takeIf { it.isNotBlank() } ?: tr("未在播放", "Not Playing"),
-                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = chrome, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(track?.artist?.takeIf { it.isNotBlank() } ?: tr("PrismFlow 音乐", "PrismFlow Music"),
-                    fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Box(Modifier.weight(1f).clip(RoundedCornerShape(8.dp))) {
+                AnimatedContent(
+                    targetState = track,
+                    contentKey = { it?.id ?: "__empty__" },
+                    transitionSpec = {
+                        if (!animationsEnabled) {
+                            (fadeIn(tween(0)) togetherWith fadeOut(tween(0)))
+                                .using(SizeTransform(clip = false))
+                        } else if (switchDirection == 0) {
+                            (fadeIn(tween(180, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(tween(140, easing = FastOutSlowInEasing)))
+                                .using(SizeTransform(clip = false))
+                        } else {
+                            val dir = switchDirection
+                            val enter = slideInHorizontally(tween(240, delayMillis = 25, easing = FastOutSlowInEasing)) { dir * textSlidePx } +
+                                fadeIn(tween(210, delayMillis = 25, easing = FastOutSlowInEasing))
+                            val exit = slideOutHorizontally(tween(160, easing = FastOutSlowInEasing)) { -dir * (textSlidePx * 3 / 4) } +
+                                fadeOut(tween(130, easing = FastOutSlowInEasing))
+                            (enter togetherWith exit).using(SizeTransform(clip = false))
+                        }
+                    },
+                    label = "prism_dock_text_switch",
+                ) { slotTrack ->
+                    Column(Modifier.fillMaxWidth()) {
+                        Text(
+                            slotTrack?.title?.takeIf { it.isNotBlank() } ?: tr("未在播放", "Not Playing"),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = chrome,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            slotTrack?.artist?.takeIf { it.isNotBlank() } ?: tr("PrismFlow 音乐", "PrismFlow Music"),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
             }
         }
         Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
@@ -385,7 +491,10 @@ private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, onArtw
                 if (state.playing) tr("暂停", "Pause") else tr("播放", "Play"),
                 enabled = track != null, size = 48.dp) { action(PrismAction.TogglePlay) }
         }
-        IconTap(Glyph.Next, tr("下一首", "Next"), enabled = state.canSkipNext, size = 48.dp) { action(PrismAction.Next) }
+        IconTap(Glyph.Next, tr("下一首", "Next"), enabled = state.canSkipNext, size = 48.dp) {
+            switchTracker.pendingHint = 1
+            action(PrismAction.Next)
+        }
     }
 }
 
@@ -496,7 +605,7 @@ internal fun AbstractCover(modifier: Modifier, variant: Int = 0) {
 internal enum class Glyph {
     Home, Search, Music, List, More, Play, Pause, Next, Prev, Back, Close, Heart, HeartFill,
     Sequential, Shuffle, Repeat, RepeatOne, Folder, Download, Settings, Arrow, Radio, Refresh, Add, Check,
-    Album, Artist, Lyrics, Expand, Trash, Device, Offline, RadioRefresh, Equalizer, QrCode
+    Album, Artist, Lyrics, Expand, Trash, Device, Offline, RadioRefresh, Equalizer, QrCode, Cloud
 }
 
 @Composable
@@ -588,6 +697,20 @@ internal fun PrismGlyph(glyph: Glyph, modifier: Modifier, color: Color) {
                 box(3, 14, 7, 7); dot(6.5, 17.5, 1.3, true)
                 dot(15, 15, 1.1, true); dot(19.5, 15, 1.1, true)
                 dot(15, 19.5, 1.1, true); dot(19.5, 19.5, 1.1, true)
+            }
+            Glyph.Cloud -> {
+                val cloud = Path().apply {
+                    moveTo(6.5f * u, 18.5f * v)
+                    lineTo(17.2f * u, 18.5f * v)
+                    cubicTo(19.9f * u, 18.5f * v, 21.5f * u, 16.6f * v, 21.5f * u, 14.3f * v)
+                    cubicTo(21.5f * u, 12.1f * v, 19.9f * u, 10.4f * v, 17.6f * u, 10.2f * v)
+                    cubicTo(17.0f * u, 6.9f * v, 14.2f * u, 5.0f * v, 11.1f * u, 5.3f * v)
+                    cubicTo(8.3f * u, 5.6f * v, 6.3f * u, 7.8f * v, 6.1f * u, 10.5f * v)
+                    cubicTo(3.9f * u, 10.9f * v, 2.5f * u, 12.6f * v, 2.5f * u, 14.6f * v)
+                    cubicTo(2.5f * u, 16.9f * v, 4.3f * u, 18.5f * v, 6.5f * u, 18.5f * v)
+                    close()
+                }
+                drawPath(cloud, color, style = stroke)
             }
         }
     }

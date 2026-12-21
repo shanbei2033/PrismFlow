@@ -40,6 +40,18 @@ private fun isHomePlayable(track: CatalogTrack): Boolean =
 
 private data class HomeCandidate(val track: CatalogTrack, val score: Int, val fromLibrary: Boolean)
 
+private fun recommendationTasteBand(score: Int): Int = when {
+    score >= 50 -> 2
+    score > 0 -> 1
+    score == 0 -> 0
+    else -> -1
+}
+
+private fun recommendationTieHash(id: String, batch: Int): Int {
+    val mixed = ("$id:$batch").hashCode().rotateLeft(13) xor (id.hashCode() * (batch + 31))
+    return mixed xor (mixed ushr 16)
+}
+
 /**
  * Like the desktop's Discover mix, prefer distinct editorial/style songs outside Today's Trending.
  * Only actual playable sources enter the carousel. All library matching runs on-device.
@@ -91,10 +103,23 @@ internal fun mixHomeRecommendations(
             trackKeys(row).none(seen::contains)
         }.map { HomeCandidate(it, -1, false) }
     }
-    val ranked = candidates.sortedWith(compareByDescending<HomeCandidate> { Math.floorDiv(it.score, 5) }
-        .thenBy { it.track.id in previous }
-        .thenByDescending { it.score }
-        .thenBy { (it.track.id + ":" + batch).hashCode().rotateLeft(13) xor (it.track.id.hashCode() * batch) })
+    val ranked = if (batch > 0 && previous.isNotEmpty()) {
+        // On explicit "换一批" refreshes, rank all unseen tracks strictly ahead of previously shown
+        // tracks while keeping broad taste bands + deterministic per-batch shuffling so distinct
+        // taste scores never pin the first 6 slots forever.
+        candidates.sortedWith(
+            compareBy<HomeCandidate> { it.track.id in previous }
+                .thenByDescending { recommendationTasteBand(it.score) }
+                .thenBy { recommendationTieHash(it.track.id, batch) },
+        )
+    } else {
+        candidates.sortedWith(
+            compareByDescending<HomeCandidate> { Math.floorDiv(it.score, 5) }
+                .thenBy { it.track.id in previous }
+                .thenByDescending { it.score }
+                .thenBy { recommendationTieHash(it.track.id, batch) },
+        )
+    }
     val chosen = ArrayList<HomeCandidate>(count)
     val seen = HashSet<String>()
     val artists = HashMap<String, Int>()

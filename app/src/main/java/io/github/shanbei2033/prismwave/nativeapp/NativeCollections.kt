@@ -3,10 +3,14 @@ package io.github.shanbei2033.prismwave.nativeapp
 import android.content.Context
 import io.github.shanbei2033.prismwave.nativeapp.catalog.CatalogTrack
 import io.github.shanbei2033.prismwave.nativeapp.catalog.optNonNullString
+import io.github.shanbei2033.prismwave.nativeapp.catalog.upgradeHdArtworkUrl
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.URI
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 
 internal data class SavedPlaylist(
     val id: String,
@@ -335,5 +339,293 @@ internal object PlaylistCollectionsCodec {
                 .put("collage", JSONArray(playlist.collageEntryIds)))
         }
         return JSONObject().put("version", 2).put("playlists", list).toString()
+    }
+}
+
+internal data class SavedOnlineTrackRecord(
+    val track: CatalogTrack,
+    val isFavorite: Boolean = false,
+)
+
+private val SavedOnlineProviderPattern = Regex("[a-z0-9][a-z0-9._-]{0,31}")
+private val SavedOnlineIsrcPattern = Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")
+private val SavedOnlineSensitiveQueryPattern = Regex("""(?i)(?:^|&)(?:token|access_token|sig|signature|expires|exp|auth|auth_key|key|cookie|wsSecret|wsTime|sign)=""")
+
+internal fun sanitizeSavedOnlineArtworkUri(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf(String::isNotBlank) ?: return null
+    val upgraded = upgradeHdArtworkUrl(trimmed)
+    if (upgraded.length > 512) return null
+    val uri = runCatching { URI(upgraded) }.getOrNull() ?: return null
+    if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.rawUserInfo != null ||
+        uri.rawFragment != null || uri.port !in setOf(-1, 443) || uri.rawPath.isNullOrBlank()
+    ) return null
+    val query = uri.rawQuery
+    if (query != null && SavedOnlineSensitiveQueryPattern.containsMatchIn(query)) return null
+    return upgraded
+}
+
+internal fun sanitizeSavedOnlinePlaybackUri(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf(String::isNotBlank) ?: return null
+    if (trimmed.length > 512) return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    if (uri.scheme != "https" || uri.rawUserInfo != null || uri.rawFragment != null ||
+        uri.rawQuery != null || uri.port !in setOf(-1, 443)
+    ) return null
+    val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+    val path = uri.rawPath.orEmpty()
+    // Keep only durable public non-signed stream endpoints; signed CDN URLs resolve freshly on play.
+    return if (host == "api.audius.co" && path.matches(Regex("""/v1/tracks/[A-Za-z0-9]{1,32}/stream"""))) {
+        trimmed
+    } else null
+}
+
+internal object SavedOnlineTracksCodec {
+    const val MAX_SAVED_ONLINE_TRACKS = 2_000
+
+    fun sanitize(track: CatalogTrack): CatalogTrack? {
+        if (track.playbackUri?.startsWith("content:", ignoreCase = true) == true) return null
+        val id = cleanTrackId(track.id) ?: return null
+        if (id.startsWith("local:") || id.startsWith("saf:") || id.startsWith("hits:")) return null
+        val title = cleanSavedText(track.title).takeIf(String::isNotBlank) ?: return null
+        val rawProvider = track.provider?.trim()?.lowercase(Locale.ROOT)?.takeIf(String::isNotBlank)
+        val rawProviderId = track.providerTrackId?.trim()?.takeIf(String::isNotBlank)
+        val identity = PlaylistProviderIdentity.safe(rawProvider, rawProviderId)
+        val validProvider = when {
+            rawProvider != null && rawProviderId != null -> {
+                if (identity == null) return null
+                identity.provider to identity.trackId
+            }
+            rawProvider != null -> {
+                if (!rawProvider.matches(SavedOnlineProviderPattern)) return null
+                rawProvider to null
+            }
+            rawProviderId != null -> return null
+            else -> null to null
+        }
+        val cleanIsrc = track.isrc?.trim()?.uppercase(Locale.ROOT)
+            ?.takeIf { it.matches(SavedOnlineIsrcPattern) }
+        return CatalogTrack(
+            id = id,
+            title = title,
+            artist = cleanSavedText(track.artist),
+            album = cleanSavedText(track.album),
+            durationMs = track.durationMs.coerceAtLeast(0L),
+            artworkUri = sanitizeSavedOnlineArtworkUri(track.artworkUri),
+            playbackUri = sanitizeSavedOnlinePlaybackUri(track.playbackUri),
+            provider = validProvider.first,
+            providerTrackId = validProvider.second,
+            isrc = cleanIsrc,
+        )
+    }
+
+    fun load(raw: String?): List<SavedOnlineTrackRecord> {
+        if (raw.isNullOrBlank()) return emptyList()
+        val root = JSONObject(raw)
+        require(root.getInt("version") == 1)
+        val rows = root.getJSONArray("tracks")
+        val seenIds = HashSet<String>()
+        val seenProviders = HashSet<PlaylistProviderIdentity>()
+        val out = ArrayList<SavedOnlineTrackRecord>(minOf(rows.length(), MAX_SAVED_ONLINE_TRACKS))
+        for (i in 0 until minOf(rows.length(), MAX_SAVED_ONLINE_TRACKS)) {
+            val row = rows.optJSONObject(i) ?: continue
+            val candidate = CatalogTrack(
+                id = row.optNonNullString("id"),
+                title = row.optNonNullString("title"),
+                artist = row.optNonNullString("artist"),
+                album = row.optNonNullString("album"),
+                durationMs = row.optLong("durationMs", 0L).coerceAtLeast(0L),
+                artworkUri = row.optNonNullString("artworkUri").takeIf(String::isNotBlank),
+                playbackUri = row.optNonNullString("playbackUri").takeIf(String::isNotBlank),
+                provider = row.optNonNullString("provider").takeIf(String::isNotBlank),
+                providerTrackId = row.optNonNullString("providerTrackId").takeIf(String::isNotBlank),
+                isrc = row.optNonNullString("isrc").takeIf(String::isNotBlank),
+            )
+            val clean = sanitize(candidate) ?: continue
+            val identity = PlaylistProviderIdentity.safe(clean.provider, clean.providerTrackId)
+            if (!seenIds.add(clean.id)) continue
+            if (identity != null && !seenProviders.add(identity)) continue
+            out += SavedOnlineTrackRecord(clean, isFavorite = row.optBoolean("favorite", false))
+        }
+        return out
+    }
+
+    fun encode(items: List<SavedOnlineTrackRecord>): String {
+        val list = JSONArray()
+        for (record in items.take(MAX_SAVED_ONLINE_TRACKS)) {
+            val clean = sanitize(record.track) ?: continue
+            val row = JSONObject()
+                .put("id", clean.id)
+                .put("title", clean.title)
+                .put("artist", clean.artist)
+                .put("album", clean.album)
+                .put("durationMs", clean.durationMs)
+                .put("favorite", record.isFavorite)
+            clean.artworkUri?.let { row.put("artworkUri", it) }
+            clean.playbackUri?.let { row.put("playbackUri", it) }
+            clean.provider?.let { row.put("provider", it) }
+            clean.providerTrackId?.let { row.put("providerTrackId", it) }
+            clean.isrc?.let { row.put("isrc", it) }
+            list.put(row)
+        }
+        return JSONObject().put("version", 1).put("tracks", list).toString()
+    }
+}
+
+/**
+ * Persistent store for online tracks explicitly saved to Library ("添加到曲库").
+ * Uses atomic temp-rename disk writes serialized on a dedicated daemon worker so
+ * local SAF library rescans never wipe saved online tracks and UI threads never block on I/O.
+ */
+internal class SavedOnlineTracksStore(private val file: File) {
+    private val writeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "saved-online-tracks-io").apply { isDaemon = true }
+    }
+
+    @Volatile var loadFailed: Boolean = false
+        private set
+
+    @Volatile var records: List<SavedOnlineTrackRecord> = emptyList()
+        private set
+
+    private var loaded: Boolean = false
+
+    val tracks: List<CatalogTrack>
+        get() = records.map(SavedOnlineTrackRecord::track)
+
+    val trackIds: Set<String>
+        get() = records.mapTo(LinkedHashSet()) { it.track.id }
+
+    val favoriteIds: Set<String>
+        get() = records.asSequence().filter(SavedOnlineTrackRecord::isFavorite).map { it.track.id }.toSet()
+
+    @Synchronized fun ensureLoaded() {
+        if (loaded) return
+        loadFromDisk()
+    }
+
+    @Synchronized fun loadFromDisk() {
+        loaded = true
+        if (!file.isFile) {
+            records = emptyList()
+            loadFailed = false
+            return
+        }
+        val parsed = runCatching {
+            SavedOnlineTracksCodec.load(file.readText(Charsets.UTF_8))
+        }
+        if (parsed.isSuccess) {
+            records = parsed.getOrDefault(emptyList())
+            loadFailed = false
+        } else {
+            loadFailed = true
+        }
+    }
+
+    fun contains(id: String): Boolean = records.any { it.track.id == id }
+
+    fun findMatchingId(track: CatalogTrack): String? {
+        val identity = PlaylistProviderIdentity.safe(track.provider, track.providerTrackId)
+        return records.firstOrNull { existing ->
+            existing.track.id == track.id ||
+                (identity != null && PlaylistProviderIdentity.safe(existing.track.provider, existing.track.providerTrackId) == identity)
+        }?.track?.id
+    }
+
+    fun contains(track: CatalogTrack): Boolean = findMatchingId(track) != null
+
+    fun find(id: String): CatalogTrack? = records.firstOrNull { it.track.id == id }?.track
+
+    @Synchronized fun add(track: CatalogTrack): Boolean {
+        ensureLoaded()
+        if (loadFailed) return false
+        val clean = SavedOnlineTracksCodec.sanitize(track) ?: return false
+        val incomingIdentity = PlaylistProviderIdentity.safe(clean.provider, clean.providerTrackId)
+        val existingIdx = records.indexOfFirst { existing ->
+            existing.track.id == clean.id ||
+                (incomingIdentity != null &&
+                    PlaylistProviderIdentity.safe(existing.track.provider, existing.track.providerTrackId) == incomingIdentity)
+        }
+        val next = if (existingIdx >= 0) {
+            val prev = records[existingIdx]
+            val merged = prev.track.copy(
+                title = clean.title.ifBlank { prev.track.title },
+                artist = clean.artist.ifBlank { prev.track.artist },
+                album = clean.album.ifBlank { prev.track.album },
+                durationMs = clean.durationMs.takeIf { it > 0L } ?: prev.track.durationMs,
+                artworkUri = clean.artworkUri ?: prev.track.artworkUri,
+                playbackUri = clean.playbackUri ?: prev.track.playbackUri,
+                provider = clean.provider ?: prev.track.provider,
+                providerTrackId = clean.providerTrackId ?: prev.track.providerTrackId,
+                isrc = clean.isrc ?: prev.track.isrc,
+            )
+            records.toMutableList().apply { set(existingIdx, prev.copy(track = merged)) }
+        } else {
+            (listOf(SavedOnlineTrackRecord(clean)) + records)
+                .take(SavedOnlineTracksCodec.MAX_SAVED_ONLINE_TRACKS)
+        }
+        return persist(next)
+    }
+
+    @Synchronized fun remove(id: String): Boolean {
+        ensureLoaded()
+        if (loadFailed) return false
+        val next = records.filterNot { it.track.id == id }
+        if (next.size == records.size) return false
+        return persist(next)
+    }
+
+    @Synchronized fun setFavorite(id: String, enabled: Boolean): Boolean {
+        ensureLoaded()
+        if (loadFailed) return false
+        val idx = records.indexOfFirst { it.track.id == id }
+        if (idx < 0) return false
+        if (records[idx].isFavorite == enabled) return true
+        val next = records.toMutableList().apply { set(idx, records[idx].copy(isFavorite = enabled)) }
+        return persist(next)
+    }
+
+    @Synchronized fun updateArtwork(id: String, artworkUri: String): Boolean {
+        ensureLoaded()
+        if (loadFailed) return false
+        val cleanArt = sanitizeSavedOnlineArtworkUri(artworkUri) ?: return false
+        val idx = records.indexOfFirst { it.track.id == id }
+        if (idx < 0) return false
+        if (records[idx].track.artworkUri == cleanArt) return true
+        val next = records.toMutableList().apply {
+            set(idx, records[idx].copy(track = records[idx].track.copy(artworkUri = cleanArt)))
+        }
+        return persist(next)
+    }
+
+    private fun persist(next: List<SavedOnlineTrackRecord>): Boolean {
+        val payload = runCatching { SavedOnlineTracksCodec.encode(next) }.getOrNull() ?: return false
+        records = next
+        writeExecutor.execute {
+            runCatching {
+                file.parentFile?.mkdirs()
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(payload, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            }
+        }
+        return true
+    }
+
+    internal fun flushForTests() {
+        writeExecutor.submit {}.get()
+    }
+
+    companion object {
+        @Volatile private var instance: SavedOnlineTracksStore? = null
+
+        fun shared(context: Context): SavedOnlineTracksStore =
+            instance ?: synchronized(this) {
+                instance ?: SavedOnlineTracksStore(
+                    File(context.applicationContext.filesDir, "saved-online-tracks-v1.json"),
+                ).also { instance = it }
+            }
     }
 }

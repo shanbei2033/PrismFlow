@@ -103,14 +103,21 @@ class Round9GlowMusicAndChinaLyricsTest {
         assertTrue(lunaHit.lines.hasWordTiming)
         assertEquals("LunaBeat", lunaHit.credit?.sourceName)
 
-        var zennmnAttempts = 0
+        val zennmnAttempts = java.util.concurrent.atomic.AtomicInteger(0)
+        val zennmnSuccessUrls = java.util.Collections.synchronizedList(mutableListOf<String>())
         val zennmn = ZennmnTtmlLyrics(
             transport = { url, _ ->
-                zennmnAttempts++
+                zennmnAttempts.incrementAndGet()
                 if (url.contains("fastly.jsdelivr.net")) throw IOException("fastly blocked")
                 when {
-                    url.endsWith("index.json") -> TtmlHttpReply(200, """{"songs":[{"title":"Midnight Rain","artist":"Taylor Swift","path":"Taylor Swift - Midnight Rain.ttml"}]}""")
-                    url.endsWith(".ttml") -> TtmlHttpReply(200, sampleTtml)
+                    url.endsWith("index.json") -> {
+                        zennmnSuccessUrls += url
+                        TtmlHttpReply(200, """{"songs":[{"title":"Midnight Rain","artist":"Taylor Swift","path":"Taylor Swift - Midnight Rain.ttml"}]}""")
+                    }
+                    url.endsWith(".ttml") -> {
+                        zennmnSuccessUrls += url
+                        TtmlHttpReply(200, sampleTtml)
+                    }
                     else -> TtmlHttpReply(404)
                 }
             },
@@ -119,7 +126,8 @@ class Round9GlowMusicAndChinaLyricsTest {
         val zennmnHit = zennmn.get(foreignKey) as OnlineLyricResult.Found
         assertTrue(zennmnHit.lines.hasWordTiming)
         assertEquals("Zennmn", zennmnHit.credit?.sourceName)
-        assertTrue(zennmnAttempts >= 3)
+        assertTrue(zennmnAttempts.get() >= 2)
+        assertTrue(zennmnSuccessUrls.isNotEmpty() && zennmnSuccessUrls.none { it.contains("fastly.jsdelivr.net") })
         // Path traversal & untrusted URLs rejected at index parse time
         val unsafeIdx = parseTtmlHubIndex("""[
             {"title":"Midnight Rain","artist":"Taylor Swift","path":"../secret.ttml"},

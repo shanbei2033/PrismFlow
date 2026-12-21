@@ -146,6 +146,8 @@ class MainActivity : ComponentActivity() {
     private val lyricsPrefs by lazy { getSharedPreferences("native-lyrics-v1", Context.MODE_PRIVATE) }
     private var snapshot = CatalogSnapshot()
     private var localTracksById = emptyMap<String, CatalogTrack>()
+    private val savedOnlineTracks by lazy { SavedOnlineTracksStore.shared(applicationContext) }
+    private var savedOnlineById = emptyMap<String, CatalogTrack>()
     private var projectedQueueSource: List<PlaybackTrack>? = null
     private var projectedQueue = emptyList<PrismTrack>()
     private var lastLocalRepairId: String? = null
@@ -228,7 +230,9 @@ class MainActivity : ComponentActivity() {
     private var homeRequest: Job? = null
     private var recommendationRequest: Job? = null
     private var recommendationBatch: Int = 0
-    private var avoidRecommendations = emptySet<String>()
+    private val recentRecommendationBatches = ArrayDeque<Set<String>>()
+    private var hdCoverRescueJob: Job? = null
+    private var lastHdCoverRescueTrackId: String? = null
     private var albumRequest: Job? = null
     private var searchJob: Job? = null
     private var lastSearch = ""
@@ -375,6 +379,7 @@ class MainActivity : ComponentActivity() {
         connectivity.start()
         playback.connect()
         launchSafe("无法读取本地曲库。") {
+            withContext(Dispatchers.IO) { savedOnlineTracks.ensureLoaded() }
             metadata = withContext(Dispatchers.IO) { runCatching { metadataStore.snapshot() }.getOrDefault(emptyMap()) }
             enriched = titleMetadata.read()
             publishCatalog(catalog.snapshot())
@@ -416,6 +421,7 @@ class MainActivity : ComponentActivity() {
                 ui.update { it.copy(onlineEnabled = available) }
                 if (available && !wasAvailable) {
                     ArtworkLookup.resetBackoff()
+                    OnlineCoverFallback.clearNegativeCache()
                     titleMetadata.resetProviderHealth()
                     ItunesAppleMusicIdLookup.shared.resetCooldown()
                     LunaBeatTtmlLyrics.shared.resetCooldown()
@@ -426,9 +432,13 @@ class MainActivity : ComponentActivity() {
                     LunaBeatTtmlLyrics.shared.prewarm()
                     ZennmnTtmlLyrics.shared.prewarm()
                     requestOnlineLyricsForCurrent()
+                    lastHdCoverRescueTrackId = null
+                    playback.state.value.currentTrack?.let(::maybeRescueCurrentTrackHighResCover)
                     refreshHome()
                     if (lastSearch.isNotBlank()) search(lastSearch)
                 } else if (!available && wasAvailable) {
+                    hdCoverRescueJob?.cancel()
+                    hdCoverRescueJob = null
                     LunaBeatTtmlLyrics.shared.cancelInFlightIndexLoad()
                     ZennmnTtmlLyrics.shared.cancelInFlightIndexLoad()
                     enrichmentJob?.cancel()
@@ -476,6 +486,14 @@ class MainActivity : ComponentActivity() {
                     ) {
                         enrichmentRetry.clear(track.id)
                         considerEnrichment()
+                    }
+                }
+                if (track?.id != lastHdCoverRescueTrackId) {
+                    lastHdCoverRescueTrackId = track?.id
+                    if (track != null) maybeRescueCurrentTrackHighResCover(track)
+                    else {
+                        hdCoverRescueJob?.cancel()
+                        hdCoverRescueJob = null
                     }
                 }
                 if (projectedQueueSource !== player.queue) {
@@ -595,27 +613,61 @@ class MainActivity : ComponentActivity() {
     private fun publishCatalog(newSnapshot: CatalogSnapshot) {
         snapshot = newSnapshot
         localTracksById = snapshot.tracks.associateBy(CatalogTrack::id)
+        val savedOnline = savedOnlineTracks.tracks.filter { it.id !in localTracksById }
+        savedOnlineById = savedOnline.associateBy(CatalogTrack::id)
+        val savedIds = savedOnlineById.keys.toSet()
+        if (savedOnline.isNotEmpty()) {
+            PublicArtworkSeeds.rememberTracks(savedOnline)
+            OnlineQueueCatalogRegistry.rememberAll(savedOnline)
+        }
         val player = playback.state.value
         val playingId = player.currentTrack?.id
         if (playingId != null && playingId in localTracksById && localMetadataRepair?.isActive != true)
             repairSelectedMetadata(playingId)
         projectedQueueSource = player.queue
         projectedQueue = player.queue.map(::playbackUiTrack)
-        val local = snapshot.tracks.map(::uiTrack)
+        val mergedLibrary = (snapshot.tracks + savedOnline).map(::uiTrack)
         OnlineQueueCatalogRegistry.updateLocalTracks(snapshot.tracks)
-        val resolver = PlaylistTrackResolver(snapshot.tracks,
-            if (ui.value.onlineEnabled) remote.values + searchRemote.values else emptyList())
-        ui.update { it.copy(library = local, current = player.currentTrack?.let(::playbackUiTrack),
-            queue = projectedQueue, playlists = collections.playlists.map { saved ->
-            val songs = resolver.resolve(saved).map { row -> uiTrack(row.track).copy(id = row.entry.trackId) }
-            PrismPlaylist(saved.id, saved.name, saved.entries.size, songs.firstOrNull()?.artworkUri, songs,
-                collageTrackIds = saved.collageEntries.map { it.trackId })
-        }) }
+        val resolver = PlaylistTrackResolver(
+            snapshot.tracks,
+            savedOnline + (if (ui.value.onlineEnabled) remote.values + searchRemote.values else emptyList()),
+        )
+        val savedOnlineFavIds = savedOnlineTracks.favoriteIds
+        fun reprojectRow(row: PrismTrack): PrismTrack =
+            lookup(row.id)?.let(::uiTrack) ?: row.copy(
+                isSavedOnline = !row.isLocal && row.id in savedIds,
+                isFavorite = row.id in snapshot.favoriteIds || row.id in savedOnlineFavIds,
+            )
+        fun reprojectFeature(f: PrismFeature): PrismFeature =
+            f.copy(tracks = f.tracks.map(::reprojectRow))
+        ui.update { state ->
+            state.copy(
+                library = mergedLibrary,
+                savedOnlineIds = savedIds,
+                onlineSearch = state.onlineSearch.map(::reprojectRow),
+                home = state.home.copy(
+                    today = state.home.today?.let(::reprojectFeature),
+                    dailyAlbum = state.home.dailyAlbum?.let(::reprojectFeature),
+                    channels = state.home.channels.map(::reprojectFeature),
+                    explore = state.home.explore.map(::reprojectFeature),
+                ),
+                current = player.currentTrack?.let(::playbackUiTrack),
+                queue = projectedQueue,
+                playlists = collections.playlists.map { saved ->
+                    val songs = resolver.resolve(saved).map { row -> uiTrack(row.track).copy(id = row.entry.trackId) }
+                    PrismPlaylist(
+                        saved.id, saved.name, saved.entries.size, songs.firstOrNull()?.artworkUri, songs,
+                        collageTrackIds = saved.collageEntries.map { it.trackId },
+                    )
+                },
+            )
+        }
         publishRecommendations()
         requestOnlineLyricsForCurrent()
-        if (snapshot.tracks.size != portraitWarmedCount) {
-            portraitWarmedCount = snapshot.tracks.size
-            val names = snapshot.tracks.flatMap { prismArtistNames(it.artist) }.distinct()
+        val combinedTrackCount = snapshot.tracks.size + savedOnline.size
+        if (combinedTrackCount != portraitWarmedCount) {
+            portraitWarmedCount = combinedTrackCount
+            val names = (snapshot.tracks + savedOnline).flatMap { prismArtistNames(it.artist) }.distinct()
             portraitWarmJob?.cancel()
             portraitWarmJob = lifecycleScope.launch {
                 ArtistPortraitRepository(applicationContext).warmIndex(names)
@@ -729,18 +781,30 @@ class MainActivity : ComponentActivity() {
     private fun publishRecommendations(advance: Boolean = false) {
         if (advance) {
             recommendationBatch++
-            avoidRecommendations = ui.value.home.recommended.map(PrismTrack::id).toSet()
+            val shown = ui.value.home.recommended.map(PrismTrack::id).toSet()
+            if (shown.isNotEmpty()) {
+                recentRecommendationBatches.addLast(shown)
+                while (recentRecommendationBatches.size > 3) recentRecommendationBatches.removeFirst()
+            }
         }
         val feed = homeFeed
         val library = snapshot
         val recent = history.toList()
         val online = ui.value.onlineEnabled
         val batch = recommendationBatch
-        val previous = avoidRecommendations
+        val previous = recentRecommendationBatches.flatten().toSet()
         recommendationRequest?.cancel()
         recommendationRequest = lifecycleScope.launch {
             val mix = withContext(Dispatchers.Default) {
                 mixHomeRecommendations(feed, library, recent, online, batch, previous)
+            }
+            if (advance && mix.tracks.isNotEmpty() && previous.isNotEmpty() &&
+                mix.tracks.all { it.id in previous }
+            ) {
+                // Rolling history exhausted the available pool; reset older batches while keeping
+                // the newly shown batch so the next tap rotates cleanly without ping-ponging.
+                recentRecommendationBatches.clear()
+                recentRecommendationBatches.addLast(mix.tracks.map(CatalogTrack::id).toSet())
             }
             val suggestions = mix.tracks.map(::uiTrack)
             ui.update { it.copy(home = it.home.copy(recommended = suggestions,
@@ -767,12 +831,21 @@ class MainActivity : ComponentActivity() {
             artworkUri = preferredArtworkUri(hand?.artworkUri, track.artworkUri, suggestion?.cover)
         )
     }
+    private fun savedOnlineMatchId(track: CatalogTrack): String? =
+        if (track.id in savedOnlineById) track.id else savedOnlineTracks.findMatchingId(track)
+
     private fun uiTrack(track: CatalogTrack): PrismTrack {
         val clean = projectMetadata(track)
+        val isLocalTrack = clean.playbackUri?.startsWith("content:") == true
+        val matchedSavedId = if (!isLocalTrack) savedOnlineMatchId(clean) else null
+        val isSavedOnline = matchedSavedId != null
+        val isFav = clean.id in snapshot.favoriteIds ||
+            (matchedSavedId != null && matchedSavedId in savedOnlineTracks.favoriteIds)
         return PrismTrack(clean.id, clean.title, usefulTag(clean.artist).orEmpty(),
             usefulTag(clean.album).orEmpty(), clean.artworkUri, clean.durationMs,
-            clean.id in snapshot.favoriteIds, clean.provider,
-            isLocal = clean.playbackUri?.startsWith("content:") == true,
+            isFav, clean.provider,
+            isLocal = isLocalTrack,
+            isSavedOnline = isSavedOnline,
             // Reopen only catalog thumbnails. A manually chosen cover always wins.
             embeddedArtSource = clean.playbackUri?.takeIf { source ->
                 source.startsWith("content:") && metadata[track.id]?.artworkUri == null &&
@@ -788,6 +861,7 @@ class MainActivity : ComponentActivity() {
 
     private fun lookup(id: String): CatalogTrack? =
         localTracksById[id]
+            ?: savedOnlineById[id]
             ?: searchRemote[id]
             ?: remote[id]
             ?: OnlineQueueCatalogRegistry.get(id)
@@ -880,13 +954,26 @@ class MainActivity : ComponentActivity() {
                 null -> "idle"
             }
         }
+        val upcomingPrograms = state.upcoming.map { program ->
+            val startMs = program.window.start.toEpochMilli()
+            PrismRadioUpcomingProgram(
+                id = "${program.id}:$startMs",
+                title = program.title,
+                artist = program.artist,
+                artworkUri = program.coverUrl,
+                startEpochMs = startMs,
+                startTimeLabel = formatRadioBroadcastTime(startMs),
+                durationMs = program.durationMs,
+            )
+        }
         ui.update { it.copy(radio = PrismRadioState(
             status = status, title = current?.title,
             subtitle = current?.artist?.takeIf(String::isNotBlank),
             next = position?.next?.title, active = state.active,
             canStart = ui.value.onlineEnabled && !state.loading && !state.error && position?.status == HitsStatus.LIVE,
             artworkUri = current?.coverUrl, elapsedMs = position?.elapsedMs ?: 0,
-            durationMs = current?.durationMs ?: 0, buffering = state.buffering
+            durationMs = current?.durationMs ?: 0, buffering = state.buffering,
+            upcoming = upcomingPrograms,
         )) }
     }
 
@@ -926,6 +1013,87 @@ class MainActivity : ComponentActivity() {
             } catch (_: Exception) {
                 // Prefetch is best-effort; never surface errors.
             }
+        }
+    }
+
+    private fun maybeRescueCurrentTrackHighResCover(track: PlaybackTrack) {
+        hdCoverRescueJob?.cancel()
+        hdCoverRescueJob = null
+        if (!ui.value.onlineEnabled) return
+        if (track.id in localTracksById || track.uri.startsWith("content:", ignoreCase = true)) return
+        val catalogTrack = lookup(track.id) ?: CatalogTrack(
+            id = track.id,
+            title = track.title,
+            artist = track.artist,
+            album = track.album,
+            durationMs = track.durationMs,
+            artworkUri = track.artworkUri,
+        )
+        if (catalogTrack.playbackUri?.startsWith("content:", ignoreCase = true) == true) return
+        val currentCover = catalogTrack.artworkUri
+        if (!currentCover.isNullOrBlank() && !isOverseasCoverUrl(currentCover)) return
+        hdCoverRescueJob = lifecycleScope.launch {
+            val hdUrl = try {
+                titleMetadata.resolveHighResCover(catalogTrack)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            } ?: return@launch
+            if (isDestroyed || !ui.value.onlineEnabled || hdUrl == currentCover) return@launch
+            applyRescuedOnlineCover(catalogTrack, hdUrl)
+        }
+    }
+
+    private suspend fun applyRescuedOnlineCover(track: CatalogTrack, hdUrl: String) {
+        val updated = track.copy(artworkUri = hdUrl)
+        if (track.id in remote) remote[track.id] = updated
+        if (track.id in searchRemote) searchRemote[track.id] = updated
+        val matchedSavedId = savedOnlineMatchId(track)
+        if (matchedSavedId != null) {
+            withContext(Dispatchers.IO) { savedOnlineTracks.updateArtwork(matchedSavedId, hdUrl) }
+            savedOnlineById[matchedSavedId]?.let { existing ->
+                savedOnlineById = savedOnlineById + (matchedSavedId to existing.copy(artworkUri = hdUrl))
+            }
+        }
+        OnlineQueueCatalogRegistry.remember(updated)
+        PublicArtworkSeeds.rememberTracks(listOf(updated))
+        val targetIds = setOfNotNull(track.id, matchedSavedId)
+        homeFeed?.let { feed ->
+            fun patchSection(sec: PublicHomeSection): PublicHomeSection =
+                if (sec.tracks.any { it.id in targetIds }) {
+                    sec.copy(tracks = sec.tracks.map { if (it.id in targetIds) it.copy(artworkUri = hdUrl) else it })
+                } else sec
+            homeFeed = feed.copy(
+                trending = feed.trending?.let(::patchSection),
+                channels = feed.channels.map(::patchSection),
+                explore = feed.explore.map(::patchSection),
+            )
+        }
+        fun patchUiRow(row: PrismTrack): PrismTrack = if (row.id in targetIds) row.copy(artworkUri = hdUrl) else row
+        fun patchFeature(f: PrismFeature): PrismFeature =
+            if (f.tracks.any { it.id in targetIds }) {
+                val patched = f.tracks.map(::patchUiRow)
+                f.copy(
+                    artworkUri = if (f.tracks.firstOrNull()?.id in targetIds) hdUrl else f.artworkUri,
+                    tracks = patched,
+                )
+            } else f
+        projectedQueue = projectedQueue.map(::patchUiRow)
+        ui.update { state ->
+            state.copy(
+                current = state.current?.let(::patchUiRow),
+                queue = state.queue.map(::patchUiRow),
+                library = state.library.map(::patchUiRow),
+                onlineSearch = state.onlineSearch.map(::patchUiRow),
+                home = state.home.copy(
+                    today = state.home.today?.let(::patchFeature),
+                    recommended = state.home.recommended.map(::patchUiRow),
+                    dailyAlbum = state.home.dailyAlbum?.let(::patchFeature),
+                    channels = state.home.channels.map(::patchFeature),
+                    explore = state.home.explore.map(::patchFeature),
+                ),
+            )
         }
     }
 
@@ -1381,8 +1549,63 @@ class MainActivity : ComponentActivity() {
             is PrismAction.MoveQueueEntry -> playback.move(action.from, action.to)
             is PrismAction.Seek -> playback.seekTo(action.positionMs)
             is PrismAction.Favorite -> launchSafe("收藏没有更新。") {
-                if (snapshot.tracks.none { it.id == action.track.id }) notice("当前可收藏已导入的本地歌曲。")
-                else publishCatalog(catalog.setFavorite(action.track.id, action.track.id !in snapshot.favoriteIds))
+                if (action.track.id in localTracksById) {
+                    publishCatalog(catalog.setFavorite(action.track.id, action.track.id !in snapshot.favoriteIds))
+                } else {
+                    val catalogTrack = lookup(action.track.id) ?: CatalogTrack(
+                        id = action.track.id,
+                        title = action.track.title,
+                        artist = action.track.artist,
+                        album = action.track.album,
+                        durationMs = action.track.durationMs,
+                        artworkUri = action.track.artworkUri,
+                        provider = action.track.sourceLabel,
+                    )
+                    val matchedSavedId = withContext(Dispatchers.IO) {
+                        savedOnlineTracks.ensureLoaded()
+                        savedOnlineTracks.findMatchingId(catalogTrack)
+                    }
+                    if (matchedSavedId != null) {
+                        val updated = withContext(Dispatchers.IO) {
+                            savedOnlineTracks.setFavorite(matchedSavedId, matchedSavedId !in savedOnlineTracks.favoriteIds)
+                        }
+                        if (updated) publishCatalog(snapshot)
+                    } else {
+                        notice("请先添加到曲库再收藏。")
+                    }
+                }
+            }
+            is PrismAction.ToggleSaveToLibrary -> launchSafe("曲库状态未能更新。") {
+                if (action.track.isLocal || action.track.id in localTracksById) {
+                    notice("本地歌曲已在曲库中。")
+                } else {
+                    val catalogTrack = lookup(action.track.id) ?: CatalogTrack(
+                        id = action.track.id,
+                        title = action.track.title,
+                        artist = action.track.artist,
+                        album = action.track.album,
+                        durationMs = action.track.durationMs,
+                        artworkUri = action.track.artworkUri,
+                        provider = action.track.sourceLabel,
+                    )
+                    val outcome = withContext(Dispatchers.IO) {
+                        savedOnlineTracks.ensureLoaded()
+                        val existingId = savedOnlineTracks.findMatchingId(catalogTrack)
+                        if (existingId != null) {
+                            if (savedOnlineTracks.remove(existingId)) "removed" else "remove_failed"
+                        } else if (savedOnlineTracks.add(catalogTrack)) {
+                            "added"
+                        } else {
+                            "add_failed"
+                        }
+                    }
+                    when (outcome) {
+                        "removed" -> { publishCatalog(snapshot); notice("已从曲库移除。") }
+                        "added" -> { publishCatalog(snapshot); notice("已添加到曲库。") }
+                        "remove_failed" -> notice("未能从曲库移除。")
+                        else -> notice("未能添加到曲库。")
+                    }
+                }
             }
             is PrismAction.Search -> search(action.query)
             is PrismAction.SetLiquidGlass -> {
@@ -1478,6 +1701,8 @@ class MainActivity : ComponentActivity() {
                 }
             }
             PrismAction.RetryArtwork -> {
+                lastHdCoverRescueTrackId = null
+                OnlineCoverFallback.clearNegativeCache()
                 // Cancel partially completed enrichment before applying the new source list.
                 enrichmentJob?.cancel()
                 enrichmentJob = null
@@ -1499,6 +1724,7 @@ class MainActivity : ComponentActivity() {
                 artworkAuditJob?.join()
                 val freed = ArtworkCache.clear(applicationContext)
                 titleMetadata.clearAlbumCoverCache()
+                lastHdCoverRescueTrackId = null
                 resetPortraitBackoff()
                 portraitWarmedCount = -1
                 val missing = titleMetadata.missingArtwork(enriched.values.mapNotNull { it.cover }.distinct())
@@ -1516,7 +1742,30 @@ class MainActivity : ComponentActivity() {
                     if (result.pendingActiveTracks > 0) "使用中的歌曲将在停止使用后清理。" else "")
             }
             is PrismAction.RemoveFromLibrary -> launchSafe("未能从曲库移除。") {
-                publishCatalog(catalog.remove(action.track.id))
+                if (action.track.id in localTracksById) {
+                    publishCatalog(catalog.remove(action.track.id))
+                } else {
+                    val catalogTrack = lookup(action.track.id) ?: CatalogTrack(
+                        id = action.track.id,
+                        title = action.track.title,
+                        artist = action.track.artist,
+                        album = action.track.album,
+                        durationMs = action.track.durationMs,
+                        artworkUri = action.track.artworkUri,
+                        provider = action.track.sourceLabel,
+                    )
+                    val removed = withContext(Dispatchers.IO) {
+                        savedOnlineTracks.ensureLoaded()
+                        val matchedId = savedOnlineTracks.findMatchingId(catalogTrack)
+                        matchedId != null && savedOnlineTracks.remove(matchedId)
+                    }
+                    if (removed) {
+                        publishCatalog(snapshot)
+                        notice("已从曲库移除。")
+                    } else {
+                        publishCatalog(catalog.remove(action.track.id))
+                    }
+                }
             }
             is PrismAction.ShowTrackInfo -> showTrackInfo(action.track)
             is PrismAction.SetOnlineQuality -> {

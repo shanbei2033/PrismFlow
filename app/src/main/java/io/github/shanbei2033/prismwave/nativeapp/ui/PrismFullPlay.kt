@@ -35,6 +35,7 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -158,8 +159,12 @@ internal fun PrismFullPlay(
     val scope = rememberCoroutineScope()
     var menu by rememberSaveable { mutableStateOf(false) }
     var lyricTools by rememberSaveable(track.id) { mutableStateOf(false) }
+    var queueChoice by remember { mutableStateOf<Int?>(null) }
     var wideOptIn by rememberSaveable { mutableStateOf(false) }
     var pendingQueueJump by remember { mutableStateOf(false) }
+    LaunchedEffect(state.radio.active) {
+        if (state.radio.active) queueChoice = null
+    }
     val latestClose by rememberUpdatedState(onClose)
     val density = LocalDensity.current
     val moves = rememberSystemAnimationsEnabled()
@@ -233,7 +238,7 @@ internal fun PrismFullPlay(
         val dismissDistance = with(density) { 116.dp.toPx() }.coerceAtMost(heightPx * .32f)
         val dismissVelocity = with(density) { 920.dp.toPx() }
         val pull = FullPlayPull(
-            canStart = { motion == PlayerTransition.Idle && !menu && !lyricTools },
+            canStart = { motion == PlayerTransition.Idle && !menu && !lyricTools && queueChoice == null },
             onStart = {
                 settleJob?.cancel()
                 rawPull = 0f
@@ -260,7 +265,8 @@ internal fun PrismFullPlay(
             }
         }
         val backAction: () -> Unit = {
-            if (lyricTools) lyricTools = false
+            if (queueChoice != null) queueChoice = null
+            else if (lyricTools) lyricTools = false
             else if (menu) menu = false
             else if (motion == PlayerTransition.Closing) Unit
             else if (!split && pager.currentPage != 1) scope.launch { pager.animateScrollToPage(1) }.let { }
@@ -366,7 +372,7 @@ internal fun PrismFullPlay(
                         if (!split) {
                             Box(contentAlignment = Alignment.Center) {
                                 Text(
-                                    tr("播放队列", "Up Next"),
+                                    if (state.radio.active) tr("电台节目表", "Radio Schedule") else tr("播放队列", "Up Next"),
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier
@@ -432,7 +438,7 @@ internal fun PrismFullPlay(
                                 },
                             ) {
                                 when (index) {
-                                    0 -> QueuePage(state, action, onSkipHint)
+                                    0 -> QueuePage(state, action, onSkipHint) { queueChoice = it }
                                     2 -> LyricsPage(state, resolvedClockState, action, moves, isVisible = lyricsVisible) { lyricTools = true }
                                     else -> CoverPage(state, resolvedClockState, action, art, artHistory, artEdge, trackSwitchDirection, moves, compact = false, coverMotion = coverMotion, pull = pull,
                                         surface = restingSurface, hiddenArtwork = morphing, onSkipHint = onSkipHint, onCoverMeasured = marker)
@@ -484,6 +490,21 @@ internal fun PrismFullPlay(
                     }
                 }
             }
+            if (prismCanToggleSaveToLibrary(track, state.radio.active)) {
+                val savedOnline = prismIsTrackSavedOnline(track, state.savedOnlineIds)
+                OptionRow(
+                    icon = if (savedOnline) Glyph.Check else Glyph.Cloud,
+                    title = if (savedOnline) tr("从曲库移除", "Remove from library") else tr("添加到曲库", "Add to library"),
+                    subtitle = if (savedOnline) {
+                        tr("已保存在曲库中的在线歌曲", "Saved online track in your library")
+                    } else {
+                        tr("保存到曲库、艺人及专辑", "Save to Library, Artists & Albums")
+                    },
+                ) {
+                    menu = false
+                    action(PrismAction.ToggleSaveToLibrary(track))
+                }
+            }
             // Jumping to the current pager index used to dismiss the menu without opening anything.
             // Keep one destination on the cover, queue, lyrics and wide split layouts alike.
             OptionRow(Glyph.Lyrics, tr("歌词", "Lyrics"), tr("调整歌词 · 重新查找", "Adjust lyrics · Search again")) {
@@ -499,7 +520,7 @@ internal fun PrismFullPlay(
                 menu = false
                 onOpenEqualizer()
             }
-            OptionRow(Glyph.List,tr("播放队列","Up Next")){
+            OptionRow(Glyph.List, if (state.radio.active) tr("电台节目表", "Radio Schedule") else tr("播放队列", "Up Next")) {
                 menu = false
                 if (split) {
                     wideOptIn = false
@@ -525,6 +546,15 @@ internal fun PrismFullPlay(
             OptionRow(Glyph.Lyrics, tr("选择本地歌词文件", "Choose local lyrics file")) {
                 lyricTools = false
                 action(PrismAction.ChooseLyrics)
+            }
+        }
+        // Keep queue options sheet outside PlayerForeground so Light Mode uses clean white surface.
+        queueChoice?.takeIf { !state.radio.active && it in state.queue.indices }?.let { index ->
+            PrismSimpleSheet(state.queue[index].title, { queueChoice = null }) {
+                OptionRow(Glyph.Play, tr("播放", "Play")) { queueChoice = null; action(PrismAction.PlayQueueIndex(index)) }
+                if (index > 0) OptionRow(Glyph.Prev, tr("上移", "Move up")) { queueChoice = null; action(PrismAction.MoveQueueEntry(index, index - 1)) }
+                if (index + 1 < state.queue.size) OptionRow(Glyph.Next, tr("下移", "Move down")) { queueChoice = null; action(PrismAction.MoveQueueEntry(index, index + 1)) }
+                OptionRow(Glyph.Trash, tr("从队列移除", "Remove from queue")) { queueChoice = null; action(PrismAction.RemoveQueueIndex(index)) }
             }
         }
     }
@@ -1113,13 +1143,29 @@ private fun LyricsPage(
     }
 }
 
+internal fun prismRadioUpcomingDisplayPrograms(
+    radio: PrismRadioState,
+    limit: Int = 24,
+): List<PrismRadioUpcomingProgram> = radio.upcoming.take(limit.coerceAtLeast(0))
+
 @Composable
-private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkipHint: (Int) -> Unit = {}) {
-    var choice by remember { mutableStateOf<Int?>(null) }
+private fun QueuePage(
+    state: PrismUiState,
+    action: (PrismAction) -> Unit,
+    onSkipHint: (Int) -> Unit = {},
+    onSelectQueueItem: (Int) -> Unit = {},
+) {
     val listState = rememberLazyListState()
     val queueShadowRadius = with(LocalDensity.current) { 2.5.dp.toPx() }
     val queueTextShadow = remember(queueShadowRadius) {
         Shadow(Color.Black.copy(alpha = .40f), Offset(0f, 1f), queueShadowRadius)
+    }
+    if (state.radio.active) {
+        Column(Modifier.fillMaxSize()) {
+            RadioScheduleQueue(state, queueTextShadow, Modifier.fillMaxWidth().weight(1f))
+            MiniPlayerFooter(state, action, onSkipHint)
+        }
+        return
     }
     val currentId = state.current?.id
     val currentIdx = remember(state.queue, currentId) {
@@ -1166,7 +1212,7 @@ private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkip
                             .clip(RoundedCornerShape(12.dp))
                             .combinedClickable(
                                 onClick = { action(PrismAction.PlayQueueIndex(index)) },
-                                onLongClick = { choice = index },
+                                onLongClick = { onSelectQueueItem(index) },
                             )
                             .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1205,18 +1251,208 @@ private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkip
                             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
                         }
                     }
-                    IconTap(Glyph.More, tr("队列选项", "Queue options")) { choice = index }
+                    IconTap(Glyph.More, tr("队列选项", "Queue options")) { onSelectQueueItem(index) }
                 }
             }
         }
         MiniPlayerFooter(state, action, onSkipHint)
     }
-    choice?.takeIf { it in state.queue.indices }?.let { index ->
-        PrismSimpleSheet(state.queue[index].title, { choice = null }) {
-            OptionRow(Glyph.Play, tr("播放", "Play")) { choice = null; action(PrismAction.PlayQueueIndex(index)) }
-            if (index > 0) OptionRow(Glyph.Prev, tr("上移", "Move up")) { choice = null; action(PrismAction.MoveQueueEntry(index, index - 1)) }
-            if (index + 1 < state.queue.size) OptionRow(Glyph.Next, tr("下移", "Move down")) { choice = null; action(PrismAction.MoveQueueEntry(index, index + 1)) }
-            OptionRow(Glyph.Trash, tr("从队列移除", "Remove from queue")) { choice = null; action(PrismAction.RemoveQueueIndex(index)) }
+}
+
+@Composable
+private fun RadioScheduleQueue(
+    state: PrismUiState,
+    textShadow: Shadow,
+    modifier: Modifier,
+) {
+    val upcoming = remember(state.radio.upcoming) { prismRadioUpcomingDisplayPrograms(state.radio) }
+    val liveTitle = state.radio.title?.takeIf(String::isNotBlank) ?: state.current?.title?.takeIf(String::isNotBlank)
+    val liveArtist = state.radio.subtitle?.takeIf(String::isNotBlank) ?: state.current?.artist?.takeIf(String::isNotBlank)
+    val liveCover = state.radio.artworkUri?.takeIf(String::isNotBlank) ?: state.current?.artworkUri
+    LazyColumn(
+        modifier = modifier.testTag("prism_radio_schedule_queue"),
+        contentPadding = PaddingValues(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        item("radio-schedule-header") {
+            Text(
+                if (upcoming.isNotEmpty()) {
+                    tr("电台节目表 · 接下来 ${upcoming.size} 首", "Radio Schedule · ${upcoming.size} upcoming")
+                } else {
+                    tr("HITS 电台节目表", "HITS Radio Schedule")
+                },
+                Modifier.padding(horizontal = 22.dp, vertical = 6.dp),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = TextStyle(shadow = textShadow),
+            )
+        }
+        if (liveTitle != null) {
+            item("radio-schedule-now") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 3.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.14f))
+                        .heightIn(min = 62.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PrismArtwork(liveCover, Modifier.size(43.dp), radius = 8.dp, variant = liveTitle.hashCode())
+                    Column(Modifier.weight(1f).padding(start = 11.dp, end = 8.dp)) {
+                        Text(
+                            liveTitle,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(shadow = textShadow),
+                        )
+                        if (!liveArtist.isNullOrBlank()) {
+                            Text(
+                                liveArtist,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(shadow = textShadow),
+                            )
+                        }
+                    }
+                    Row(
+                        Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(Color(0xFF4ADE80)))
+                        Text(
+                            tr("直播中", "LIVE"),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            style = TextStyle(shadow = textShadow),
+                        )
+                    }
+                }
+            }
+        }
+        if (upcoming.isNotEmpty()) {
+            item("radio-upcoming-section") {
+                Text(
+                    tr("即将播出", "Up Next"),
+                    Modifier.padding(start = 22.dp, end = 22.dp, top = 10.dp, bottom = 4.dp),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = TextStyle(shadow = textShadow),
+                )
+            }
+            itemsIndexed(
+                items = upcoming,
+                key = { idx, item -> "radio-up:$idx:${item.id}" },
+                contentType = { _, _ -> "radio_upcoming_program" },
+            ) { _, program ->
+                val timeLabel = remember(program.startTimeLabel, program.startEpochMs) {
+                    program.resolvedStartTimeLabel()
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 2.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .heightIn(min = 60.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PrismArtwork(program.artworkUri, Modifier.size(43.dp), radius = 8.dp, variant = program.title.hashCode())
+                    Column(Modifier.weight(1f).padding(start = 11.dp, end = 8.dp)) {
+                        Text(
+                            program.title.ifBlank { tr("未知节目", "Unknown program") },
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(shadow = textShadow),
+                        )
+                        if (program.artist.isNotBlank()) {
+                            Text(
+                                program.artist,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(shadow = textShadow),
+                            )
+                        }
+                    }
+                    if (timeLabel.isNotBlank()) {
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color.White.copy(alpha = 0.13f))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                timeLabel,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                style = TextStyle(shadow = textShadow),
+                            )
+                        }
+                    }
+                }
+            }
+        } else if (!state.radio.next.isNullOrBlank()) {
+            item("radio-next-fallback") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PrismGlyph(Glyph.Radio, Modifier.size(18.dp), Color.White)
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            tr("接下来", "Next up"),
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = TextStyle(shadow = textShadow),
+                        )
+                        Text(
+                            state.radio.next,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(shadow = textShadow),
+                        )
+                    }
+                }
+            }
+        } else {
+            item("radio-upcoming-empty") {
+                Text(
+                    tr("当前时段暂无更多排播节目。", "No more scheduled programs in this broadcast window."),
+                    Modifier.padding(horizontal = 22.dp, vertical = 18.dp),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = TextStyle(shadow = textShadow),
+                )
+            }
         }
     }
 }
@@ -1237,7 +1473,7 @@ private fun MiniPlayerFooter(state: PrismUiState, action: (PrismAction) -> Unit,
                 style = TextStyle(shadow = footerShadow))
         }
         IconTap(if(state.playing)Glyph.Pause else Glyph.Play,if(state.playing)tr("暂停","Pause")else tr("播放","Play")){action(PrismAction.TogglePlay)}
-        IconTap(Glyph.Next,tr("下一首","Next"),enabled=state.canSkipNext){
+        IconTap(Glyph.Next,tr("下一首","Next"),enabled=state.canSkipNext && !state.radio.active){
             onSkipHint(1)
             action(PrismAction.Next)
         }

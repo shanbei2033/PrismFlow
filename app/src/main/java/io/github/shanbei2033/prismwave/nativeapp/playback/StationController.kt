@@ -25,7 +25,8 @@ internal data class StationState(
     val loading: Boolean = false,
     val error: Boolean = false,
     val queuedAfterStation: Int = 0,
-    val buffering: Boolean = false
+    val buffering: Boolean = false,
+    val upcoming: List<HitsProgram> = emptyList(),
 )
 
 /** Main-thread, process-local link to the bound service; the service owns the only player and ticker. */
@@ -64,6 +65,22 @@ internal fun radioCatalogTrack(program: HitsProgram): CatalogTrack {
         providerTrackId = if (isChinaProvider) program.providerTrackId?.takeIf(String::isNotBlank) else null,
     )
 }
+
+internal fun HitsSchedule.upcomingPrograms(
+    now: Instant,
+    current: HitsProgram? = null,
+    limit: Int = 24,
+): List<HitsProgram> = programs
+    .asSequence()
+    .filter { program ->
+        val isCurrentSlot = current != null &&
+            program.id == current.id &&
+            program.window.start == current.window.start
+        !isCurrentSlot && (program.window.start.isAfter(now) || program.window.end.isAfter(now))
+    }
+    .sortedBy { it.window.start }
+    .take(limit.coerceAtLeast(0))
+    .toList()
 
 internal fun computeSafeRadioOffsetMs(item: HitsProgram, now: Instant): Long? {
     if (!now.isBefore(item.window.end)) return null
@@ -567,8 +584,20 @@ internal class StationController(
         try { block() } finally { internalMutationDepth-- }
     }
 
-    private fun publish(position: HitsPosition?, loading: Boolean = false, error: Boolean = false) =
-        NativeStation.publish(StationState(position, active, loading, error, queueEdits.count,
-            buffering = active && (resolvingSlot != null ||
-                (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING))))
+    private fun publish(position: HitsPosition?, loading: Boolean = false, error: Boolean = false) {
+        val now = nowProvider()
+        val upcoming = schedule?.upcomingPrograms(now, position?.current, limit = 24).orEmpty()
+        NativeStation.publish(
+            StationState(
+                position = position,
+                active = active,
+                loading = loading,
+                error = error,
+                queuedAfterStation = queueEdits.count,
+                buffering = active && (resolvingSlot != null ||
+                    (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)),
+                upcoming = upcoming,
+            ),
+        )
+    }
 }

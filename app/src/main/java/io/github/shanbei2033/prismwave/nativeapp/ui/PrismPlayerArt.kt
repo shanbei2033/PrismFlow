@@ -29,6 +29,7 @@ import coil.request.SuccessResult
 import coil.size.Scale
 import io.github.shanbei2033.prismwave.nativeapp.catalog.AndroidMetadataCover
 import io.github.shanbei2033.prismwave.nativeapp.catalog.MaxTagArtworkBytes
+import io.github.shanbei2033.prismwave.nativeapp.catalog.OnlineCoverFallback
 import io.github.shanbei2033.prismwave.nativeapp.catalog.readEmbeddedAudioTags
 import java.io.File
 import kotlinx.coroutines.CancellationException
@@ -67,6 +68,46 @@ internal fun lookupCachedPlayerArtSync(track: PrismTrack, widthPx: Int): PrismPl
     val edge = quantizedPlayerArtEdge(widthPx)
     val key = recentPlayerArtKey(track.id, track.artworkUri, edge, ArtworkCache.revision.value)
     return recentPlayerArtCache.get(key)?.takeUnless { it.bitmap?.isRecycled == true }
+}
+
+internal const val FULL_PLAY_HD_RESCUE_MIN_EDGE = 600
+
+private object HdRescueAttemptCache {
+    private const val MAX_KEYS = 128
+    private val lock = Any()
+    private val completed = LinkedHashSet<String>(32)
+
+    fun key(trackId: String, uri: String?, cacheRevision: Int): String =
+        "$trackId|${uri.orEmpty()}|$cacheRevision"
+
+    fun isCompleted(key: String): Boolean = synchronized(lock) { key in completed }
+
+    fun markCompleted(key: String) {
+        synchronized(lock) {
+            completed.remove(key)
+            completed.add(key)
+            if (completed.size > MAX_KEYS) {
+                completed.iterator().let { it.next(); it.remove() }
+            }
+        }
+    }
+
+    fun clear(key: String) {
+        synchronized(lock) { completed.remove(key) }
+    }
+}
+
+internal fun shouldTriggerFullPlayHdCoverRescue(
+    width: Int,
+    height: Int,
+    isLocal: Boolean,
+    online: Boolean,
+    title: String,
+    edge: Int,
+    alreadyAttempted: Boolean = false,
+): Boolean {
+    if (alreadyAttempted || isLocal || !online || edge < FULL_PLAY_HD_RESCUE_MIN_EDGE || title.isBlank()) return false
+    return maxOf(width, height) < FULL_PLAY_HD_RESCUE_MIN_EDGE
 }
 
 internal fun isPlayerArtDimensionHdReady(
@@ -241,15 +282,62 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
                 ?: fallback
         }
         produceState(initialArt, uri, audio, edge, online, foreground, cacheRevision) {
+            val rescueKey = HdRescueAttemptCache.key(track.id, uri, cacheRevision)
+            val rescueDone = HdRescueAttemptCache.isCompleted(rescueKey)
             if (uri.isNullOrBlank()) {
+                val cachedBlank = recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true }
+                val cachedBmp = cachedBlank?.bitmap
+                val cachedW = cachedBmp?.width ?: 0
+                val cachedH = cachedBmp?.height ?: 0
+                if (cachedBlank != null &&
+                    !shouldTriggerFullPlayHdCoverRescue(cachedW, cachedH, track.isLocal, online, track.title, edge, rescueDone)
+                ) {
+                    value = cachedBlank
+                    return@produceState
+                }
                 loadedUri.value = null
-                value = fallback
+                if (shouldTriggerFullPlayHdCoverRescue(cachedW, cachedH, track.isLocal, online, track.title, edge, rescueDone)) {
+                    val rescuedUrl = OnlineCoverFallback.resolveHighResCover(
+                        title = track.title,
+                        artist = track.artist,
+                        album = track.album,
+                        durationMs = track.durationMs,
+                    )?.let(::normalizeRemoteCoverUrl)
+                    val rescuedBitmap = if (rescuedUrl != null) {
+                        ArtworkLookup.load(context, listOf(rescuedUrl), null, online = true, edgeOverride = edge)
+                    } else null
+                    if (rescuedBitmap != null && !rescuedBitmap.isRecycled) {
+                        val rescuedMax = maxOf(rescuedBitmap.width, rescuedBitmap.height)
+                        if (rescuedMax >= FULL_PLAY_HD_RESCUE_MIN_EDGE) HdRescueAttemptCache.clear(rescueKey)
+                        else HdRescueAttemptCache.markCompleted(rescueKey)
+                        val resolved = withContext(Dispatchers.Default) {
+                            PrismPlayerArt(rescuedBitmap, bitmapPalette(rescuedBitmap))
+                        }
+                        loadedUri.value = rescuedUrl
+                        recentPlayerArtCache.put(memoryKey, resolved)
+                        value = resolved
+                        return@produceState
+                    } else {
+                        HdRescueAttemptCache.markCompleted(rescueKey)
+                    }
+                }
+                value = cachedBlank ?: fallback
                 return@produceState
             }
             val exactHit = recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true }
             if (exactHit != null) {
                 val normalizedExact = if (isRemoteArtworkUri(uri)) normalizeRemoteCoverUrl(uri) else uri
-                if (isPlayerArtHdReady(exactHit, uri, edge, online)) {
+                val exactBmp = exactHit.bitmap
+                val exactNeedsRescue = exactBmp == null || shouldTriggerFullPlayHdCoverRescue(
+                    width = exactBmp.width,
+                    height = exactBmp.height,
+                    isLocal = track.isLocal,
+                    online = online,
+                    title = track.title,
+                    edge = edge,
+                    alreadyAttempted = rescueDone,
+                )
+                if (isPlayerArtHdReady(exactHit, uri, edge, online) && !exactNeedsRescue) {
                     loadedUri.value = normalizedExact
                     value = exactHit
                     return@produceState
@@ -291,6 +379,46 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
                     loadedUri.value = normalizedUri
                     recentPlayerArtCache.put(memoryKey, resolved)
                     value = resolved
+                }
+                // China-fast HD cover rescue when Trends/Deezer FullPlay artwork failed or decoded < 600px.
+                val currentBmp = fullRes?.takeUnless { it.isRecycled }
+                val currentW = currentBmp?.width ?: 0
+                val currentH = currentBmp?.height ?: 0
+                if (shouldTriggerFullPlayHdCoverRescue(currentW, currentH, track.isLocal, online, track.title, edge, rescueDone)) {
+                    val rescuedUrl = OnlineCoverFallback.resolveHighResCover(
+                        title = track.title,
+                        artist = track.artist,
+                        album = track.album,
+                        durationMs = track.durationMs,
+                    )?.let(::normalizeRemoteCoverUrl)
+                    var upgradedMax = maxOf(currentW, currentH)
+                    if (rescuedUrl != null && rescuedUrl != normalizedUri) {
+                        val rescuedBmp = ArtworkLookup.load(
+                            app = context,
+                            choices = listOf(rescuedUrl),
+                            section = null,
+                            online = true,
+                            edgeOverride = edge,
+                        )?.takeUnless { it.isRecycled }
+                        val rescuedMax = rescuedBmp?.let { maxOf(it.width, it.height) } ?: 0
+                        if (rescuedBmp != null && rescuedMax > upgradedMax) {
+                            upgradedMax = rescuedMax
+                            withContext(Dispatchers.IO) {
+                                RemoteCoverDiskCache.persist(context, normalizedUri, rescuedBmp)
+                            }
+                            val upgraded = withContext(Dispatchers.Default) {
+                                PrismPlayerArt(rescuedBmp, bitmapPalette(rescuedBmp))
+                            }
+                            loadedUri.value = normalizedUri
+                            recentPlayerArtCache.put(memoryKey, upgraded)
+                            value = upgraded
+                        }
+                    }
+                    if (upgradedMax >= FULL_PLAY_HD_RESCUE_MIN_EDGE) {
+                        HdRescueAttemptCache.clear(rescueKey)
+                    } else {
+                        HdRescueAttemptCache.markCompleted(rescueKey)
+                    }
                 }
                 return@produceState
             }

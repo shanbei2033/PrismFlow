@@ -1,40 +1,46 @@
-# PrismFlow 当前交接｜2026-12-21（`v0.2.0-beta.4`：高清封面防降级 + 底栏锐利恢复 + 无闪进出 FullPlay + 三页无黑幕流光 + iOS Apple Music 双开关 + TTML 命中率大修 + PC 同步指南）
+# PrismFlow 当前交接｜2026-12-21（`v0.2.0-beta.5`：方案 A 趋势卡片 + Apple Music 有机流光 + 趋势高清救援 + 换一批整批轮换 + 在线入库 + 电台后续队列 + 全屏液态玻璃与清爽弹窗）
 
-> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.3`、`v0.2.0-beta.2`、`v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
+> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.4`、`v0.2.0-beta.3`、`v0.2.0-beta.2`、`v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
 
-## 当前状态（`v0.2.0-beta.4` Pre-Release 准备就绪）
+## 当前状态（`v0.2.0-beta.5` Pre-Release 准备就绪）
 
 - **活跃开发目录与分支**：`F:\Project\PrismFlow-ios`，分支 `feat/ios-and-android-fixes`（基于 `origin/main` v18 `c9966dd` 演进）。
-- **iOS 产物与云构建（Round 10 终版，Release `-O` WMO 全模块优化）**：
-  - 提交：`30bc2a66f022161e1d2fc474c864c8338f7bd3aa`（`ios/` + `docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md`）
-  - GitHub Actions：`macos-26` · Xcode 26.6 · Swift 6.3.3 · iOS 26.5 SDK · [Run #50752100553](https://github.com/shanbei2033/PrismFlow/actions/runs/50752100553)（**0 Swift 警告**，Debug 模拟器单测 + Release 真机 `-O` WMO 含 `LiveAppleMusicTransport` 均 0 警告）
-  - 单测基线：**112 / 112 XCTest 通过，0 失败**（覆盖 12 组测试套件，新增 `Round10AppleMusicBridgeTests` 与高清封面/TTML 实网协议回归测试）。
-  - 单一纯净包：`PrismFlow-iOS.ipa`（`4,209,705` bytes，SHA-256：`562a9fce85cde4b089eafd2b5e9df8608abef10ccc8dba77e51a2dc4796b9580`；已配 `NSAppleMusicUsageDescription`，零 `StoreKit`/`MusicKit` 付费证书依赖，SideStore 自签可用）。
-- **Android 产物、单测与真模拟器验收（Round 10 终版）**：
+- **iOS 产物与云构建（Round 11 终版，首次推送即一次全绿，Release `-O` WMO 全模块优化）**：
+  - 提交：`8c15da75a64ea1fe60a8e0928055b9b87a455b22`（`ios/` + `docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md` §8）
+  - GitHub Actions：`macos-26` · Xcode 26.6 · Swift 6.3.3 · iOS 26.5 SDK · [Run #50762114501](https://github.com/shanbei2033/PrismFlow/actions/runs/50762114501)（**0 Swift 警告**，Debug 模拟器单测 + Release 真机 `-O` WMO 均 0 警告）
+  - 单测基线：**116 / 116 XCTest 通过，0 失败**（覆盖 13 组测试套件，新增 `Round11HomeAndLibraryTests` 及高清救援测试）。
+  - 单一纯净包：`PrismFlow-iOS.ipa`（`4,384,776` bytes，SHA-256：`ea3d45c4333bb8cb865f8f1e3c2f324efdefac2643867b8655e0c51c307f90dd`）。
+- **Android 产物、单测与真模拟器验收（Round 11 终版）**：
   - 最新构建产物：`F:\Project\PrismFlow-ios\app\build\outputs\apk\localtest\app-localtest.apk`
-  - 大小：`45,725,580` bytes｜SHA-256：`f84371b74327ba8801f67c33c615ccb91727cbd73cbba6975a9045d716927eb6`
-  - 宿主测试基线（Gradle 8.13 `--rerun-tasks` + 4 个 owner 属性）：**286 / 286 活跃测试通过（287 项总计，1 项缺外部大样本目录的可选跳过 `EmbeddedAudioTagsTest`），0 失败、0 错误、0 Kotlin 编译警告**。
+  - 大小：`46,004,108` bytes｜SHA-256：`a9bc3b95dea67616294f629fffac974a278aa8065a0a253019c11b0e293a66ad`
+  - 宿主测试基线（Gradle 8.13 `--rerun-tasks` + 4 个 owner 属性）：**298 / 298 活跃测试通过（299 项总计，1 项缺外部大样本目录的可选跳过 `EmbeddedAudioTagsTest`），0 失败、0 错误、0 Kotlin 编译警告**。
   - **真模拟器验收（`Pixel_8_API_35`，Android 15 `zh-Hans-CN`，同签名 `adb install -r` 保留用户数据）**：
-    - 冷启动 `1462ms`，全程 `logcat` **0 闪退 / 0 ANR / 0 `PatternSyntaxException` / 0 `Transliterator` 崩溃**。
-    - 实测通过：FullPlay 封面页 / 歌词页 / 100 首队列页三页统一鲜活流光背景（零黑幕压暗）+ 阴影双语逐字卡拉 OK；「为你推荐」与趋势封面磁盘实测自动从 `384x384` 升级至 **`1024x1024`（`223.3 KB`）** 高清原图零像素模糊；HITS 电台真实时间进度 `2:10 / 2:17`、隐藏模式按钮、自动无缝滚动切入预热下一档曲目；设置页 `9/9` 歌词来源与实时 `67.6 MB` 在线音频缓存。
+    - 冷启动 `1774ms`，全程 `logcat` **0 闪退 / 0 ANR / 0 异常**。
+    - 实测通过：方案 A 趋势大卡片（柔光背景 + `TOP 100 · 今日趋势` + Top 3 热歌预览 + 3D 斜向错落专辑扇形堆叠 + 播放键）；「为你推荐」连续 3 批「换一批」**0/4 重叠**整批轮换；趋势曲目「添加到曲库」入库落盘 `saved-online-tracks-v1.json`、曲库 `137 → 138`、圆形图标全部播放键、`全部 / 本地 / 在线` 筛选与云端角标；浅色模式 FullPlay 弹窗纯白 `#FFFFFF` 无紫底；斜向有机强调色流光背景；HITS 电台右滑队列实显「电台节目表」（`● 直播中` + `HH:mm` 后续播出时间）。
 
-## Round 10（`v0.2.0-beta.4`）核心修复与交付清单
+## Round 11（`v0.2.0-beta.5`）核心修复与交付清单
 
-1. **双端在线全屏封面高清防模糊（根治「为你推荐」缩略图覆写缓存）**
-   - **iOS (`ArtworkCacheManager.swift` / `ArtworkImageView.swift` / `PrismAppState.swift`)**：全覆盖 9 大 CDN 高清 URL 升级（保留带签名参数的网易云 URL，绝不降级 `>=1200px` `mzstatic` 原图），`storeRemoteCover` 加锁校验磁盘现有像素绝不以低清缩略图覆盖高清图，`PrismArtworkLoader` 命中 `<600px` 缓存时仅入 `256` 内存桶防闪屏并后台静默升级 `1024px` 高清图（失败不锁死，离线优雅兜底）。
-   - **Android (`PublicArtwork.kt` / `PrismRemoteArtwork.kt` / `PrismPlayerArt.kt`)**：统一单源 `upgradeHdArtworkUrl`、`RemoteCoverDiskCache` 增加 `minEdge` 与 `inJustDecodeBounds` 防降级及 `HARDWARE → ARGB_8888` 升级规则，真机实测 `384px` 行图自动升至 `1024px` 高清全屏封面。
-2. **iOS 底部菜单按钮锐利回归修复 + 保持单次 120Hz 玻璃采样 (`PrismFloatingChromeBar`)**
-   - 抽离双层 `PrismFloatingChromeBar`：Layer 0 背景层用 `PrismGlassContainer(spacing: 0)` 仅包两枚纯 `Color.clear` 几何胶囊（保持 1 次共享 GPU 采样）；Layer 1 前景层将 Dock 与 5 枚底部菜单按钮/图标/滑块 100% 置于 `GlassEffectContainer` 之外与之上，彻底消除按钮蒙雾变淡回归。
-3. **iOS 进入/退出 FullPlay 前/下按钮零闪烁**
-   - 移除底栏玻璃容器 `.opacity` 淡出（改为 FullPlay 不透明流光层平滑覆上，并修正 `hideArtwork: isHeroCoverFlying` 使下拉偷看 Dock 不留白洞）；合并 `controlsOpacity` 为单阶段弹簧，状态栏保护渐变平滑联动；`mediaOverlay` 改为纯光学圆盘零 `CABackdropLayer` 闪烁；`AirPlayRoutePickerView` 改为 `.opacity(0.02)` 透明点击覆盖层消除 380ms 替换闪动。
-4. **双端 FullPlay 歌词页与播放队列页去黑幕（三页统一鲜活背景）**
-   - 双端将 `lyricsScrimAlpha` 与 `queueScrimAlpha` 统一归零（`0.0`），队列/封面/歌词三页呈现完全一致的鲜活流光色彩；通过文字阴影与 `0.54` / `0.86` 对比度确保亮色封面下文字依旧清晰锐利（Android 单测锁死 `0.38f` 峰值亮度对比度）。
-5. **iOS 原生 Apple Music 双模式开关（音源兜底 + 系统双向联动，Android 诚实说明免密钥边界）**
-   - 纯 `MediaPlayer` 实现（`AppleMusicBridge.swift` + `AppleMusicModels.swift` + `Info.plist` `NSAppleMusicUsageDescription`，零 `StoreKit`/`MusicKit` 警告，SideStore 自签可用）：① 开启「Apple Music 音源补齐 / 在线兜底」后在大陆源均不可用时（排除 HITS 电台）通过 `systemMusicPlayer.setQueue(with: [storeId])` 播歌并支持队列自动连播；② 开启「系统 Apple Music 播控联动」后实时侦测系统音乐 App 播放，自动互斥暂停 `AVPlayer`/电台并同步进度、封面与逐字歌词（全 XPC 离主线程，冷启零打扰，后台自动停轮询）。
-6. **双端 Apple Music / iTunes 高清目录与 TTML 逐字歌词命中率大修（根治 `558.txt` `no_match`）**
-   - 实网修正全部 4 大 schema 与匹配漏洞：Zennmn `index.json` 根节点 `entries[]` + `alternateIds[]` + `titles[]`/`artists[]`、LunaBeat `manifest["index"]` 基于 `/api/v1/` 解析 + 嵌套 `sourceIds.appleMusicId[]`、`amll-dev/amll-ttml-db@main` 0ms 并发直连 `ncm-lyrics`/`qq-lyrics`/`am-lyrics`、多区并发 iTunes 检索（取前 6 `orderedIds` + CN `/lookup` 简中本地化 + 繁简归一 + 37-tag 版本守卫）与后台脱离调用取消的 7 天索引预热。
-7. **PC 端 `PrismWave` 完整同步施工指南已交付**
-   - 发布 [docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md](docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md)（23/23 `PrismWave.Core` / `WinUI` / `Avalonia` 真实 C# 路径核验通过，覆盖全部高清目录、TTML 补强、`QqQrcDecoder.cs` 非标 DES/S-Box 修复、音源、缓存、电台与 UI 对齐蓝图），并已挂载至 `README.md`。
+1. **「为你推荐」点击「换一批」整批轮换修复（双端）**
+   - 修正 `HomeDiscovery` 排序优先级：将 `previous`（最近 3 批滚动窗口，耗尽自动重置）置于 `score / 5` 分桶之前，配合 SplitMix64 / 批次哈希确保每次点「换一批」整批推荐都换新。
+2. **趋势榜 / 海外模糊封面国内高清救援（双端）**
+   - 针对 `latest_home.json` 趋势曲目全走海外 `api.deezer.com` 导致 `?size=xl` 超时卡死 `250px` 缩略图的根因，新增单飞聚合的 `resolveHighResCover`（`<= 2.6s` 并发竞速 Apple iTunes `1200x1200bb` + 网易云 `1000×1000` + QQ `800×800`，版本标签隔离且瞬时网络错不污染负缓存），全屏解码 `<600px` 或海外超时即自动救援并覆写磁盘缓存。
+3. **iOS 全屏播放页液态玻璃圆钮恢复 + 进出零闪烁**
+   - 恢复 FullPlay 返回 / 更多 / 上一首 / 下一首的真 iOS 26 `.glassEffect(.clear.interactive(), in: Circle())`（严格位于 `.background`，前景图标锐利无雾）；飞行阶段精确匹配 `.clear` 光学盘与 Hero Cover `1024px`/背景/阴影 1:1 原子交接，彻底消除封面与控件入场闪屏。
+4. **双端 Apple Music 风格有机流动强调色背景**
+   - **iOS (`AmbientFluidBackdrop.swift`)**：彻底告别 3×3 竖条纹 `MeshGradient`，离主线程 `CIContext` 烘焙 `72×72` 柔焦丝绸封面纹理（`24 / 2 MB` 缓存）做 3 层非周期反向慢旋 + 2 枚提取强调色径向光团沿利萨茹轨道缓慢漂移，支持 `accumulatedElapsed` 防下拉角度跳变与 `0.85s` 丝滑切歌融合。
+   - **Android (`PrismOrganicAmbientArt.kt`)**：升级斜向无竖条纹流体 + 双反相强调色光团，保持 0 内循环分配与 WCAG 亮度上限。
+5. **iOS 全屏「播放选项」平滑弹窗 + 清爽浅/深色歌词弹窗**
+   - `.confirmationDialog` 升级为平滑弹簧 `PlaybackOptionsSheet`（含 `onDismiss` 确定性衔接二级弹窗）；全屏打开的所有 Sheet 遵循 App 真实浅/深色主题（浅色纯白无紫底），并移除 `PrismSheets.swift` 中与 iOS 26 原生液态玻璃冲突的实底 `.background(colors.surface)`。
+6. **双端「添加到曲库」（在线歌曲持久化入库） + 曲库纯图标「全部播放」**
+   - 持久化 `saved-online-tracks-v1.json`（不随本地重扫丢失，严格剔除电台/伴随态与敏感签名 URL），融合进曲库/艺人/专辑展示并附云端角标，存在已存在线曲时显示 `全部 / 本地 / 在线` 筛选胶囊；曲库右上角「全部播放」改为简洁圆形纯图标按钮。
+7. **双端底部 Dock 方向切歌动效 + 电台模式后续节目单队列 + 方案 A 趋势大卡片**
+   - 底部播放栏切歌新增方向感知滑入淡出动效（解耦 `presented*` 零双闪且不破坏 `0.00pt` 封面锚点）；电台模式右滑播放队列显示只读实时后续节目表与 `HH:mm` 预计播出时间；首页「趋势」卡片全面落地 **方案 A（斜向错落 Top 3 专辑扇形堆叠 + 柔焦底光 + `TOP 100 · 今日趋势` + Top 3 热歌预览 + 播放键）**。
+8. **PC 同步施工指南已同步补充 §8**
+   - [docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md](docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md) 新增 §8（36/36 `PrismWave` C# 真实路径核验通过），将上述 6 项 Round 11 新能力完整同步给 PC 端参考。
+
+## Round 10（`v0.2.0-beta.4`）历史摘要（已全部继承）
+
+- iOS CI Run `#50752100553`（112/112 XCTests，0 警告），Android 286/286 测试；完成在线全屏封面防缩略图覆写、iOS `PrismFloatingChromeBar` 修复底栏按钮模糊回归、双端 FullPlay 歌词/队列去黑幕三页同色、iOS 原生 Apple Music 双开关（在线兜底 + 系统双向联动，纯 `MediaPlayer`）、实网大修 LunaBeat/Zennmn/`amll-dev`（含 `ncm-lyrics`/`qq-lyrics`）+ 多区 iTunes TTML 命中率，以及交付 `docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md`。
 
 ## Round 9（`v0.2.0-beta.3`）历史摘要（已全部继承）
 

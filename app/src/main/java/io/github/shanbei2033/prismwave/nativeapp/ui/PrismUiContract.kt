@@ -176,6 +176,7 @@ data class PrismTrack(
     val sourceLabel: String? = null,
     val isPlayable: Boolean = true,
     val isLocal: Boolean = false,
+    val isSavedOnline: Boolean = false,
     // Granted local document only. Never used as an artwork URL or for provider searches.
     val embeddedArtSource: String? = null
 )
@@ -273,6 +274,7 @@ data class PrismUiState(
     val equalizer: EqualizerState = EqualizerState(),
     val netEaseAccount: NetEaseAccountUiState = NetEaseAccountUiState(),
     val lyricSources: List<PrismLyricSourceUi> = emptyList(),
+    val savedOnlineIds: Set<String> = emptySet(),
 )
 
 sealed interface PrismAction {
@@ -356,4 +358,7 @@ sealed interface PrismAction {
 
     // Online Lyrics Sources Settings
     data class ToggleLyricSource(val id: String, val enabled: Boolean) : PrismAction
+
+    // Online-to-Library Persistence
+    data class ToggleSaveToLibrary(val track: PrismTrack) : PrismAction
 }
