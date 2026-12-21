@@ -236,10 +236,11 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         if sources.isEmpty {
             return localFound ?? .unavailable(.notFound)
         }
+        let activeSources = sources
 
         return await lookupLyricsWithRetry(automatic: automatic, isCurrent: isCurrent) { [self] in
             let primaryResult = await self.raceSources(
-                sources: sources,
+                sources: activeSources,
                 key: key,
                 localFallback: localFound,
                 onProvisionalLines: onProvisionalLines

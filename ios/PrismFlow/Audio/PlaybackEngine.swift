@@ -1962,8 +1962,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         let resumePos = progress.positionMs
         // Acquire dedicated security-scoped access for the detached task so MainActor track skips/stops
         // can never revoke the external file's read permission mid-copy or mid-AVAudioPlayer init.
-        let dedicatedAccess = resolvedAccessProvider?(localURL)
-            ?? (localURL, localURL.startAccessingSecurityScopedResource() ? [localURL] : [])
+        let dedicatedAccess: (url: URL, scopedRoots: [URL]) = resolvedAccessProvider?(localURL)
+            ?? (url: localURL, scopedRoots: localURL.startAccessingSecurityScopedResource() ? [localURL] : [])
         let accessURL = dedicatedAccess.url
         let dedicatedScopedRoots = dedicatedAccess.scopedRoots
 
