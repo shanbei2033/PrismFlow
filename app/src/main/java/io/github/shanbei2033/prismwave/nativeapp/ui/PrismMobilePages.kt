@@ -166,7 +166,26 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
     val channelTitle = tr("频道", "Channels")
     val exploreTitle = tr("流派探索", "Explore genres")
     val recommendedOrder = remember(recommended) { recommended.take(7).playContextIds() }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 1.dp, bottom = bottom), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    val listState = rememberLazyListState()
+    val animationsEnabled = rememberSystemAnimationsEnabled()
+    val showTopFade by remember(listState) {
+        derivedStateOf {
+            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 6
+        }
+    }
+    val topFadeAlpha by animateFloatAsState(
+        targetValue = if (showTopFade) 1f else 0f,
+        animationSpec = tween(durationMillis = if (animationsEnabled) 180 else 0, easing = FastOutSlowInEasing),
+        label = "home_top_feather_fade",
+    )
+    val bgColor = MaterialTheme.colorScheme.background
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(
+            Modifier.fillMaxSize(),
+            state = listState,
+            contentPadding = PaddingValues(top = 1.dp, bottom = bottom),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
         item("home-title") {
             PageTitle(title) {
                 IconTap(
@@ -277,6 +296,23 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
             val dispatch by rememberUpdatedState(action)
             LaunchedEffect(state.onlineEnabled) { if (state.onlineEnabled) dispatch(PrismAction.RadioPreview) }
             HomeRadioCard(state.radio, action) { navigate(PrismPage.Radio) }
+        }
+        }
+        if (topFadeAlpha > 0.01f) {
+            Box(
+                Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxWidth()
+                    .height(24.dp)
+                    .graphicsLayer { alpha = topFadeAlpha }
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to bgColor,
+                            0.38f to bgColor.copy(alpha = 0.78f),
+                            1.0f to Color.Transparent,
+                        ),
+                    ),
+            )
         }
     }
 }
@@ -1395,6 +1431,7 @@ internal fun PrismSettings(
     var entry by rememberSaveable(formattedLimit) { mutableStateOf(formattedLimit) }
     var clear by remember { mutableStateOf(false) }
     var showNetEaseLogin by rememberSaveable { mutableStateOf(false) }
+    var showLanguageSheet by rememberSaveable { mutableStateOf(false) }
     val currentLanguage = LocalPrismLanguage.current
     val isChinese = LocalPrismChinese.current
     val number = entry.trim().map { ch -> when(ch){in '０'..'９'->'0'+(ch-'０');'．',',','，'->'.';else->ch} }.joinToString("").toDoubleOrNull()
@@ -1411,41 +1448,13 @@ internal fun PrismSettings(
             }
         }
         item("settings-language") {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 2.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            OptionRow(
+                icon = Glyph.Language,
+                title = tr("语言", "語言", "Language"),
+                subtitle = prismLanguageOptionLabel(state.appLanguage, currentLanguage),
+                modifier = Modifier.testTag("prism_language_selector"),
             ) {
-                Text(
-                    tr("语言", "Language"),
-                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                FlowRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("prism_language_selector"),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    PrismAppLanguage.entries.forEach { language ->
-                        val label = when (language) {
-                            PrismAppLanguage.System -> tr("跟随系统", "System")
-                            PrismAppLanguage.ZhHans -> "简体中文"
-                            PrismAppLanguage.ZhHant -> "繁體中文"
-                            PrismAppLanguage.En -> "English"
-                        }
-                        FilterChip(
-                            selected = state.appLanguage == language,
-                            onClick = { action(PrismAction.SetLanguage(language)) },
-                            label = { Text(label, maxLines = 1) },
-                            modifier = Modifier.testTag("prism_language_chip_${language.tag}"),
-                        )
-                    }
-                }
+                showLanguageSheet = true
             }
         }
         item("settings-liquid-glass") {
@@ -1579,6 +1588,83 @@ internal fun PrismSettings(
     if (clear) ConfirmDialog(tr("清除在线歌曲缓存？","Clear online music cache?"),
         tr("不会删除曲库和歌单。","Your library and playlists won’t be affected."),{clear=false}) {clear=false;action(PrismAction.ClearCache)}
     if (showNetEaseLogin) PrismNetEaseLoginSheet(state.netEaseAccount, action) { showNetEaseLogin = false }
+    if (showLanguageSheet) {
+        PrismLanguagePickerSheet(
+            selected = state.appLanguage,
+            resolvedLanguage = currentLanguage,
+            onSelect = { chosen ->
+                showLanguageSheet = false
+                action(PrismAction.SetLanguage(chosen))
+            },
+            dismiss = { showLanguageSheet = false },
+        )
+    }
+}
+
+internal fun prismLanguageOptionLabel(
+    language: PrismAppLanguage,
+    resolvedUiLanguage: PrismAppLanguage,
+): String = when (language) {
+    PrismAppLanguage.System -> PrismLocalization.translate("跟随系统", "跟隨系統", "System", resolvedUiLanguage)
+    PrismAppLanguage.ZhHans -> "简体中文"
+    PrismAppLanguage.ZhHant -> "繁體中文"
+    PrismAppLanguage.En -> "English"
+}
+
+@Composable
+private fun PrismLanguagePickerSheet(
+    selected: PrismAppLanguage,
+    resolvedLanguage: PrismAppLanguage,
+    onSelect: (PrismAppLanguage) -> Unit,
+    dismiss: () -> Unit,
+) {
+    PrismSimpleSheet(tr("语言", "語言", "Language"), dismiss) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .testTag("prism_language_sheet_list"),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            PrismAppLanguage.entries.forEach { language ->
+                val isSelected = language == selected
+                val label = prismLanguageOptionLabel(language, resolvedLanguage)
+                val rowBg = if (isSelected) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                } else {
+                    Color.Transparent
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(rowBg)
+                        .clickable(role = Role.RadioButton) { onSelect(language) }
+                        .testTag("prism_language_option_${language.tag}")
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = label,
+                        modifier = Modifier.weight(1f),
+                        fontSize = 15.sp,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (isSelected) {
+                        PrismGlyph(
+                            glyph = Glyph.Check,
+                            modifier = Modifier.size(19.dp),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1767,9 +1853,16 @@ internal fun PrismOnlineSources(state: PrismUiState, bottom: Dp, action: (PrismA
 }
 
 @Composable
-internal fun OptionRow(icon:Glyph,title:String,subtitle:String?=null,enabled:Boolean=true,click:()->Unit) {
+internal fun OptionRow(
+    icon: Glyph,
+    title: String,
+    subtitle: String? = null,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    click: () -> Unit,
+) {
     val ink=if(enabled)MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant
-    Row(Modifier.fillMaxWidth().padding(horizontal=17.dp).heightIn(min=52.dp).clip(RoundedCornerShape(13.dp))
+    Row(modifier.fillMaxWidth().padding(horizontal=17.dp).heightIn(min=52.dp).clip(RoundedCornerShape(13.dp))
         .clickable(enabled=enabled,role=Role.Button,onClick=click).padding(horizontal=5.dp,vertical=7.dp),verticalAlignment=Alignment.CenterVertically) {
         PrismGlyph(icon,Modifier.size(21.dp),if(enabled)MaterialTheme.colorScheme.primary else ink)
         Spacer(Modifier.width(12.dp))

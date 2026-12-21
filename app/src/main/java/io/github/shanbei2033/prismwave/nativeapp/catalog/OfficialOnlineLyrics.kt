@@ -36,6 +36,8 @@ internal data class OnlineLyricKey(val title: String, val artist: String?, val a
                 !it.startsWith("file:", true) && !it.startsWith("content:", true) &&
                 !relativePathLike.containsMatchIn(it) }
 
+        internal fun sanitizeField(value: String): String? = field(value)
+
         fun from(title: String, artist: String, album: String, durationMs: Long): OnlineLyricKey? {
             return OnlineLyricKey(field(title) ?: return null, field(artist), field(album),
                 durationMs.takeIf { it in 1_000L..3_600_000L }?.let { it / 1000.0 })
@@ -248,7 +250,8 @@ internal class OfficialOnlineLyrics(
     private val wallMilliseconds: () -> Long = System::currentTimeMillis,
     private val jitterMilliseconds: (Long) -> Long = { bound -> if (bound > 0) Random.nextLong(bound + 1) else 0 },
     private val clientSpacingMs: Long = 350,
-    private val searchTransport: (suspend (OnlineLyricKey) -> LyricHttpResult)? = null
+    private val searchTransport: (suspend (OnlineLyricKey) -> LyricHttpResult)? = null,
+    private val rawSearchTransport: suspend (URL) -> LyricHttpResult = ::requestLrclib,
 ) {
     private data class Cached(val result: OnlineLyricResult, val expires: Long)
     private val mutex = Mutex()
@@ -360,9 +363,129 @@ internal class OfficialOnlineLyrics(
         }
     }
 
+    /**
+     * Manual / artist-only candidate search for the interactive online lyric picker.
+     * When [artistOnly] is true, searches strictly by artist so translated track titles
+     * can surface the artist's original-language catalog lyrics.
+     */
+    suspend fun searchCandidates(
+        title: String,
+        artist: String,
+        artistOnly: Boolean,
+        limit: Int = 12,
+    ): List<OnlineLyricCandidate> {
+        val cleanTitle = if (artistOnly) null else OnlineLyricKey.sanitizeField(title)
+        val cleanArtist = OnlineLyricKey.sanitizeField(artist)
+        if (cleanTitle == null && cleanArtist == null) return emptyList()
+
+        suspend fun fetchRows(url: URL): List<OnlineLyricCandidate> {
+            val response = try {
+                mutex.withLock {
+                    val now = nowMilliseconds()
+                    if (backoffUntil?.let { now < it } == true) return@withLock null
+                    nextRequestAt?.let { if (now < it) delay(it - now) }
+                    try {
+                        rawSearchTransport(url)
+                    } finally {
+                        nextRequestAt = addBounded(nowMilliseconds(), clientSpacingMs.coerceAtLeast(0L))
+                    }
+                } ?: return emptyList()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return emptyList()
+            }
+            if (httpProblem(response) != null) return emptyList()
+            return parseLrclibCustomCandidates(response.body ?: return emptyList(), cleanTitle, cleanArtist, artistOnly, limit)
+        }
+
+        val primaryUrl = if (artistOnly || cleanTitle == null) {
+            URL("https://lrclib.net/api/search?artist_name=" + URLEncoder.encode(cleanArtist!!, Charsets.UTF_8.name()))
+        } else {
+            val params = buildList {
+                add("track_name=" + URLEncoder.encode(cleanTitle, Charsets.UTF_8.name()))
+                if (cleanArtist != null) add("artist_name=" + URLEncoder.encode(cleanArtist, Charsets.UTF_8.name()))
+            }.joinToString("&")
+            URL("https://lrclib.net/api/search?$params")
+        }
+        val primary = fetchRows(primaryUrl)
+        if (primary.isNotEmpty()) return primary
+        val fallbackQuery = listOfNotNull(cleanTitle, cleanArtist).joinToString(" ").trim()
+        if (fallbackQuery.isEmpty()) return emptyList()
+        return fetchRows(URL("https://lrclib.net/api/search?q=" + URLEncoder.encode(fallbackQuery, Charsets.UTF_8.name())))
+    }
+
     companion object {
         val shared by lazy { OfficialOnlineLyrics(searchTransport = { requestLrclib(it.searchUrl()) }) }
     }
+}
+
+internal fun parseLrclibCustomCandidates(
+    body: ByteArray,
+    queryTitle: String?,
+    queryArtist: String?,
+    artistOnly: Boolean,
+    limit: Int = 12,
+): List<OnlineLyricCandidate> {
+    val rows = runCatching { JSONArray(body.decodeToString(throwOnInvalidSequence = true)) }.getOrNull()
+        ?: return emptyList()
+    val normTitle = queryTitle?.let(::canonical)
+    val normArtist = queryArtist?.let(::canonical)
+    val candidates = ArrayList<Pair<Int, OnlineLyricCandidate>>()
+    for (i in 0 until minOf(rows.length(), 20)) {
+        val row = rows.optJSONObject(i) ?: continue
+        if (row.optBoolean("instrumental")) continue
+        val id = row.optLong("id", 0L)
+        if (id <= 0L) continue
+        val rawTitle = row.optNonNullString("trackName").ifBlank { row.optNonNullString("name") }.trim()
+        val rawArtist = row.optNonNullString("artistName").trim()
+        if (rawTitle.isEmpty() || rawArtist.isEmpty()) continue
+        val rawAlbum = row.optNonNullString("albumName").trim()
+        val durationSec = row.optDouble("duration", 0.0).takeIf { it.isFinite() && it in 1.0..3600.0 } ?: 0.0
+        val syncedRaw = row.optNonNullString("syncedLyrics")
+        val plainRaw = row.optNonNullString("plainLyrics")
+        if (syncedRaw.length > MaxLyricChars || plainRaw.length > MaxLyricChars) continue
+        val maxMs = if (durationSec > 0.0) ((durationSec + 2.0) * 1000L).toLong() else 3_602_000L
+        val lines = if (syncedRaw.isNotBlank()) {
+            parseLrc(syncedRaw).filter { it.text.isNotBlank() && it.startMs <= maxMs }.take(MaxLyricLines)
+        } else emptyList()
+        val plainLines = if (lines.isEmpty() && plainRaw.isNotBlank()) {
+            plainRaw.lineSequence().map(String::trim).filter(String::isNotEmpty).take(MaxLyricLines).toList()
+        } else emptyList()
+        if (lines.isEmpty() && plainLines.isEmpty()) continue
+
+        val candTitleNorm = canonical(rawTitle)
+        val candArtistNorm = canonical(rawArtist)
+        var score = if (lines.hasWordTiming) 25 else if (lines.isNotEmpty()) 15 else 5
+        if (normArtist != null) {
+            if (sameArtistEntity(queryArtist, rawArtist)) score += 30
+            else if (candArtistNorm.contains(normArtist) || normArtist.contains(candArtistNorm)) score += 16
+        }
+        if (!artistOnly && normTitle != null) {
+            if (candTitleNorm == normTitle) score += 35
+            else if (candTitleNorm.contains(normTitle) || normTitle.contains(candTitleNorm)) score += 18
+        }
+        val preview = lines.firstOrNull { it.text.isNotBlank() }?.text
+            ?: plainLines.firstOrNull { it.isNotBlank() }.orEmpty()
+        candidates += score to OnlineLyricCandidate(
+            id = "lrclib:$id",
+            title = rawTitle,
+            artist = rawArtist,
+            album = rawAlbum,
+            source = "LRCLIB",
+            durationMs = (durationSec * 1000.0).toLong(),
+            hasWordTiming = lines.hasWordTiming,
+            synced = lines.isNotEmpty(),
+            previewLine = preview.take(80),
+            lines = lines,
+            plainLines = plainLines,
+        )
+    }
+    return candidates
+        .sortedByDescending { it.first }
+        .map { it.second }
+        .distinctBy { it.id }
+        .take(limit.coerceAtLeast(1))
 }
 
 private fun resultFailure(result: OnlineLyricResult): OnlineLookupFailure = when (result) {

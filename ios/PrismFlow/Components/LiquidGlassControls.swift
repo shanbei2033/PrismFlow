@@ -1,4 +1,85 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+// MARK: - Crisp Bouncy Press Feedback Style for Circular Glass Controls
+
+#if canImport(UIKit)
+@MainActor
+private final class PrismLightImpactHapticEngine {
+    static let shared = PrismLightImpactHapticEngine()
+    private let generator = UIImpactFeedbackGenerator(style: .light)
+
+    private init() {}
+
+    func fire() {
+        generator.impactOccurred()
+        generator.prepare()
+    }
+}
+#endif
+
+/// Snappy iOS spring-rebound button style for circular Liquid Glass controls (FullPlay Back, More,
+/// Prev, Next): compresses crisply (`0.86`) on press and rebounds visibly (`dampingFraction: 0.52`)
+/// with a light impact haptic while honoring Reduce Motion.
+public struct PrismBouncyPressButtonStyle: ButtonStyle {
+    public let pressedScale: CGFloat
+    public let response: Double
+    public let dampingFraction: Double
+    public let hapticEnabled: Bool
+
+    public init(
+        pressedScale: CGFloat = 0.86,
+        response: Double = 0.26,
+        dampingFraction: Double = 0.52,
+        hapticEnabled: Bool = true
+    ) {
+        self.pressedScale = pressedScale
+        self.response = response
+        self.dampingFraction = dampingFraction
+        self.hapticEnabled = hapticEnabled
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
+        PrismBouncyPressBody(
+            configuration: configuration,
+            pressedScale: pressedScale,
+            response: response,
+            dampingFraction: dampingFraction,
+            hapticEnabled: hapticEnabled
+        )
+    }
+}
+
+private struct PrismBouncyPressBody: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let configuration: ButtonStyleConfiguration
+    let pressedScale: CGFloat
+    let response: Double
+    let dampingFraction: Double
+    let hapticEnabled: Bool
+
+    var body: some View {
+        let pressAnimation: Animation = .spring(response: max(response * 0.62, 0.14), dampingFraction: 0.72)
+        let releaseAnimation: Animation = .spring(response: response, dampingFraction: dampingFraction)
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduceMotion ? pressedScale : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(
+                reduceMotion ? nil : (configuration.isPressed ? pressAnimation : releaseAnimation),
+                value: configuration.isPressed
+            )
+            .onChange(of: configuration.isPressed) { _, isPressed in
+                if isPressed && hapticEnabled {
+                    #if canImport(UIKit)
+                    PrismLightImpactHapticEngine.shared.fire()
+                    #endif
+                }
+            }
+    }
+}
 
 // MARK: - Floating Liquid Glass Icon Button (Apple HIG >= 44x44 pt hit region)
 
@@ -42,6 +123,7 @@ public struct PrismGlassIconButton: View {
 
     public var body: some View {
         let fg = tint ?? colors.onSurface
+        let isProminentGlassControl = useGlass || glassKind == .mediaOverlay
         Button(action: action) {
             Image(systemName: systemName)
                 .font(.system(size: iconSize, weight: .semibold))
@@ -50,7 +132,14 @@ public struct PrismGlassIconButton: View {
                 .contentShape(Circle())
                 .modifier(ConditionalGlassCircleModifier(useGlass: useGlass, activateNativeGlass: activateNativeGlass, kind: glassKind))
         }
-        .buttonStyle(PrismPressScaleButtonStyle())
+        .buttonStyle(
+            PrismBouncyPressButtonStyle(
+                pressedScale: isProminentGlassControl ? 0.86 : 0.88,
+                response: 0.26,
+                dampingFraction: isProminentGlassControl ? 0.52 : 0.58,
+                hapticEnabled: isProminentGlassControl
+            )
+        )
         .disabled(!isEnabled)
         .accessibilityLabel(accessibilityLabel)
     }

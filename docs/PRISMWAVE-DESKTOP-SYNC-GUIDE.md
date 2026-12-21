@@ -293,3 +293,24 @@ Six high-value user-facing upgrades landed in PrismFlow Round 11 (`v0.2.0-beta.5
 - `CoverServiceHighResRescueTests`: Mock Deezer `250px` / timeout -> assert `ResolveHighResCoverAsync` returns China-fast `>= 800px` URL within `2.6s` and never overwrites an existing `>= 1000px` cached image.
 - `LibraryOnlineFilterTests`: Assert `AddOnlineTrackAsync` survives `ScanAsync` local rescan, deduplicates cleanly, and filters accurately across `All / Local / Online`.
 - `HitsQueueScheduleTests`: Assert active HITS session projects up to 24 upcoming `HitsScheduleItemModel` entries excluding `CurrentTrack`, with reorder/remove/skip commands disabled.
+
+---
+
+## 9. Round 14 Addition: 3-Platform Curated FM Radio (`PRISM-RADIO-V1`)
+
+PrismFlow iOS & Android now share a **zero-latency, deterministic 4-channel curated FM radio engine (`prism-radio-v1`)** backed by a single canonical 206-track catalog so iOS, Android, and Desktop `PrismWave` broadcast the **exact same song at the exact same second** with **zero `api.audius.co` dead links**.
+
+- **Canonical Catalog**: [`shared/radio/radio-catalog-v1.json`](../shared/radio/radio-catalog-v1.json) (`206` tracks · `65,683` bytes · SHA-256 `1f7bd581c499c67cbb17b70887fadffcdf73cfb200da8a7f6a87ec3ad8de7b0d`)
+- **Bit-Exact Spec & Drop-In C# Engine**: [`shared/radio/PRISM-RADIO-V1-SPEC.md`](../shared/radio/PRISM-RADIO-V1-SPEC.md) (complete `PrismRadioCatalogEngine.cs` + golden test vectors)
+
+| Target in `PrismWave` | Actionable C# Integration Spec |
+| :--- | :--- |
+| `src/PrismWave.Core/Resources/radio-catalog-v1.json` *(new `<EmbeddedResource>`)* | Copy `shared/radio/radio-catalog-v1.json` byte-for-byte into `PrismWave.Core` (`LogicalName="PrismWave.Core.Resources.radio-catalog-v1.json"`). Verify SHA-256 parity in unit tests. |
+| `src/PrismWave.Core/Services/Implementations/PrismRadioCatalogEngine.cs` *(new)* | Drop in the pure managed C# engine from `shared/radio/PRISM-RADIO-V1-SPEC.md` §6 (`Asia/Shanghai` `UTC+8`, FNV-1a 64-bit `"{channelId}:{YYYY-MM-DD}"`, SplitMix64, Fisher-Yates, 3-track artist spacing, Beijing dayparts on `curated-fm`: `00:00–06:00` `latenight`, `06:00–11:30` `morning`, `11:30–18:00` `afternoon`, `18:00–22:30` `evening`, `22:30–24:00` `latenight`). Emits `online://radio/{channelId}/{track.id}` (`Provider = "PRISM-FM"`, `DurationMs = max(duration_ms, 180_000)`). |
+| `src/PrismWave.Core/Services/Contracts/IHitsService.cs`<br>`src/PrismWave.Core/Services/Implementations/HitsService.cs`<br>`src/PrismWave.Core/Models/SettingsModels.cs` | Add persisted `RadioChannelId` (`"curated-fm"` default) on `SettingsSnapshot`, expose `SelectChannelAsync(string channelId)` + `IReadOnlyList<PrismRadioChannelModel> Channels` on `IHitsService`, and serve `PrismRadioCatalogEngine.CreateSnapshot(channelId, nowUtc)` immediately (`0ms`, zero GitHub/Audius fetch!) while keeping `HitsService` schedule parsing intact for legacy tests. |
+| `src/PrismWave.Core/ViewModels/Hits/HitsStatusViewModel.cs`<br>`src/PrismWave.Core/ViewModels/Hits/HitsStatusViewModel.Fallback.cs` | Treat `Provider == "PRISM-FM"` / `online://radio/...` as China-first editorial resolution via `OnlineProviderService.SearchAndResolveAsync` (`netease`, `qq`, `kuwo`, `kugou`, `migu`) + `CoverService.ResolveHighResCoverAsync`. Add **silent auto-skip** on unplayable slots (capped at `6` consecutive skips) and **background pre-resolve + `OnlineAudioCache` pre-warm** for the next `1–2` upcoming slots. |
+| `src/PrismWave.WinUI/Views/Hits/HitsStatusPage.xaml(.cs)`<br>`src/PrismWave.Avalonia/Views/Hits/HitsStatusPage.axaml(.cs)` | Mirror mobile's 4-channel FM selector bar (`精选综合 FM` / `华语金曲 FM` / `欧美流行 FM` / `深夜微醺 FM`, localized across `zh-Hans` / `zh-Hant` / `en`), channel tagline, current Beijing daypart badge, and read-only live schedule list. |
+
+### Round 14 `PrismWave.Tests` Verification Cases
+- `PrismRadioCatalogEngineTests`: Load embedded `radio-catalog-v1.json`, assert `schema_version == 1`, `4` channels, `>= 50` tracks/channel, `>= 30` tracks per `curated-fm` daypart, `0` `audius`/`http` URLs, **bit-exact match** against all §5 golden test vectors (`2026-12-21` seeds, `SplitMix64[0..2]`, slot counts `339/329/351/337`, first 5 slots/channel, and `0` 3-track artist-spacing violations).
+- `HitsStatusViewModelRadioResilienceTests`: Assert unplayable `PRISM-FM` slot triggers silent auto-skip capped at `6` retries, channel switch regenerates schedule immediately, and next slot pre-resolves into `OnlineAudioCache`.

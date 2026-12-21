@@ -17,14 +17,24 @@ public struct HomeRadioCardView: View {
     public var body: some View {
         let _ = appLanguage
         let radio = uiState.radioState
+        let channelTitle: String = {
+            if !radio.channelName.isEmpty { return radio.channelName }
+            return PrismL10n.tr("精选综合 FM", "精選綜合 FM", "Curated FM")
+        }()
         let description: String = {
-            if radio.showSchedule, let t = radio.title, !t.isEmpty { return t }
+            if radio.showSchedule, let t = radio.title, !t.isEmpty {
+                if let sub = radio.subtitle, !sub.isEmpty {
+                    let artistPart = sub.components(separatedBy: " · ").first ?? sub
+                    return "\(t) · \(artistPart)"
+                }
+                return t
+            }
             switch radio.phase {
             case .offline: return PrismL10n.tr("网络未连接", "You're offline")
             case .loading: return PrismL10n.tr("正在读取节目表", "Loading the schedule")
             case .error: return PrismL10n.tr("未能加载节目表", "Couldn't load the schedule")
             case .offAir: return PrismL10n.tr("当前时段未开播", "Off air for now")
-            default: return PrismL10n.tr("查看当前节目", "View the broadcast schedule")
+            default: return PrismL10n.tr("4 个精选 FM 频道 · 24 小时连播", "4 curated FM channels · 24/7 live")
             }
         }()
 
@@ -35,7 +45,7 @@ public struct HomeRadioCardView: View {
                         ArtworkImageView(
                             uri: art,
                             cornerRadius: 11,
-                            variantSeed: "hits-radio",
+                            variantSeed: "hits-radio-\(radio.channelId)",
                             targetPixelSize: 160,
                             onlineAllowed: uiState.settings.onlineMaterialsEnabled
                         )
@@ -52,13 +62,24 @@ public struct HomeRadioCardView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(PrismL10n.tr("HITS 电台", "HITS Radio"))
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(colors.onSurface)
+                        HStack(spacing: 6) {
+                            Text(channelTitle)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(colors.onSurface)
+                                .lineLimit(1)
+                            if let daypart = radio.daypartLabel, !daypart.isEmpty {
+                                Text(daypart)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(colors.onPrimaryContainer)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(colors.primaryContainer))
+                            }
+                        }
                         Text(description)
                             .font(.system(size: 13))
                             .foregroundStyle(colors.onSurfaceVariant)
-                            .lineLimit(2)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 4)
                 }
@@ -114,11 +135,15 @@ public struct RadioView: View {
     public var body: some View {
         let _ = appLanguage
         let radio = appState.radioState
+        let channels = appState.radioChannels
+        let activeChannel = appState.activeRadioChannel
+        let resolvedChannelName = activeChannel.localizedName(for: appLanguage)
+        let activeTagline = activeChannel.localizedTagline(for: appLanguage)
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 PrismPageHeader(
-                    title: PrismL10n.tr("HITS 电台", "HITS Radio"),
+                    title: resolvedChannelName,
                     subtitle: PrismL10n.tr("电台", "Radio"),
                     onBack: onBack
                 ) {
@@ -131,10 +156,70 @@ public struct RadioView: View {
                     }
                 }
 
+                // 4-Channel FM Selector Bar
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(channels) { channel in
+                            let selected = channel.id == activeChannel.id
+                            Button {
+                                appState.selectRadioChannel(channel.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: selected ? "dot.radiowaves.left.and.right" : "radio")
+                                        .font(.system(size: 12, weight: .semibold))
+                                    Text(channel.localizedName(for: appLanguage))
+                                        .font(.system(size: 13.5, weight: selected ? .bold : .medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(selected ? colors.onPrimary : colors.onSurface)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 38)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(selected ? colors.primary : colors.surfaceVariant)
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(
+                                            selected ? Color.clear : colors.outlineVariant.opacity(0.5),
+                                            lineWidth: 0.75
+                                        )
+                                )
+                            }
+                            .buttonStyle(PrismPressScaleButtonStyle())
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, PrismMetrics.horizontalPadding)
+                }
+
+                // Active Channel Tagline & Current Beijing Daypart Vibe
+                HStack(spacing: 8) {
+                    Text(activeTagline)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if let daypart = radio.daypartLabel, !daypart.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(daypart)
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(colors.onPrimaryContainer)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(colors.primaryContainer))
+                    }
+                }
+                .padding(.horizontal, PrismMetrics.horizontalPadding)
+
                 // Hero Station Artwork
                 StationHeroArtwork(
                     artworkUri: radio.showSchedule ? radio.artworkUri : nil,
                     programTitle: radio.showSchedule ? (radio.title ?? "") : "",
+                    channelLabel: resolvedChannelName,
                     onlineAllowed: appState.settings.onlineMaterialsEnabled
                 )
                 .frame(height: 212)
@@ -336,6 +421,7 @@ public struct RadioView: View {
 
     private static let timeWindowFormatter: DateFormatter = {
         let formatter = DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: PrismRadioCatalogEngine.beijingTimeZoneOffsetSeconds)
         formatter.dateFormat = "HH:mm"
         return formatter
     }()
@@ -408,6 +494,7 @@ private struct RadioStatusPillView: View {
 private struct StationHeroArtwork: View {
     let artworkUri: String?
     let programTitle: String
+    let channelLabel: String
     let onlineAllowed: Bool
 
     var body: some View {
@@ -466,8 +553,8 @@ private struct StationHeroArtwork: View {
                 endPoint: .bottom
             )
 
-            Text(!programTitle.isEmpty && artworkUri != nil ? programTitle : "HITS")
-                .font(.system(size: !programTitle.isEmpty && artworkUri != nil ? 24 : 36, weight: .bold))
+            Text(!programTitle.isEmpty && artworkUri != nil ? programTitle : (channelLabel.isEmpty ? "Prism FM" : channelLabel))
+                .font(.system(size: !programTitle.isEmpty && artworkUri != nil ? 24 : 30, weight: .bold))
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .padding(.horizontal, 18)

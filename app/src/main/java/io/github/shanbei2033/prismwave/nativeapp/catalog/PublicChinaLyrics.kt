@@ -328,6 +328,68 @@ internal class PublicQqLrcLyrics(
         }
     }
 
+    suspend fun searchCustomCandidates(
+        title: String,
+        artist: String,
+        artistOnly: Boolean,
+        limit: Int = 10,
+    ): List<OnlineLyricCandidate> = withContext(Dispatchers.IO) {
+        val cleanTitle = if (artistOnly) null else OnlineLyricKey.sanitizeField(title)
+        val cleanArtist = OnlineLyricKey.sanitizeField(artist)
+        val query = listOfNotNull(cleanTitle, cleanArtist).joinToString(" ").trim().take(100)
+        if (query.isEmpty()) return@withContext emptyList()
+        val encoded = URLEncoder.encode(query, "UTF-8")
+        var parsed: List<QqSearchCandidate> = emptyList()
+        for (host in listOf("shc6.y.qq.com", "shc.y.qq.com")) {
+            currentCoroutineContext().ensureActive()
+            val url = "https://$host/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=15&format=json&new_json=1"
+            val reply = try {
+                transport(url, QQ_HEADERS)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                continue
+            }
+            if (reply.status !in 200..299 || reply.body.isBlank()) continue
+            parsed = parseQqShcSearchCandidates(reply.body)
+            if (parsed.isNotEmpty()) break
+        }
+        if (parsed.isEmpty()) return@withContext emptyList()
+        val normTitle = cleanTitle?.let(::ttmlNormalizedKey)
+        val normArtist = cleanArtist?.let(::canonical)
+        parsed
+            .distinctBy { it.songMid }
+            .sortedByDescending { cand ->
+                var score = 0
+                if (normArtist != null) {
+                    if (sameArtistEntity(cleanArtist, cand.artist)) score += 40
+                    else if (canonical(cand.artist).contains(normArtist) || normArtist.contains(canonical(cand.artist))) score += 20
+                }
+                if (!artistOnly && normTitle != null) {
+                    val candTitle = ttmlNormalizedKey(cand.title)
+                    if (candTitle == normTitle) score += 45
+                    else if (candTitle.contains(normTitle) || normTitle.contains(candTitle)) score += 20
+                }
+                if (!isCoverOrTributeNoise(cand.title, cand.album, cand.artist)) score += 10
+                score
+            }
+            .take(limit.coerceAtLeast(1))
+            .map { cand ->
+                val maxMs = cand.durationSeconds?.let { ((it + 15.0) * 1000L).toLong() } ?: 3_602_000L
+                OnlineLyricCandidate(
+                    id = "qq:${cand.songMid}",
+                    title = cand.title,
+                    artist = cand.artist,
+                    album = cand.album,
+                    source = "QQ 音乐",
+                    durationMs = ((cand.durationSeconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L),
+                    hasWordTiming = false,
+                    synced = true,
+                    fetchLyrics = { withContext(Dispatchers.IO) { fetchLyricByMid(cand.songMid, maxMs) } },
+                )
+            }
+    }
+
     companion object {
         private val QQ_HEADERS = mapOf(
             "Referer" to "https://y.qq.com/",
@@ -451,6 +513,97 @@ internal class PublicKugouLrcLyrics(
             if (parsed is OnlineLyricResult.Found) return@withContext parsed
         }
         OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+    }
+
+    suspend fun searchCustomCandidates(
+        title: String,
+        artist: String,
+        artistOnly: Boolean,
+        limit: Int = 8,
+    ): List<OnlineLyricCandidate> = withContext(Dispatchers.IO) {
+        val cleanTitle = if (artistOnly) null else OnlineLyricKey.sanitizeField(title)
+        val cleanArtist = OnlineLyricKey.sanitizeField(artist)
+        val query = listOfNotNull(cleanTitle, cleanArtist).joinToString(" ").trim().take(100)
+        if (query.isEmpty()) return@withContext emptyList()
+        val encodedQuery = URLEncoder.encode(query, "UTF-8")
+        val searchUrl = "https://songsearch.kugou.com/song_search_v2?keyword=$encodedQuery&page=1&pagesize=15&platform=WebFilter"
+        val searchReply = try {
+            transport(searchUrl, emptyMap())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return@withContext emptyList()
+        }
+        if (searchReply.status !in 200..299 || searchReply.body.isBlank()) return@withContext emptyList()
+        val parsed = parseKugouSearchCandidates(searchReply.body).distinctBy { it.hash }
+        if (parsed.isEmpty()) return@withContext emptyList()
+        val normTitle = cleanTitle?.let(::ttmlNormalizedKey)
+        val normArtist = cleanArtist?.let(::canonical)
+        parsed
+            .sortedByDescending { cand ->
+                var score = 0
+                if (normArtist != null) {
+                    if (sameArtistEntity(cleanArtist, cand.artist)) score += 40
+                    else if (canonical(cand.artist).contains(normArtist) || normArtist.contains(canonical(cand.artist))) score += 20
+                }
+                if (!artistOnly && normTitle != null) {
+                    val candTitle = ttmlNormalizedKey(cand.title)
+                    if (candTitle == normTitle) score += 45
+                    else if (candTitle.contains(normTitle) || normTitle.contains(candTitle)) score += 20
+                }
+                if (!isCoverOrTributeNoise(cand.title, "", cand.artist)) score += 10
+                score
+            }
+            .take(limit.coerceAtLeast(1))
+            .map { cand ->
+                OnlineLyricCandidate(
+                    id = "kugou:${cand.hash}",
+                    title = cand.title,
+                    artist = cand.artist,
+                    album = "",
+                    source = "酷狗音乐",
+                    durationMs = cand.durationMs.coerceAtLeast(0L),
+                    hasWordTiming = false,
+                    synced = true,
+                    fetchLyrics = { fetchCandidateLyrics(cand) },
+                )
+            }
+    }
+
+    private suspend fun fetchCandidateLyrics(cand: KugouSearchCandidate): OnlineLyricResult = withContext(Dispatchers.IO) {
+        val maxMs = if (cand.durationMs > 0L) cand.durationMs + 15_000L else 3_602_000L
+        val keyword = listOf(cand.title, cand.artist).filter(String::isNotBlank).joinToString(" ").trim().take(100)
+        val encodedKeyword = URLEncoder.encode(keyword, "UTF-8")
+        val krcSearchUrl = "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=$encodedKeyword&duration=${cand.durationMs}&hash=${cand.hash}"
+        val krcReply = try {
+            transport(krcSearchUrl, emptyMap())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: SocketTimeoutException) {
+            return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.TIMEOUT)
+        } catch (_: IOException) {
+            return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.NETWORK)
+        }
+        if (krcReply.status !in 200..299) return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.PROVIDER)
+        val candArray = runCatching { JSONObject(krcReply.body.trimStart('\uFEFF')) }.getOrNull()
+            ?.optJSONArray("candidates") ?: return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+        val first = candArray.optJSONObject(0) ?: return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+        val id = first.optIdString("id").takeIf(String::isNotBlank)
+            ?: return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+        val accessKey = first.optNonNullString("accesskey").takeIf { it.matches(Regex("[A-Za-z0-9_-]{8,128}")) }
+            ?: return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+        val dlUrl = "https://lyrics.kugou.com/download?ver=1&client=pc&id=${URLEncoder.encode(id, "UTF-8")}&accesskey=${URLEncoder.encode(accessKey, "UTF-8")}&fmt=lrc&charset=utf8"
+        val dlReply = try {
+            transport(dlUrl, emptyMap())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: SocketTimeoutException) {
+            return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.TIMEOUT)
+        } catch (_: IOException) {
+            return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.NETWORK)
+        }
+        if (dlReply.status !in 200..299) return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.PROVIDER)
+        parseKugouLrcDownload(dlReply.body, maxMs)
     }
 
     companion object {

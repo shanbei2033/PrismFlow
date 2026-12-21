@@ -1,5 +1,7 @@
 package io.github.shanbei2033.prismwave.nativeapp.hits
 
+import android.content.Context
+import io.github.shanbei2033.prismwave.nativeapp.catalog.optNonNullString
 import io.github.shanbei2033.prismwave.nativeapp.playback.virtualOnlineUri
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -214,3 +216,197 @@ private fun validHttps(raw: String): Boolean = runCatching {
     val uri = URI(raw)
     uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.userInfo == null && uri.port in setOf(-1, 443)
 }.getOrDefault(false)
+
+private const val RadioCatalogAssetName = "radio-catalog-v1.json"
+
+internal fun parsePrismRadioCatalog(raw: String): PrismRadioCatalog {
+    val root = JSONObject(raw.trimStart('\uFEFF'))
+    val schemaVersion = root.optInt("schema_version", 0)
+    require(schemaVersion == PRISM_RADIO_SCHEMA_VERSION) {
+        "Unsupported radio catalog schema_version: $schemaVersion"
+    }
+    val algorithm = root.optNonNullString("schedule_algorithm").trim().ifEmpty { PRISM_RADIO_ALGORITHM }
+    val timezone = root.optNonNullString("timezone").trim().ifEmpty { PRISM_RADIO_TIMEZONE }
+
+    val channels = root.optJSONArray("channels").objects().mapNotNull { obj ->
+        val id = obj.optNonNullString("id").trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+        val zhHans = obj.optNonNullString("name_zh_hans").trim().ifEmpty { id }
+        val zhHant = obj.optNonNullString("name_zh_hant").trim().ifEmpty { zhHans }
+        val en = obj.optNonNullString("name_en").trim().ifEmpty { zhHans }
+        val tagZhHans = obj.optNonNullString("tagline_zh_hans").trim()
+        val tagZhHant = obj.optNonNullString("tagline_zh_hant").trim().ifEmpty { tagZhHans }
+        val tagEn = obj.optNonNullString("tagline_en").trim().ifEmpty { tagZhHans }
+        PrismRadioChannel(
+            id = id,
+            nameZhHans = zhHans,
+            nameZhHant = zhHant,
+            nameEn = en,
+            taglineZhHans = tagZhHans,
+            taglineZhHant = tagZhHant,
+            taglineEn = tagEn,
+            usesDayparts = obj.optBoolean("uses_dayparts", false),
+        )
+    }
+
+    val tracks = root.optJSONArray("tracks").objects().mapNotNull { obj ->
+        val id = obj.optNonNullString("id").trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+        val title = obj.optNonNullString("title").trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+        val artist = obj.optNonNullString("artist").trim().takeIf(String::isNotEmpty) ?: return@mapNotNull null
+        val album = obj.optNonNullString("album").trim()
+        val durationMs = obj.optLong("duration_ms", PRISM_RADIO_MIN_DURATION_MS).coerceAtLeast(0L)
+        val trackChannels = obj.optJSONArray("channels").strings()
+        val dayparts = obj.optJSONArray("dayparts").strings()
+        PrismRadioCatalogTrack(
+            id = id,
+            title = title,
+            artist = artist,
+            album = album,
+            durationMs = durationMs,
+            channels = trackChannels,
+            dayparts = dayparts,
+        )
+    }
+
+    return PrismRadioCatalog(
+        schemaVersion = schemaVersion,
+        scheduleAlgorithm = algorithm,
+        timezone = timezone,
+        channels = channels,
+        tracks = tracks,
+    )
+}
+
+private fun JSONArray?.strings(): List<String> =
+    if (this == null) emptyList()
+    else (0 until length()).mapNotNull { index ->
+        optNonNullString(index).trim().takeIf(String::isNotEmpty)
+    }
+
+internal class PrismRadioCatalogEngine(
+    private val catalogProvider: () -> PrismRadioCatalog,
+) {
+    private val cachedCatalog: PrismRadioCatalog by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        catalogProvider()
+    }
+
+    val catalog: PrismRadioCatalog get() = cachedCatalog
+
+    fun channels(): List<PrismRadioChannel> = cachedCatalog.channels
+
+    fun channelOrDefault(channelId: String?): PrismRadioChannel {
+        val target = channelId?.trim()?.takeIf(String::isNotEmpty) ?: PRISM_RADIO_DEFAULT_CHANNEL_ID
+        return cachedCatalog.channels.firstOrNull { it.id == target }
+            ?: cachedCatalog.channels.firstOrNull { it.id == PRISM_RADIO_DEFAULT_CHANNEL_ID }
+            ?: cachedCatalog.channels.firstOrNull()
+            ?: DefaultFallbackChannels.first()
+    }
+
+    fun generateSchedule(channelId: String?, now: Instant = Instant.now()): HitsSchedule {
+        val resolved = channelOrDefault(channelId)
+        val beijingDate = now.atOffset(PRISM_RADIO_BEIJING_OFFSET).toLocalDate()
+        return generatePrismRadioSchedule(cachedCatalog, resolved.id, beijingDate)
+    }
+
+    fun generateScheduleForDate(channelId: String?, beijingDate: LocalDate): HitsSchedule {
+        val resolved = channelOrDefault(channelId)
+        return generatePrismRadioSchedule(cachedCatalog, resolved.id, beijingDate)
+    }
+
+    companion object {
+        @Volatile
+        private var sharedInstance: PrismRadioCatalogEngine? = null
+
+        val DefaultFallbackChannels: List<PrismRadioChannel> = listOf(
+            PrismRadioChannel(
+                id = "curated-fm",
+                nameZhHans = "精选综合 FM",
+                nameZhHant = "精選綜合 FM",
+                nameEn = "Curated FM",
+                taglineZhHans = "随北京时间变换早午晚与深夜氛围",
+                taglineZhHant = "隨北京時間變換早午晚與深夜氛圍",
+                taglineEn = "Daypart-curated vibes all day long",
+                usesDayparts = true,
+            ),
+            PrismRadioChannel(
+                id = "cpop-fm",
+                nameZhHans = "华语金曲 FM",
+                nameZhHant = "華語金曲 FM",
+                nameEn = "Mandopop & Cantopop FM",
+                taglineZhHans = "高口碑耐听华语与港乐经典",
+                taglineZhHant = "高口碑耐聽華語與港樂經典",
+                taglineEn = "Timeless Mandopop & Cantopop classics",
+                usesDayparts = false,
+            ),
+            PrismRadioChannel(
+                id = "western-fm",
+                nameZhHans = "欧美流行 FM",
+                nameZhHant = "歐美流行 FM",
+                nameEn = "Global Pop & Classics FM",
+                taglineZhHans = "高辨识度欧美流行与经典热单",
+                taglineZhHant = "高辨識度歐美流行與經典熱單",
+                taglineEn = "Iconic global pop & timeless hits",
+                usesDayparts = false,
+            ),
+            PrismRadioChannel(
+                id = "night-citypop-fm",
+                nameZhHans = "深夜微醺 FM",
+                nameZhHant = "深夜微醺 FM",
+                nameEn = "Late Night & CityPop FM",
+                taglineZhHans = "CityPop、日系精选与深夜 R&B 氛围",
+                taglineZhHant = "CityPop、日系精選與深夜 R&B 氛圍",
+                taglineEn = "CityPop, J-Pop gems & late-night R&B",
+                usesDayparts = false,
+            ),
+        )
+
+        private val EmergencyFallbackCatalog = PrismRadioCatalog(
+            schemaVersion = PRISM_RADIO_SCHEMA_VERSION,
+            scheduleAlgorithm = PRISM_RADIO_ALGORITHM,
+            timezone = PRISM_RADIO_TIMEZONE,
+            channels = DefaultFallbackChannels,
+            tracks = listOf(
+                PrismRadioCatalogTrack(
+                    id = "fallback-qingtian",
+                    title = "晴天",
+                    artist = "周杰伦",
+                    album = "叶惠美",
+                    durationMs = 269_000L,
+                    channels = listOf("curated-fm", "cpop-fm"),
+                    dayparts = listOf("morning", "afternoon", "evening", "latenight"),
+                ),
+                PrismRadioCatalogTrack(
+                    id = "fallback-blinding-lights",
+                    title = "Blinding Lights",
+                    artist = "The Weeknd",
+                    album = "After Hours",
+                    durationMs = 200_000L,
+                    channels = listOf("curated-fm", "western-fm"),
+                    dayparts = listOf("morning", "afternoon", "evening", "latenight"),
+                ),
+                PrismRadioCatalogTrack(
+                    id = "fallback-plastic-love",
+                    title = "Plastic Love",
+                    artist = "竹内まりや",
+                    album = "Variety",
+                    durationMs = 295_000L,
+                    channels = listOf("curated-fm", "night-citypop-fm"),
+                    dayparts = listOf("evening", "latenight", "morning", "afternoon"),
+                ),
+            ),
+        )
+
+        fun fromJson(raw: String): PrismRadioCatalogEngine =
+            PrismRadioCatalogEngine { parsePrismRadioCatalog(raw) }
+
+        fun forContext(context: Context): PrismRadioCatalogEngine {
+            val app = context.applicationContext
+            return sharedInstance ?: synchronized(this) {
+                sharedInstance ?: PrismRadioCatalogEngine {
+                    runCatching {
+                        app.assets.open(RadioCatalogAssetName).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    }.mapCatching(::parsePrismRadioCatalog).getOrDefault(EmergencyFallbackCatalog)
+                }.also { sharedInstance = it }
+            }
+        }
+    }
+}

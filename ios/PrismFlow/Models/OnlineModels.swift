@@ -338,6 +338,168 @@ public struct DailyAlbumEdition: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Curated 4-Channel FM Radio Catalog (`PRISM-RADIO-V1`)
+
+public enum PrismRadioDaypart: String, Codable, CaseIterable, Sendable {
+    case morning
+    case afternoon
+    case evening
+    case latenight
+
+    /// Resolves Beijing (`UTC+8`) daypart from minutes elapsed since midnight `[0, 1440)`:
+    /// `00:00–06:00` latenight, `06:00–11:30` morning, `11:30–18:00` afternoon,
+    /// `18:00–22:30` evening, `22:30–24:00` latenight.
+    public static func from(beijingMinutesOfDay minutes: Int) -> PrismRadioDaypart {
+        let clamped = ((minutes % 1_440) + 1_440) % 1_440
+        switch clamped {
+        case 360..<690: return .morning
+        case 690..<1_080: return .afternoon
+        case 1_080..<1_350: return .evening
+        default: return .latenight
+        }
+    }
+
+    public func localizedLabel(for language: PrismAppLanguage = PrismL10n.resolvedLanguage) -> String {
+        switch (self, language.resolved) {
+        case (.morning, .zhHans): return "早安时段"
+        case (.morning, .zhHant): return "早安時段"
+        case (.morning, _): return "Morning"
+        case (.afternoon, .zhHans): return "午后时段"
+        case (.afternoon, .zhHant): return "午後時段"
+        case (.afternoon, _): return "Afternoon"
+        case (.evening, .zhHans): return "傍晚通勤"
+        case (.evening, .zhHant): return "傍晚通勤"
+        case (.evening, _): return "Evening"
+        case (.latenight, .zhHans): return "深夜时段"
+        case (.latenight, .zhHant): return "深夜時段"
+        case (.latenight, _): return "Late Night"
+        }
+    }
+}
+
+public struct PrismRadioChannel: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let nameZhHans: String
+    public let nameZhHant: String
+    public let nameEn: String
+    public let taglineZhHans: String
+    public let taglineZhHant: String
+    public let taglineEn: String
+    public let usesDayparts: Bool
+
+    public init(
+        id: String,
+        nameZhHans: String,
+        nameZhHant: String,
+        nameEn: String,
+        taglineZhHans: String,
+        taglineZhHant: String,
+        taglineEn: String,
+        usesDayparts: Bool
+    ) {
+        self.id = id
+        self.nameZhHans = nameZhHans
+        self.nameZhHant = nameZhHant
+        self.nameEn = nameEn
+        self.taglineZhHans = taglineZhHans
+        self.taglineZhHant = taglineZhHant
+        self.taglineEn = taglineEn
+        self.usesDayparts = usesDayparts
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case nameZhHans = "name_zh_hans"
+        case nameZhHant = "name_zh_hant"
+        case nameEn = "name_en"
+        case taglineZhHans = "tagline_zh_hans"
+        case taglineZhHant = "tagline_zh_hant"
+        case taglineEn = "tagline_en"
+        case usesDayparts = "uses_dayparts"
+    }
+
+    public func localizedName(for language: PrismAppLanguage = PrismL10n.resolvedLanguage) -> String {
+        switch language.resolved {
+        case .zhHans: return nameZhHans
+        case .zhHant: return nameZhHant
+        case .en, .system: return nameEn
+        }
+    }
+
+    public func localizedTagline(for language: PrismAppLanguage = PrismL10n.resolvedLanguage) -> String {
+        switch language.resolved {
+        case .zhHans: return taglineZhHans
+        case .zhHant: return taglineZhHant
+        case .en, .system: return taglineEn
+        }
+    }
+}
+
+public struct PrismRadioCatalogTrack: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let artist: String
+    public let album: String
+    public let durationMs: Int64
+    public let channels: [String]
+    public let dayparts: [String]
+
+    public init(
+        id: String,
+        title: String,
+        artist: String,
+        album: String,
+        durationMs: Int64,
+        channels: [String],
+        dayparts: [String]
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.durationMs = max(0, durationMs)
+        self.channels = channels
+        self.dayparts = dayparts
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, artist, album, channels, dayparts
+        case durationMs = "duration_ms"
+    }
+}
+
+public struct PrismRadioCatalog: Codable, Equatable, Sendable {
+    public static let defaultChannelId = "curated-fm"
+
+    public let schemaVersion: Int
+    public let scheduleAlgorithm: String
+    public let timezone: String
+    public let channels: [PrismRadioChannel]
+    public let tracks: [PrismRadioCatalogTrack]
+
+    public init(
+        schemaVersion: Int = 1,
+        scheduleAlgorithm: String = "prism-radio-v1",
+        timezone: String = "Asia/Shanghai",
+        channels: [PrismRadioChannel],
+        tracks: [PrismRadioCatalogTrack]
+    ) {
+        self.schemaVersion = schemaVersion
+        self.scheduleAlgorithm = scheduleAlgorithm
+        self.timezone = timezone
+        self.channels = channels
+        self.tracks = tracks
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case scheduleAlgorithm = "schedule_algorithm"
+        case timezone
+        case channels
+        case tracks
+    }
+}
+
 // MARK: - HITS Radio Schedule & State
 
 public struct HitsWindow: Codable, Equatable, Sendable {
@@ -417,25 +579,45 @@ public struct HitsPosition: Equatable, Sendable {
 }
 
 public struct HitsSchedule: Codable, Equatable, Sendable {
-    /// YYYY-MM-DD in UTC.
+    /// YYYY-MM-DD in the schedule's reference timezone (UTC by default, or Asia/Shanghai UTC+8 for PRISM-RADIO-V1).
     public let dateString: String
     public let programs: [HitsProgram]
     public let offAir: [HitsWindow]
+    /// Optional timezone offset in seconds from GMT (`nil` = UTC `0`, `28_800` = `Asia/Shanghai`).
+    public let timeZoneOffsetSeconds: Int?
 
-    public init(dateString: String, programs: [HitsProgram], offAir: [HitsWindow] = []) {
+    public init(
+        dateString: String,
+        programs: [HitsProgram],
+        offAir: [HitsWindow] = [],
+        timeZoneOffsetSeconds: Int? = nil
+    ) {
         self.dateString = dateString
         self.programs = programs
         self.offAir = offAir
+        self.timeZoneOffsetSeconds = timeZoneOffsetSeconds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case dateString, programs, offAir, timeZoneOffsetSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.dateString = try c.decode(String.self, forKey: .dateString)
+        self.programs = try c.decodeIfPresent([HitsProgram].self, forKey: .programs) ?? []
+        self.offAir = try c.decodeIfPresent([HitsWindow].self, forKey: .offAir) ?? []
+        self.timeZoneOffsetSeconds = try c.decodeIfPresent(Int.self, forKey: .timeZoneOffsetSeconds)
     }
 
     public func position(at now: Date) -> HitsPosition {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.timeZone = TimeZone(secondsFromGMT: timeZoneOffsetSeconds ?? 0)
         formatter.dateFormat = "yyyy-MM-dd"
-        let todayUtc = formatter.string(from: now)
-        if todayUtc > dateString {
+        let todayRef = formatter.string(from: now)
+        if todayRef > dateString {
             return HitsPosition(status: .scheduleExpired)
         }
         let current = programs.first { $0.window.contains(now) }
@@ -481,6 +663,9 @@ public struct RadioState: Equatable, Sendable {
     public var buffering: Bool
     public var schedule: HitsSchedule?
     public var errorMessage: String?
+    public var channelId: String
+    public var channelName: String
+    public var daypartLabel: String?
 
     public init(
         phase: RadioPhase = .idle,
@@ -494,7 +679,10 @@ public struct RadioState: Equatable, Sendable {
         durationMs: Int64 = 0,
         buffering: Bool = false,
         schedule: HitsSchedule? = nil,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        channelId: String = PrismRadioCatalog.defaultChannelId,
+        channelName: String = "",
+        daypartLabel: String? = nil
     ) {
         self.phase = phase
         self.title = title
@@ -508,6 +696,9 @@ public struct RadioState: Equatable, Sendable {
         self.buffering = buffering
         self.schedule = schedule
         self.errorMessage = errorMessage
+        self.channelId = channelId
+        self.channelName = channelName
+        self.daypartLabel = daypartLabel
     }
 
     public var progress: Double? {

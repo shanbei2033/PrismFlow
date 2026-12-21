@@ -189,6 +189,19 @@ data class NetEaseAccountUiState(
 }
 
 @Immutable
+data class PrismLyricCandidateUi(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val source: String = "",
+    val durationMs: Long = 0L,
+    val hasWordTiming: Boolean = false,
+    val synced: Boolean = true,
+    val previewLine: String = "",
+)
+
+@Immutable
 data class PrismLyricCredit(val sourceUrl: String, val contributor: String, val contributorUrl: String, val sourceName: String = "Unison")
 @Immutable
 data class PrismLyricWord(val startMs: Long, val endMs: Long, val text: String)
@@ -307,6 +320,9 @@ data class PrismUiState(
     val netEaseAccount: NetEaseAccountUiState = NetEaseAccountUiState(),
     val lyricSources: List<PrismLyricSourceUi> = emptyList(),
     val savedOnlineIds: Set<String> = emptySet(),
+    val lyricCandidates: List<PrismLyricCandidateUi> = emptyList(),
+    val lyricCandidatesLoading: Boolean = false,
+    val lyricCandidatesError: String? = null,
 )
 
 sealed interface PrismAction {
@@ -316,6 +332,7 @@ sealed interface PrismAction {
     data object RadioStop : PrismAction
     data object RadioRetry : PrismAction
     data object RadioRefresh : PrismAction
+    data class SelectRadioChannel(val channelId: String) : PrismAction
 
     data class Play(val track: PrismTrack) : PrismAction
     data class PlayFromContext(val selectedId: String, val orderedTrackIds: List<String>) : PrismAction
@@ -362,6 +379,12 @@ sealed interface PrismAction {
     data object ExportLog : PrismAction
     data object LyricsOpened : PrismAction
     data object SearchLyrics : PrismAction
+    data class SearchLyricsCustom(
+        val title: String,
+        val artist: String,
+        val artistOnly: Boolean = false,
+    ) : PrismAction
+    data class SelectLyricCandidate(val candidateId: String) : PrismAction
     data object ChooseLyrics : PrismAction
     data object RefreshHome : PrismAction
     data object RefreshRecommendations : PrismAction

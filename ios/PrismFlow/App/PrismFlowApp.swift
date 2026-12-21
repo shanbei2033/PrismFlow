@@ -359,7 +359,7 @@ public struct PrismRootShellView: View {
                 colors.background.ignoresSafeArea()
 
                 // Background Tabs + Floating Chrome Layer: explicitly pinned to `effectiveAppScheme`
-                // so Light Mode tabs & Dock NEVER flash dark while FullPlay slides up or pulls down.
+                // and kept strictly at scale = 1.0 (zero Dock/TabBar vertical jump on open/dismiss!).
                 ZStack(alignment: .bottom) {
                     ZStack {
                         homeTabStack
@@ -432,10 +432,9 @@ public struct PrismRootShellView: View {
                 .modifier(PrismBackgroundRecedeModifier(model: fullPlayPresentation))
                 .zIndex(0)
 
-                // Unscaled, unclipped top status-bar protection backdrop placed strictly OUTSIDE
-                // `PrismBackgroundRecedeModifier` (zIndex 5: above tabs zIndex 0, below FullPlay zIndex 10)
-                // so `.ignoresSafeArea(edges: .top)` stays pinned at physical `0..<topInset` + 6pt soft fade
-                // and NEVER drops down to occlude `首页` / `曲库` headers while tabs scale down!
+                // Top status-bar protection backdrop pinned strictly to physical `0..<topInset` + 6pt soft fade
+                // (zIndex 5: above tabs zIndex 0, below FullPlay zIndex 10), mirroring `PrismBackgroundRecedeModifier`'s
+                // exact lightweight veil opacity so pulling down FullPlay shows zero horizontal color seam.
                 if rootProxy.safeAreaInsets.top > 0 {
                     PrismStatusBarBackdrop(
                         color: colors.background,
@@ -457,6 +456,7 @@ public struct PrismRootShellView: View {
                     ) { pullOffsetY, activePage in
                         dismissFullPlay(pullOffsetY: pullOffsetY, activePage: activePage, in: rootProxy)
                     }
+                    .allowsHitTesting(isFullPlayOpen)
                     .zIndex(10)
                 }
             }
@@ -552,6 +552,7 @@ public struct PrismRootShellView: View {
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
                 fullPlayPresentation.coverScale = 1.0
+                fullPlayPresentation.coverOffsetY = 0
                 fullPlayPresentation.recedeProgress = 0.0
                 fullPlayPresentation.isPulling = false
                 fullPlayPresentation.isSettledOpen = false
@@ -816,6 +817,7 @@ public struct PrismRootShellView: View {
             fullPlayPresentation.pullOffsetY = 0
             fullPlayPresentation.cornerRadius = 0
             fullPlayPresentation.coverScale = 1.0
+            fullPlayPresentation.coverOffsetY = 0
             fullPlayPresentation.recedeProgress = 1.0
             fullPlayPresentation.isPulling = false
             fullPlayPresentation.isSettledOpen = true
@@ -829,7 +831,7 @@ public struct PrismRootShellView: View {
         }
 
         if isFullPlayMounted {
-            // Re-open smoothly from an interrupted dismiss mid-flight without resetting position.
+            // Re-open smoothly from an interrupted dismiss mid-flight without resetting position or skipping a frame.
             let wasBelowStatusBar = !FullPlayPagerMetrics.coversStatusBar(
                 isOpen: true,
                 hasTriggeredDismiss: false,
@@ -839,17 +841,22 @@ public struct PrismRootShellView: View {
             )
             fullPlayPresentation.hasTriggeredDismiss = false
             fullPlayPresentation.isPulling = false
+            fullPlayPresentation.isSettledOpen = false
             fullPlayPresentation.isOpen = true
             isFullPlayOpen = true
             appActions?.isFullPlayPresented = true
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
                 fullPlayPresentation.containerOffsetY = 0
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
                 fullPlayPresentation.coverScale = 1.0
+                fullPlayPresentation.coverOffsetY = 0
                 fullPlayPresentation.recedeProgress = 1.0
             } completion: {
-                guard presentationToken == token, isFullPlayOpen else { return }
+                guard presentationToken == token,
+                      isFullPlayOpen,
+                      !fullPlayPresentation.isPulling,
+                      !fullPlayPresentation.hasTriggeredDismiss else { return }
                 fullPlayPresentation.isSettledOpen = true
                 fullPlayPresentation.syncStatusBarCoverage()
             }
@@ -858,7 +865,10 @@ public struct PrismRootShellView: View {
             } else {
                 statusBarSyncTask = Task { @MainActor in
                     try? await Task.sleep(nanoseconds: 140_000_000)
-                    guard !Task.isCancelled, presentationToken == token, isFullPlayOpen else { return }
+                    guard !Task.isCancelled,
+                          presentationToken == token,
+                          isFullPlayOpen,
+                          !fullPlayPresentation.hasTriggeredDismiss else { return }
                     fullPlayPresentation.syncStatusBarCoverage()
                 }
             }
@@ -873,7 +883,8 @@ public struct PrismRootShellView: View {
             fullPlayPresentation.containerOffsetY = startY
             fullPlayPresentation.pullOffsetY = 0
             fullPlayPresentation.cornerRadius = 36
-            fullPlayPresentation.coverScale = 0.86
+            fullPlayPresentation.coverScale = FullPlayPagerMetrics.openStartCoverScale
+            fullPlayPresentation.coverOffsetY = 24
             fullPlayPresentation.recedeProgress = 0.0
             fullPlayPresentation.isPulling = false
             fullPlayPresentation.isSettledOpen = false
@@ -885,24 +896,34 @@ public struct PrismRootShellView: View {
             appActions?.isFullPlayPresented = true
         }
 
-        // Launch ONE unified GPU expansion spring (0.36s, damping 0.88).
+        // Launch ONE unified GPU expansion spring (0.36s, damping 0.88) expanding cover 0.56 -> 1.0 in lockstep.
         DispatchQueue.main.async {
-            guard presentationToken == token, isFullPlayOpen else { return }
+            guard presentationToken == token,
+                  isFullPlayOpen,
+                  !fullPlayPresentation.isPulling,
+                  !fullPlayPresentation.hasTriggeredDismiss else { return }
             withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
                 fullPlayPresentation.containerOffsetY = 0
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
                 fullPlayPresentation.coverScale = 1.0
+                fullPlayPresentation.coverOffsetY = 0
                 fullPlayPresentation.recedeProgress = 1.0
             } completion: {
-                guard presentationToken == token, isFullPlayOpen else { return }
+                guard presentationToken == token,
+                      isFullPlayOpen,
+                      !fullPlayPresentation.isPulling,
+                      !fullPlayPresentation.hasTriggeredDismiss else { return }
                 fullPlayPresentation.isSettledOpen = true
                 fullPlayPresentation.syncStatusBarCoverage()
             }
             // Flip Light Mode status bar to white right as the rising FullPlay sheet reaches the top edge.
             statusBarSyncTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled, presentationToken == token, isFullPlayOpen else { return }
+                guard !Task.isCancelled,
+                      presentationToken == token,
+                      isFullPlayOpen,
+                      !fullPlayPresentation.hasTriggeredDismiss else { return }
                 fullPlayPresentation.syncStatusBarCoverage()
             }
         }
@@ -935,6 +956,7 @@ public struct PrismRootShellView: View {
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
                 fullPlayPresentation.coverScale = 1.0
+                fullPlayPresentation.coverOffsetY = 0
                 fullPlayPresentation.recedeProgress = 0.0
                 fullPlayPresentation.hasTriggeredDismiss = false
                 fullPlayPresentation.syncStatusBarCoverage()
@@ -947,18 +969,28 @@ public struct PrismRootShellView: View {
         let screenH = fullScreenHeight(in: rootProxy)
         fullPlayPresentation.activeScreenHeight = screenH
 
-        // Fold live pullOffsetY into containerOffsetY and lock recedeProgress / cornerRadius to their
-        // exact current visual values in a disabled transaction so deep pull-down releases NEVER
-        // bounce background recede backwards (0 -> 0.25 -> 0) before sliding cleanly past bottom bezel!
+        // Fold live pullOffsetY into containerOffsetY and lock recedeProgress / cornerRadius / coverScale /
+        // coverOffsetY to their exact current visual values in a disabled transaction so releasing a pull-down
+        // NEVER snaps artwork or background dim before gliding smoothly into the Mini-Player Dock!
         let currentTotalY = max(0, fullPlayPresentation.containerOffsetY + fullPlayPresentation.pullOffsetY)
         let currentRecede = FullPlayPagerMetrics.effectiveRecede(
             recedeProgress: fullPlayPresentation.recedeProgress,
             pullOffsetY: fullPlayPresentation.pullOffsetY,
             screenHeight: screenH
         )
-        let currentRadius = FullPlayPagerMetrics.effectiveCornerRadius(
+        let currentRadius = FullPlayPagerMetrics.containerCornerRadius(
             baseRadius: fullPlayPresentation.cornerRadius,
             totalOffsetY: currentTotalY
+        )
+        let currentCoverScale = FullPlayPagerMetrics.interactiveCoverScale(
+            baseCoverScale: fullPlayPresentation.coverScale,
+            pullOffsetY: fullPlayPresentation.pullOffsetY,
+            screenHeight: screenH
+        )
+        let currentCoverOffsetY = FullPlayPagerMetrics.interactiveCoverOffsetY(
+            baseCoverOffsetY: fullPlayPresentation.coverOffsetY,
+            pullOffsetY: fullPlayPresentation.pullOffsetY,
+            screenHeight: screenH
         )
         var foldTx = Transaction()
         foldTx.disablesAnimations = true
@@ -966,14 +998,17 @@ public struct PrismRootShellView: View {
             fullPlayPresentation.containerOffsetY = currentTotalY
             fullPlayPresentation.pullOffsetY = 0
             fullPlayPresentation.cornerRadius = currentRadius
+            fullPlayPresentation.coverScale = currentCoverScale
+            fullPlayPresentation.coverOffsetY = currentCoverOffsetY
             fullPlayPresentation.recedeProgress = currentRecede
         }
 
-        // Single continuous GPU spring smoothly past the bottom bezel so unmount occurs 100% off-screen!
+        // Single continuous GPU spring smoothly shrinks cover -> 0.42 & glides past bottom bezel before unmount!
         withAnimation(.spring(response: 0.34, dampingFraction: 0.90)) {
             fullPlayPresentation.containerOffsetY = screenH + 24
             fullPlayPresentation.cornerRadius = 36
-            fullPlayPresentation.coverScale = 0.90
+            fullPlayPresentation.coverScale = FullPlayPagerMetrics.dismissTargetCoverScale
+            fullPlayPresentation.coverOffsetY = FullPlayPagerMetrics.maxInteractiveCoverOffsetY
             fullPlayPresentation.recedeProgress = 0.0
         } completion: {
             guard presentationToken == token, !isFullPlayOpen else { return }
@@ -986,6 +1021,7 @@ public struct PrismRootShellView: View {
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
                 fullPlayPresentation.coverScale = 1.0
+                fullPlayPresentation.coverOffsetY = 0
                 fullPlayPresentation.recedeProgress = 0.0
                 fullPlayPresentation.hasTriggeredDismiss = false
                 fullPlayPresentation.syncStatusBarCoverage()
@@ -1066,16 +1102,16 @@ private struct PrismFloatingChromeBar: View {
     }
 }
 
-/// Unscaled, unclipped top status-bar protection backdrop pinned strictly to physical `0..<topInset`
-/// plus a 6pt soft fade (inside `PrismPageHeader`'s 10pt top padding). Mirrors `PrismBackgroundRecedeModifier`'s
-/// exact dim alpha so pulling down FullPlay shows zero horizontal color seam and NEVER occludes `首页`/`曲库`.
+/// Top status-bar protection backdrop pinned strictly to physical `0..<topInset` plus a 6pt soft fade
+/// (inside `PrismPageHeader`'s 10pt top padding). Mirrors `PrismBackgroundRecedeModifier`'s exact lightweight
+/// veil opacity (`0.22 * effectiveRecede`) so pulling down FullPlay shows zero horizontal color seam.
 private struct PrismStatusBarBackdrop: View {
     let color: Color
     let topInset: CGFloat
     let presentationModel: FullPlayPresentationModel
 
     var body: some View {
-        let effectiveRecede = FullPlayPagerMetrics.effectiveRecede(
+        let veilOpacity = FullPlayPagerMetrics.backgroundVeilOpacity(
             recedeProgress: presentationModel.recedeProgress,
             pullOffsetY: presentationModel.pullOffsetY,
             screenHeight: presentationModel.activeScreenHeight
@@ -1083,13 +1119,13 @@ private struct PrismStatusBarBackdrop: View {
         VStack(spacing: 0) {
             ZStack {
                 color
-                Color.black.opacity(0.28 * Double(effectiveRecede))
+                Color.black.opacity(veilOpacity)
             }
             .frame(height: topInset)
 
             ZStack {
                 color
-                Color.black.opacity(0.28 * Double(effectiveRecede))
+                Color.black.opacity(veilOpacity)
             }
             .frame(height: 6)
             .mask(

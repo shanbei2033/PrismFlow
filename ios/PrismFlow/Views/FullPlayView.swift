@@ -112,15 +112,93 @@ public enum FullPlayPagerMetrics: Sendable {
         return clampedBase
     }
 
+    /// Crisp GPU-fast corner radius for `FullPlayContainerTransformModifier`:
+    /// strictly `0` when settled full screen (`totalOffsetY <= 0.5`) so zero rounded mask runs at rest,
+    /// smoothly transitioning `12pt -> 36pt` as the sheet pulls down away from the top bezel.
+    public static func containerCornerRadius(baseRadius: CGFloat, totalOffsetY: CGFloat) -> CGFloat {
+        guard totalOffsetY.isFinite, totalOffsetY > 0.5 else { return 0 }
+        let clampedBase = baseRadius.isFinite ? min(max(baseRadius, 0), 36) : 0
+        return min(36, max(clampedBase, 12 + totalOffsetY * 0.14))
+    }
+
+    /// Lightweight dark veil maximum opacity over stationary (`scale = 1.0`) background tabs + Dock.
+    public static let backgroundVeilMaxOpacity: Double = 0.22
+
     /// Monotonic background recede factor `[0...1]` combining presentation progress and live pull-down offset.
     public static func effectiveRecede(
         recedeProgress: CGFloat,
         pullOffsetY: CGFloat,
         screenHeight: CGFloat
     ) -> CGFloat {
-        let travel = max(screenHeight * 0.55, 1)
+        guard recedeProgress.isFinite, pullOffsetY.isFinite else { return 0 }
+        let safeHeight = (screenHeight.isFinite && screenHeight > 1) ? screenHeight : 844
+        let travel = max(safeHeight * 0.55, 1)
         let pullFraction = min(max(pullOffsetY / travel, 0), 1)
         return max(0, min(1, recedeProgress * (1.0 - pullFraction)))
+    }
+
+    /// Computes lightweight dark veil opacity (`0.0...0.22`) while background tabs & Dock stay strictly at `scale = 1.0`.
+    public static func backgroundVeilOpacity(
+        recedeProgress: CGFloat,
+        pullOffsetY: CGFloat,
+        screenHeight: CGFloat
+    ) -> Double {
+        backgroundVeilMaxOpacity * Double(
+            effectiveRecede(
+                recedeProgress: recedeProgress,
+                pullOffsetY: pullOffsetY,
+                screenHeight: screenHeight
+            )
+        )
+    }
+
+    /// FullPlay cover artwork scale & Dock-drift constants across open, interactive pull-down, and dismiss.
+    public static let minCoverScale: CGFloat = 0.40
+    public static let openStartCoverScale: CGFloat = 0.56
+    public static let dismissTargetCoverScale: CGFloat = 0.42
+    public static let interactivePullMinCoverScale: CGFloat = 0.54
+    public static let maxInteractiveCoverOffsetY: CGFloat = 28
+
+    /// Computes live cover artwork scale `[0.40...1.0]`:
+    /// expands `0.56 -> 1.0` on open, shrinks continuously `1.0 -> 0.54` right under the user's finger
+    /// during pull-down, and folds seamlessly to `0.42` upon dismiss release.
+    public static func interactiveCoverScale(
+        baseCoverScale: CGFloat,
+        pullOffsetY: CGFloat,
+        screenHeight: CGFloat
+    ) -> CGFloat {
+        let safeBase = baseCoverScale.isFinite
+            ? min(max(baseCoverScale, minCoverScale), 1.0)
+            : 1.0
+        guard pullOffsetY.isFinite, pullOffsetY > 0 else {
+            return safeBase
+        }
+        let safeHeight = (screenHeight.isFinite && screenHeight > 1) ? screenHeight : 844
+        let travel = max(safeHeight * 0.55, 1)
+        let pullFraction = min(max(pullOffsetY / travel, 0), 1)
+        let eased = pullFraction * (2.0 - pullFraction)
+        let pullFactor = 1.0 - (1.0 - interactivePullMinCoverScale) * eased
+        return min(max(safeBase * pullFactor, minCoverScale), 1.0)
+    }
+
+    /// Computes subtle downward artwork drift (`0...28pt`) toward the Mini-Player Dock during pull-down & dismiss.
+    public static func interactiveCoverOffsetY(
+        baseCoverOffsetY: CGFloat = 0,
+        pullOffsetY: CGFloat,
+        screenHeight: CGFloat
+    ) -> CGFloat {
+        let safeBase = baseCoverOffsetY.isFinite
+            ? min(max(baseCoverOffsetY, 0), maxInteractiveCoverOffsetY)
+            : 0
+        guard pullOffsetY.isFinite, pullOffsetY > 0 else {
+            return safeBase
+        }
+        let safeHeight = (screenHeight.isFinite && screenHeight > 1) ? screenHeight : 844
+        let travel = max(safeHeight * 0.55, 1)
+        let pullFraction = min(max(pullOffsetY / travel, 0), 1)
+        let eased = pullFraction * (2.0 - pullFraction)
+        let pullDrift = maxInteractiveCoverOffsetY * eased
+        return min(max(max(safeBase, pullDrift), 0), maxInteractiveCoverOffsetY)
     }
 
     /// Y-offset threshold below which FullPlay no longer covers the physical iOS status bar.
@@ -159,6 +237,7 @@ public final class FullPlayPresentationModel {
     public var pullOffsetY: CGFloat = 0
     public var cornerRadius: CGFloat = 0
     public var coverScale: CGFloat = 1.0
+    public var coverOffsetY: CGFloat = 0
     public var recedeProgress: CGFloat = 0.0
     public var isPulling: Bool = false
     public var isSettledOpen: Bool = false
@@ -186,8 +265,9 @@ public final class FullPlayPresentationModel {
     }
 }
 
-/// Applies subtle Apple Music-style recede (`scaleEffect 1.0 -> 0.96` + gentle dim) to background tabs
-/// in an isolated modifier so 120Hz pull-down gestures never re-evaluate any tab `NavigationStack`.
+/// Applies a lightweight, GPU-fast dark veil over stationary (`scale = 1.0`) background tabs + Dock
+/// in an isolated modifier so 120Hz pull-down gestures never re-evaluate any tab `NavigationStack`
+/// and NEVER shift the bottom Dock or TabBar vertically.
 public struct PrismBackgroundRecedeModifier: ViewModifier {
     public let model: FullPlayPresentationModel
 
@@ -196,21 +276,17 @@ public struct PrismBackgroundRecedeModifier: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        let effectiveRecede = FullPlayPagerMetrics.effectiveRecede(
+        let veilOpacity = FullPlayPagerMetrics.backgroundVeilOpacity(
             recedeProgress: model.recedeProgress,
             pullOffsetY: model.pullOffsetY,
             screenHeight: model.activeScreenHeight
         )
-        let scale = 1.0 - 0.04 * effectiveRecede
         content
-            .scaleEffect(scale)
             .overlay {
-                if effectiveRecede > 0.001 {
-                    Color.black
-                        .opacity(0.28 * effectiveRecede)
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                }
+                Color.black
+                    .opacity(veilOpacity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
     }
 }
@@ -220,7 +296,7 @@ private struct FullPlayContainerTransformModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let totalY = max(0, model.containerOffsetY + model.pullOffsetY)
-        let radius = FullPlayPagerMetrics.effectiveCornerRadius(
+        let radius = FullPlayPagerMetrics.containerCornerRadius(
             baseRadius: model.cornerRadius,
             totalOffsetY: totalY
         )
@@ -235,12 +311,24 @@ private struct FullPlayCoverScaleModifier: ViewModifier {
     let model: FullPlayPresentationModel
 
     func body(content: Content) -> some View {
-        content.scaleEffect(model.coverScale)
+        let scale = FullPlayPagerMetrics.interactiveCoverScale(
+            baseCoverScale: model.coverScale,
+            pullOffsetY: model.pullOffsetY,
+            screenHeight: model.activeScreenHeight
+        )
+        let offsetY = FullPlayPagerMetrics.interactiveCoverOffsetY(
+            baseCoverOffsetY: model.coverOffsetY,
+            pullOffsetY: model.pullOffsetY,
+            screenHeight: model.activeScreenHeight
+        )
+        content
+            .scaleEffect(scale)
+            .offset(y: offsetY)
     }
 }
 
-/// Isolated backdrop host so toggling `isSettledOpen` / `isPulling` only updates `movingAllowed`
-/// without re-evaluating `FullPlayView.body` or touching `.glassEffect` button hierarchies.
+/// Isolated backdrop host so toggling `isSettledOpen` / `isPulling` / `hasTriggeredDismiss` only updates
+/// `movingAllowed` without re-evaluating `FullPlayView.body` or touching `.glassEffect` button hierarchies.
 private struct FullPlayBackdropHost: View {
     let model: FullPlayPresentationModel
     let mesh: PrismFlowMesh
@@ -251,11 +339,30 @@ private struct FullPlayBackdropHost: View {
         AmbientFluidBackdrop(
             mesh: mesh,
             silkImage: silkImage,
-            movingAllowed: model.isSettledOpen && !model.isPulling,
+            movingAllowed: model.isSettledOpen && !model.isPulling && !model.hasTriggeredDismiss,
             scrimAlpha: 0.0,
             landscape: landscape
         )
         .ignoresSafeArea()
+    }
+}
+
+/// Isolated settle observer so `FullPlayView` mounts heavy secondary views (AirPlay, Queue, Lyrics)
+/// strictly AFTER the 360ms open spring settles (0ms mount work during open animation!).
+private struct FullPlaySettledMountObserver: View {
+    let model: FullPlayPresentationModel
+    let onSettledChanged: @MainActor (Bool) -> Void
+
+    var body: some View {
+        let settled = model.isSettledOpen
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                onSettledChanged(settled)
+            }
+            .onChange(of: settled) { _, next in
+                onSettledChanged(next)
+            }
     }
 }
 
@@ -333,10 +440,11 @@ public struct FullPlayView: View {
     @State private var showEqualizerSheet: Bool = false
     @State private var queueActionIndex: Int?
 
-    // Deferred CoreMedia AVRoutePickerView + sibling mounts (never alters Cover/Glass identity!)
+    // Deferred CoreMedia AVRoutePickerView + sibling mounts (strictly post-settle or on-demand!)
     @State private var mountAirPlayPicker: Bool = false
     @State private var mountQueuePage: Bool = false
     @State private var mountLyricsPage: Bool = false
+    @State private var deferredMountTask: Task<Void, Never>?
 
     // Decoupled foreground presentation + explicit outgoing snapshot stage so SwiftUI's
     // body-before-onChange frame NEVER flashes Cover B at center or snaps Cover A back on Next/Prev!
@@ -386,8 +494,16 @@ public struct FullPlayView: View {
     private func handleHorizontalPanChanged(_ translationX: CGFloat, pageWidth: CGFloat) {
         if !pagerModel.isDragging {
             pagerModel.isDragging = true
-            if !mountQueuePage { mountQueuePage = true }
-            if !mountLyricsPage { mountLyricsPage = true }
+            if currentPage == FullPlayPagerMetrics.coverPage {
+                if translationX > 0 && !mountQueuePage { mountQueuePage = true }
+                if translationX < 0 && !mountLyricsPage { mountLyricsPage = true }
+            } else {
+                if !mountQueuePage { mountQueuePage = true }
+                if !mountLyricsPage { mountLyricsPage = true }
+            }
+        } else if currentPage == FullPlayPagerMetrics.coverPage {
+            if translationX > 0 && !mountQueuePage { mountQueuePage = true }
+            if translationX < 0 && !mountLyricsPage { mountLyricsPage = true }
         }
         pagerModel.dragOffsetX = FullPlayPagerMetrics.rubberBandedDragOffset(
             rawTranslationX: translationX,
@@ -416,6 +532,17 @@ public struct FullPlayView: View {
         guard !presentationModel.hasTriggeredDismiss, !pagerModel.isDragging else { return }
         if !presentationModel.isPulling {
             presentationModel.isPulling = true
+            deferredMountTask?.cancel()
+            deferredMountTask = nil
+            // If user grabs FullPlay before the open spring finishes settling, cleanly catch control
+            // without snapping or stalling so rapid repeated open -> pull-down feels 100% fluid!
+            if !presentationModel.isSettledOpen && presentationModel.containerOffsetY > 0.5 {
+                presentationModel.containerOffsetY = 0
+                presentationModel.cornerRadius = 0
+                presentationModel.coverScale = 1.0
+                presentationModel.coverOffsetY = 0
+                presentationModel.recedeProgress = 1.0
+            }
         }
         presentationModel.pullOffsetY = max(0, translationY)
         presentationModel.syncStatusBarCoverage()
@@ -430,7 +557,17 @@ public struct FullPlayView: View {
             triggerAtomicDismiss()
         } else {
             withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+                presentationModel.containerOffsetY = 0
                 presentationModel.pullOffsetY = 0
+                presentationModel.cornerRadius = 0
+                presentationModel.coverScale = 1.0
+                presentationModel.coverOffsetY = 0
+                presentationModel.recedeProgress = 1.0
+            } completion: {
+                if presentationModel.isOpen && !presentationModel.isPulling && !presentationModel.hasTriggeredDismiss {
+                    presentationModel.isSettledOpen = true
+                    presentationModel.syncStatusBarCoverage()
+                }
             }
             presentationModel.syncStatusBarCoverage()
         }
@@ -440,25 +577,52 @@ public struct FullPlayView: View {
         guard !presentationModel.hasTriggeredDismiss else { return }
         presentationModel.isPulling = false
         withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+            presentationModel.containerOffsetY = 0
             presentationModel.pullOffsetY = 0
+            presentationModel.cornerRadius = 0
+            presentationModel.coverScale = 1.0
+            presentationModel.coverOffsetY = 0
+            presentationModel.recedeProgress = 1.0
+        } completion: {
+            if presentationModel.isOpen && !presentationModel.isPulling && !presentationModel.hasTriggeredDismiss {
+                presentationModel.isSettledOpen = true
+                presentationModel.syncStatusBarCoverage()
+            }
         }
         presentationModel.syncStatusBarCoverage()
     }
 
-    private func scheduleStaggeredSecondaryMounts() {
-        if !mountQueuePage {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
+    private func handleSettledStateChanged(_ settled: Bool) {
+        deferredMountTask?.cancel()
+        deferredMountTask = nil
+        guard settled else { return }
+        guard !mountAirPlayPicker || !mountQueuePage || !mountLyricsPage else { return }
+        // Mount secondary views strictly AFTER the 360ms open spring has settled (spaced across idle frames)
+        // so opening FullPlay incurs 0ms of Queue, Lyrics, or CoreMedia AirPlay setup during the animation!
+        deferredMountTask = Task { @MainActor in
+            if !mountAirPlayPicker {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                guard !Task.isCancelled,
+                      presentationModel.isSettledOpen,
+                      !presentationModel.isPulling,
+                      !presentationModel.hasTriggeredDismiss else { return }
+                mountAirPlayPicker = true
+            }
+            if !mountQueuePage {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled,
+                      presentationModel.isSettledOpen,
+                      !presentationModel.isPulling,
+                      !presentationModel.hasTriggeredDismiss else { return }
                 mountQueuePage = true
             }
-        }
-        if !mountLyricsPage {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+            if !mountLyricsPage {
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                guard !Task.isCancelled,
+                      presentationModel.isSettledOpen,
+                      !presentationModel.isPulling,
+                      !presentationModel.hasTriggeredDismiss else { return }
                 mountLyricsPage = true
-            }
-        }
-        if !mountAirPlayPicker {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                mountAirPlayPicker = true
             }
         }
     }
@@ -583,15 +747,21 @@ public struct FullPlayView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+        .background {
+            FullPlaySettledMountObserver(model: presentationModel) { settled in
+                handleSettledStateChanged(settled)
+            }
+        }
         .onAppear {
             seedPresentedTrackIfNeeded()
             pagerModel.animatedPagePosition = CGFloat(currentPage)
             pagerModel.dragOffsetX = 0
             pagerModel.isDragging = false
             appActions?.setLyricsPageActive(currentPage == FullPlayPagerMetrics.lyricsPage || wideSplitOptIn)
-            scheduleStaggeredSecondaryMounts()
         }
         .onDisappear {
+            deferredMountTask?.cancel()
+            deferredMountTask = nil
             appActions?.setLyricsPageActive(false)
         }
         .onChange(of: currentPage) { _, page in
@@ -867,6 +1037,8 @@ public struct FullPlayView: View {
     private func topHeader(isSplit: Bool, isWide: Bool, dismissThreshold: CGFloat) -> some View {
         ZStack {
             VerticalPullDownGestureView(
+                leadingExclusionWidth: 56,
+                trailingExclusionWidth: isWide ? 108 : 56,
                 onChanged: { translationY in
                     handlePullChanged(translationY)
                 },
@@ -1222,7 +1394,7 @@ public struct FullPlayView: View {
                         .offset(x: uiState.playbackState.isPlaying ? 0 : 1.5)
                 }
             }
-            .buttonStyle(PrismPressScaleButtonStyle())
+            .buttonStyle(PrismBouncyPressButtonStyle(pressedScale: 0.88, response: 0.26, dampingFraction: 0.54, hapticEnabled: true))
             .accessibilityLabel(uiState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"))
             Spacer()
             PrismGlassIconButton(
@@ -1804,12 +1976,20 @@ private struct SeekBarFrameProbe: UIViewRepresentable {
 // MARK: - Strictly Vertical-Only UIPanGestureRecognizer (Window Reference Frame — Zero Offset Oscillation!)
 
 private struct VerticalPullDownGestureView: UIViewRepresentable {
+    var leadingExclusionWidth: CGFloat = 0
+    var trailingExclusionWidth: CGFloat = 0
     let onChanged: @MainActor (CGFloat) -> Void
     let onEnded: @MainActor (CGFloat, CGFloat) -> Void
     let onCancelled: @MainActor () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onChanged: onChanged, onEnded: onEnded, onCancelled: onCancelled)
+        Coordinator(
+            leadingExclusionWidth: leadingExclusionWidth,
+            trailingExclusionWidth: trailingExclusionWidth,
+            onChanged: onChanged,
+            onEnded: onEnded,
+            onCancelled: onCancelled
+        )
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -1818,11 +1998,15 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
         let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
         pan.delegate = context.coordinator
         pan.cancelsTouchesInView = false
+        pan.delaysTouchesBegan = false
+        pan.delaysTouchesEnded = false
         view.addGestureRecognizer(pan)
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.leadingExclusionWidth = leadingExclusionWidth
+        context.coordinator.trailingExclusionWidth = trailingExclusionWidth
         context.coordinator.onChanged = onChanged
         context.coordinator.onEnded = onEnded
         context.coordinator.onCancelled = onCancelled
@@ -1830,18 +2014,39 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var leadingExclusionWidth: CGFloat
+        var trailingExclusionWidth: CGFloat
         var onChanged: @MainActor (CGFloat) -> Void
         var onEnded: @MainActor (CGFloat, CGFloat) -> Void
         var onCancelled: @MainActor () -> Void
 
         init(
+            leadingExclusionWidth: CGFloat,
+            trailingExclusionWidth: CGFloat,
             onChanged: @escaping @MainActor (CGFloat) -> Void,
             onEnded: @escaping @MainActor (CGFloat, CGFloat) -> Void,
             onCancelled: @escaping @MainActor () -> Void
         ) {
+            self.leadingExclusionWidth = leadingExclusionWidth
+            self.trailingExclusionWidth = trailingExclusionWidth
             self.onChanged = onChanged
             self.onEnded = onEnded
             self.onCancelled = onCancelled
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if touch.view is UIControl {
+                return false
+            }
+            guard let view = gestureRecognizer.view else { return true }
+            let location = touch.location(in: view)
+            if leadingExclusionWidth > 0 && location.x < leadingExclusionWidth {
+                return false
+            }
+            if trailingExclusionWidth > 0 && location.x > view.bounds.width - trailingExclusionWidth {
+                return false
+            }
+            return true
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -1851,7 +2056,9 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
             let ref = view.window ?? view.superview ?? view
             let velocity = pan.velocity(in: ref)
             let translation = pan.translation(in: ref)
-            return velocity.y > 0 && abs(velocity.y) > abs(velocity.x) * 1.5 && translation.y >= 0
+            let verticallyDominant = abs(velocity.y) > abs(velocity.x) * 1.5
+            let clearDownwardDrag = (translation.y >= 6 && velocity.y > 0) || (translation.y >= 2 && velocity.y > 120)
+            return verticallyDominant && clearDownwardDrag
         }
 
         func gestureRecognizer(

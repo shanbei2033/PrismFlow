@@ -335,5 +335,171 @@ final class FullPlayAndBackdropTests: XCTestCase {
         model.hasTriggeredDismiss = true
         model.syncStatusBarCoverage()
         XCTAssertFalse(model.coversStatusBar)
+        XCTAssertEqual(model.coverOffsetY, 0, accuracy: 0.01)
+    }
+
+    // MARK: - Round 14: Interactive Pull-Down Cover Shrink, Stationary Background Veil, Bouncy Controls & Home Feather
+
+    func testInteractiveCoverScaleAndOffsetShrinkMonotonicallyDuringPullDown() {
+        let screenHeight: CGFloat = 852
+
+        // At rest (pullOffsetY == 0), scale equals baseCoverScale and drift is 0
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverScale(baseCoverScale: 1.0, pullOffsetY: 0, screenHeight: screenHeight),
+            1.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverOffsetY(pullOffsetY: 0, screenHeight: screenHeight),
+            0,
+            accuracy: 0.001
+        )
+
+        // Opening start scale expands from 0.56 -> 1.0; dismiss target shrinks cleanly to 0.42
+        XCTAssertEqual(FullPlayPagerMetrics.openStartCoverScale, 0.56, accuracy: 0.001)
+        XCTAssertEqual(FullPlayPagerMetrics.dismissTargetCoverScale, 0.42, accuracy: 0.001)
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverScale(baseCoverScale: 0.56, pullOffsetY: 0, screenHeight: screenHeight),
+            0.56,
+            accuracy: 0.0001
+        )
+
+        // Interactive pull-down shrinks smoothly and monotonically from 1.0 -> 0.54 with 0 -> +28pt Dock drift
+        var previousScale: CGFloat = 1.0
+        var previousOffset: CGFloat = 0.0
+        for step in stride(from: CGFloat(0), through: screenHeight, by: 20) {
+            let scale = FullPlayPagerMetrics.interactiveCoverScale(
+                baseCoverScale: 1.0,
+                pullOffsetY: step,
+                screenHeight: screenHeight
+            )
+            let offsetY = FullPlayPagerMetrics.interactiveCoverOffsetY(
+                pullOffsetY: step,
+                screenHeight: screenHeight
+            )
+            XCTAssertGreaterThanOrEqual(scale, 0.40)
+            XCTAssertLessThanOrEqual(scale, 1.0)
+            XCTAssertLessThanOrEqual(scale, previousScale + 0.0001)
+            XCTAssertGreaterThanOrEqual(offsetY, 0)
+            XCTAssertLessThanOrEqual(offsetY, 28.001)
+            XCTAssertGreaterThanOrEqual(offsetY, previousOffset - 0.0001)
+            previousScale = scale
+            previousOffset = offsetY
+        }
+
+        // Deep pull (>= 55% screen height) reaches interactive floor ~0.54 and max +28pt Dock drift
+        let deepScale = FullPlayPagerMetrics.interactiveCoverScale(
+            baseCoverScale: 1.0,
+            pullOffsetY: 600,
+            screenHeight: screenHeight
+        )
+        XCTAssertEqual(deepScale, 0.54, accuracy: 0.001)
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverOffsetY(pullOffsetY: 600, screenHeight: screenHeight),
+            28,
+            accuracy: 0.01
+        )
+
+        // Dismiss release fold continuity: folding visual scale & offset with pullOffsetY = 0 produces zero snap
+        let midPullScale = FullPlayPagerMetrics.interactiveCoverScale(
+            baseCoverScale: 1.0,
+            pullOffsetY: 160,
+            screenHeight: screenHeight
+        )
+        let midPullOffset = FullPlayPagerMetrics.interactiveCoverOffsetY(
+            pullOffsetY: 160,
+            screenHeight: screenHeight
+        )
+        XCTAssertLessThan(midPullScale, 0.80)
+        XCTAssertGreaterThan(midPullScale, 0.65)
+        XCTAssertGreaterThan(midPullOffset, 10)
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverScale(baseCoverScale: midPullScale, pullOffsetY: 0, screenHeight: screenHeight),
+            midPullScale,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverOffsetY(baseCoverOffsetY: midPullOffset, pullOffsetY: 0, screenHeight: screenHeight),
+            midPullOffset,
+            accuracy: 0.0001
+        )
+
+        // Hard clamp [0.40...1.0] & non-finite safety
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverScale(baseCoverScale: 0.10, pullOffsetY: 500, screenHeight: screenHeight),
+            0.40,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.interactiveCoverScale(baseCoverScale: 2.5, pullOffsetY: 0, screenHeight: screenHeight),
+            1.0,
+            accuracy: 0.0001
+        )
+        let nanScale = FullPlayPagerMetrics.interactiveCoverScale(baseCoverScale: .nan, pullOffsetY: .nan, screenHeight: 0)
+        XCTAssertTrue(nanScale.isFinite)
+        XCTAssertGreaterThanOrEqual(nanScale, 0.40)
+        XCTAssertLessThanOrEqual(nanScale, 1.0)
+        let nanOffset = FullPlayPagerMetrics.interactiveCoverOffsetY(baseCoverOffsetY: .nan, pullOffsetY: .infinity, screenHeight: 0)
+        XCTAssertTrue(nanOffset.isFinite)
+        XCTAssertGreaterThanOrEqual(nanOffset, 0)
+        XCTAssertLessThanOrEqual(nanOffset, 28)
+    }
+
+    @MainActor
+    func testStationaryBackgroundVeilContainerCornerRadiusBouncyStyleAndHomeFeatherTokens() {
+        let screenHeight: CGFloat = 852
+
+        // Lightweight stationary dark veil: 0.0 at rest -> 0.22 when open -> monotonically 0.0 on deep pull
+        XCTAssertEqual(
+            FullPlayPagerMetrics.backgroundVeilOpacity(recedeProgress: 0.0, pullOffsetY: 0, screenHeight: screenHeight),
+            0.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.backgroundVeilOpacity(recedeProgress: 1.0, pullOffsetY: 0, screenHeight: screenHeight),
+            0.22,
+            accuracy: 0.0001
+        )
+        let midVeil = FullPlayPagerMetrics.backgroundVeilOpacity(
+            recedeProgress: 1.0,
+            pullOffsetY: 200,
+            screenHeight: screenHeight
+        )
+        XCTAssertGreaterThan(midVeil, 0.0)
+        XCTAssertLessThan(midVeil, 0.22)
+        XCTAssertEqual(
+            FullPlayPagerMetrics.backgroundVeilOpacity(recedeProgress: 1.0, pullOffsetY: 600, screenHeight: screenHeight),
+            0.0,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.backgroundVeilOpacity(recedeProgress: .nan, pullOffsetY: 0, screenHeight: screenHeight),
+            0.0,
+            accuracy: 0.0001
+        )
+
+        // PrismBackgroundRecedeModifier initializes cleanly against FullPlayPresentationModel
+        let model = FullPlayPresentationModel()
+        let modifier = PrismBackgroundRecedeModifier(model: model)
+        XCTAssertTrue(modifier.model === model)
+
+        // FullPlayContainerTransformModifier GPU fast-path corner radius: strictly 0 when totalY <= 0.5
+        XCTAssertEqual(FullPlayPagerMetrics.containerCornerRadius(baseRadius: 0, totalOffsetY: 0), 0, accuracy: 0.001)
+        XCTAssertEqual(FullPlayPagerMetrics.containerCornerRadius(baseRadius: 36, totalOffsetY: 0.4), 0, accuracy: 0.001)
+        XCTAssertEqual(FullPlayPagerMetrics.containerCornerRadius(baseRadius: 0, totalOffsetY: 100), 26, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.containerCornerRadius(baseRadius: 0, totalOffsetY: 200), 36, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.containerCornerRadius(baseRadius: 0, totalOffsetY: .nan), 0, accuracy: 0.001)
+
+        // Bouncy press button style defaults match crisp iOS spring rebound spec
+        let bouncyStyle = PrismBouncyPressButtonStyle()
+        XCTAssertEqual(bouncyStyle.pressedScale, 0.86, accuracy: 0.001)
+        XCTAssertEqual(bouncyStyle.response, 0.26, accuracy: 0.001)
+        XCTAssertEqual(bouncyStyle.dampingFraction, 0.52, accuracy: 0.001)
+        XCTAssertTrue(bouncyStyle.hapticEnabled)
+
+        // Home floating header + 24pt smooth feather fade geometry keeps resting Trends card 100% unobstructed
+        XCTAssertEqual(PrismHomeStyle.headerSolidHeight, 54, accuracy: 0.01)
+        XCTAssertEqual(PrismHomeStyle.headerFeatherHeight, 24, accuracy: 0.01)
+        XCTAssertEqual(PrismHomeStyle.feedTopClearance, 78, accuracy: 0.01)
     }
 }

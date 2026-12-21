@@ -141,6 +141,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var onlineQuality: OnlineQualityPreference
     public var appleMusicSourceEnabled: Bool
     public var appleMusicCompanionSyncEnabled: Bool
+    public var radioChannelId: String
 
     public init(
         themeMode: PrismThemeMode = .dark,
@@ -159,7 +160,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         preferredLanguage: String = PrismAppLanguage.system.rawValue,
         onlineQuality: OnlineQualityPreference = .high320,
         appleMusicSourceEnabled: Bool = false,
-        appleMusicCompanionSyncEnabled: Bool = false
+        appleMusicCompanionSyncEnabled: Bool = false,
+        radioChannelId: String = "curated-fm"
     ) {
         self.themeMode = themeMode
         self.liquidGlassEnabled = liquidGlassEnabled
@@ -178,13 +180,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.onlineQuality = onlineQuality
         self.appleMusicSourceEnabled = appleMusicSourceEnabled
         self.appleMusicCompanionSyncEnabled = appleMusicCompanionSyncEnabled
+        let trimmedChannel = radioChannelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.radioChannelId = trimmedChannel.isEmpty ? "curated-fm" : trimmedChannel
     }
 
     private enum CodingKeys: String, CodingKey {
         case themeMode, liquidGlassEnabled, reduceAnimations, onlineMaterialsEnabled, autoEnrichmentEnabled
         case amllLyricsEnabled, netEaseLyricsEnabled, qqLyricsEnabled, lrcLibLyricsEnabled, unisonLyricsEnabled
         case lyricFontSizePt, lyricOffsetMs, audioCacheLimitGB, preferredLanguage, onlineQuality
-        case appleMusicSourceEnabled, appleMusicCompanionSyncEnabled
+        case appleMusicSourceEnabled, appleMusicCompanionSyncEnabled, radioChannelId
     }
 
     public init(from decoder: Decoder) throws {
@@ -206,6 +210,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.onlineQuality = try c.decodeIfPresent(OnlineQualityPreference.self, forKey: .onlineQuality) ?? .high320
         self.appleMusicSourceEnabled = try c.decodeIfPresent(Bool.self, forKey: .appleMusicSourceEnabled) ?? false
         self.appleMusicCompanionSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .appleMusicCompanionSyncEnabled) ?? false
+        let decodedChannel = (try c.decodeIfPresent(String.self, forKey: .radioChannelId) ?? "curated-fm")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.radioChannelId = decodedChannel.isEmpty ? "curated-fm" : decodedChannel
     }
 
     public var appLanguage: PrismAppLanguage {

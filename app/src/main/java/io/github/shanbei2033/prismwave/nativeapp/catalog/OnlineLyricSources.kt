@@ -4,6 +4,7 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -13,6 +14,83 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal typealias LyricLookup = suspend (OnlineLyricKey) -> OnlineLyricResult
+
+internal data class OnlineLyricCandidate(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val source: String,
+    val durationMs: Long = 0L,
+    val hasWordTiming: Boolean = false,
+    val synced: Boolean = true,
+    val previewLine: String = "",
+    val lines: List<TimedLyric> = emptyList(),
+    val plainLines: List<String> = emptyList(),
+    val credit: OnlineLyricCredit? = null,
+    val fetchLyrics: (suspend () -> OnlineLyricResult)? = null,
+)
+
+/**
+ * Pure cross-source interleaving, deduplication, and ranking for manual & artist-only lyric searches.
+ * When [artistOnly] is true, never filters out songs whose titles differ (e.g. original Japanese/Korean titles
+ * for a track whose local title was translated into English/Chinese).
+ */
+internal fun mergeCustomLyricCandidates(
+    batches: List<List<OnlineLyricCandidate>>,
+    queryTitle: String,
+    queryArtist: String,
+    artistOnly: Boolean,
+    limit: Int = 20,
+): List<OnlineLyricCandidate> {
+    val cleanTitle = if (artistOnly) null else OnlineLyricKey.sanitizeField(queryTitle)
+    val cleanArtist = OnlineLyricKey.sanitizeField(queryArtist)
+    val normTitle = cleanTitle?.let(::canonical)
+    val normArtist = cleanArtist?.let(::canonical)
+
+    fun rankScore(item: OnlineLyricCandidate): Int {
+        var score = 0
+        if (normArtist != null) {
+            if (sameArtistEntity(cleanArtist, item.artist)) score += 45
+            else if (canonical(item.artist).contains(normArtist) || normArtist.contains(canonical(item.artist))) score += 22
+        }
+        if (!artistOnly && normTitle != null) {
+            val candTitle = canonical(item.title)
+            if (candTitle == normTitle) score += 50
+            else if (candTitle.contains(normTitle) || normTitle.contains(candTitle)) score += 24
+        }
+        if (item.hasWordTiming) score += 12
+        else if (item.synced) score += 6
+        if (!isCoverOrTributeNoise(item.title, item.album, item.artist)) score += 8
+        return score
+    }
+
+    val sortedBatches = batches.map { batch ->
+        batch.filter { it.title.isNotBlank() }.sortedByDescending(::rankScore)
+    }.filter { it.isNotEmpty() }
+    if (sortedBatches.isEmpty()) return emptyList()
+
+    val merged = ArrayList<OnlineLyricCandidate>(limit.coerceAtLeast(1))
+    val seen = LinkedHashSet<Triple<String, String, String>>()
+    var depth = 0
+    while (merged.size < limit) {
+        var addedAtDepth = false
+        for (batch in sortedBatches) {
+            if (depth < batch.size) {
+                val cand = batch[depth]
+                val dedupeKey = Triple(canonical(cand.title), canonical(cand.artist), canonical(cand.source))
+                if (seen.add(dedupeKey)) {
+                    merged.add(cand)
+                    if (merged.size >= limit) break
+                }
+                addedAtDepth = true
+            }
+        }
+        if (!addedAtDepth) break
+        depth++
+    }
+    return merged
+}
 
 internal fun netEaseTrackId(track: CatalogTrack?): String? = track?.takeIf {
     it.provider.equals("netease", true)
@@ -256,6 +334,56 @@ internal class OnlineLyricSources(
             if (unison != null) { fallback.add(unison::get); fallbackNames.add("unison") }
             return OnlineLyricSources(primary, fallback, providerNames = primaryNames,
                 fallbackProviderNames = fallbackNames)
+        }
+
+        /**
+         * Queries all enabled lyric providers in parallel for editable Title/Artist or 1-tap artist-only
+         * candidate picking, returning interleaved deduplicated candidates up to [limit].
+         */
+        suspend fun searchCustomCandidates(
+            title: String,
+            artist: String,
+            artistOnly: Boolean,
+            netEase: DesktopNetEaseLyrics? = null,
+            qqPublicLrc: PublicQqLrcLyrics? = null,
+            kugouPublicLrc: PublicKugouLrcLyrics? = null,
+            lrclib: OfficialOnlineLyrics? = OfficialOnlineLyrics.shared,
+            timeoutMs: Long = 8_000L,
+            limit: Int = 20,
+        ): List<OnlineLyricCandidate> {
+            val effectiveArtistOnly = artistOnly || (title.isBlank() && artist.isNotBlank())
+            val effectiveTitle = if (effectiveArtistOnly) "" else title.trim()
+            val effectiveArtist = artist.trim()
+            if (effectiveTitle.isEmpty() && effectiveArtist.isEmpty()) return emptyList()
+
+            val providers: List<suspend () -> List<OnlineLyricCandidate>> = buildList {
+                if (netEase != null) add { netEase.searchCandidates(effectiveTitle, effectiveArtist, effectiveArtistOnly) }
+                if (qqPublicLrc != null) add { qqPublicLrc.searchCustomCandidates(effectiveTitle, effectiveArtist, effectiveArtistOnly) }
+                if (lrclib != null) add { lrclib.searchCandidates(effectiveTitle, effectiveArtist, effectiveArtistOnly) }
+                if (kugouPublicLrc != null) add { kugouPublicLrc.searchCustomCandidates(effectiveTitle, effectiveArtist, effectiveArtistOnly) }
+            }
+            if (providers.isEmpty()) return emptyList()
+
+            val batches = coroutineScope {
+                providers.map { search ->
+                    async {
+                        try {
+                            withTimeoutOrNull(timeoutMs) { search() }.orEmpty()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    }
+                }.map { it.await() }
+            }
+            return mergeCustomLyricCandidates(
+                batches = batches,
+                queryTitle = effectiveTitle,
+                queryArtist = effectiveArtist,
+                artistOnly = effectiveArtistOnly,
+                limit = limit,
+            )
         }
     }
 }

@@ -265,6 +265,93 @@ internal class DesktopNetEaseLyrics(
     suspend fun byId(key: OnlineLyricKey, providerTrackId: String): OnlineLyricResult =
         lookup(key, providerTrackId).result
 
+    /**
+     * Manual / artist-only candidate search for the interactive online lyric picker.
+     * When [artistOnly] is true, searches strictly by [artist] without filtering on track title
+     * so original-language songs (e.g. Japanese/Korean/English) are surfaced cleanly.
+     */
+    suspend fun searchCandidates(
+        title: String,
+        artist: String,
+        artistOnly: Boolean,
+        limit: Int = 12,
+    ): List<OnlineLyricCandidate> = withContext(Dispatchers.Default) {
+        val cleanTitle = if (artistOnly) null else OnlineLyricKey.sanitizeField(title)
+        val cleanArtist = OnlineLyricKey.sanitizeField(artist)
+        val query = listOfNotNull(cleanTitle, cleanArtist).joinToString(" ").trim()
+        if (query.isEmpty()) return@withContext emptyList()
+        val encoded = URLEncoder.encode(query, "UTF-8").replace("+", "%20")
+        val root = try {
+            mutex.withLock {
+                withTimeoutOrNull(8_000L) {
+                    read("/api/cloudsearch/pc?s=$encoded&type=1&limit=25&offset=0")
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return@withContext emptyList()
+        val rows = root.optJSONObject("result")?.optJSONArray("songs") ?: return@withContext emptyList()
+        val decoded = (0 until minOf(rows.length(), 25))
+            .mapNotNull { i -> rows.optJSONObject(i)?.let(::candidate) }
+            .distinctBy { it.id }
+        if (decoded.isEmpty()) return@withContext emptyList()
+
+        val normTitle = cleanTitle?.let(::identity)
+        val normArtist = cleanArtist?.let(::canonical)
+        val ranked = decoded.sortedByDescending { cand ->
+            var score = 0
+            if (normArtist != null) {
+                if (sameArtistEntity(cleanArtist, cand.artist)) score += 40
+                else if (canonical(cand.artist).contains(normArtist) || normArtist.contains(canonical(cand.artist))) score += 20
+            }
+            if (!artistOnly && normTitle != null) {
+                val candTitleId = identity(cand.title)
+                if (candTitleId == normTitle) score += 45
+                else if (candTitleId.contains(normTitle) || normTitle.contains(candTitleId)) score += 20
+            }
+            if (!isCoverOrTributeNoise(cand.title, cand.album, cand.artist)) score += 10
+            score
+        }
+        ranked.take(limit.coerceAtLeast(1)).map { cand ->
+            OnlineLyricCandidate(
+                id = "netease:${cand.id}",
+                title = cand.title,
+                artist = cand.artist,
+                album = cand.album,
+                source = "网易云音乐",
+                durationMs = ((cand.seconds ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L),
+                hasWordTiming = false,
+                synced = true,
+                fetchLyrics = { fetchDirectCandidateLyrics(cand.id, cand.seconds) },
+            )
+        }
+    }
+
+    private suspend fun fetchDirectCandidateLyrics(id: String, seconds: Double?): OnlineLyricResult =
+        withContext(Dispatchers.Default) {
+            if (!validId.matches(id)) return@withContext OnlineLyricResult.Unavailable(OnlineLyricIssue.MISMATCH)
+            mutex.withLock {
+                try {
+                    withTimeoutOrNull(10_000L) { fetch(id, seconds).result }
+                        ?: OnlineLyricResult.Unavailable(OnlineLyricIssue.TIMEOUT)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (e: Invalid) {
+                    OnlineLyricResult.Unavailable(e.reason)
+                } catch (_: JSONException) {
+                    OnlineLyricResult.Unavailable(OnlineLyricIssue.INVALID_RESPONSE)
+                } catch (_: java.nio.charset.CharacterCodingException) {
+                    OnlineLyricResult.Unavailable(OnlineLyricIssue.INVALID_RESPONSE)
+                } catch (_: SocketTimeoutException) {
+                    OnlineLyricResult.Unavailable(OnlineLyricIssue.TIMEOUT)
+                } catch (_: IOException) {
+                    OnlineLyricResult.Unavailable(OnlineLyricIssue.NETWORK)
+                }
+            }
+        }
+
     /** Call when opting out. Do not drop the provider's backoff period. */
     suspend fun clear() = mutex.withLock { cache.clear() }
 

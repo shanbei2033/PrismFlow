@@ -378,10 +378,40 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: Internal Tasks & Subscriptions
 
+    private struct RadioPriorQueue {
+        let tracks: [PlaybackTrack]
+        let index: Int
+        let positionMs: Int64
+        let wasPlaying: Bool
+        let mode: PlaybackMode
+    }
+
+    public static let maxConsecutiveRadioSkips: Int = PrismRadioSkipPolicy.maxConsecutiveSkips
+
     private var cancellables = Set<AnyCancellable>()
     private let runtimePrefsBox: LockedRuntimePreferencesBox
-    private let stationController: StationController
     private let enrichmentQueue: MetadataEnrichmentQueue
+    private var radioSchedule: HitsSchedule?
+    private var radioActiveChannelId: String = PrismRadioCatalog.defaultChannelId
+    private var isRadioActive: Bool = false
+    private var isRadioViewVisible: Bool = false
+    private var radioPriorQueue: RadioPriorQueue?
+    private var radioQueuedAfterStation: [PlaybackTrack] = []
+    private var radioActiveProgram: HitsProgram?
+    private var radioPlayingSlotKey: String?
+    private var radioOverrideProgram: HitsProgram?
+    private var radioOverrideStartedAt: Date?
+    private var radioFailedProgramIds: Set<String> = []
+    private var radioRetriedProgramIds: Set<String> = []
+    private var radioConsecutiveSkips: Int = 0
+    private var radioIsResolving: Bool = false
+    private var radioPrewarmedKeys: Set<String> = []
+    private var radioCoverAttemptedIds: Set<String> = []
+    private var radioResolveTask: Task<Void, Never>?
+    private var radioPrewarmTask: Task<Void, Never>?
+    private var radioTickTask: Task<Void, Never>?
+    private var radioSkipTask: Task<Void, Never>?
+    private var radioSessionToken: Int = 0
     private var visibleLibraryIds: [String] = []
     private var lyricsTask: Task<Void, Never>?
     private var onlineSearchTask: Task<Void, Never>?
@@ -484,13 +514,8 @@ public final class PrismAppState: ObservableObject {
         if let concreteResolver = playbackResolver as? OnlinePlaybackResolver {
             concreteResolver.setAppleMusicFallbackEnabledProvider { prefsBox.appleMusicFallbackEnabled }
         }
-        self.stationController = StationController(
-            repository: radioService,
-            resolver: playbackResolver,
-            playbackEngine: playbackEngine,
-            audioCache: audioCache,
-            qualityProvider: { prefsBox.quality }
-        )
+        let engine = (radioService as? HitsScheduleRepository)?.catalogEngine ?? PrismRadioCatalogEngine.shared
+        self.radioActiveChannelId = engine.canonicalChannelId(settingsStore.settings.radioChannelId)
         OnlineMaterialsPolicy.setEnabled(settingsStore.settings.onlineMaterialsEnabled)
         audioCache.isOnlineAllowed = { OnlineMaterialsPolicy.isEnabled() }
         playbackEngine.applyEqualizer(enabled: equalizerStore.state.enabled, gains: equalizerStore.state.gains)
@@ -626,6 +651,7 @@ public final class PrismAppState: ObservableObject {
                 let qualityChanged = self.settings.onlineQuality != updated.onlineQuality
                 let appleMusicSourceChanged = self.settings.appleMusicSourceEnabled != updated.appleMusicSourceEnabled
                 let appleMusicCompanionChanged = self.settings.appleMusicCompanionSyncEnabled != updated.appleMusicCompanionSyncEnabled
+                let radioChannelChanged = self.settings.radioChannelId != updated.radioChannelId
                 let previousLyricPrefs = LyricSourcePreferences(settings: self.settings)
                 let updatedLyricPrefs = LyricSourcePreferences(settings: updated)
                 let lyricSourcesChanged = previousLyricPrefs != updatedLyricPrefs
@@ -645,6 +671,13 @@ public final class PrismAppState: ObservableObject {
                 }
                 if languageChanged {
                     self.refreshLocalizedDerivedState()
+                }
+                if radioChannelChanged {
+                    let canonical = self.radioCatalogEngine.canonicalChannelId(updated.radioChannelId)
+                    if self.radioActiveChannelId != canonical {
+                        self.radioActiveChannelId = canonical
+                        self.regenerateRadioSchedule(now: Date(), switchLiveIfActive: self.isRadioActive)
+                    }
                 }
                 if onlineChanged {
                     OnlineMaterialsPolicy.setEnabled(updated.onlineMaterialsEnabled)
@@ -734,25 +767,6 @@ public final class PrismAppState: ObservableObject {
             }
             .store(in: &cancellables)
 
-        stationController.onProgressTick = { [weak self] elapsedMs, durationMs in
-            guard let self else { return }
-            if self.radioProgressState.elapsedMs != elapsedMs {
-                self.radioProgressState.elapsedMs = elapsedMs
-            }
-            if self.radioProgressState.durationMs != durationMs {
-                self.radioProgressState.durationMs = durationMs
-            }
-        }
-
-        stationController.$state
-            .sink { [weak self] updated in
-                guard let self else { return }
-                if self.radioState != updated {
-                    self.radioState = updated
-                }
-            }
-            .store(in: &cancellables)
-
         if let bridge = playbackEngine.appleMusicBridge {
             bridge.authorizationStatusPublisher
                 .receive(on: RunLoop.main)
@@ -780,7 +794,19 @@ public final class PrismAppState: ObservableObject {
 
                 if let error = updated.error, !error.isEmpty, error != previousError,
                    let failedTrack = updated.currentTrack, failedTrack.id.hasPrefix("hits:") {
-                    self.stationController.handlePlaybackFailure(forTrackId: failedTrack.id)
+                    self.handleRadioPlaybackFailure(forTrackId: failedTrack.id)
+                } else if self.isRadioActive,
+                          let activeTrack = updated.currentTrack,
+                          activeTrack.id.hasPrefix("hits:"),
+                          updated.isPlaying,
+                          !updated.isBuffering,
+                          updated.error == nil {
+                    self.radioConsecutiveSkips = 0
+                    if self.radioState.buffering {
+                        var next = self.radioState
+                        next.buffering = false
+                        self.radioState = next
+                    }
                 }
 
                 let current = updated.currentTrack
@@ -872,6 +898,7 @@ public final class PrismAppState: ObservableObject {
 
         if settings.onlineMaterialsEnabled {
             selectedPage = .home
+            ensureRadioScheduleLoaded(now: Date())
             let lang = PrismL10n.resolvedLanguage.feedLanguageTag
             let cachedFeed = await Task.detached(priority: .userInitiated) {
                 PublicHomeRepository.shared.cachedHomeFeedSync(language: lang)
@@ -1106,6 +1133,7 @@ public final class PrismAppState: ObservableObject {
         if !settings.onlineMaterialsEnabled && homeMessage != nil {
             homeMessage = PrismL10n.tr("在线资料已关闭，可前往设置开启。", "Online materials are turned off in Settings.")
         }
+        refreshRadioLocalizedLabels()
         if !cacheUsageText.isEmpty {
             let cache = audioCache
             Task.detached(priority: .utility) { [weak self] in
@@ -1480,7 +1508,7 @@ public final class PrismAppState: ObservableObject {
             return
         }
         if radioState.active {
-            _ = stationController.appendAfterStation([playable])
+            appendAfterRadioStation([playable])
         } else {
             playbackEngine.playNext(playable)
         }
@@ -1500,7 +1528,7 @@ public final class PrismAppState: ObservableObject {
             return
         }
         if radioState.active {
-            _ = stationController.appendAfterStation([playable])
+            appendAfterRadioStation([playable])
         } else {
             playbackEngine.addToQueue(playable)
         }
@@ -2037,6 +2065,13 @@ public final class PrismAppState: ObservableObject {
         }
         if playbackState.currentTrack?.id == trackId {
             refreshFullPlayArtwork(for: playbackState.currentTrack)
+        }
+        if let activeProgram = radioActiveProgram,
+           "hits:\(activeProgram.id)" == trackId,
+           radioState.artworkUri != resolved {
+            var next = radioState
+            next.artworkUri = resolved
+            radioState = next
         }
     }
 
@@ -3123,10 +3158,48 @@ public final class PrismAppState: ObservableObject {
         return plain.joined(separator: "\n")
     }
 
-    // MARK: - HITS Radio (Unified StationController)
+    // MARK: - Curated 4-Channel FM Radio (`PRISM-RADIO-V1`, Auto-Skip & Pre-Resolve)
+
+    private var radioCatalogEngine: PrismRadioCatalogEngine {
+        (radioService as? HitsScheduleRepository)?.catalogEngine ?? PrismRadioCatalogEngine.shared
+    }
+
+    public var radioChannels: [PrismRadioChannel] {
+        radioCatalogEngine.channels
+    }
+
+    public var activeRadioChannel: PrismRadioChannel {
+        radioCatalogEngine.channel(for: radioActiveChannelId)
+    }
 
     public func setRadioViewVisible(_ visible: Bool) {
-        stationController.setViewVisible(visible)
+        isRadioViewVisible = visible
+        if visible {
+            ensureRadioScheduleLoaded(now: Date())
+            publishRadioSnapshot(now: Date())
+        }
+        syncRadioTicker()
+    }
+
+    public func selectRadioChannel(_ channelId: String) {
+        let canonical = radioCatalogEngine.canonicalChannelId(channelId)
+        if canonical == radioActiveChannelId && radioSchedule != nil {
+            if settings.radioChannelId != canonical {
+                settingsStore.update { $0.radioChannelId = canonical }
+                if settings.radioChannelId != canonical {
+                    settings.radioChannelId = canonical
+                }
+            }
+            return
+        }
+        radioActiveChannelId = canonical
+        if settings.radioChannelId != canonical {
+            settingsStore.update { $0.radioChannelId = canonical }
+            if settings.radioChannelId != canonical {
+                settings.radioChannelId = canonical
+            }
+        }
+        regenerateRadioSchedule(now: Date(), switchLiveIfActive: isRadioActive)
     }
 
     public func refreshRadioSchedule(forceRefresh: Bool) async {
@@ -3135,18 +3208,53 @@ public final class PrismAppState: ObservableObject {
                 var next = radioState
                 next.phase = .offline
                 next.canStart = false
+                next.channelId = radioActiveChannelId
+                next.channelName = activeRadioChannel.localizedName()
+                next.daypartLabel = radioCatalogEngine.daypartLabel(for: radioActiveChannelId, at: Date())
                 radioState = next
             }
             return
         }
         if forceRefresh {
-            if radioState.phase == .playbackFailed {
-                stationController.retry()
-            } else {
-                stationController.refresh(force: true)
+            radioCoverAttemptedIds.removeAll()
+        }
+        if forceRefresh && radioState.phase == .playbackFailed && isRadioActive {
+            radioConsecutiveSkips = 0
+            radioFailedProgramIds.removeAll()
+            radioRetriedProgramIds.removeAll()
+            radioOverrideProgram = nil
+            radioOverrideStartedAt = nil
+            radioPlayingSlotKey = nil
+        }
+        if let repo = radioService as? HitsScheduleRepository {
+            let loaded = await repo.fetchSchedule(
+                channelId: radioActiveChannelId,
+                date: Date(),
+                forceRefresh: forceRefresh
+            )
+            if let loaded {
+                radioSchedule = loaded
             }
-        } else {
-            stationController.ensureSchedule()
+        } else if forceRefresh || radioSchedule == nil {
+            if let loaded = await radioService.fetchSchedule(forceRefresh: forceRefresh) {
+                radioSchedule = loaded
+            } else {
+                radioSchedule = radioCatalogEngine.generateSchedule(channelId: radioActiveChannelId, date: Date())
+            }
+        }
+        if radioSchedule == nil {
+            radioSchedule = radioCatalogEngine.generateSchedule(channelId: radioActiveChannelId, date: Date())
+        }
+        let now = Date()
+        syncRadioTicker()
+        publishRadioSnapshot(now: now)
+        if isRadioActive, let current = currentEffectiveRadioProgram(at: now).program {
+            let slotKey = "\(radioActiveChannelId):\(current.id)"
+            if radioPlayingSlotKey != slotKey {
+                radioPlayingSlotKey = slotKey
+                let offsetMs = Self.clampedRadioLiveOffsetMs(for: current, now: now)
+                beginPlayingRadioProgram(current, startOffsetMs: offsetMs, bypassCache: false)
+            }
         }
     }
 
@@ -3155,19 +3263,631 @@ public final class PrismAppState: ObservableObject {
             showNotice(PrismL10n.tr("请先开启在线素材以收听电台", "Enable online materials to listen to radio"))
             return
         }
-        stationController.start()
+        let now = Date()
+        ensureRadioScheduleLoaded(now: now)
+        guard !isRadioActive else { return }
+        let initialEffective = currentEffectiveRadioProgram(at: now)
+        guard let initialProgram = initialEffective.program else { return }
+
+        let priorState = playbackEngine.state
+        radioPriorQueue = RadioPriorQueue(
+            tracks: priorState.queue,
+            index: priorState.currentIndex,
+            positionMs: playbackEngine.progress.positionMs,
+            wasPlaying: priorState.isPlaying,
+            mode: priorState.mode
+        )
+        radioQueuedAfterStation.removeAll()
+        playbackEngine.setPlaybackMode(.sequential)
+
+        radioSessionToken &+= 1
+        isRadioActive = true
+        radioConsecutiveSkips = 0
+        radioFailedProgramIds.removeAll()
+        radioRetriedProgramIds.removeAll()
+        radioOverrideProgram = nil
+        radioOverrideStartedAt = nil
+        radioPlayingSlotKey = "\(radioActiveChannelId):\(initialProgram.id)"
+        radioPrewarmedKeys.removeAll()
+
+        syncRadioTicker()
+        publishRadioSnapshot(now: now)
+        let startOffsetMs = Self.clampedRadioLiveOffsetMs(for: initialProgram, now: now)
+        beginPlayingRadioProgram(initialProgram, startOffsetMs: startOffsetMs, bypassCache: false)
         diagnosticsStore.record(.radioStarted)
     }
 
     public func stopRadio() {
-        guard stationController.isActive || radioState.active else { return }
-        stationController.stop()
+        guard isRadioActive || radioState.active else { return }
+        stopRadioInternal(restorePriorQueue: true)
         diagnosticsStore.record(.radioStopped)
     }
 
     private func stopRadioIfActive() {
-        if stationController.isActive || radioState.active {
-            stationController.dismissForNewQueue()
+        guard isRadioActive || radioState.active else { return }
+        stopRadioInternal(restorePriorQueue: false)
+    }
+
+    private func appendAfterRadioStation(_ tracks: [PlaybackTrack]) {
+        guard isRadioActive, !tracks.isEmpty else { return }
+        radioQueuedAfterStation.append(contentsOf: tracks)
+    }
+
+    private func stopRadioInternal(restorePriorQueue: Bool) {
+        radioSessionToken &+= 1
+        radioResolveTask?.cancel()
+        radioResolveTask = nil
+        radioPrewarmTask?.cancel()
+        radioPrewarmTask = nil
+        radioSkipTask?.cancel()
+        radioSkipTask = nil
+
+        isRadioActive = false
+        radioIsResolving = false
+        radioOverrideProgram = nil
+        radioOverrideStartedAt = nil
+        radioPlayingSlotKey = nil
+        radioConsecutiveSkips = 0
+        radioFailedProgramIds.removeAll()
+        radioRetriedProgramIds.removeAll()
+        radioPrewarmedKeys.removeAll()
+        radioCoverAttemptedIds.removeAll()
+
+        if restorePriorQueue, let saved = radioPriorQueue {
+            playbackEngine.pause()
+            playbackEngine.setPlaybackMode(saved.mode)
+            let merged = saved.tracks + radioQueuedAfterStation
+            if merged.isEmpty {
+                playbackEngine.stop()
+            } else {
+                let safeIndex = min(max(0, saved.index), merged.count - 1)
+                playbackEngine.playQueue(merged, startIndex: safeIndex, autoPlay: saved.wasPlaying)
+                if !saved.tracks.isEmpty && saved.positionMs > 0 {
+                    playbackEngine.seek(to: saved.positionMs)
+                }
+            }
+        } else if restorePriorQueue && playbackEngine.state.currentTrack?.id.hasPrefix("hits:") == true {
+            playbackEngine.pause()
+        }
+        radioQueuedAfterStation.removeAll()
+        radioPriorQueue = nil
+
+        syncRadioTicker()
+        publishRadioSnapshot(now: Date())
+    }
+
+    private func ensureRadioScheduleLoaded(now: Date) {
+        let todayBeijing = beijingDateString(for: now)
+        if let existing = radioSchedule,
+           existing.dateString == todayBeijing,
+           existing.programs.first?.audioUrl?.hasPrefix("online://radio/\(radioActiveChannelId)/") == true {
+            return
+        }
+        radioSchedule = radioCatalogEngine.generateSchedule(channelId: radioActiveChannelId, date: now)
+    }
+
+    private func regenerateRadioSchedule(now: Date, switchLiveIfActive: Bool) {
+        radioSessionToken &+= 1
+        radioResolveTask?.cancel()
+        radioResolveTask = nil
+        radioPrewarmTask?.cancel()
+        radioPrewarmTask = nil
+        radioSkipTask?.cancel()
+        radioSkipTask = nil
+
+        radioIsResolving = false
+        radioOverrideProgram = nil
+        radioOverrideStartedAt = nil
+        radioPlayingSlotKey = nil
+        radioConsecutiveSkips = 0
+        radioFailedProgramIds.removeAll()
+        radioRetriedProgramIds.removeAll()
+        radioPrewarmedKeys.removeAll()
+        radioCoverAttemptedIds.removeAll()
+
+        radioSchedule = radioCatalogEngine.generateSchedule(channelId: radioActiveChannelId, date: now)
+        syncRadioTicker()
+        publishRadioSnapshot(now: now)
+
+        if switchLiveIfActive && isRadioActive && settings.onlineMaterialsEnabled {
+            let effective = currentEffectiveRadioProgram(at: now)
+            if let program = effective.program {
+                radioPlayingSlotKey = "\(radioActiveChannelId):\(program.id)"
+                let startOffsetMs = Self.clampedRadioLiveOffsetMs(for: program, now: now)
+                beginPlayingRadioProgram(program, startOffsetMs: startOffsetMs, bypassCache: false)
+            }
+        }
+    }
+
+    private func refreshRadioLocalizedLabels() {
+        let channel = activeRadioChannel
+        let newName = channel.localizedName()
+        let newDaypart = radioCatalogEngine.daypartLabel(for: channel.id, at: Date())
+        if radioState.channelName != newName || radioState.daypartLabel != newDaypart {
+            var next = radioState
+            next.channelId = channel.id
+            next.channelName = newName
+            next.daypartLabel = newDaypart
+            radioState = next
+        }
+    }
+
+    private func syncRadioTicker() {
+        if (isRadioViewVisible || isRadioActive) && radioSchedule != nil {
+            if radioTickTask == nil {
+                radioTickTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        guard let self, !Task.isCancelled else { break }
+                        guard self.isRadioViewVisible || self.isRadioActive else {
+                            self.radioTickTask = nil
+                            break
+                        }
+                        self.tickRadio(now: Date())
+                    }
+                }
+            }
+        } else {
+            radioTickTask?.cancel()
+            radioTickTask = nil
+        }
+    }
+
+    private func tickRadio(now: Date) {
+        if radioSchedule == nil || radioSchedule?.position(at: now).status == .scheduleExpired {
+            radioSchedule = radioCatalogEngine.generateSchedule(channelId: radioActiveChannelId, date: now)
+            radioOverrideProgram = nil
+            radioOverrideStartedAt = nil
+            radioFailedProgramIds.removeAll()
+        }
+        guard let schedule = radioSchedule else { return }
+
+        // If playing an auto-skipped program, advance seamlessly once it finishes.
+        if let override = radioOverrideProgram {
+            let overrideDuration = max(override.durationMs, PrismRadioCatalogEngine.minProgramDurationMs)
+            let overrideElapsed = max(0, Int64(now.timeIntervalSince(radioOverrideStartedAt ?? now) * 1000.0))
+            let engineFinished: Bool = {
+                guard isRadioActive,
+                      !radioIsResolving,
+                      playbackEngine.state.currentTrack?.id == "hits:\(override.id)",
+                      !playbackEngine.state.isPlaying,
+                      !playbackEngine.state.isBuffering,
+                      playbackEngine.state.error == nil else {
+                    return false
+                }
+                let dur = playbackEngine.progress.durationMs > 0 ? playbackEngine.progress.durationMs : overrideDuration
+                return playbackEngine.progress.positionMs >= max(1_000, dur - 1_500)
+            }()
+            if overrideElapsed >= overrideDuration || engineFinished {
+                radioOverrideProgram = nil
+                radioOverrideStartedAt = nil
+                if isRadioActive {
+                    let livePos = schedule.position(at: now)
+                    if let liveProg = livePos.current, !radioFailedProgramIds.contains(liveProg.id) {
+                        radioPlayingSlotKey = "\(radioActiveChannelId):\(liveProg.id)"
+                        let offsetMs = Self.clampedRadioLiveOffsetMs(for: liveProg, now: now)
+                        beginPlayingRadioProgram(liveProg, startOffsetMs: offsetMs, bypassCache: false)
+                    } else if let nextProg = PrismRadioSkipPolicy.nextPlayableProgram(
+                        after: override,
+                        in: schedule.programs,
+                        failedIds: radioFailedProgramIds,
+                        consecutiveSkips: 0
+                    ) {
+                        radioOverrideProgram = nextProg
+                        radioOverrideStartedAt = now
+                        radioPlayingSlotKey = "\(radioActiveChannelId):\(nextProg.id)"
+                        beginPlayingRadioProgram(nextProg, startOffsetMs: 0, bypassCache: false)
+                    }
+                }
+            }
+        } else if isRadioActive && radioState.phase != .playbackFailed {
+            let livePos = schedule.position(at: now)
+            if livePos.status == .live, let current = livePos.current {
+                let slotKey = "\(radioActiveChannelId):\(current.id)"
+                if radioPlayingSlotKey != slotKey {
+                    radioPlayingSlotKey = slotKey
+                    let offsetMs = Self.clampedRadioLiveOffsetMs(for: current, now: now)
+                    beginPlayingRadioProgram(current, startOffsetMs: offsetMs, bypassCache: false)
+                }
+            }
+        }
+
+        publishRadioSnapshot(now: now)
+    }
+
+    private func currentEffectiveRadioProgram(
+        at now: Date
+    ) -> (program: HitsProgram?, next: HitsProgram?, elapsedMs: Int64, status: HitsStatus) {
+        guard let schedule = radioSchedule else {
+            return (nil, nil, 0, .standby)
+        }
+        if let override = radioOverrideProgram {
+            let idx = schedule.programs.firstIndex(where: { $0.id == override.id })
+            let nextProg: HitsProgram? = idx.flatMap { i in
+                schedule.programs.isEmpty ? nil : schedule.programs[(i + 1) % schedule.programs.count]
+            }
+            let elapsed = max(0, Int64(now.timeIntervalSince(radioOverrideStartedAt ?? now) * 1000.0))
+            let status: HitsStatus = radioConsecutiveSkips > Self.maxConsecutiveRadioSkips ? .playbackFailed : .live
+            return (override, nextProg, min(elapsed, override.durationMs), status)
+        }
+        let pos = schedule.position(at: now)
+        if radioConsecutiveSkips > Self.maxConsecutiveRadioSkips {
+            return (pos.current, pos.next, pos.elapsedMs, .playbackFailed)
+        }
+        return (pos.current, pos.next, pos.elapsedMs, pos.status)
+    }
+
+    private func publishRadioSnapshot(now: Date) {
+        let channel = activeRadioChannel
+        let channelName = channel.localizedName()
+        let daypartLabel = radioCatalogEngine.daypartLabel(for: channel.id, at: now)
+
+        guard settings.onlineMaterialsEnabled else {
+            let offlineState = RadioState(
+                phase: .offline,
+                active: false,
+                canStart: false,
+                schedule: radioSchedule,
+                channelId: channel.id,
+                channelName: channelName,
+                daypartLabel: daypartLabel
+            )
+            if radioState != offlineState {
+                radioState = offlineState
+            }
+            return
+        }
+
+        let effective = currentEffectiveRadioProgram(at: now)
+        let current = effective.program
+        radioActiveProgram = current
+
+        let phase: RadioPhase
+        switch effective.status {
+        case .live: phase = .live
+        case .sourceUnavailable: phase = .unavailable
+        case .standby: phase = .standby
+        case .offAir: phase = .offAir
+        case .scheduleExpired: phase = .expired
+        case .playbackFailed: phase = .playbackFailed
+        }
+
+        let subtitle: String? = current.map { prog in
+            prog.album.isEmpty ? prog.artist : "\(prog.artist) · \(prog.album)"
+        }
+        let nextTitle: String? = effective.next.map { "\($0.title) · \($0.artist)" }
+        let durationMs = current?.durationMs ?? 0
+        let artworkUri: String? = current.flatMap { prog in
+            resolvedOnlineCovers["hits:\(prog.id)"] ?? prog.coverUrl
+        }
+        let buffering = isRadioActive && (radioIsResolving || playbackEngine.state.isBuffering)
+        let canStart = effective.status == .live && !isRadioActive
+        let errorMsg: String? = phase == .playbackFailed
+            ? PrismL10n.tr("连续多首电台曲目暂时无法播放，请检查网络后重试", "Several radio tracks couldn't play. Check your connection and retry.")
+            : nil
+
+        // Emit 1s elapsed/duration tick strictly via decoupled RadioProgressState (zero cross-tab invalidations!).
+        if radioProgressState.elapsedMs != effective.elapsedMs {
+            radioProgressState.elapsedMs = effective.elapsedMs
+        }
+        if radioProgressState.durationMs != durationMs {
+            radioProgressState.durationMs = durationMs
+        }
+
+        if let schedule = radioSchedule {
+            prewarmUpcomingRadioPrograms(after: current, in: schedule)
+        }
+
+        if radioState.phase != phase
+            || radioState.title != current?.title
+            || radioState.subtitle != subtitle
+            || radioState.nextTitle != nextTitle
+            || radioState.active != isRadioActive
+            || radioState.canStart != canStart
+            || radioState.artworkUri != artworkUri
+            || radioState.durationMs != durationMs
+            || radioState.buffering != buffering
+            || radioState.schedule != radioSchedule
+            || radioState.errorMessage != errorMsg
+            || radioState.channelId != channel.id
+            || radioState.channelName != channelName
+            || radioState.daypartLabel != daypartLabel {
+            radioState = RadioState(
+                phase: phase,
+                title: current?.title,
+                subtitle: subtitle,
+                nextTitle: nextTitle,
+                active: isRadioActive,
+                canStart: canStart,
+                artworkUri: artworkUri,
+                elapsedMs: 0,
+                durationMs: durationMs,
+                buffering: buffering,
+                schedule: radioSchedule,
+                errorMessage: errorMsg,
+                channelId: channel.id,
+                channelName: channelName,
+                daypartLabel: daypartLabel
+            )
+        }
+    }
+
+    private static func clampedRadioLiveOffsetMs(for program: HitsProgram, now: Date) -> Int64 {
+        guard now < program.window.end else { return 0 }
+        let rawOffset = max(0, Int64(now.timeIntervalSince(program.window.start) * 1000.0))
+        if program.durationMs > 2_000 {
+            return min(rawOffset, program.durationMs - 2_000)
+        }
+        return rawOffset
+    }
+
+    private nonisolated static func radioResolutionTrack(for program: HitsProgram, ignoreDirectURL: Bool) -> CatalogTrack {
+        let rawAudio = program.audioUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isCuratedRadioVirtual = rawAudio.lowercased().hasPrefix("online://radio/")
+            || program.provider.caseInsensitiveCompare("PRISM-FM") == .orderedSame
+        if isCuratedRadioVirtual || ignoreDirectURL {
+            return CatalogTrack(
+                id: "hits:\(program.id)",
+                title: program.title,
+                artist: program.artist,
+                album: program.album.isEmpty ? "Prism FM" : program.album,
+                durationMs: program.durationMs,
+                artworkUri: program.coverUrl,
+                playbackUri: nil,
+                provider: nil,
+                providerTrackId: nil,
+                isLocal: false
+            )
+        }
+        return OnlinePlaybackResolver.radioCatalogTrack(for: program, ignoreDirectURL: false)
+    }
+
+    private func beginPlayingRadioProgram(
+        _ program: HitsProgram,
+        startOffsetMs: Int64,
+        bypassCache: Bool
+    ) {
+        radioResolveTask?.cancel()
+        radioResolveTask = nil
+        radioSkipTask?.cancel()
+        radioSkipTask = nil
+
+        radioActiveProgram = program
+        let token = radioSessionToken
+        let trackId = "hits:\(program.id)"
+        let quality = settings.onlineQuality
+        let qualityTag = playbackEngine.cacheQualityTag
+        let trackKey = AudioCacheManager.trackCacheKey(trackId: trackId, qualityTag: qualityTag)
+
+        // 1. 0ms cache-first hit when prewarmed onto local disk!
+        if !bypassCache, audioCache.cachedEntry(forKey: trackKey) != nil {
+            radioIsResolving = false
+            let cover = resolvedOnlineCovers[trackId] ?? program.coverUrl
+            let clampedOffsetMs: Int64 = program.durationMs > 2_000
+                ? min(max(0, startOffsetMs), program.durationMs - 2_000)
+                : max(0, startOffsetMs)
+            let cachedTrack = PlaybackTrack(
+                id: trackId,
+                title: program.title,
+                artist: program.artist,
+                album: program.album.isEmpty ? activeRadioChannel.localizedName() : program.album,
+                uri: "online://hits/\(urlEncodeQueryComponent(program.id))",
+                artworkUri: cover,
+                durationMs: program.durationMs,
+                isLocal: false,
+                provider: program.provider
+            )
+            playbackEngine.playStream(track: cachedTrack, offsetMs: clampedOffsetMs, headers: [:])
+            publishRadioSnapshot(now: Date())
+            return
+        }
+
+        radioIsResolving = true
+        if !radioState.buffering {
+            var next = radioState
+            next.buffering = true
+            radioState = next
+        }
+
+        let resolverRef = playbackResolver
+        let albumFallback = activeRadioChannel.localizedName()
+        let isOverride = (radioOverrideProgram?.id == program.id)
+
+        radioResolveTask = Task { [weak self] in
+            guard let self else { return }
+            let resolvedURL: String
+            var headers: [String: String] = [:]
+            var resolvedCover = self.resolvedOnlineCovers[trackId] ?? program.coverUrl
+            var resolvedDuration = program.durationMs
+            var resolvedProvider = program.provider
+
+            if !bypassCache,
+               let direct = program.audioUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isPublicMediaStreamURL(direct),
+               !OnlinePlaybackResolver.isSlowOverseasMediaURL(direct) {
+                resolvedURL = direct
+            } else {
+                let lookupTrack = Self.radioResolutionTrack(for: program, ignoreDirectURL: bypassCache)
+                let res = await resolverRef.resolve(track: lookupTrack, quality: quality)
+                guard !Task.isCancelled, self.isRadioActive, self.radioSessionToken == token else { return }
+                guard let res, !res.playbackUrl.lowercased().hasPrefix("applemusic://") else {
+                    self.radioIsResolving = false
+                    self.autoSkipFailedRadioProgram(program, token: token)
+                    return
+                }
+                resolvedURL = res.playbackUrl
+                headers = res.headers
+                if let cov = res.coverUrl, !cov.isEmpty {
+                    resolvedCover = cov
+                    self.recordResolvedOnlineCover(cov, for: trackId)
+                }
+                if resolvedDuration <= 0, let dur = res.durationMs {
+                    resolvedDuration = dur
+                }
+                resolvedProvider = res.provider
+            }
+
+            guard !Task.isCancelled, self.isRadioActive, self.radioSessionToken == token else { return }
+            self.radioIsResolving = false
+
+            let effectiveOffsetMs: Int64 = isOverride
+                ? 0
+                : Self.clampedRadioLiveOffsetMs(for: program, now: Date())
+            let track = PlaybackTrack(
+                id: trackId,
+                title: program.title,
+                artist: program.artist,
+                album: program.album.isEmpty ? albumFallback : program.album,
+                uri: resolvedURL,
+                artworkUri: resolvedCover,
+                durationMs: resolvedDuration,
+                isLocal: false,
+                provider: resolvedProvider,
+                headers: headers
+            )
+            self.playbackEngine.playStream(track: track, offsetMs: effectiveOffsetMs, headers: headers)
+            self.publishRadioSnapshot(now: Date())
+        }
+    }
+
+    private func handleRadioPlaybackFailure(forTrackId trackId: String) {
+        guard isRadioActive, trackId.hasPrefix("hits:") else { return }
+        guard let program = radioActiveProgram, "hits:\(program.id)" == trackId else { return }
+
+        let token = radioSessionToken
+        let qualityTag = playbackEngine.cacheQualityTag
+        let trackKey = AudioCacheManager.trackCacheKey(trackId: trackId, qualityTag: qualityTag)
+        let hadCachedEntry = audioCache.cachedEntry(forKey: trackKey) != nil
+
+        // Evict any corrupt cached file and retry ONCE cleanly before skipping forward.
+        if hadCachedEntry && radioRetriedProgramIds.insert(program.id).inserted {
+            audioCache.evict(key: trackKey)
+            if let concrete = playbackResolver as? OnlinePlaybackResolver,
+               let failedUri = playbackEngine.state.currentTrack?.uri {
+                concrete.invalidateCache(for: failedUri)
+            }
+            beginPlayingRadioProgram(program, startOffsetMs: 0, bypassCache: true)
+            return
+        }
+
+        if let concrete = playbackResolver as? OnlinePlaybackResolver,
+           let failedUri = playbackEngine.state.currentTrack?.uri {
+            concrete.invalidateCache(for: failedUri)
+        }
+        autoSkipFailedRadioProgram(program, token: token)
+    }
+
+    private func autoSkipFailedRadioProgram(_ failedProgram: HitsProgram, token: Int) {
+        guard isRadioActive, token == radioSessionToken else { return }
+        radioFailedProgramIds.insert(failedProgram.id)
+
+        guard let schedule = radioSchedule,
+              let nextProgram = PrismRadioSkipPolicy.nextPlayableProgram(
+                after: failedProgram,
+                in: schedule.programs,
+                failedIds: radioFailedProgramIds,
+                consecutiveSkips: radioConsecutiveSkips,
+                maxSkips: Self.maxConsecutiveRadioSkips
+              ) else {
+            radioConsecutiveSkips = Self.maxConsecutiveRadioSkips + 1
+            radioIsResolving = false
+            if playbackEngine.state.currentTrack?.id.hasPrefix("hits:") == true {
+                playbackEngine.pause()
+            }
+            publishRadioSnapshot(now: Date())
+            return
+        }
+
+        radioConsecutiveSkips += 1
+        radioIsResolving = true
+        radioSkipTask?.cancel()
+        radioSkipTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard let self, !Task.isCancelled, self.isRadioActive, self.radioSessionToken == token else { return }
+            self.radioOverrideProgram = nextProgram
+            self.radioOverrideStartedAt = Date()
+            self.radioPlayingSlotKey = "\(self.radioActiveChannelId):\(nextProgram.id)"
+            self.publishRadioSnapshot(now: Date())
+            self.beginPlayingRadioProgram(nextProgram, startOffsetMs: 0, bypassCache: false)
+        }
+    }
+
+    private func prewarmUpcomingRadioPrograms(after currentProgram: HitsProgram?, in schedule: HitsSchedule) {
+        guard settings.onlineMaterialsEnabled, !schedule.programs.isEmpty else { return }
+
+        var targets: [HitsProgram] = []
+        if let currentProgram {
+            targets.append(currentProgram)
+            if let idx = schedule.programs.firstIndex(where: { $0.id == currentProgram.id }) {
+                for offset in 1...2 where schedule.programs.count > offset {
+                    targets.append(schedule.programs[(idx + offset) % schedule.programs.count])
+                }
+            }
+        } else {
+            targets.append(contentsOf: schedule.programs.prefix(2))
+        }
+
+        // 1. Warm HD covers via requestOnlineCoverFallback at most once per program (zero 1s retry loop when offline/missed).
+        for prog in targets {
+            let trackId = "hits:\(prog.id)"
+            if resolvedOnlineCovers[trackId] == nil && prog.coverUrl == nil && radioCoverAttemptedIds.insert(trackId).inserted {
+                requestOnlineCoverFallback(for: Self.radioResolutionTrack(for: prog, ignoreDirectURL: true))
+            }
+        }
+        if radioCoverAttemptedIds.count > 64 {
+            radioCoverAttemptedIds = Set(targets.map { "hits:\($0.id)" })
+        }
+
+        // 2. When actively playing Radio, silently pre-resolve & pre-cache audio for the next 1–2 upcoming programs.
+        guard isRadioActive else { return }
+        let upcomingOnly = currentProgram != nil ? Array(targets.dropFirst()) : targets
+        guard !upcomingOnly.isEmpty else { return }
+
+        let quality = settings.onlineQuality
+        let qualityTag = playbackEngine.cacheQualityTag
+        var toPrewarm: [HitsProgram] = []
+        for prog in upcomingOnly {
+            let key = "\(prog.id)|\(qualityTag)"
+            if radioPrewarmedKeys.insert(key).inserted {
+                toPrewarm.append(prog)
+            }
+        }
+        if radioPrewarmedKeys.count > 32 {
+            radioPrewarmedKeys = Set(upcomingOnly.map { "\($0.id)|\(qualityTag)" })
+        }
+        guard !toPrewarm.isEmpty else { return }
+
+        let programsToPrewarm = toPrewarm
+        let resolverRef = playbackResolver
+        let cacheRef = audioCache
+        radioPrewarmTask?.cancel()
+        radioPrewarmTask = Task.detached(priority: .utility) { [weak self] in
+            for prog in programsToPrewarm {
+                if Task.isCancelled { return }
+                let trackId = "hits:\(prog.id)"
+                let trackKey = AudioCacheManager.trackCacheKey(trackId: trackId, qualityTag: qualityTag)
+                if cacheRef.cachedEntry(forKey: trackKey) != nil { continue }
+                let lookupTrack = Self.radioResolutionTrack(for: prog, ignoreDirectURL: false)
+                guard let res = await resolverRef.resolve(track: lookupTrack, quality: quality),
+                      !Task.isCancelled,
+                      !res.playbackUrl.lowercased().hasPrefix("applemusic://") else {
+                    continue
+                }
+                if let cov = res.coverUrl, !cov.isEmpty {
+                    await MainActor.run { [weak self] in
+                        self?.recordResolvedOnlineCover(cov, for: trackId)
+                    }
+                }
+                if let streamURL = URL(string: res.playbackUrl) {
+                    _ = await cacheRef.precache(
+                        url: streamURL,
+                        headers: res.headers,
+                        trackKey: trackKey,
+                        expectedDurationMs: prog.durationMs > 0 ? prog.durationMs : (res.durationMs ?? 0),
+                        fileExtension: nil
+                    )
+                }
+            }
         }
     }
 

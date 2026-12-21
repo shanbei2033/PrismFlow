@@ -101,9 +101,409 @@ public func utcDateString(for date: Date) -> String {
     return formatter.string(from: date)
 }
 
+public func beijingDateString(for date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
+    formatter.dateFormat = "yyyy-MM-dd"
+    return formatter.string(from: date)
+}
+
+// MARK: - Cross-Platform `prism-radio-v1` Deterministic PRNG, Catalog Engine & Auto-Skip Policy
+
+/// Bit-exact SplitMix64 PRNG seeded by FNV-1a 64-bit hash of UTF-8 `"{channelId}:{YYYY-MM-DD}"`.
+/// Produces identical sequences across iOS (Swift), Android (Kotlin), and Windows (C#).
+public struct PrismRadioSplitMix64: Sendable {
+    public static let fnv1aOffsetBasis: UInt64 = 0xCBF2_9CE4_8422_2325
+    public static let fnv1aPrime: UInt64 = 0x0000_0100_0000_01B3
+
+    public var state: UInt64
+
+    public init(seed: UInt64) {
+        self.state = seed
+    }
+
+    public static func fnv1a64(_ text: String) -> UInt64 {
+        var hash: UInt64 = fnv1aOffsetBasis
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* fnv1aPrime
+        }
+        return hash
+    }
+
+    public mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+
+    public mutating func nextIndex(upperBound: Int) -> Int {
+        guard upperBound > 1 else { return 0 }
+        return Int(next() % UInt64(upperBound))
+    }
+
+    public mutating func shuffled<T>(_ elements: [T]) -> [T] {
+        guard elements.count > 1 else { return elements }
+        var copy = elements
+        for i in stride(from: copy.count - 1, through: 1, by: -1) {
+            let j = nextIndex(upperBound: i + 1)
+            if i != j {
+                copy.swapAt(i, j)
+            }
+        }
+        return copy
+    }
+}
+
+/// Pure, `Sendable` auto-skip policy preventing infinite loops when offline or providers are blocked.
+public enum PrismRadioSkipPolicy: Sendable {
+    public static let maxConsecutiveSkips: Int = 6
+
+    /// Returns the next candidate program in `programs` after `current` that has not already failed,
+    /// or `nil` once `consecutiveSkips >= maxSkips` or no playable fallback remains.
+    public static func nextPlayableProgram(
+        after current: HitsProgram,
+        in programs: [HitsProgram],
+        failedIds: Set<String>,
+        consecutiveSkips: Int,
+        maxSkips: Int = maxConsecutiveSkips
+    ) -> HitsProgram? {
+        guard consecutiveSkips < maxSkips, programs.count > 1 else { return nil }
+        let startIdx = programs.firstIndex(where: { $0.id == current.id }) ?? 0
+        for offset in 1..<programs.count {
+            let idx = (startIdx + offset) % programs.count
+            let candidate = programs[idx]
+            if candidate.id != current.id,
+               !failedIds.contains(candidate.id),
+               let audio = candidate.audioUrl,
+               !audio.isEmpty {
+                return candidate
+            }
+        }
+        return nil
+    }
+}
+
+/// Pure, zero-network `PRISM-RADIO-V1` 24-hour curated FM schedule generator.
+public final class PrismRadioCatalogEngine: Sendable {
+    public static let shared = PrismRadioCatalogEngine.loadFromBundle()
+    public static let beijingTimeZoneOffsetSeconds: Int = 8 * 3600
+    public static let minProgramDurationMs: Int64 = 180_000
+    public static let artistSpacingWindow: Int = 3
+    private static let dayDurationMs: Int64 = 86_400_000
+
+    public let catalog: PrismRadioCatalog
+    public let loadedFromBundle: Bool
+
+    public init(catalog: PrismRadioCatalog, loadedFromBundle: Bool = false) {
+        self.catalog = catalog
+        self.loadedFromBundle = loadedFromBundle
+    }
+
+    public static func loadFromBundle(bundles: [Bundle]? = nil) -> PrismRadioCatalogEngine {
+        let searchBundles = bundles ?? [Bundle.main, Bundle(for: HitsScheduleRepository.self)]
+        let decoder = JSONDecoder()
+        for bundle in searchBundles {
+            let candidateURLs: [URL] = [
+                bundle.url(forResource: "radio-catalog-v1", withExtension: "json"),
+                bundle.url(forResource: "radio-catalog-v1", withExtension: "json", subdirectory: "Resources"),
+            ].compactMap { $0 }
+            for url in candidateURLs {
+                if let rawData = try? Data(contentsOf: url) {
+                    let cleanData: Data
+                    if rawData.starts(with: [0xEF, 0xBB, 0xBF]) {
+                        cleanData = Data(rawData.dropFirst(3))
+                    } else {
+                        cleanData = rawData
+                    }
+                    if let decoded = try? decoder.decode(PrismRadioCatalog.self, from: cleanData),
+                       !decoded.channels.isEmpty,
+                       !decoded.tracks.isEmpty {
+                        return PrismRadioCatalogEngine(catalog: decoded, loadedFromBundle: true)
+                    }
+                }
+            }
+        }
+        return PrismRadioCatalogEngine(catalog: emergencyFallbackCatalog, loadedFromBundle: false)
+    }
+
+    public var channels: [PrismRadioChannel] {
+        catalog.channels
+    }
+
+    public func canonicalChannelId(_ raw: String?) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty, catalog.channels.contains(where: { $0.id == trimmed }) {
+            return trimmed
+        }
+        if catalog.channels.contains(where: { $0.id == PrismRadioCatalog.defaultChannelId }) {
+            return PrismRadioCatalog.defaultChannelId
+        }
+        return catalog.channels.first?.id ?? PrismRadioCatalog.defaultChannelId
+    }
+
+    public func channel(for id: String) -> PrismRadioChannel {
+        let canonical = canonicalChannelId(id)
+        if let found = catalog.channels.first(where: { $0.id == canonical }) {
+            return found
+        }
+        return Self.emergencyFallbackCatalog.channels[0]
+    }
+
+    public func daypart(at date: Date) -> PrismRadioDaypart {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: Self.beijingTimeZoneOffsetSeconds)!
+        let comps = calendar.dateComponents([.hour, .minute], from: date)
+        let minutes = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        return PrismRadioDaypart.from(beijingMinutesOfDay: minutes)
+    }
+
+    public func daypartLabel(
+        for channelId: String,
+        at date: Date = Date(),
+        language: PrismAppLanguage = PrismL10n.resolvedLanguage
+    ) -> String? {
+        guard channel(for: channelId).usesDayparts else { return nil }
+        return daypart(at: date).localizedLabel(for: language)
+    }
+
+    /// Generates the deterministic 24-hour Beijing (`UTC+8`) schedule for `channelId` on `date`,
+    /// bit-exact with `shared/radio/PRISM-RADIO-V1-SPEC.md` §3 across iOS, Android, and Windows.
+    public func generateSchedule(
+        channelId rawChannelId: String = PrismRadioCatalog.defaultChannelId,
+        date: Date = Date()
+    ) -> HitsSchedule {
+        let dateString = beijingDateString(for: date)
+        return generateSchedule(channelId: rawChannelId, beijingDate: dateString)
+    }
+
+    public func generateSchedule(
+        channelId rawChannelId: String,
+        beijingDate dateString: String
+    ) -> HitsSchedule {
+        let activeChannel = channel(for: rawChannelId)
+        let channelId = activeChannel.id
+        let dayStart = Self.beijingDayStart(forBeijingDate: dateString)
+
+        let channelPool = catalog.tracks.filter { $0.channels.contains(channelId) }
+        let basePool = channelPool.isEmpty ? catalog.tracks : channelPool
+        guard !basePool.isEmpty else {
+            return HitsSchedule(
+                dateString: dateString,
+                programs: [],
+                offAir: [],
+                timeZoneOffsetSeconds: Self.beijingTimeZoneOffsetSeconds
+            )
+        }
+
+        var daypartPools: [String: [PrismRadioCatalogTrack]] = [:]
+        if activeChannel.usesDayparts {
+            for dp in PrismRadioDaypart.allCases {
+                let matching = basePool.filter { $0.dayparts.contains(dp.rawValue) }
+                daypartPools[dp.rawValue] = matching.isEmpty ? basePool : matching
+            }
+        }
+
+        let seed = PrismRadioSplitMix64.fnv1a64("\(channelId):\(dateString)")
+        var rng = PrismRadioSplitMix64(seed: seed)
+        var queues: [String: [PrismRadioCatalogTrack]] = [:]
+        var recentArtists: [String] = []
+        recentArtists.reserveCapacity(Self.artistSpacingWindow + 1)
+        var lastTrackId: String?
+
+        var programs: [HitsProgram] = []
+        programs.reserveCapacity(360)
+        var cursorMs: Int64 = 0
+        var slot = 0
+
+        func normalizedArtist(_ artist: String) -> String {
+            artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+
+        func pickNextTrack(
+            from queue: inout [PrismRadioCatalogTrack],
+            pool: [PrismRadioCatalogTrack]
+        ) -> PrismRadioCatalogTrack {
+            if queue.isEmpty {
+                queue.append(contentsOf: rng.shuffled(pool))
+            }
+
+            func findMatch(windowLen: Int) -> Int? {
+                let start = windowLen > 0 ? max(0, recentArtists.count - windowLen) : recentArtists.count
+                for idx in 0..<queue.count {
+                    let candidate = queue[idx]
+                    if candidate.id == lastTrackId { continue }
+                    let artistKey = normalizedArtist(candidate.artist)
+                    var collision = false
+                    if start < recentArtists.count {
+                        for r in start..<recentArtists.count {
+                            if recentArtists[r] == artistKey {
+                                collision = true
+                                break
+                            }
+                        }
+                    }
+                    if !collision {
+                        return idx
+                    }
+                }
+                return nil
+            }
+
+            var match = findMatch(windowLen: Self.artistSpacingWindow)
+            if match == nil && queue.count < pool.count {
+                queue.append(contentsOf: rng.shuffled(pool))
+                match = findMatch(windowLen: Self.artistSpacingWindow)
+            }
+            if let match {
+                return queue.remove(at: match)
+            }
+            for w in stride(from: Self.artistSpacingWindow - 1, through: 0, by: -1) {
+                if let relaxed = findMatch(windowLen: w) {
+                    return queue.remove(at: relaxed)
+                }
+            }
+            return queue.removeFirst()
+        }
+
+        while cursorMs < Self.dayDurationMs {
+            slot += 1
+            let dp = PrismRadioDaypart.from(beijingMinutesOfDay: Int(cursorMs / 60_000))
+            let poolKey = activeChannel.usesDayparts ? dp.rawValue : "all"
+            let pool = activeChannel.usesDayparts ? (daypartPools[dp.rawValue] ?? basePool) : basePool
+
+            var queue: [PrismRadioCatalogTrack]
+            if let existing = queues[poolKey] {
+                queue = existing
+            } else {
+                queue = rng.shuffled(pool)
+            }
+
+            let track = pickNextTrack(from: &queue, pool: pool)
+            queues[poolKey] = queue
+
+            let durationMs = max(track.durationMs, Self.minProgramDurationMs)
+            let endMs = min(cursorMs + durationMs, Self.dayDurationMs)
+            let start = dayStart.addingTimeInterval(Double(cursorMs) / 1000.0)
+            let end = dayStart.addingTimeInterval(Double(endMs) / 1000.0)
+            let slotString = String(format: "%03d", slot)
+
+            programs.append(
+                HitsProgram(
+                    id: "\(channelId):\(dateString):\(slotString):\(track.id)",
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    provider: "PRISM-FM",
+                    audioUrl: "online://radio/\(channelId)/\(track.id)",
+                    coverUrl: nil,
+                    window: HitsWindow(start: start, end: end),
+                    durationMs: durationMs
+                )
+            )
+
+            recentArtists.append(normalizedArtist(track.artist))
+            if recentArtists.count > Self.artistSpacingWindow {
+                recentArtists.removeFirst()
+            }
+            lastTrackId = track.id
+            cursorMs = endMs
+        }
+
+        return HitsSchedule(
+            dateString: dateString,
+            programs: programs,
+            offAir: [],
+            timeZoneOffsetSeconds: Self.beijingTimeZoneOffsetSeconds
+        )
+    }
+
+    private static func beijingDayStart(forBeijingDate dateString: String) -> Date {
+        let parts = dateString.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return Date() }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: beijingTimeZoneOffsetSeconds)!
+        return calendar.date(from: DateComponents(
+            timeZone: calendar.timeZone,
+            year: parts[0],
+            month: parts[1],
+            day: parts[2],
+            hour: 0,
+            minute: 0,
+            second: 0
+        )) ?? Date()
+    }
+
+    /// Minimal built-in fallback used ONLY if `radio-catalog-v1.json` is unavailable in an isolated test harness.
+    public static let emergencyFallbackCatalog = PrismRadioCatalog(
+        schemaVersion: 1,
+        scheduleAlgorithm: "prism-radio-v1",
+        timezone: "Asia/Shanghai",
+        channels: [
+            PrismRadioChannel(
+                id: "curated-fm",
+                nameZhHans: "精选综合 FM",
+                nameZhHant: "精選綜合 FM",
+                nameEn: "Curated FM",
+                taglineZhHans: "随北京时间变换早午晚与深夜氛围",
+                taglineZhHant: "隨北京時間變換早午晚與深夜氛圍",
+                taglineEn: "Daypart-curated vibes all day long",
+                usesDayparts: true
+            ),
+            PrismRadioChannel(
+                id: "cpop-fm",
+                nameZhHans: "华语金曲 FM",
+                nameZhHant: "華語金曲 FM",
+                nameEn: "Mandopop & Cantopop FM",
+                taglineZhHans: "高口碑耐听华语与港乐经典",
+                taglineZhHant: "高口碑耐聽華語與港樂經典",
+                taglineEn: "Timeless Mandopop & Cantopop classics",
+                usesDayparts: false
+            ),
+            PrismRadioChannel(
+                id: "western-fm",
+                nameZhHans: "欧美流行 FM",
+                nameZhHant: "歐美流行 FM",
+                nameEn: "Global Pop & Classics FM",
+                taglineZhHans: "高辨识度欧美流行与经典热单",
+                taglineZhHant: "高辨識度歐美流行與經典熱單",
+                taglineEn: "Iconic global pop & timeless hits",
+                usesDayparts: false
+            ),
+            PrismRadioChannel(
+                id: "night-citypop-fm",
+                nameZhHans: "深夜微醺 FM",
+                nameZhHant: "深夜微醺 FM",
+                nameEn: "Late Night & CityPop FM",
+                taglineZhHans: "CityPop、日系精选与深夜 R&B 氛围",
+                taglineZhHant: "CityPop、日系精選與深夜 R&B 氛圍",
+                taglineEn: "CityPop, J-Pop gems & late-night R&B",
+                usesDayparts: false
+            ),
+        ],
+        tracks: [
+            PrismRadioCatalogTrack(id: "fallback-eason-ten-years", title: "十年", artist: "陈奕迅", album: "黑白灰", durationMs: 205_000, channels: ["cpop-fm", "curated-fm"], dayparts: ["morning", "afternoon", "evening"]),
+            PrismRadioCatalogTrack(id: "fallback-jay-qingtian", title: "晴天", artist: "周杰伦", album: "叶惠美", durationMs: 269_000, channels: ["cpop-fm", "curated-fm"], dayparts: ["morning", "afternoon"]),
+            PrismRadioCatalogTrack(id: "fallback-faye-hongdou", title: "红豆", artist: "王菲", album: "唱游", durationMs: 255_000, channels: ["cpop-fm", "curated-fm"], dayparts: ["evening", "latenight"]),
+            PrismRadioCatalogTrack(id: "fallback-khalil-love", title: "爱爱爱", artist: "方大同", album: "爱爱爱", durationMs: 213_000, channels: ["cpop-fm", "curated-fm"], dayparts: ["afternoon", "evening", "latenight"]),
+            PrismRadioCatalogTrack(id: "fallback-weeknd-blinding", title: "Blinding Lights", artist: "The Weeknd", album: "After Hours", durationMs: 200_000, channels: ["western-fm", "curated-fm"], dayparts: ["afternoon", "evening"]),
+            PrismRadioCatalogTrack(id: "fallback-daft-getlucky", title: "Get Lucky", artist: "Daft Punk", album: "Random Access Memories", durationMs: 248_000, channels: ["western-fm", "curated-fm"], dayparts: ["morning", "afternoon"]),
+            PrismRadioCatalogTrack(id: "fallback-frank-pinkwhite", title: "Pink + White", artist: "Frank Ocean", album: "Blonde", durationMs: 184_000, channels: ["western-fm", "night-citypop-fm", "curated-fm"], dayparts: ["evening", "latenight"]),
+            PrismRadioCatalogTrack(id: "fallback-mariya-plastic", title: "Plastic Love", artist: "竹内まりや", album: "VARIETY", durationMs: 293_000, channels: ["night-citypop-fm", "curated-fm"], dayparts: ["evening", "latenight"]),
+            PrismRadioCatalogTrack(id: "fallback-utada-firstlove", title: "First Love", artist: "宇多田ヒカル", album: "First Love", durationMs: 258_000, channels: ["night-citypop-fm", "curated-fm"], dayparts: ["morning", "latenight"]),
+            PrismRadioCatalogTrack(id: "fallback-coldplay-yellow", title: "Yellow", artist: "Coldplay", album: "Parachutes", durationMs: 266_000, channels: ["western-fm", "curated-fm"], dayparts: ["morning", "evening"]),
+        ]
+    )
+}
+
 public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked Sendable {
     public static let shared = HitsScheduleRepository()
 
+    public let catalogEngine: PrismRadioCatalogEngine
     private let client: ChinaWeakNetworkClient
     private let cacheFileURL: URL
     private let cacheLock = NSLock()
@@ -112,10 +512,12 @@ public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked 
     public init(
         client: ChinaWeakNetworkClient = .shared,
         storageDirectory: URL? = nil,
-        fetch: (@Sendable (String) async throws -> String)? = nil
+        fetch: (@Sendable (String) async throws -> String)? = nil,
+        catalogEngine: PrismRadioCatalogEngine = .shared
     ) {
         self.client = client
         self.customFetch = fetch
+        self.catalogEngine = catalogEngine
         let base = storageDirectory
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -135,9 +537,26 @@ public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked 
         readCachedSchedule()
     }
 
+    // MARK: - Curated 4-Channel PRISM-RADIO-V1 Schedule (`0ms` Instant Generation)
+
+    public func fetchSchedule(
+        channelId: String,
+        date: Date = Date(),
+        forceRefresh: Bool = false
+    ) async -> HitsSchedule? {
+        _ = forceRefresh
+        return catalogEngine.generateSchedule(channelId: channelId, date: date)
+    }
+
     // MARK: - HitsRadioServiceProtocol
 
     public func fetchSchedule(forceRefresh: Bool = false) async -> HitsSchedule? {
+        if customFetch == nil {
+            return catalogEngine.generateSchedule(
+                channelId: PrismRadioCatalog.defaultChannelId,
+                date: Date()
+            )
+        }
         if !forceRefresh, let cached = readCachedSchedule(), cached.dateString == utcDateString(for: Date()) {
             return cached
         }

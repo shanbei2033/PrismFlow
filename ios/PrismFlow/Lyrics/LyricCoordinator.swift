@@ -97,6 +97,20 @@ public struct LyricSourcePreferences: Equatable, Sendable {
 
 public typealias LyricSourceLookup = @Sendable (OnlineLyricKey) async -> OnlineLyricResult
 
+public struct LyricPickerSearchPlan: Equatable, Sendable {
+    public let queryTitle: String
+    public let queryArtist: String
+    public let isArtistOnly: Bool
+    public let key: OnlineLyricKey
+
+    public init(queryTitle: String, queryArtist: String, isArtistOnly: Bool, key: OnlineLyricKey) {
+        self.queryTitle = queryTitle
+        self.queryArtist = queryArtist
+        self.isArtistOnly = isArtistOnly
+        self.key = key
+    }
+}
+
 public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sendable {
     public static let shared = LyricCoordinator()
 
@@ -364,10 +378,483 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         combined.append(contentsOf: await qqKugouList)
         combined.append(contentsOf: await lrclibList)
 
-        return combined.sorted { lhs, rhs in
-            if lhs.hasWordTiming != rhs.hasWordTiming { return lhs.hasWordTiming && !rhs.hasWordTiming }
-            return lhs.lines.count > rhs.lines.count
+        return Self.dedupeAndRankCandidates(combined, targetDurationMs: track.durationMs, limit: 15)
+    }
+
+    // MARK: - Editable & Artist-Only Online Lyric Picker Search (Translated-Title Rescue)
+
+    /// Builds a deterministic search plan for `LyricPickerSheet`.
+    /// When `artistOnly == true` (or `queryTitle` is empty while `queryArtist` is non-empty),
+    /// produces an artist-focused key (`OnlineLyricKey(title: cleanArtist, artist: cleanArtist)`)
+    /// so translated/romanized songs can be matched directly from the artist's original-language catalog.
+    public static func buildSearchPlan(
+        for track: CatalogTrack,
+        queryTitle: String,
+        queryArtist: String,
+        artistOnly: Bool
+    ) -> LyricPickerSearchPlan? {
+        let cleanTitle = queryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanArtist = queryArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveArtistOnly = artistOnly || (cleanTitle.isEmpty && !cleanArtist.isEmpty)
+
+        if effectiveArtistOnly {
+            guard !cleanArtist.isEmpty else { return nil }
+            let key = OnlineLyricKey(title: cleanArtist, artist: cleanArtist)
+            return LyricPickerSearchPlan(
+                queryTitle: "",
+                queryArtist: cleanArtist,
+                isArtistOnly: true,
+                key: key
+            )
         }
+
+        let effectiveTitle = cleanTitle.isEmpty ? track.title.trimmingCharacters(in: .whitespacesAndNewlines) : cleanTitle
+        guard !effectiveTitle.isEmpty else { return nil }
+
+        let sameAsTrackTitle = OnlineLyricKey.canonical(effectiveTitle) == OnlineLyricKey.canonical(track.title)
+        let albumHint: String? = (sameAsTrackTitle && !track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ? track.album
+            : nil
+        let durationSec: Double? = (sameAsTrackTitle && track.durationMs >= 1_000 && track.durationMs <= 3_600_000)
+            ? Double(track.durationMs) / 1000.0
+            : nil
+        let key = OnlineLyricKey(
+            title: effectiveTitle,
+            artist: cleanArtist.isEmpty ? nil : cleanArtist,
+            album: albumHint,
+            durationSeconds: durationSec
+        )
+        return LyricPickerSearchPlan(
+            queryTitle: effectiveTitle,
+            queryArtist: cleanArtist,
+            isArtistOnly: false,
+            key: key
+        )
+    }
+
+    /// Parses an LRCLIB `/api/search?artist_name=...` JSON array into `OnlineLyricCandidate` items
+    /// with relaxed title-matching so an artist's original Japanese/Korean/English catalog surfaces cleanly.
+    public static func parseLrclibArtistCandidates(
+        data: Data,
+        queryArtist: String,
+        limit: Int = 10
+    ) -> [OnlineLyricCandidate] {
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]], !rows.isEmpty else {
+            return []
+        }
+        let cleanArtist = queryArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normQuery = normalizeTrackTag(cleanArtist)
+
+        var matched: [OnlineLyricCandidate] = []
+        var fallback: [OnlineLyricCandidate] = []
+        for row in rows.prefix(24) {
+            if jsonBool(row["instrumental"]) { continue }
+            let id = jsonInt64(row["id"])
+            let rawTitle = {
+                let tn = jsonString(row["trackName"])
+                return tn.isEmpty ? jsonString(row["name"]) : tn
+            }()
+            let rawArtist = jsonString(row["artistName"])
+            let rawAlbum = jsonString(row["albumName"])
+            guard id > 0, !rawTitle.isEmpty, !rawArtist.isEmpty else { continue }
+
+            let durationSec = jsonDouble(row["duration"]) ?? 0
+            let ceilingMs = durationSec > 0 ? Int64((durationSec + 2.0) * 1000.0) : 3_600_000
+            let synced = (row["syncedLyrics"] as? String) ?? ""
+            let plain = (row["plainLyrics"] as? String) ?? ""
+            guard synced.count <= 96 * 1024, plain.count <= 96 * 1024 else { continue }
+
+            let timedLines = Array(
+                parseLrc(synced)
+                    .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0.startMs <= ceilingMs }
+                    .prefix(2_000)
+            )
+            let plainLines: [String] = timedLines.isEmpty
+                ? Array(
+                    plain.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                        .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                        .prefix(2_000)
+                )
+                : []
+            guard !timedLines.isEmpty || !plainLines.isEmpty else { continue }
+
+            let candidate = OnlineLyricCandidate(
+                id: "lrclib-artist:\(id)",
+                title: rawTitle,
+                artist: rawArtist,
+                album: rawAlbum,
+                durationMs: durationSec > 0 ? Int64(durationSec * 1000.0) : 0,
+                sourceName: "LRCLIB",
+                lines: timedLines,
+                plainLines: plainLines,
+                credit: nil
+            )
+
+            let normArtist = normalizeTrackTag(rawArtist)
+            let artistMatches = cleanArtist.isEmpty
+                || sameArtistEntity(cleanArtist, rawArtist)
+                || (!normQuery.isEmpty && (normArtist.contains(normQuery) || normQuery.contains(normArtist)))
+            if artistMatches {
+                matched.append(candidate)
+            } else {
+                fallback.append(candidate)
+            }
+        }
+
+        let selected = matched.isEmpty ? fallback : matched
+        return Array(selected.prefix(max(1, limit)))
+    }
+
+    /// Deduplicates candidates across lyric sources and ranks them by:
+    /// 1. Duration affinity to `targetDurationMs` (floats original-language match of a translated track to the top!)
+    /// 2. Word-synced > line-synced > plain text
+    /// 3. Non-empty lyric line count
+    public static func dedupeAndRankCandidates(
+        _ candidates: [OnlineLyricCandidate],
+        targetDurationMs: Int64 = 0,
+        limit: Int = 15
+    ) -> [OnlineLyricCandidate] {
+        guard !candidates.isEmpty, limit > 0 else { return [] }
+
+        func qualityRank(_ cand: OnlineLyricCandidate) -> Int {
+            if cand.hasWordTiming { return 3 }
+            if !cand.lines.isEmpty { return 2 }
+            if !cand.plainLines.isEmpty { return 1 }
+            return 0
+        }
+
+        func durationAffinityBucket(_ cand: OnlineLyricCandidate) -> Int {
+            guard targetDurationMs >= 30_000, cand.durationMs >= 30_000 else { return 0 }
+            let delta = abs(cand.durationMs - targetDurationMs)
+            if delta <= 4_000 { return 2 }
+            if delta <= 10_000 { return 1 }
+            return 0
+        }
+
+        var byKey: [String: OnlineLyricCandidate] = [:]
+        var orderedKeys: [String] = []
+        for cand in candidates {
+            guard !cand.lines.isEmpty || !cand.plainLines.isEmpty else { continue }
+            let normTitle = normalizeTrackTag(cand.title)
+            let normArtist = normalizeTrackTag(cand.artist)
+            let dedupeKey = "\(cand.sourceName.lowercased())|\(normTitle.isEmpty ? cand.id : normTitle)|\(normArtist)"
+            if let existing = byKey[dedupeKey] {
+                let newQ = qualityRank(cand)
+                let oldQ = qualityRank(existing)
+                if newQ > oldQ || (newQ == oldQ && cand.lines.count > existing.lines.count) {
+                    byKey[dedupeKey] = cand
+                }
+            } else {
+                byKey[dedupeKey] = cand
+                orderedKeys.append(dedupeKey)
+            }
+        }
+
+        let unique = orderedKeys.compactMap { byKey[$0] }
+        let sorted = unique.sorted { lhs, rhs in
+            let lDur = durationAffinityBucket(lhs)
+            let rDur = durationAffinityBucket(rhs)
+            if lDur != rDur { return lDur > rDur }
+            let lQ = qualityRank(lhs)
+            let rQ = qualityRank(rhs)
+            if lQ != rQ { return lQ > rQ }
+            if lhs.lines.count != rhs.lines.count { return lhs.lines.count > rhs.lines.count }
+            return lhs.plainLines.count > rhs.plainLines.count
+        }
+        return Array(sorted.prefix(limit))
+    }
+
+    public func searchCandidates(
+        for track: CatalogTrack,
+        queryTitle: String,
+        queryArtist: String,
+        artistOnly: Bool
+    ) async -> [OnlineLyricCandidate] {
+        guard OnlineMaterialsPolicy.isEnabled() else { return [] }
+        guard let plan = Self.buildSearchPlan(
+            for: track,
+            queryTitle: queryTitle,
+            queryArtist: queryArtist,
+            artistOnly: artistOnly
+        ) else {
+            return []
+        }
+
+        let prefs = sourcePreferencesProvider()
+        if plan.isArtistOnly {
+            return await searchArtistCatalogCandidates(
+                artist: plan.queryArtist,
+                targetDurationMs: track.durationMs,
+                prefs: prefs
+            )
+        }
+
+        // When user edited title/artist away from original track metadata, avoid stale provider IDs.
+        let sameTitle = OnlineLyricKey.canonical(plan.queryTitle) == OnlineLyricKey.canonical(track.title)
+        let sameArtist = plan.queryArtist.isEmpty
+            || OnlineLyricKey.canonical(plan.queryArtist) == OnlineLyricKey.canonical(track.artist)
+        let queryTrack: CatalogTrack
+        if sameTitle && sameArtist {
+            queryTrack = track
+        } else {
+            queryTrack = CatalogTrack(
+                id: track.id,
+                title: plan.queryTitle,
+                artist: plan.queryArtist,
+                album: "",
+                durationMs: track.durationMs,
+                artworkUri: track.artworkUri,
+                playbackUri: nil,
+                provider: nil,
+                providerTrackId: nil,
+                isLocal: false
+            )
+        }
+
+        var combined = await searchCandidates(for: queryTrack, key: plan.key)
+        if combined.count < 3 && !Task.isCancelled {
+            let keyword = [plan.queryTitle, plan.queryArtist]
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            if !keyword.isEmpty {
+                let relaxed = await searchRelaxedKeywordCandidates(
+                    keyword: keyword,
+                    preferredArtist: plan.queryArtist,
+                    targetDurationMs: track.durationMs,
+                    prefs: prefs
+                )
+                combined.append(contentsOf: relaxed)
+            }
+        }
+        return Self.dedupeAndRankCandidates(combined, targetDurationMs: track.durationMs, limit: 15)
+    }
+
+    private func searchArtistCatalogCandidates(
+        artist: String,
+        targetDurationMs: Int64,
+        prefs: LyricSourcePreferences
+    ) async -> [OnlineLyricCandidate] {
+        async let neCandidates: [OnlineLyricCandidate] = prefs.netEase
+            ? await fetchNetEaseCatalogCandidates(query: artist, preferredArtist: artist, maxFetch: 6)
+            : []
+        async let chinaCandidates: [OnlineLyricCandidate] = prefs.qqPublicLrc
+            ? await fetchChinaPublicCatalogCandidates(query: artist, preferredArtist: artist, maxQQ: 5, maxKugou: 4)
+            : []
+        async let lrclibCandidates: [OnlineLyricCandidate] = prefs.lrclib
+            ? await fetchLrclibArtistCandidates(artist: artist)
+            : []
+
+        var combined: [OnlineLyricCandidate] = []
+        combined.append(contentsOf: await neCandidates)
+        combined.append(contentsOf: await chinaCandidates)
+        combined.append(contentsOf: await lrclibCandidates)
+        return Self.dedupeAndRankCandidates(combined, targetDurationMs: targetDurationMs, limit: 15)
+    }
+
+    private func searchRelaxedKeywordCandidates(
+        keyword: String,
+        preferredArtist: String,
+        targetDurationMs: Int64,
+        prefs: LyricSourcePreferences
+    ) async -> [OnlineLyricCandidate] {
+        async let neCandidates: [OnlineLyricCandidate] = prefs.netEase
+            ? await fetchNetEaseCatalogCandidates(query: keyword, preferredArtist: preferredArtist, maxFetch: 4)
+            : []
+        async let chinaCandidates: [OnlineLyricCandidate] = prefs.qqPublicLrc
+            ? await fetchChinaPublicCatalogCandidates(query: keyword, preferredArtist: preferredArtist, maxQQ: 3, maxKugou: 2)
+            : []
+        async let lrclibCandidates: [OnlineLyricCandidate] = prefs.lrclib
+            ? await fetchLrclibKeywordCandidates(keyword: keyword)
+            : []
+
+        var combined: [OnlineLyricCandidate] = []
+        combined.append(contentsOf: await neCandidates)
+        combined.append(contentsOf: await chinaCandidates)
+        combined.append(contentsOf: await lrclibCandidates)
+        return Self.dedupeAndRankCandidates(combined, targetDurationMs: targetDurationMs, limit: 15)
+    }
+
+    private func filterRelaxedArtistHits(_ hits: [DirectChinaTrack], preferredArtist: String) -> [DirectChinaTrack] {
+        guard !hits.isEmpty else { return [] }
+        let cleanArtist = preferredArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanArtist.isEmpty else { return hits }
+        let normTarget = normalizeTrackTag(cleanArtist)
+        let matching = hits.filter { hit in
+            if sameArtistEntity(cleanArtist, hit.artist) { return true }
+            let normHit = normalizeTrackTag(hit.artist)
+            return !normTarget.isEmpty && (normHit.contains(normTarget) || normTarget.contains(normHit))
+        }
+        // Keep raw provider results when the artist name is romanized/translated (e.g. "Kenshi Yonezu" -> "米津玄師").
+        return matching.isEmpty ? hits : matching
+    }
+
+    private func fetchNetEaseCatalogCandidates(
+        query: String,
+        preferredArtist: String,
+        maxFetch: Int
+    ) async -> [OnlineLyricCandidate] {
+        if Task.isCancelled { return [] }
+        let rawHits = await DirectChinaProviders.shared.search(
+            provider: "netease",
+            query: query,
+            timeout: .directChinaAPI
+        )
+        let hits = Array(filterRelaxedArtistHits(rawHits, preferredArtist: preferredArtist).prefix(maxFetch))
+        guard !hits.isEmpty else { return [] }
+
+        return await withTaskGroup(of: OnlineLyricCandidate?.self) { group in
+            for hit in hits {
+                group.addTask { [netEase = self.netEase] in
+                    if Task.isCancelled { return nil }
+                    let durSec: Double? = hit.durationMs > 0 ? Double(hit.durationMs) / 1000.0 : nil
+                    let key = OnlineLyricKey(
+                        title: hit.title,
+                        artist: hit.artist.isEmpty ? nil : hit.artist,
+                        album: hit.album.isEmpty ? nil : hit.album,
+                        durationSeconds: durSec
+                    )
+                    let result = await netEase.byId(key, providerTrackId: hit.id)
+                    guard case let .found(lines, plainLines, credit) = result,
+                          !lines.isEmpty || !plainLines.isEmpty else {
+                        return nil
+                    }
+                    return OnlineLyricCandidate(
+                        id: "netease:\(hit.id)",
+                        title: hit.title,
+                        artist: hit.artist,
+                        album: hit.album,
+                        durationMs: hit.durationMs,
+                        sourceName: "网易云音乐",
+                        lines: lines,
+                        plainLines: plainLines,
+                        credit: credit
+                    )
+                }
+            }
+            var out: [OnlineLyricCandidate] = []
+            for await item in group {
+                if let item { out.append(item) }
+            }
+            return out
+        }
+    }
+
+    private func fetchChinaPublicCatalogCandidates(
+        query: String,
+        preferredArtist: String,
+        maxQQ: Int,
+        maxKugou: Int
+    ) async -> [OnlineLyricCandidate] {
+        if Task.isCancelled { return [] }
+        async let qqRaw = DirectChinaProviders.shared.search(provider: "qq", query: query, timeout: .directChinaAPI)
+        async let kgRaw = DirectChinaProviders.shared.search(provider: "kugou", query: query, timeout: .directChinaAPI)
+
+        let qqHits = Array(filterRelaxedArtistHits(await qqRaw, preferredArtist: preferredArtist).prefix(maxQQ))
+        let kgHits = Array(filterRelaxedArtistHits(await kgRaw, preferredArtist: preferredArtist).prefix(maxKugou))
+        guard !qqHits.isEmpty || !kgHits.isEmpty else { return [] }
+
+        return await withTaskGroup(of: OnlineLyricCandidate?.self) { group in
+            for hit in qqHits {
+                group.addTask { [chinaPublicLrc = self.chinaPublicLrc] in
+                    if Task.isCancelled { return nil }
+                    let durSec: Double? = hit.durationMs > 0 ? Double(hit.durationMs) / 1000.0 : nil
+                    let key = OnlineLyricKey(
+                        title: hit.title,
+                        artist: hit.artist.isEmpty ? nil : hit.artist,
+                        album: hit.album.isEmpty ? nil : hit.album,
+                        durationSeconds: durSec
+                    )
+                    let result = await chinaPublicLrc.get(key, qqSongMid: hit.id)
+                    guard case let .found(lines, plainLines, credit) = result,
+                          !lines.isEmpty || !plainLines.isEmpty else {
+                        return nil
+                    }
+                    return OnlineLyricCandidate(
+                        id: "qq-lrc:\(hit.id)",
+                        title: hit.title,
+                        artist: hit.artist,
+                        album: hit.album,
+                        durationMs: hit.durationMs,
+                        sourceName: "QQ 音乐 LRC",
+                        lines: lines,
+                        plainLines: plainLines,
+                        credit: credit
+                    )
+                }
+            }
+            for hit in kgHits {
+                group.addTask { [chinaPublicLrc = self.chinaPublicLrc] in
+                    if Task.isCancelled { return nil }
+                    let durSec: Double? = hit.durationMs > 0 ? Double(hit.durationMs) / 1000.0 : nil
+                    let key = OnlineLyricKey(
+                        title: hit.title,
+                        artist: hit.artist.isEmpty ? nil : hit.artist,
+                        album: hit.album.isEmpty ? nil : hit.album,
+                        durationSeconds: durSec
+                    )
+                    let result = await chinaPublicLrc.get(key, qqSongMid: nil)
+                    guard case let .found(lines, plainLines, credit) = result,
+                          !lines.isEmpty || !plainLines.isEmpty else {
+                        return nil
+                    }
+                    return OnlineLyricCandidate(
+                        id: "kugou-lrc:\(hit.id)",
+                        title: hit.title,
+                        artist: hit.artist,
+                        album: hit.album,
+                        durationMs: hit.durationMs,
+                        sourceName: "酷狗 LRC",
+                        lines: lines,
+                        plainLines: plainLines,
+                        credit: credit
+                    )
+                }
+            }
+            var out: [OnlineLyricCandidate] = []
+            for await item in group {
+                if let item { out.append(item) }
+            }
+            return out
+        }
+    }
+
+    private func fetchLrclibArtistCandidates(artist: String) async -> [OnlineLyricCandidate] {
+        if Task.isCancelled { return [] }
+        let client = ChinaWeakNetworkClient.shared
+        if await client.circuitBreaker.isDegraded(host: "lrclib.net") { return [] }
+        guard let url = URL(string: "https://lrclib.net/api/search?artist_name=\(urlEncodeQueryComponent(artist))") else {
+            return []
+        }
+        guard let response = try? await client.get(
+            url: url,
+            headers: ["Accept": "application/json"],
+            timeout: .overseasLyrics,
+            maxBytes: 512 * 1024,
+            maxRetries: 0
+        ), response.status == 200 else {
+            return []
+        }
+        return Self.parseLrclibArtistCandidates(data: response.data, queryArtist: artist, limit: 10)
+    }
+
+    private func fetchLrclibKeywordCandidates(keyword: String) async -> [OnlineLyricCandidate] {
+        if Task.isCancelled { return [] }
+        let client = ChinaWeakNetworkClient.shared
+        if await client.circuitBreaker.isDegraded(host: "lrclib.net") { return [] }
+        guard let url = URL(string: "https://lrclib.net/api/search?q=\(urlEncodeQueryComponent(keyword))") else {
+            return []
+        }
+        guard let response = try? await client.get(
+            url: url,
+            headers: ["Accept": "application/json"],
+            timeout: .overseasLyrics,
+            maxBytes: 512 * 1024,
+            maxRetries: 0
+        ), response.status == 200 else {
+            return []
+        }
+        return Self.parseLrclibArtistCandidates(data: response.data, queryArtist: "", limit: 8)
     }
 
     // MARK: - Concurrent Race with 3.8s Line Grace Window

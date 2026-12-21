@@ -33,6 +33,12 @@ public enum PrismHomeStyle: Sendable {
     public static let trendsHeroCornerRadius: CGFloat = 22
     public static let trendsShowcaseTopPadding: CGFloat = 18
 
+    /// Floating `首页` header geometry + smooth 24pt top-edge feather fade so scrolling cards dissolve softly
+    /// beneath the header instead of getting clipped by a sharp cut, while resting cards stay 100% unobstructed.
+    public static let headerSolidHeight: CGFloat = 54
+    public static let headerFeatherHeight: CGFloat = 24
+    public static var feedTopClearance: CGFloat { headerSolidHeight + headerFeatherHeight }
+
     /// Plan A symmetrical 3-album showcase geometry (Center Hero #1 + Left Wing #2 + Right Wing #3).
     public static let trendsCenterCover = PrismTrendsCoverSlot(
         size: 104,
@@ -126,13 +132,40 @@ public struct HomeView: View {
 
     public var body: some View {
         let _ = appLanguage
-        // Pinned Page Header OUTSIDE ScrollView (exact same rock-solid architecture as LibraryView so
-        // ScrollView + .refreshable + top safe area can NEVER swallow header Search taps!).
-        VStack(spacing: 0) {
-            homeHeader
+        // Floating pinned Page Header OUTSIDE ScrollView backed by a smooth 24pt top-edge feather gradient
+        // so Search taps stay 100% rock-solid while `Top 100 趋势` dissolves gracefully beneath `首页` on scroll.
+        ZStack(alignment: .top) {
             homeFeedScroll
+                .zIndex(0)
+
+            floatingHomeHeader
+                .zIndex(2)
         }
         .background(colors.background)
+    }
+
+    private var floatingHomeHeader: some View {
+        homeHeader
+            .background(alignment: .top) {
+                VStack(spacing: 0) {
+                    Color.clear
+                        .frame(height: PrismHomeStyle.headerSolidHeight)
+                        .background(colors.background, ignoresSafeAreaEdges: .top)
+
+                    LinearGradient(
+                        stops: [
+                            .init(color: colors.background, location: 0.0),
+                            .init(color: colors.background.opacity(0.82), location: 0.30),
+                            .init(color: colors.background.opacity(0.36), location: 0.65),
+                            .init(color: colors.background.opacity(0.0), location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: PrismHomeStyle.headerFeatherHeight)
+                }
+                .allowsHitTesting(false)
+            }
     }
 
     private var homeHeader: some View {
@@ -354,10 +387,11 @@ public struct HomeView: View {
                         }
                     }
             }
-            .padding(.top, 6)
+            .padding(.top, PrismHomeStyle.headerFeatherHeight)
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
-        .contentMargins(.top, 0, for: .scrollContent)
+        .contentMargins(.top, PrismHomeStyle.headerSolidHeight, for: .scrollContent)
+        .contentMargins(.top, PrismHomeStyle.headerSolidHeight, for: .scrollIndicators)
         .refreshable {
             await appActions?.refreshHome(explicitRetry: true)
         }

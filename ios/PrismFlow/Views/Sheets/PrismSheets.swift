@@ -739,50 +739,224 @@ public struct LyricPickerSheet: View {
 
     let track: CatalogTrack
 
+    @State private var titleText: String
+    @State private var artistText: String
     @State private var candidates: [OnlineLyricCandidate] = []
     @State private var isLoading = true
+    @State private var lastSearchWasArtistOnly = false
+    @State private var lastSearchedArtist = ""
+    @State private var hasTriggeredInitialSearch = false
+    @State private var searchTask: Task<Void, Never>?
+
+    public init(track: CatalogTrack) {
+        self.track = track
+        _titleText = State(initialValue: track.title)
+        _artistText = State(initialValue: track.artist)
+    }
+
+    private var trimmedTitle: String {
+        titleText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedArtist: String {
+        artistText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     public var body: some View {
         let _ = appLanguage
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // Compact Editable Search Header + 1-Tap Search by Artist
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "music.note")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .frame(width: 18)
+                            TextField(PrismL10n.tr("歌名（可输入原语言标题）", "Title (or original language title)"), text: $titleText)
+                                .font(.system(size: 14))
+                                .foregroundStyle(colors.onSurface)
+                                .submitLabel(.search)
+                                .onSubmit { triggerSearch(artistOnly: false) }
+                            if !titleText.isEmpty {
+                                Button {
+                                    titleText = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(colors.onSurfaceVariant.opacity(0.65))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(PrismL10n.tr("清空歌名", "Clear title"))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(colors.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(colors.outlineVariant.opacity(0.6), lineWidth: 0.75)
+                        )
+
+                        HStack(spacing: 8) {
+                            Image(systemName: "person")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .frame(width: 18)
+                            TextField(PrismL10n.tr("艺人名称", "Artist name"), text: $artistText)
+                                .font(.system(size: 14))
+                                .foregroundStyle(colors.onSurface)
+                                .submitLabel(.search)
+                                .onSubmit { triggerSearch(artistOnly: trimmedTitle.isEmpty) }
+                            if !artistText.isEmpty {
+                                Button {
+                                    artistText = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(colors.onSurfaceVariant.opacity(0.65))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(PrismL10n.tr("清空艺人", "Clear artist"))
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(colors.surface)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(colors.outlineVariant.opacity(0.6), lineWidth: 0.75)
+                        )
+
+                        HStack(spacing: 8) {
+                            Button {
+                                triggerSearch(artistOnly: false)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(PrismL10n.tr("搜索", "Search"))
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(colors.onPrimary)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(colors.primary)
+                                )
+                            }
+                            .buttonStyle(PrismPressScaleButtonStyle())
+                            .disabled(trimmedTitle.isEmpty && trimmedArtist.isEmpty)
+
+                            Button {
+                                titleText = ""
+                                triggerSearch(artistOnly: true)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "music.mic")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text(PrismL10n.tr("仅搜艺人歌词", "Search by artist"))
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                .foregroundStyle(colors.onPrimaryContainer)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(colors.primaryContainer)
+                                )
+                            }
+                            .buttonStyle(PrismPressScaleButtonStyle())
+                            .disabled(trimmedArtist.isEmpty)
+                        }
+                    }
+                    .padding(12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(colors.surfaceVariant.opacity(0.7))
+                    )
+                    .padding(.horizontal, 16)
+
                     if isLoading {
                         HStack(spacing: 10) {
                             ProgressView()
-                            Text(PrismL10n.tr("正在检索多源歌词候选…", "Searching lyric candidates…"))
-                                .font(.system(size: 14))
-                                .foregroundStyle(colors.onSurfaceVariant)
+                            Text(
+                                lastSearchWasArtistOnly
+                                    ? PrismL10n.tr("正在检索艺人曲库歌词…", "Searching artist catalog lyrics…")
+                                    : PrismL10n.tr("正在检索多源歌词候选…", "Searching lyric candidates…")
+                            )
+                            .font(.system(size: 14))
+                            .foregroundStyle(colors.onSurfaceVariant)
                         }
-                        .padding(20)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 16)
                     } else if candidates.isEmpty {
-                        PrismEmptyStateView(
-                            title: PrismL10n.tr("未找到歌词候选", "No lyric candidates"),
-                            detail: PrismL10n.tr("可以尝试编辑曲目艺人/标题后再搜索。", "Try updating title or artist metadata and search again."),
-                            systemName: "quote.bubble"
-                        )
+                        VStack(spacing: 8) {
+                            PrismEmptyStateView(
+                                title: PrismL10n.tr("未找到歌词候选", "No lyric candidates"),
+                                detail: PrismL10n.tr(
+                                    "翻译歌名搜不到时，点「仅搜艺人歌词」或输入原语言歌名",
+                                    "If a translated title has no match, tap \"Search by artist\" or enter the original title."
+                                ),
+                                systemName: "quote.bubble"
+                            )
+                        }
                     } else {
+                        if lastSearchWasArtistOnly && !lastSearchedArtist.isEmpty {
+                            Text(
+                                PrismL10n.tr(
+                                    "以下为「\(lastSearchedArtist)」的艺人曲库歌词，轻触即可应用",
+                                    "Artist catalog lyrics for \"\(lastSearchedArtist)\" — tap to apply"
+                                )
+                            )
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(colors.onSurfaceVariant)
+                            .padding(.horizontal, 18)
+                        }
+
                         ForEach(candidates) { candidate in
                             Button {
                                 appState.applyLyricCandidate(candidate, for: track)
                                 dismiss()
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
+                                    HStack(alignment: .top, spacing: 8) {
                                         Text(candidate.title)
                                             .font(.system(size: 15, weight: .semibold))
                                             .foregroundStyle(colors.onSurface)
-                                        Spacer()
-                                        Text(candidate.hasWordTiming ? PrismL10n.tr("逐字", "Word") : PrismL10n.tr("同步", "Synced"))
-                                            .font(.system(size: 11, weight: .bold))
-                                            .foregroundStyle(colors.onPrimaryContainer)
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
-                                            .background(Capsule().fill(colors.primaryContainer))
+                                            .multilineTextAlignment(.leading)
+                                        Spacer(minLength: 4)
+                                        Text(
+                                            candidate.hasWordTiming
+                                                ? PrismL10n.tr("逐字", "Word")
+                                                : (!candidate.lines.isEmpty ? PrismL10n.tr("同步", "Synced") : PrismL10n.tr("纯文本", "Plain"))
+                                        )
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(colors.onPrimaryContainer)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(colors.primaryContainer))
                                     }
-                                    Text("\(candidate.artist) · \(candidate.sourceName)")
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(colors.onSurfaceVariant)
+                                    HStack(spacing: 6) {
+                                        Text("\(candidate.artist) · \(candidate.sourceName)")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(colors.onSurfaceVariant)
+                                            .lineLimit(1)
+                                        if candidate.durationMs > 0 {
+                                            Text("· \(prismFormatDuration(candidate.durationMs))")
+                                                .font(.system(size: 11.5, design: .monospaced))
+                                                .foregroundStyle(colors.onSurfaceVariant.opacity(0.85))
+                                        }
+                                    }
                                     if let preview = candidate.lines.first?.text ?? candidate.plainLines.first {
                                         Text(preview)
                                             .font(.system(size: 12))
@@ -813,16 +987,48 @@ public struct LyricPickerSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
-        .task {
-            isLoading = true
-            defer { isLoading = false }
-            let key = OnlineLyricKey.from(
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                durationMs: track.durationMs
-            ) ?? OnlineLyricKey(title: track.title, artist: track.artist.isEmpty ? nil : track.artist)
-            candidates = await appState.lyricsService.searchCandidates(for: track, key: key)
+        .onAppear {
+            guard !hasTriggeredInitialSearch else { return }
+            hasTriggeredInitialSearch = true
+            triggerSearch(artistOnly: false)
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            searchTask = nil
+        }
+    }
+
+    private func triggerSearch(artistOnly: Bool) {
+        searchTask?.cancel()
+        let queryTitle = artistOnly ? "" : trimmedTitle
+        let queryArtist = trimmedArtist
+        let effectiveArtistOnly = artistOnly || (queryTitle.isEmpty && !queryArtist.isEmpty)
+        lastSearchWasArtistOnly = effectiveArtistOnly
+        lastSearchedArtist = queryArtist
+        isLoading = true
+
+        searchTask = Task {
+            let results: [OnlineLyricCandidate]
+            if let coordinator = appState.lyricsService as? LyricCoordinator {
+                results = await coordinator.searchCandidates(
+                    for: track,
+                    queryTitle: queryTitle,
+                    queryArtist: queryArtist,
+                    artistOnly: effectiveArtistOnly
+                )
+            } else if let plan = LyricCoordinator.buildSearchPlan(
+                for: track,
+                queryTitle: queryTitle,
+                queryArtist: queryArtist,
+                artistOnly: effectiveArtistOnly
+            ) {
+                results = await appState.lyricsService.searchCandidates(for: track, key: plan.key)
+            } else {
+                results = []
+            }
+            guard !Task.isCancelled else { return }
+            candidates = results
+            isLoading = false
         }
     }
 }

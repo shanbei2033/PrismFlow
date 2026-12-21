@@ -24,6 +24,9 @@ import io.github.shanbei2033.prismwave.nativeapp.playback.NativePlayback
 import io.github.shanbei2033.prismwave.nativeapp.playback.NativeStation
 import io.github.shanbei2033.prismwave.nativeapp.playback.StationState
 import io.github.shanbei2033.prismwave.nativeapp.hits.HitsStatus
+import io.github.shanbei2033.prismwave.nativeapp.hits.PRISM_RADIO_DEFAULT_CHANNEL_ID
+import io.github.shanbei2033.prismwave.nativeapp.hits.PrismRadioCatalogEngine
+import io.github.shanbei2033.prismwave.nativeapp.hits.PrismRadioDaypart
 import io.github.shanbei2033.prismwave.nativeapp.playback.EqualizerPreset
 import io.github.shanbei2033.prismwave.nativeapp.playback.NativeAudioCache
 import io.github.shanbei2033.prismwave.nativeapp.playback.OnlineMediaResolverBridge
@@ -211,6 +214,10 @@ class MainActivity : ComponentActivity() {
     private var activeLyricTrack: String? = null
     private var localLyricRequest: Job? = null
     private var onlineLyricRequest: Job? = null
+    private var customLyricSearchJob: Job? = null
+    private var lyricCandidateApplyJob: Job? = null
+    private var customLyricSearchTrackId: String? = null
+    private var activeLyricCandidates: List<OnlineLyricCandidate> = emptyList()
     private var localLyricsSettled: Long? = null
     private var autoOnlineAttempt: OnlineLyricKey? = null
     private var previewLyricKey: OnlineLyricKey? = null
@@ -452,6 +459,10 @@ class MainActivity : ComponentActivity() {
                     albumRequest?.cancel()
                     onlineLyricRequest?.cancel()
                     onlineLyricRequest = null
+                    customLyricSearchJob?.cancel()
+                    customLyricSearchJob = null
+                    lyricCandidateApplyJob?.cancel()
+                    lyricCandidateApplyJob = null
                     if (localLyricFallback != null && resolvedOnlineLyricKey == null) {
                         autoOnlineAttempt = null
                         showLocalFallback()
@@ -460,6 +471,10 @@ class MainActivity : ComponentActivity() {
                         autoOnlineAttempt = null
                     ui.update { state -> state.copy(onlineSearch = emptyList(), isSearching = false,
                         home = state.home.copy(loading = false), onlineLyricsLoading = false,
+                        lyricCandidatesLoading = false,
+                        lyricCandidatesError = if (state.lyricCandidatesLoading) {
+                            lyricText("当前处于离线状态，联网后可搜索在线歌词。", "You're offline. Connect to search online lyrics.")
+                        } else state.lyricCandidatesError,
                         lyricAvailability = if (activeLyricTrack != null && state.lyrics.isEmpty() &&
                             state.plainLyrics.isEmpty() &&
                             localLyricsSettled == lyricGeneration.get()) PrismLyricAvailability.Offline else state.lyricAvailability) }
@@ -472,8 +487,17 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch { NativeStation.state.collect(::publishRadio) }
         lifecycleScope.launch {
             playback.state.collect { player ->
-                if (player.connected && radioOpen && NativeStation.state.value.position == null &&
-                    !NativeStation.state.value.error && ui.value.onlineEnabled) NativeStation.controller?.refresh()
+                if (player.connected) {
+                    val savedChannel = prefs.getString("radio-channel-id", PRISM_RADIO_DEFAULT_CHANNEL_ID)
+                        ?.trim()?.takeIf(String::isNotEmpty) ?: PRISM_RADIO_DEFAULT_CHANNEL_ID
+                    val ctrl = NativeStation.controller
+                    if (ctrl != null && ctrl.currentChannelId != savedChannel) {
+                        ctrl.selectChannel(savedChannel)
+                    } else if (radioOpen && NativeStation.state.value.position == null &&
+                        !NativeStation.state.value.error && ui.value.onlineEnabled) {
+                        ctrl?.refresh()
+                    }
+                }
                 val track = player.currentTrack
                 if (track?.id != lastLocalRepairId) {
                     lastLocalRepairId = track?.id
@@ -967,6 +991,29 @@ class MainActivity : ComponentActivity() {
                 durationMs = program.durationMs,
             )
         }
+        val catalogChannels = state.channels.ifEmpty {
+            PrismRadioCatalogEngine.forContext(applicationContext).channels()
+        }
+        val persistedChannelId = prefs.getString("radio-channel-id", PRISM_RADIO_DEFAULT_CHANNEL_ID)
+            ?.trim()?.takeIf(String::isNotEmpty) ?: PRISM_RADIO_DEFAULT_CHANNEL_ID
+        val effectiveChannelId = if (state.channels.isNotEmpty()) state.channelId else persistedChannelId
+        val activeChannel = catalogChannels.firstOrNull { it.id == effectiveChannelId }
+            ?: catalogChannels.firstOrNull()
+        val channelUiList = catalogChannels.map { ch ->
+            PrismRadioChannelUi(
+                id = ch.id,
+                nameZhHans = ch.nameZhHans,
+                nameZhHant = ch.nameZhHant,
+                nameEn = ch.nameEn,
+                taglineZhHans = ch.taglineZhHans,
+                taglineZhHant = ch.taglineZhHant,
+                taglineEn = ch.taglineEn,
+                usesDayparts = ch.usesDayparts,
+            )
+        }
+        val daypartKey = state.daypartKey ?: if (activeChannel?.usesDayparts == true) {
+            PrismRadioDaypart.forInstant(java.time.Instant.now()).key
+        } else null
         ui.update { it.copy(radio = PrismRadioState(
             status = status, title = current?.title,
             subtitle = current?.artist?.takeIf(String::isNotBlank),
@@ -975,6 +1022,15 @@ class MainActivity : ComponentActivity() {
             artworkUri = current?.coverUrl, elapsedMs = position?.elapsedMs ?: 0,
             durationMs = current?.durationMs ?: 0, buffering = state.buffering,
             upcoming = upcomingPrograms,
+            channelId = activeChannel?.id ?: PRISM_RADIO_DEFAULT_CHANNEL_ID,
+            channelNameZhHans = activeChannel?.nameZhHans ?: "精选综合 FM",
+            channelNameZhHant = activeChannel?.nameZhHant ?: "精選綜合 FM",
+            channelNameEn = activeChannel?.nameEn ?: "Curated FM",
+            channelTaglineZhHans = activeChannel?.taglineZhHans ?: "随北京时间变换早午晚与深夜氛围",
+            channelTaglineZhHant = activeChannel?.taglineZhHant ?: "隨北京時間變換早午晚與深夜氛圍",
+            channelTaglineEn = activeChannel?.taglineEn ?: "Daypart-curated vibes all day long",
+            daypartKey = daypartKey,
+            channels = channelUiList,
         )) }
     }
 
@@ -987,6 +1043,14 @@ class MainActivity : ComponentActivity() {
                     if (action == PrismAction.RadioRefresh) controller?.refresh()
                     else controller?.ensureSchedule()
                 }
+                publishRadio(NativeStation.state.value)
+            }
+            is PrismAction.SelectRadioChannel -> {
+                radioOpen = true
+                val normalized = PrismRadioCatalogEngine.forContext(applicationContext)
+                    .channelOrDefault(action.channelId).id
+                prefs.edit().putString("radio-channel-id", normalized).apply()
+                controller?.selectChannel(normalized)
                 publishRadio(NativeStation.state.value)
             }
             PrismAction.RadioStart -> {
@@ -1693,7 +1757,13 @@ class MainActivity : ComponentActivity() {
                     ui.value.lyricAvailability == PrismLyricAvailability.Retryable) autoOnlineAttempt = null
                 requestOnlineLyricsForCurrent()
             }
-            PrismAction.SearchLyrics -> confirmOnlineLyricLookup()
+            PrismAction.SearchLyrics -> openOnlineLyricPicker()
+            is PrismAction.SearchLyricsCustom -> searchOnlineLyricCandidates(
+                title = action.title,
+                artist = action.artist,
+                artistOnly = action.artistOnly,
+            )
+            is PrismAction.SelectLyricCandidate -> applySelectedLyricCandidate(action.candidateId)
             PrismAction.RefreshHome -> refreshHome(explicitlyRetried = true)
             PrismAction.RefreshRecommendations -> {
                 publishRecommendations(advance = true)
@@ -2047,7 +2117,7 @@ class MainActivity : ComponentActivity() {
                 restartAfterSourceChange()
             }
             PrismAction.RadioOpen, PrismAction.RadioPreview, PrismAction.RadioRefresh, PrismAction.RadioStart, PrismAction.RadioStop,
-            PrismAction.RadioRetry -> handleRadio(action)
+            PrismAction.RadioRetry, is PrismAction.SelectRadioChannel -> handleRadio(action)
         }
     }
 
@@ -2655,6 +2725,12 @@ class MainActivity : ComponentActivity() {
         localLyricRequest?.cancel()
         onlineLyricRequest?.cancel()
         onlineLyricRequest = null
+        customLyricSearchJob?.cancel()
+        customLyricSearchJob = null
+        lyricCandidateApplyJob?.cancel()
+        lyricCandidateApplyJob = null
+        customLyricSearchTrackId = null
+        activeLyricCandidates = emptyList()
         localLyricsSettled = null
         explicitOnlineAttempt = null
         autoOnlineAttempt = null
@@ -2688,6 +2764,9 @@ class MainActivity : ComponentActivity() {
             it.copy(lyrics = lines, plainLyrics = plain, lyricCredit = null,
                 lyricOffsetMs = id?.let { value -> lyricsPrefs.getLong("offset:$value", 0) } ?: 0,
                 onlineLyricsLoading = false,
+                lyricCandidates = emptyList(),
+                lyricCandidatesLoading = false,
+                lyricCandidatesError = null,
                 lyricAvailability = if (id == null || lines.isNotEmpty() || plain.isNotEmpty())
                     PrismLyricAvailability.Idle else PrismLyricAvailability.CheckingLocal)
         }
@@ -2748,18 +2827,218 @@ class MainActivity : ComponentActivity() {
         return PrismLocalization.translate(zh, en, resolved)
     }
 
-    private fun confirmOnlineLyricLookup() {
+    private fun openOnlineLyricPicker() {
         val id = activeLyricTrack ?: return notice(lyricText("请先打开一首歌曲。", "Open a song first."))
-        if (selectedLocalLyrics) return notice(lyricText("正在使用本地歌词，不会被在线结果覆盖。",
-            "Local lyrics are in use and won't be replaced by online results."))
+        if (!ui.value.onlineEnabled) {
+            return notice(lyricText("当前处于离线状态，联网后可搜索在线歌词。", "You're offline. Connect to search online lyrics."))
+        }
+        val current = ui.value.current?.takeIf { it.id == id }
+        val track = lookup(id)
+        val initialTitle = current?.title ?: track?.title.orEmpty()
+        val initialArtist = current?.artist ?: track?.artist?.let(::usefulTag).orEmpty()
+        customLyricSearchTrackId = id
+        panels.show { dismiss ->
+            val liveState = ui.collectAsStateWithLifecycle().value
+            PrismOnlineLyricPicker(
+                initialTitle = initialTitle,
+                initialArtist = initialArtist,
+                candidates = liveState.lyricCandidates,
+                loading = liveState.lyricCandidatesLoading,
+                error = liveState.lyricCandidatesError,
+                onSearch = { title, artist, artistOnly ->
+                    handle(PrismAction.SearchLyricsCustom(title = title, artist = artist, artistOnly = artistOnly))
+                },
+                onSelect = { candidate ->
+                    handle(PrismAction.SelectLyricCandidate(candidate.id))
+                },
+                dismiss = {
+                    customLyricSearchJob?.cancel()
+                    customLyricSearchJob = null
+                    ui.update { it.copy(lyricCandidatesLoading = false) }
+                    dismiss()
+                },
+            )
+        }
+        searchOnlineLyricCandidates(title = initialTitle, artist = initialArtist, artistOnly = false)
+    }
+
+    private fun searchOnlineLyricCandidates(title: String, artist: String, artistOnly: Boolean) {
+        val id = activeLyricTrack ?: return notice(lyricText("请先打开一首歌曲。", "Open a song first."))
+        if (!ui.value.onlineEnabled) {
+            ui.update {
+                it.copy(
+                    lyricCandidatesLoading = false,
+                    lyricCandidatesError = lyricText("当前处于离线状态，联网后可搜索在线歌词。", "You're offline. Connect to search online lyrics."),
+                )
+            }
+            return
+        }
+        val effectiveArtistOnly = artistOnly || (title.isBlank() && artist.isNotBlank())
+        val trimmedTitle = if (effectiveArtistOnly) "" else title.trim()
+        val trimmedArtist = artist.trim()
+        if (trimmedTitle.isEmpty() && trimmedArtist.isEmpty()) {
+            ui.update {
+                it.copy(
+                    lyricCandidates = emptyList(),
+                    lyricCandidatesLoading = false,
+                    lyricCandidatesError = lyricText("请输入歌名或艺人名称。", "Enter a track title or artist name."),
+                )
+            }
+            return
+        }
+        customLyricSearchJob?.cancel()
+        customLyricSearchTrackId = id
+        activeLyricCandidates = emptyList()
+        ui.update {
+            it.copy(
+                lyricCandidates = emptyList(),
+                lyricCandidatesLoading = true,
+                lyricCandidatesError = null,
+            )
+        }
+        val netEase = if (isLyricSourceEnabled(PrismLyricSourceIds.NETEASE)) DesktopNetEaseLyrics.shared else null
+        val qq = if (isLyricSourceEnabled(PrismLyricSourceIds.QQ)) PublicQqLrcLyrics.shared else null
+        val kugou = if (isLyricSourceEnabled(PrismLyricSourceIds.KUGOU)) PublicKugouLrcLyrics.shared else null
+        val lrclib = if (isLyricSourceEnabled(PrismLyricSourceIds.LRCLIB)) OfficialOnlineLyrics.shared else null
         val generation = lyricGeneration.get()
-        val fetch = {
-            if (activeLyricTrack == id && lyricGeneration.get() == generation) {
-                explicitOnlineAttempt = generation
-                requestOnlineLyricsForCurrent()
+        customLyricSearchJob = lifecycleScope.launch {
+            val found = try {
+                withContext(Dispatchers.Default) {
+                    OnlineLyricSources.searchCustomCandidates(
+                        title = trimmedTitle,
+                        artist = trimmedArtist,
+                        artistOnly = effectiveArtistOnly,
+                        netEase = netEase,
+                        qqPublicLrc = qq,
+                        kugouPublicLrc = kugou,
+                        lrclib = lrclib,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (activeLyricTrack != id || lyricGeneration.get() != generation) return@launch
+            activeLyricCandidates = found
+            val projected = found.map { cand ->
+                PrismLyricCandidateUi(
+                    id = cand.id,
+                    title = cand.title,
+                    artist = cand.artist,
+                    album = cand.album,
+                    source = cand.source,
+                    durationMs = cand.durationMs,
+                    hasWordTiming = cand.hasWordTiming,
+                    synced = cand.synced,
+                    previewLine = cand.previewLine,
+                )
+            }
+            ui.update {
+                it.copy(
+                    lyricCandidates = projected,
+                    lyricCandidatesLoading = false,
+                    lyricCandidatesError = null,
+                )
             }
         }
-        fetch()
+    }
+
+    private fun applySelectedLyricCandidate(candidateId: String) {
+        val id = activeLyricTrack ?: return
+        if (customLyricSearchTrackId != null && customLyricSearchTrackId != id) return
+        val candidate = activeLyricCandidates.firstOrNull { it.id == candidateId } ?: return
+        val generation = lyricGeneration.get()
+        val previousAvailability = ui.value.lyricAvailability
+        lyricCandidateApplyJob?.cancel()
+        onlineLyricRequest?.cancel()
+        onlineLyricRequest = null
+        ui.update { it.copy(onlineLyricsLoading = true, lyricAvailability = PrismLyricAvailability.Searching) }
+        fun restoreAvailability(issue: OnlineLyricIssue? = null): PrismLyricAvailability {
+            val snapshotState = ui.value
+            if (snapshotState.lyrics.isNotEmpty() || snapshotState.plainLyrics.isNotEmpty()) {
+                return PrismLyricAvailability.Idle
+            }
+            if (issue != null) {
+                return when {
+                    issue == OnlineLyricIssue.ACCESS_DENIED -> PrismLyricAvailability.PermissionDenied
+                    issue == OnlineLyricIssue.THROTTLED -> PrismLyricAvailability.RateLimited
+                    issue == OnlineLyricIssue.INVALID_RESPONSE -> PrismLyricAvailability.ParseFailure
+                    issue == OnlineLyricIssue.AMBIGUOUS || issue == OnlineLyricIssue.MISMATCH ->
+                        PrismLyricAvailability.Ambiguous
+                    issue.definitive && !localLyricsUncertain -> PrismLyricAvailability.NotFound
+                    else -> PrismLyricAvailability.Retryable
+                }
+            }
+            return if (previousAvailability == PrismLyricAvailability.Searching) {
+                PrismLyricAvailability.NotFound
+            } else {
+                previousAvailability
+            }
+        }
+        lyricCandidateApplyJob = lifecycleScope.launch {
+            val resolved: OnlineLyricResult = if (candidate.lines.isNotEmpty() || candidate.plainLines.isNotEmpty()) {
+                OnlineLyricResult.Found(candidate.lines, candidate.plainLines, candidate.credit)
+            } else {
+                val fetcher = candidate.fetchLyrics
+                if (fetcher == null) {
+                    OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
+                } else {
+                    try {
+                        withContext(Dispatchers.Default) { fetcher() }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        OnlineLyricResult.Unavailable(OnlineLyricIssue.NETWORK)
+                    }
+                }
+            }
+            if (activeLyricTrack != id || lyricGeneration.get() != generation) return@launch
+            when (resolved) {
+                is OnlineLyricResult.Found -> {
+                    if (resolved.lines.isEmpty() && resolved.plainLines.isEmpty()) {
+                        ui.update {
+                            it.copy(
+                                onlineLyricsLoading = false,
+                                lyricAvailability = restoreAvailability(OnlineLyricIssue.NOT_FOUND),
+                            )
+                        }
+                        notice(lyricText("该候选没有可用歌词，请尝试另一项。", "This candidate has no usable lyrics. Try another one."))
+                        return@launch
+                    }
+                    selectedLocalLyrics = true
+                    previewLyricKey = null
+                    resolvedOnlineLyricKey = null
+                    persistLyrics(id, LocalLyricText(resolved.lines, resolved.plainLines))
+                    ui.update {
+                        it.copy(
+                            lyrics = resolved.lines.map { line -> line.toUiLyric() },
+                            plainLyrics = resolved.plainLines,
+                            lyricCredit = resolved.credit?.let { credit ->
+                                PrismLyricCredit(credit.sourceUrl, credit.contributor, credit.contributorUrl, credit.sourceName)
+                            },
+                            onlineLyricsLoading = false,
+                            lyricAvailability = PrismLyricAvailability.Idle,
+                        )
+                    }
+                    notice(lyricText("已应用歌词：${candidate.title}", "Applied lyrics: ${candidate.title}"))
+                }
+                is OnlineLyricResult.Unavailable -> {
+                    ui.update {
+                        it.copy(
+                            onlineLyricsLoading = false,
+                            lyricAvailability = restoreAvailability(resolved.issue),
+                        )
+                    }
+                    val msg = when (resolved.issue) {
+                        OnlineLyricIssue.INSTRUMENTAL -> lyricText("该曲目为纯音乐，无歌词。", "This track is instrumental.")
+                        OnlineLyricIssue.NOT_FOUND -> lyricText("该候选暂无歌词，请尝试其他候选。", "No lyrics found for this candidate. Try another.")
+                        else -> lyricText("获取该候选歌词失败，请重试或换一项。", "Couldn't load this lyric candidate. Try another.")
+                    }
+                    notice(msg)
+                }
+            }
+        }
     }
 
     private fun restartAfterSourceChange() {

@@ -625,7 +625,7 @@ internal fun AbstractCover(modifier: Modifier, variant: Int = 0) {
 internal enum class Glyph {
     Home, Search, Music, List, More, Play, Pause, Next, Prev, Back, Close, Heart, HeartFill,
     Sequential, Shuffle, Repeat, RepeatOne, Folder, Download, Settings, Arrow, Radio, Refresh, Add, Check,
-    Album, Artist, Lyrics, Expand, Trash, Device, Offline, RadioRefresh, Equalizer, QrCode, Cloud
+    Album, Artist, Lyrics, Expand, Trash, Device, Offline, RadioRefresh, Equalizer, QrCode, Cloud, Language
 }
 
 @Composable
@@ -731,6 +731,20 @@ internal fun PrismGlyph(glyph: Glyph, modifier: Modifier, color: Color) {
                     close()
                 }
                 drawPath(cloud, color, style = stroke)
+            }
+            Glyph.Language -> {
+                dot(12, 12, 9)
+                lines(3 to 12, 21 to 12)
+                val leftArc = Path().apply {
+                    moveTo(12f * u, 3f * v)
+                    cubicTo(8.2f * u, 6.4f * v, 8.2f * u, 17.6f * v, 12f * u, 21f * v)
+                }
+                val rightArc = Path().apply {
+                    moveTo(12f * u, 3f * v)
+                    cubicTo(15.8f * u, 6.4f * v, 15.8f * u, 17.6f * v, 12f * u, 21f * v)
+                }
+                drawPath(leftArc, color, style = stroke)
+                drawPath(rightArc, color, style = stroke)
             }
         }
     }

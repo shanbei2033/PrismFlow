@@ -7,6 +7,18 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Immutable
+data class PrismRadioChannelUi(
+    val id: String,
+    val nameZhHans: String,
+    val nameZhHant: String,
+    val nameEn: String,
+    val taglineZhHans: String = "",
+    val taglineZhHant: String = "",
+    val taglineEn: String = "",
+    val usesDayparts: Boolean = false,
+)
+
+@Immutable
 data class PrismRadioUpcomingProgram(
     val id: String,
     val title: String,
@@ -31,6 +43,15 @@ data class PrismRadioState(
     val durationMs: Long = 0L,
     val buffering: Boolean = false,
     val upcoming: List<PrismRadioUpcomingProgram> = emptyList(),
+    val channelId: String = "curated-fm",
+    val channelNameZhHans: String = "精选综合 FM",
+    val channelNameZhHant: String = "精選綜合 FM",
+    val channelNameEn: String = "Curated FM",
+    val channelTaglineZhHans: String = "随北京时间变换早午晚与深夜氛围",
+    val channelTaglineZhHant: String = "隨北京時間變換早午晚與深夜氛圍",
+    val channelTaglineEn: String = "Daypart-curated vibes all day long",
+    val daypartKey: String? = null,
+    val channels: List<PrismRadioChannelUi> = emptyList(),
 )
 
 private val RadioBroadcastTimeFormatter: DateTimeFormatter =
