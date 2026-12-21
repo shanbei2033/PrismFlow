@@ -789,7 +789,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                             let resumePos = self.progress.positionMs
                             Task.detached(priority: .userInitiated) { [weak self] in
                                 let sniffed = Self.resolveFormatCorrectedURL(for: localURL)
-                                await MainActor.run {
+                                await MainActor.run { [weak self] in
                                     guard let self, self.currentLoadToken == loadToken else { return }
                                     if let fromExt = sniffed.correctedFrom, let toExt = sniffed.correctedTo, sniffed.url != localURL {
                                         self.diagnostics?.recordMessage(category: "Playback", message: "FormatFix ext=\(fromExt) -> \(toExt)")

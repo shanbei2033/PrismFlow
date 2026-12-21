@@ -803,7 +803,7 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: - Playback & Online Stream Resolution (Full Virtual online:// Up Next Queues!)
 
-    private static func isDirectlyPlayableURI(_ uri: String?) -> Bool {
+    private nonisolated static func isDirectlyPlayableURI(_ uri: String?) -> Bool {
         guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return false
         }
