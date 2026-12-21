@@ -163,9 +163,10 @@ public struct WordLyricView: View {
                         Text(PrismL10n.tr("正在匹配逐字歌词…", "Looking for word timing…"))
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.white)
+                            .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.black.opacity(0.45)))
+                            .background(Capsule().fill(Color.white.opacity(0.18)))
                             .padding(.top, 8)
                     }
                 }
@@ -223,7 +224,7 @@ public struct WordLyricView: View {
                     .font(.system(size: fontSize, weight: .bold))
                     .foregroundStyle(lineColor)
                     .lineSpacing(6)
-                    .shadow(color: Color.black.opacity(emphasize ? 0.42 : 0.24), radius: emphasize ? 3.5 : 2, x: 0, y: 1.5)
+                    .shadow(color: Color.black.opacity(emphasize ? 0.50 : 0.34), radius: emphasize ? 4 : 2.5, x: 0, y: 1.5)
             }
 
             if let translation = line.translation, !translation.isEmpty {
@@ -231,7 +232,7 @@ public struct WordLyricView: View {
                     .font(.system(size: translationSize, weight: .medium))
                     .foregroundStyle(lineColor.opacity(PrismFullPlayContrast.translationAlphaFactor))
                     .lineSpacing(4)
-                    .shadow(color: Color.black.opacity(0.24), radius: 2, x: 0, y: 1)
+                    .shadow(color: Color.black.opacity(0.34), radius: 2.5, x: 0, y: 1)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -260,7 +261,8 @@ public struct WordLyricView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text(PrismL10n.tr("纯文本歌词", "Plain-text lyrics"))
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.72))
+                    .foregroundStyle(Color.white.opacity(0.80))
+                    .shadow(color: Color.black.opacity(0.34), radius: 2, x: 0, y: 1)
                     .padding(.bottom, 4)
 
                 ForEach(Array(appState.plainLyrics.enumerated()), id: \.offset) { _, line in
@@ -268,6 +270,7 @@ public struct WordLyricView: View {
                         .font(.system(size: fontSize, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineSpacing(6)
+                        .shadow(color: Color.black.opacity(0.42), radius: 3, x: 0, y: 1.5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .onTapGesture(perform: onOpenTools)
                 }
@@ -369,6 +372,7 @@ public struct WordLyricView: View {
                 foregroundOverride: .white,
                 action: action
             )
+            .shadow(color: Color.black.opacity(0.36), radius: 3, x: 0, y: 1.5)
             Spacer()
         }
         .contentShape(Rectangle())
@@ -380,12 +384,14 @@ public struct WordLyricView: View {
             if let url = URL(string: credit.sourceUrl) {
                 Link(PrismL10n.tr("歌词来自 ", "Lyrics from ") + credit.sourceName, destination: url)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.80))
+                    .foregroundStyle(Color.white.opacity(0.86))
+                    .shadow(color: Color.black.opacity(0.34), radius: 2, x: 0, y: 1)
             }
             if !credit.contributor.isEmpty, let url = URL(string: credit.contributorUrl) {
                 Link(PrismL10n.tr("提交者：", "Submitted by: ") + credit.contributor, destination: url)
                     .font(.system(size: 12))
-                    .foregroundStyle(Color.white.opacity(0.70))
+                    .foregroundStyle(Color.white.opacity(0.78))
+                    .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
             }
         }
         .padding(.top, 14)
@@ -488,13 +494,13 @@ private struct WordKaraokeLineView: View {
                 Text(attributedLine(at: clockMs(at: timeline.date)))
                     .font(.system(size: fontSize, weight: .bold))
                     .lineSpacing(6)
-                    .shadow(color: Color.black.opacity(0.42), radius: 3.5, x: 0, y: 1.5)
+                    .shadow(color: Color.black.opacity(0.50), radius: 4, x: 0, y: 1.5)
             }
         } else {
             Text(attributedLine(at: anchorPositionMs - lyricOffsetMs))
                 .font(.system(size: fontSize, weight: .bold))
                 .lineSpacing(6)
-                .shadow(color: Color.black.opacity(0.42), radius: 3.5, x: 0, y: 1.5)
+                .shadow(color: Color.black.opacity(0.50), radius: 4, x: 0, y: 1.5)
         }
     }
 }

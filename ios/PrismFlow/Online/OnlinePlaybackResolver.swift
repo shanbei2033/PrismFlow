@@ -43,6 +43,7 @@ public func normalizeOnlineProvider(_ value: String?) -> String {
     case "joox": return "joox"
     case "百度", "baidu", "taihe": return "taihe"
     case "audius": return "audius"
+    case "apple_music", "applemusic", "apple music", "itunes": return AppleMusicProviderID
     case "online", "editorial", "resolve", "virtual", "unknown", "hits", "search": return "online"
     case let other? where !other.isEmpty: return other
     default: return "online"
@@ -184,6 +185,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
     private let client: ChinaWeakNetworkClient
     private let gdStudio: GDStudioClient
     private let directProviders: DirectChinaProviders
+    private let appleMusicCatalog: AppleMusicCatalogService
     private let sourcesStore: MusicSourcesStoreProtocol
     private let priority: SourcePriorityRanker
     private let localLibraryProvider: (@Sendable () -> [CatalogTrack])?
@@ -193,6 +195,8 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
     private let probeDelegate: NoRedirectProbeDelegate
 
     private let lock = NSLock()
+    private var _appleMusicFallbackEnabledProvider: @Sendable () -> Bool = { false }
+    private var _appleMusicStorefrontProvider: @Sendable () -> String = { "cn" }
     private var resolutionCache: [String: (resolution: OnlinePlaybackResolution, expiresAtMs: Int64)] = [:]
     private var cacheEpoch: Int = 0
     private var inFlightPrefetchKeys: Set<String> = []
@@ -204,6 +208,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         client: ChinaWeakNetworkClient = .shared,
         gdStudio: GDStudioClient = .shared,
         directProviders: DirectChinaProviders = .shared,
+        appleMusicCatalog: AppleMusicCatalogService = .shared,
         sourcesStore: MusicSourcesStoreProtocol = MusicSourcesStore(),
         priority: SourcePriorityRanker = SourcePriorityRanker(),
         localLibraryProvider: (@Sendable () -> [CatalogTrack])? = nil,
@@ -215,6 +220,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         self.client = client
         self.gdStudio = gdStudio
         self.directProviders = directProviders
+        self.appleMusicCatalog = appleMusicCatalog
         self.sourcesStore = sourcesStore
         self.priority = priority
         self.localLibraryProvider = localLibraryProvider
@@ -251,6 +257,29 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         if shouldCancelCoalesced {
             resolutionCoalescer.cancelAll()
         }
+    }
+
+    public func setAppleMusicFallbackEnabledProvider(_ provider: @escaping @Sendable () -> Bool) {
+        lock.withLock {
+            _appleMusicFallbackEnabledProvider = provider
+        }
+        invalidateCache()
+    }
+
+    public func setAppleMusicStorefrontProvider(_ provider: @escaping @Sendable () -> String) {
+        lock.withLock {
+            _appleMusicStorefrontProvider = provider
+        }
+    }
+
+    public func isAppleMusicFallbackEnabled() -> Bool {
+        let provider: @Sendable () -> Bool = lock.withLock { _appleMusicFallbackEnabledProvider }
+        return provider()
+    }
+
+    private func currentAppleMusicStorefront() -> String {
+        let provider: @Sendable () -> String = lock.withLock { _appleMusicStorefrontProvider }
+        return provider()
     }
 
     // MARK: - Slow Overseas Media Detection & Radio Resolution Helpers
@@ -312,7 +341,8 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         ignoreDirectURL: Bool = false
     ) async -> OnlinePlaybackResolution? {
         let track = Self.radioCatalogTrack(for: program, ignoreDirectURL: ignoreDirectURL)
-        guard let res = await resolve(track: track, quality: quality) else { return nil }
+        guard let res = await resolve(track: track, quality: quality),
+              !res.playbackUrl.lowercased().hasPrefix("applemusic://") else { return nil }
         return OnlinePlaybackResolution(
             playbackUrl: res.playbackUrl,
             provider: res.provider,
@@ -365,6 +395,20 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         if let direct = track.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines),
            let url = URL(string: direct) {
             let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "applemusic" {
+                guard !track.id.hasPrefix("hits:"),
+                      direct.range(of: #"^applemusic://track/[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil else {
+                    return nil
+                }
+                return OnlinePlaybackResolution(
+                    playbackUrl: direct,
+                    provider: AppleMusicProviderID,
+                    headers: [:],
+                    coverUrl: track.artworkUri,
+                    durationMs: track.durationMs > 0 ? track.durationMs : nil,
+                    candidateKey: "apple_music:\(track.providerTrackId ?? track.id)"
+                )
+            }
             if scheme == "file" {
                 return OnlinePlaybackResolution(
                     playbackUrl: direct,
@@ -414,9 +458,9 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                 if let hit = self.cachedResolution(for: cacheKey) {
                     return hit
                 }
-                let fresh: OnlinePlaybackResolution?
+                let primary: OnlinePlaybackResolution?
                 if let overseasCand {
-                    fresh = await self.resolveWithOverseasFallbackRace(
+                    primary = await self.resolveWithOverseasFallbackRace(
                         track: track,
                         chinaProvider: effectiveProvider,
                         chinaTrackId: effectiveTrackId,
@@ -426,12 +470,24 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                         quality: quality
                     )
                 } else {
-                    fresh = await self.resolveOnline(
+                    primary = await self.resolveOnline(
                         track: track,
                         provider: effectiveProvider,
                         trackId: effectiveTrackId,
                         quality: quality
                     )
+                }
+                let fresh: OnlinePlaybackResolution?
+                if let primary {
+                    fresh = primary
+                } else if let localHit = self.resolveFromLocalLibrary(matching: track) {
+                    // Prefer local AVPlayer + 10-band EQ copy over Apple Music DRM fallback when available.
+                    return localHit
+                } else if !track.id.hasPrefix("hits:") && self.isAppleMusicFallbackEnabled() {
+                    // Optional Apple Music catalog fallback (strictly excluded for live HITS Radio `hits:` tracks!).
+                    fresh = await self.resolveViaAppleMusicCatalogFallback(track: track)
+                } else {
+                    fresh = nil
                 }
                 guard let fresh else { return nil }
                 self.storeResolution(fresh, for: cacheKey, expectedEpoch: epochAtStart)
@@ -545,7 +601,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         for track in eligible {
             if let direct = track.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
                !Self.isSlowOverseasMediaURL(direct),
-               (direct.hasPrefix("https://") || direct.hasPrefix("http://") || direct.hasPrefix("file://")) {
+               (direct.hasPrefix("https://") || direct.hasPrefix("http://") || direct.hasPrefix("file://") || direct.hasPrefix("applemusic://")) {
                 continue
             }
             let cacheKey = Self.resolutionCacheKey(for: track, quality: quality)
@@ -1873,10 +1929,52 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         lock.withLock { cacheEpoch }
     }
 
+    private func resolveViaAppleMusicCatalogFallback(track: CatalogTrack) async -> OnlinePlaybackResolution? {
+        guard !Task.isCancelled, !track.id.hasPrefix("hits:"), isAppleMusicFallbackEnabled() else { return nil }
+        // 0ms fast path when track already carries a verified numeric Apple Music storeId.
+        if normalizeOnlineProvider(track.provider) == AppleMusicProviderID,
+           let pid = track.providerTrackId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           pid.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil {
+            return OnlinePlaybackResolution(
+                playbackUrl: PlaybackTrack.appleMusicURI(storeId: pid),
+                provider: AppleMusicProviderID,
+                headers: [:],
+                coverUrl: track.artworkUri,
+                durationMs: track.durationMs > 0 ? track.durationMs : nil,
+                candidateKey: "apple_music:\(pid)"
+            )
+        }
+        let storefront = currentAppleMusicStorefront()
+        guard let identity = await appleMusicCatalog.resolveIdentity(
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            durationMs: track.durationMs,
+            preferredStorefront: storefront
+        ),
+        let storeId = identity.primaryStoreId,
+        !storeId.isEmpty else {
+            return nil
+        }
+        return OnlinePlaybackResolution(
+            playbackUrl: PlaybackTrack.appleMusicURI(storeId: storeId),
+            provider: AppleMusicProviderID,
+            headers: [:],
+            coverUrl: identity.hdArtworkUrl ?? track.artworkUri,
+            durationMs: identity.durationMs > 0 ? identity.durationMs : (track.durationMs > 0 ? track.durationMs : nil),
+            candidateKey: "apple_music:\(storeId)"
+        )
+    }
+
     private func cachedResolution(for key: String) -> OnlinePlaybackResolution? {
-        lock.withLock {
+        let allowAppleMusic = isAppleMusicFallbackEnabled()
+        return lock.withLock {
             guard let entry = resolutionCache[key] else { return nil }
             if monotonicMillis() < entry.expiresAtMs {
+                if !allowAppleMusic && entry.resolution.playbackUrl.lowercased().hasPrefix("applemusic://") {
+                    resolutionCache.removeValue(forKey: key)
+                    return nil
+                }
                 return entry.resolution
             }
             resolutionCache.removeValue(forKey: key)

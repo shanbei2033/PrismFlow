@@ -976,6 +976,38 @@ final class OnlineAndLxSourceTests: XCTestCase {
         """.data(using: .utf8)!
         XCTAssertEqual(parseQQDirectPlayURL(data: qqBatched), "https://ws.stream.qqmusic.qq.com/M800003MediaMid456.mp3?vkey=ABC")
     }
+
+    func testRound10AppleMusicProviderContractAndRadioExclusion() async {
+        // 1. Canonical Apple Music provider normalization never collapses to "online".
+        XCTAssertEqual(normalizeOnlineProvider("apple_music"), AppleMusicProviderID)
+        XCTAssertEqual(normalizeOnlineProvider("applemusic"), AppleMusicProviderID)
+        XCTAssertEqual(normalizeOnlineProvider("Apple Music"), AppleMusicProviderID)
+        XCTAssertEqual(normalizeOnlineProvider("itunes"), AppleMusicProviderID)
+
+        // 2. Resolver defaults Apple Music fallback to disabled, toggles cleanly, and short-circuits applemusic:// URIs.
+        let resolver = OnlinePlaybackResolver()
+        XCTAssertFalse(resolver.isAppleMusicFallbackEnabled())
+        resolver.setAppleMusicFallbackEnabledProvider { true }
+        XCTAssertTrue(resolver.isAppleMusicFallbackEnabled())
+        resolver.setAppleMusicFallbackEnabledProvider { false }
+        XCTAssertFalse(resolver.isAppleMusicFallbackEnabled())
+
+        let directAmTrack = CatalogTrack(
+            id: "am:1440857781",
+            title: "Blinding Lights",
+            artist: "The Weeknd",
+            album: "After Hours",
+            durationMs: 200_040,
+            artworkUri: "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1200x1200bb.jpg",
+            playbackUri: PlaybackTrack.appleMusicURI(storeId: "1440857781"),
+            provider: AppleMusicProviderID,
+            providerTrackId: "1440857781",
+            isLocal: false
+        )
+        let resolved = await resolver.resolve(track: directAmTrack, quality: .high320)
+        XCTAssertEqual(resolved?.playbackUrl, "applemusic://track/1440857781")
+        XCTAssertEqual(resolved?.provider, AppleMusicProviderID)
+    }
 }
 
 private final class OnlineTestCounter: @unchecked Sendable {

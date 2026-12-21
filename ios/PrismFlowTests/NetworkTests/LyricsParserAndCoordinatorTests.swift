@@ -525,6 +525,165 @@ final class LyricsParserAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(prefs.qqPublicLrc)
         XCTAssertFalse(prefs.lrclib)
     }
+
+    func testRound10LiveLunaBeatZennmnAppleMusicCatalogAndAmllIds() throws {
+        // 1. Live LunaBeat v2 manifest (`{"schemaVersion":2,"index":"songs.json"}`) resolves relative to `api/v1/`
+        //    while blocking path traversal and untrusted hosts.
+        let liveManifest = #"{"schemaVersion":2,"songCount":2829,"index":"songs.json"}"#.data(using: .utf8)!
+        XCTAssertEqual(parseLunaBeatManifestIndexPath(data: liveManifest), "api/v1/songs.json")
+
+        let traversalManifest = #"{"index":"../../etc/passwd.json"}"#.data(using: .utf8)!
+        XCTAssertEqual(parseLunaBeatManifestIndexPath(data: traversalManifest), "api/v1/songs.json")
+
+        // 2. Live LunaBeat `songs.json` with nested `sourceIds.appleMusicId` array + Trad<->Simp + 37-tag edition guard.
+        let liveLunaBeatSongs = """
+        {
+          "songs": [
+            {
+              "title": "說好不哭",
+              "artists": ["周杰倫", "五月天阿信"],
+              "albums": ["說好不哭"],
+              "path": "lyrics/e5/e57f168dfe4491bc.ttml",
+              "sourceIds": { "appleMusicId": [1479961051, "1479961052"] }
+            },
+            {
+              "title": "說好不哭 (Live)",
+              "artists": ["周杰倫"],
+              "path": "lyrics/e5/live.ttml",
+              "sourceIds": { "appleMusicId": ["999999"] }
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let lbIndex = try XCTUnwrap(parseLunaBeatSongsIndex(data: liveLunaBeatSongs))
+        let simpKey = OnlineLyricKey(title: "说好不哭", artist: "周杰伦", durationSeconds: 222)
+        XCTAssertEqual(lbIndex.findMatch(for: simpKey, appleMusicIds: ["1479961051"])?.path, "lyrics/e5/e57f168dfe4491bc.ttml")
+        XCTAssertEqual(lbIndex.findMatch(for: simpKey, appleMusicIds: ["1479961052"])?.path, "lyrics/e5/e57f168dfe4491bc.ttml")
+        XCTAssertEqual(lbIndex.findMatch(for: simpKey, appleMusicIds: [])?.path, "lyrics/e5/e57f168dfe4491bc.ttml")
+        // Studio query must NOT match Live edition entry when studio isn't present.
+        let liveOnlyData = """
+        {"songs":[{"title":"晴天 (Live)","artists":["周杰伦"],"path":"lyrics/live.ttml"}]}
+        """.data(using: .utf8)!
+        let liveOnlyIndex = try XCTUnwrap(parseLunaBeatSongsIndex(data: liveOnlyData))
+        XCTAssertNil(liveOnlyIndex.findMatch(for: OnlineLyricKey(title: "晴天", artist: "周杰伦"), appleMusicIds: []))
+
+        // 3. Live Zennmn `index.json` with top-level `"entries"`, `enabled: false` skip, `alternateIds`,
+        //    AND duplicate singular + plural `"title"`/`"titles"` and `"artist"`/`"artists"` deduplicated cleanly!
+        let liveZennmn = """
+        {
+          "version": 1,
+          "entries": [
+            {
+              "enabled": false,
+              "appleMusicId": 111111,
+              "titles": ["Disabled Song"],
+              "artists": ["Someone"],
+              "path": "am-lyrics/disabled.ttml"
+            },
+            {
+              "enabled": true,
+              "appleMusicId": 1461280616,
+              "alternateIds": [1446021775],
+              "title": "Blinding Lights",
+              "titles": ["Blinding Lights"],
+              "artist": "The Weeknd",
+              "artists": ["The Weeknd"],
+              "path": "am-lyrics/1461280616.ttml"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let zmIndex = try XCTUnwrap(parseZennmnIndex(data: liveZennmn))
+        XCTAssertEqual(zmIndex.entryCount, 1, "Disabled entry must be filtered out")
+        let wkKey = OnlineLyricKey(title: "Blinding Lights", artist: "The Weeknd")
+        let zmHit = try XCTUnwrap(zmIndex.findMatch(for: wkKey, appleMusicIds: ["1461280616"]))
+        XCTAssertEqual(zmHit.path, "am-lyrics/1461280616.ttml")
+        XCTAssertEqual(zmHit.artists, ["The Weeknd"], "Duplicate artist/artists must be deduplicated")
+        XCTAssertEqual(zmHit.titles, ["Blinding Lights"], "Duplicate title/titles must be deduplicated")
+        XCTAssertEqual(zmIndex.findMatch(for: wkKey, appleMusicIds: ["1446021775"])?.path, "am-lyrics/1461280616.ttml")
+        // Verify cross-bracket regex preserves inner real title in "(feat. A) Real Title (Live)"
+        XCTAssertEqual(appleMusicNormalize("(feat. A) Real Title (Live)"), "featarealtitle")
+
+        // 4. AppleMusicCatalogService fuzzy + 37-tag scorer, 1200x1200bb HD artwork upgrade & strict CN/HK localization.
+        let itunesSearchJSON = """
+        {
+          "results": [
+            {
+              "kind": "song",
+              "trackId": 9001,
+              "trackName": "說好不哭 (Live)",
+              "artistName": "周杰倫",
+              "collectionName": "Live",
+              "trackTimeMillis": 222000,
+              "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb.jpg"
+            },
+            {
+              "kind": "song",
+              "trackId": 1479961051,
+              "trackName": "說好不哭 (with 五月天阿信)",
+              "artistName": "周杰倫",
+              "collectionName": "說好不哭 - Single",
+              "trackTimeMillis": 222000,
+              "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb.jpg"
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let catalogOutcome = parseITunesCatalogSearchResponse(
+            data: itunesSearchJSON,
+            title: "说好不哭",
+            artist: "周杰伦",
+            album: nil,
+            expectedDurationMs: 222_000,
+            storefront: "hk"
+        )
+        XCTAssertNil(catalogOutcome.scoredIds["9001"], "Live edition must be rejected for studio query")
+        XCTAssertNotNil(catalogOutcome.scoredIds["1479961051"])
+        XCTAssertEqual(
+            catalogOutcome.bestIdentity?.hdArtworkUrl,
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1200x1200bb.jpg"
+        )
+
+        // Localization must reject Live-only candidate for studio track (expectedVersions == []).
+        XCTAssertNil(parseITunesLocalizationResponse(
+            data: itunesSearchJSON,
+            orderedIds: ["9001"],
+            expectedVersions: [],
+            expectedDurationMs: 222_000
+        ))
+        let locRes = parseITunesLocalizationResponse(
+            data: itunesSearchJSON,
+            orderedIds: ["1479961051"],
+            expectedVersions: [],
+            expectedDurationMs: 222_000
+        )
+        XCTAssertEqual(locRes?.title, "说好不哭 (with 五月天阿信)")
+        XCTAssertEqual(locRes?.artist, "周杰伦")
+        // Traditional input produces a distinct Simplified alternate key for api.amll.dev search.
+        let tradKey = OnlineLyricKey(title: "說好不哭", artist: "周杰倫")
+        let tradIdentity = AppleMusicCatalogIdentity(
+            appleMusicIds: ["1479961051"],
+            localizedTitle: "说好不哭",
+            localizedArtist: "周杰伦"
+        )
+        XCTAssertEqual(tradIdentity.localizedLyricKey(comparedTo: tradKey)?.title, "说好不哭")
+
+        // 5. AmllIds extracts appleMusicIds from canonical provider & applemusic:// URI.
+        let amTrack = CatalogTrack(
+            id: "am:1479961051",
+            title: "说好不哭",
+            artist: "周杰伦",
+            album: "说好不哭",
+            durationMs: 222_000,
+            playbackUri: PlaybackTrack.appleMusicURI(storeId: "1479961051"),
+            provider: AppleMusicProviderID,
+            providerTrackId: "1479961051",
+            isLocal: false
+        )
+        let amllIds = AmllIds.from(track: amTrack)
+        XCTAssertEqual(amllIds.appleMusicIds, ["1479961051"])
+        XCTAssertTrue(amllIds.lookups().contains { $0.0 == "appleMusicId" && $0.1 == "1479961051" })
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

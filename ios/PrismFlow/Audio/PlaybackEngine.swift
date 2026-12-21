@@ -47,6 +47,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         var precachePipelineTask: Task<Void, Never>?
         var localFailureRecoveryTask: Task<Void, Never>?
         var localFailureRecoveryToken: UUID?
+        var appleMusicPlayTask: Task<Void, Never>?
+        var audioSessionDeactivateTask: Task<Void, Never>?
+        var wantsAudioSessionActive: Bool = false
         var activeScopedURLs: [URL] = []
         var fallbackAudioPlayer: AVAudioPlayer?
         var fallbackTimer: DispatchSourceTimer?
@@ -70,6 +73,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             setVirtualResolveTask(nil)
             setPrecachePipelineTask(nil)
             setLocalFailureRecoveryTask(nil)
+            setAppleMusicPlayTask(nil)
             lock.lock()
             let sObs = itemStatusObservation; itemStatusObservation = nil
             let bObs = itemBufferEmptyObservation; itemBufferEmptyObservation = nil
@@ -160,9 +164,47 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             return localFailureRecoveryTask != nil && localFailureRecoveryToken == loadToken
         }
 
+        func setAppleMusicPlayTask(_ task: Task<Void, Never>?) {
+            lock.lock()
+            let previous = appleMusicPlayTask
+            appleMusicPlayTask = task
+            lock.unlock()
+            previous?.cancel()
+        }
+
+        func markAudioSessionWanted(_ wanted: Bool, deactivateTask: Task<Void, Never>? = nil) {
+            lock.lock()
+            wantsAudioSessionActive = wanted
+            let previous = audioSessionDeactivateTask
+            audioSessionDeactivateTask = wanted ? nil : deactivateTask
+            lock.unlock()
+            previous?.cancel()
+        }
+
+        func attachAudioSessionDeactivateTask(_ task: Task<Void, Never>) {
+            lock.lock()
+            let shouldKeep = !wantsAudioSessionActive
+            let previous = audioSessionDeactivateTask
+            if shouldKeep {
+                audioSessionDeactivateTask = task
+            }
+            lock.unlock()
+            previous?.cancel()
+            if !shouldKeep {
+                task.cancel()
+            }
+        }
+
+        func shouldDeactivateAudioSession() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return !wantsAudioSessionActive
+        }
+
         func teardownAll() {
             cleanupItemObservers(stopFallback: true)
             setArtworkTask(nil)
+            markAudioSessionWanted(true)
             replaceScopedURLs([])
             replaceCachedKey(nil)
 
@@ -195,6 +237,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     private let stateSubject: CurrentValueSubject<PlaybackState, Never>
     private let progressSubject: CurrentValueSubject<PlaybackProgressSnapshot, Never>
     private let equalizerProcessor = EqualizerAudioProcessor()
+    private let _appleMusicBridge: AppleMusicBridge
     private let teardown = TeardownState()
 
     private var nowPlayingArtwork: MPMediaItemArtwork?
@@ -212,9 +255,17 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     private var activeCacheHitKey: String?
     private var currentRemoteSourceForCache: (url: URL, headers: [String: String], trackKey: String, expectedDurationMs: Int64)?
     private var cachedAvailableOutputs: [AudioOutputRoute] = []
+    private var activeBackend: PlaybackBackendKind = .avPlayer
+    private var isCompanionSession: Bool = false
+    private var companionTrack: PlaybackTrack?
 
     public var onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)?
     public var cacheQualityTag: String = "320k"
+    public var onExternalAppleMusicActivated: (() -> Void)?
+
+    public var appleMusicBridge: AppleMusicBridgeProtocol? {
+        _appleMusicBridge
+    }
 
     public var state: PlaybackState {
         stateSubject.value
@@ -242,12 +293,14 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         diagnostics: DiagnosticsStoreProtocol? = nil,
         scopedAccessResolver: ((URL) -> [URL])? = nil,
         resolvedAccessProvider: ((URL) -> (url: URL, scopedRoots: [URL]))? = nil,
-        onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)? = nil
+        onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)? = nil,
+        appleMusicBridge: AppleMusicBridge? = nil
     ) {
         self.queueManager = queueManager
         self.audioCache = audioCache
         self.diagnostics = diagnostics
         self.onlineStreamResolver = onlineStreamResolver
+        self._appleMusicBridge = appleMusicBridge ?? AppleMusicBridge()
         if let resolvedAccessProvider {
             self.resolvedAccessProvider = resolvedAccessProvider
         } else if let scopedAccessResolver {
@@ -267,6 +320,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         configureRemoteCommands()
         configureNotifications()
         installTimeObserver()
+        bindAppleMusicBridge()
     }
 
     deinit {
@@ -311,6 +365,22 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     public func play() {
         isUserPlayingIntent = true
+        if activeBackend == .appleMusic {
+            // Never activate AVAudioSession or overwrite MPNowPlayingInfoCenter while Apple Music owns playback
+            _appleMusicBridge.play()
+            let posMs = _appleMusicBridge.currentPositionMs
+            publishState { s in
+                s.isPlaying = true
+                s.positionMs = posMs
+                s.error = nil
+            }
+            publishProgress(positionMs: posMs, durationMs: state.durationMs, isPlaying: true)
+            if !isCompanionSession {
+                scheduleNextTrackPrecacheOnly(loadToken: currentLoadToken)
+            }
+            return
+        }
+        _appleMusicBridge.deactivateForLocalPlayback(pauseSystemMusic: true)
         if let fbPlayer = activeFallbackPlayer() {
             activateAudioSession()
             let started = fbPlayer.play()
@@ -363,6 +433,19 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     public func pause() {
         isUserPlayingIntent = false
         teardown.setPrecachePipelineTask(nil)
+        if activeBackend == .appleMusic {
+            _appleMusicBridge.pause()
+            let posMs = _appleMusicBridge.currentPositionMs
+            publishState { s in
+                s.isPlaying = false
+                s.positionMs = posMs
+            }
+            publishProgress(positionMs: posMs, durationMs: state.durationMs, isPlaying: false)
+            if !isCompanionSession {
+                queueManager.saveSnapshotAsync(positionMs: posMs)
+            }
+            return
+        }
         if let fbPlayer = activeFallbackPlayer() {
             fbPlayer.pause()
             let posMs = Int64(max(0, fbPlayer.currentTime) * 1000.0)
@@ -387,6 +470,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func stop() {
+        let wasCompanion = isCompanionSession
         isUserPlayingIntent = false
         shouldResumeAfterInterruption = false
         pendingSeekMs = nil
@@ -394,6 +478,10 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         activeCacheHitKey = nil
         currentRemoteSourceForCache = nil
         currentLoadToken = UUID()
+        activeBackend = .avPlayer
+        isCompanionSession = false
+        companionTrack = nil
+        _appleMusicBridge.deactivateForLocalPlayback(pauseSystemMusic: true)
         player.pause()
         player.replaceCurrentItem(with: nil)
         teardown.cleanupItemObservers(stopFallback: true)
@@ -401,29 +489,43 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         releaseActiveResources()
         nowPlayingArtwork = nil
         nowPlayingArtworkKey = nil
-        queueManager.clear()
+        if !wasCompanion {
+            queueManager.clear()
+        }
         lastStartedEventTrackId = nil
         lastStartedEventUptime = 0
         publishState { s in
-            s.queue = []
-            s.currentIndex = -1
+            s.queue = wasCompanion ? queueManager.queue : []
+            s.currentIndex = wasCompanion ? queueManager.currentIndex : -1
             s.positionMs = 0
             s.durationMs = 0
             s.isPlaying = false
             s.isBuffering = false
             s.error = nil
             s.canSeek = false
-            s.canSkipPrevious = false
-            s.canSkipNext = false
+            s.canSkipPrevious = wasCompanion ? queueManager.canSkipPrevious : false
+            s.canSkipNext = wasCompanion ? queueManager.canSkipNext : false
+            s.playbackBackend = .avPlayer
+            s.isAppleMusicCompanion = false
         }
         publishProgress(positionMs: 0, durationMs: 0, isPlaying: false)
         updateRemoteCommandAvailability()
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        if !wasCompanion {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
     }
 
     public func seek(to positionMs: Int64) {
         let clamped = max(0, positionMs)
         pendingSeekMs = nil
+        if activeBackend == .appleMusic {
+            _appleMusicBridge.seek(toMs: clamped)
+            publishProgress(positionMs: clamped, durationMs: state.durationMs, isPlaying: state.isPlaying)
+            publishState { s in
+                s.positionMs = clamped
+            }
+            return
+        }
         if let fbPlayer = activeFallbackPlayer() {
             let maxSec = max(0, fbPlayer.duration)
             let targetSec = maxSec > 0 ? min(Double(clamped) / 1000.0, maxSec) : Double(clamped) / 1000.0
@@ -448,6 +550,10 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func next() {
+        if activeBackend == .appleMusic && isCompanionSession {
+            _appleMusicBridge.skipNext()
+            return
+        }
         guard queueManager.advanceNext(manual: true) != nil else {
             pause()
             return
@@ -461,6 +567,10 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             seek(to: 0)
             return
         }
+        if activeBackend == .appleMusic && isCompanionSession {
+            _appleMusicBridge.skipPrevious()
+            return
+        }
         guard queueManager.advancePrevious() != nil else {
             seek(to: 0)
             return
@@ -469,6 +579,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func playQueueIndex(_ index: Int) {
+        guard !isCompanionSession else { return }
         guard queueManager.selectIndex(index) != nil else { return }
         loadCurrentItem(autoPlay: true, seekToMs: 0, customHeaders: [:])
     }
@@ -476,6 +587,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     public func playNext(_ track: PlaybackTrack) {
         let wasEmpty = queueManager.queue.isEmpty
         queueManager.playNext(track)
+        if isCompanionSession {
+            return
+        }
         if wasEmpty {
             loadCurrentItem(autoPlay: true, seekToMs: 0, customHeaders: [:])
         } else {
@@ -487,6 +601,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     public func addToQueue(_ track: PlaybackTrack) {
         let wasEmpty = queueManager.queue.isEmpty
         queueManager.addToQueue(track)
+        if isCompanionSession {
+            return
+        }
         if wasEmpty {
             loadCurrentItem(autoPlay: true, seekToMs: 0, customHeaders: [:])
         } else {
@@ -495,6 +612,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func removeFromQueue(at index: Int) {
+        guard !isCompanionSession else { return }
         let removedCurrent = queueManager.remove(at: index)
         if queueManager.queue.isEmpty {
             stop()
@@ -508,12 +626,14 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func moveQueueItem(from source: Int, to destination: Int) {
+        guard !isCompanionSession else { return }
         queueManager.move(from: source, to: destination)
         syncQueueFlags()
         scheduleNextTrackPrecacheOnly(loadToken: currentLoadToken)
     }
 
     public func setPlaybackMode(_ mode: PlaybackMode) {
+        guard !isCompanionSession else { return }
         queueManager.setMode(mode)
         syncQueueFlags()
         queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
@@ -521,6 +641,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func cyclePlaybackMode() {
+        guard !isCompanionSession else { return }
         _ = queueManager.cycleMode()
         syncQueueFlags()
         queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
@@ -528,6 +649,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func toggleShuffle() {
+        guard !isCompanionSession else { return }
         queueManager.setShuffle(!queueManager.shuffleEnabled)
         syncQueueFlags()
         queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
@@ -535,6 +657,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func cycleRepeatMode() {
+        guard !isCompanionSession else { return }
         queueManager.setRepeatMode(queueManager.repeatMode.next())
         syncQueueFlags()
         queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
@@ -546,6 +669,10 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     public func retryCurrentTrack() {
+        if isCompanionSession {
+            _appleMusicBridge.probeExternalPlaybackIfNeeded()
+            return
+        }
         guard let current = queueManager.currentTrack else { return }
         retriedExpiredTrackId = nil
         retriedFormatCorrectionTrackId = nil
@@ -564,7 +691,29 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         loadCurrentItem(autoPlay: true, seekToMs: progress.positionMs, customHeaders: [:], allowCacheHit: false)
     }
 
+    public func setAppleMusicCompanionEnabled(_ enabled: Bool) {
+        _appleMusicBridge.setCompanionSyncEnabled(enabled)
+        if !enabled && isCompanionSession {
+            exitCompanionModeToQueue()
+        }
+    }
+
+    public func setAppForeground(_ isForeground: Bool, highFrequencyLyrics: Bool) {
+        _appleMusicBridge.setAppForeground(isForeground, highFrequency: highFrequencyLyrics)
+    }
+
     public func updateTrackMetadata(_ track: PlaybackTrack) {
+        if isCompanionSession {
+            if var comp = companionTrack, comp.id == track.id {
+                comp.artworkUri = track.artworkUri ?? comp.artworkUri
+                companionTrack = comp
+                publishState { s in
+                    s.queue = [comp]
+                    s.currentIndex = 0
+                }
+            }
+            return
+        }
         queueManager.updateTrackMetadata(track)
         syncQueueFlags()
         if queueManager.currentTrack?.id == track.id {
@@ -575,12 +724,13 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     public func applyEqualizer(enabled: Bool, gains: [Int]) {
         equalizerProcessor.update(enabled: enabled, gains: gains)
-        if enabled, let currentItem = player.currentItem, currentItem.audioMix == nil {
+        if activeBackend == .avPlayer, enabled, let currentItem = player.currentItem, currentItem.audioMix == nil {
             attachEqualizerTap(to: currentItem, loadToken: currentLoadToken)
         }
     }
 
     public func saveSnapshot() {
+        guard !isCompanionSession else { return }
         queueManager.saveSnapshot(positionMs: progress.positionMs)
     }
 
@@ -602,6 +752,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         allowRemoteReResolve: Bool = true,
         allowCacheHit: Bool = true
     ) {
+        let hadActiveLocalAudio = (player.currentItem != nil || activeFallbackPlayer() != nil || (activeBackend == .avPlayer && state.isPlaying))
+
         // Immediately stop any previous audio source so old audio can NEVER keep playing on early failure
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -613,6 +765,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         let loadToken = UUID()
         currentLoadToken = loadToken
         pendingEqualizerTapLoadToken = nil
+        isCompanionSession = false
+        companionTrack = nil
         if !isAutoAdvance {
             consecutiveAutoAdvanceFailures = 0
         }
@@ -620,6 +774,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         pendingSeekMs = seekToMs > 0 ? seekToMs : nil
 
         guard let track = queueManager.currentTrack else {
+            activeBackend = .avPlayer
+            _appleMusicBridge.deactivateForLocalPlayback(pauseSystemMusic: autoPlay)
             isUserPlayingIntent = false
             pendingSeekMs = nil
             publishState { s in
@@ -632,6 +788,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 s.canSeek = false
                 s.canSkipPrevious = queueManager.canSkipPrevious
                 s.canSkipNext = queueManager.canSkipNext
+                s.playbackBackend = .avPlayer
+                s.isAppleMusicCompanion = false
                 s.error = "无法解析音频地址"
             }
             publishProgress(positionMs: 0, durationMs: 0, isPlaying: false)
@@ -647,7 +805,46 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             retriedFormatCorrectionTrackId = nil
         }
 
-        let logicalCacheKey: String? = track.isLocal
+        // Mode 1 Apple Music Catalog / Library Playback: bypass AVPlayer, AudioCacheManager & EQ completely.
+        // On cold-start restore (autoPlay == false), NEVER call setQueue/prepareToPlay so an active Music.app queue isn't wiped!
+        if track.isAppleMusicURI {
+            if !autoPlay {
+                activeBackend = .avPlayer
+                publishProgress(positionMs: seekToMs, durationMs: track.durationMs, isPlaying: false)
+                publishState { s in
+                    s.queue = queueManager.queue
+                    s.currentIndex = queueManager.currentIndex
+                    s.positionMs = seekToMs
+                    s.durationMs = track.durationMs
+                    s.isPlaying = false
+                    s.isBuffering = false
+                    s.shuffleEnabled = queueManager.shuffleEnabled
+                    s.repeatMode = queueManager.repeatMode
+                    s.error = nil
+                    s.canSeek = false
+                    s.canSkipPrevious = queueManager.canSkipPrevious
+                    s.canSkipNext = queueManager.canSkipNext
+                    s.playbackBackend = .avPlayer
+                    s.isAppleMusicCompanion = false
+                }
+                return
+            }
+            loadAppleMusicTrack(
+                track,
+                loadToken: loadToken,
+                autoPlay: true,
+                seekToMs: seekToMs,
+                isAutoAdvance: isAutoAdvance,
+                hadActiveLocalAudio: hadActiveLocalAudio
+            )
+            return
+        }
+
+        // Strict mutual exclusion: only pause system Apple Music when actively starting local/online playback (not cold-start restore!)
+        activeBackend = .avPlayer
+        _appleMusicBridge.deactivateForLocalPlayback(pauseSystemMusic: autoPlay)
+
+        let logicalCacheKey: String? = (track.isLocal || track.isAppleMusicURI)
             ? nil
             : AudioCacheManager.trackCacheKey(trackId: track.id, qualityTag: cacheQualityTag)
 
@@ -801,6 +998,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             s.canSeek = true
             s.canSkipPrevious = queueManager.canSkipPrevious
             s.canSkipNext = queueManager.canSkipNext
+            s.playbackBackend = .avPlayer
+            s.isAppleMusicCompanion = false
         }
 
         if autoPlay {
@@ -1080,6 +1279,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             s.canSeek = false
             s.canSkipPrevious = queueManager.canSkipPrevious
             s.canSkipNext = queueManager.canSkipNext
+            s.playbackBackend = .avPlayer
+            s.isAppleMusicCompanion = false
         }
         updateNowPlayingInfo()
         loadNowPlayingArtwork(for: track, forceReload: false)
@@ -1201,7 +1402,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     private func scheduleNextTrackPrecacheOnly(loadToken: UUID) {
         guard let cache = audioCache, isUserPlayingIntent else { return }
-        guard player.currentItem?.status == .readyToPlay || activeFallbackPlayer() != nil else { return }
+        let mode1AppleMusicReady = (activeBackend == .appleMusic && !isCompanionSession && !state.isBuffering)
+        guard player.currentItem?.status == .readyToPlay || activeFallbackPlayer() != nil || mode1AppleMusicReady else { return }
         let remoteToCache = currentRemoteSourceForCache
         let task = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 600_000_000)
@@ -1232,7 +1434,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             return
         }
         let nextTrack = queueManager.queue[nextIndex]
-        guard !nextTrack.isLocal else { return }
+        guard !nextTrack.isLocal, !nextTrack.isAppleMusicURI else { return }
 
         let qualityTag = cacheQualityTag
         let nextKey = AudioCacheManager.trackCacheKey(trackId: nextTrack.id, qualityTag: qualityTag)
@@ -1247,6 +1449,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             let resolvedURLStr = resolution.playbackUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !resolvedURLStr.isEmpty,
                   !resolvedURLStr.lowercased().hasPrefix("online://"),
+                  !resolvedURLStr.lowercased().hasPrefix("\(AppleMusicConstants.uriScheme)://"),
                   let resolvedURL = Self.parseTrackURL(resolvedURLStr),
                   !resolvedURL.isFileURL else {
                 return
@@ -1336,6 +1539,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     private func activateAudioSession() {
         #if os(iOS)
+        // Cancel any pending off-main deactivation so rapid Local -> AppleMusic -> Local skips can never kill our active session
+        teardown.markAudioSessionWanted(true)
         do {
             let session = AVAudioSession.sharedInstance()
             if session.category != .playback {
@@ -1379,6 +1584,12 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     #if os(iOS)
     private func handleInterruption(_ notification: Notification) {
+        // System Music daemon manages its own audio session; never let an Apple Music
+        // interruption later auto-resume a dormant local AVPlayer track.
+        guard activeBackend != .appleMusic else {
+            shouldResumeAfterInterruption = false
+            return
+        }
         guard let info = notification.userInfo,
               let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
@@ -1403,6 +1614,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     private func handleRouteChange(_ notification: Notification) {
         refreshAvailableOutputsAsync()
+        guard activeBackend != .appleMusic else { return }
         guard let info = notification.userInfo,
               let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
@@ -1413,6 +1625,20 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
     }
     #endif
+
+    private func deactivateAudioSessionForAppleMusic() {
+        #if os(iOS)
+        // Set wantsAudioSessionActive = false BEFORE spawning Task.detached so the detached worker never sees stale `true`
+        teardown.markAudioSessionWanted(false)
+        let teardownRef = teardown
+        let task = Task.detached(priority: .utility) {
+            guard !Task.isCancelled, teardownRef.shouldDeactivateAudioSession() else { return }
+            // Omit .notifyOthersOnDeactivation so unrelated paused apps (Podcasts/Spotify) are not woken up
+            try? AVAudioSession.sharedInstance().setActive(false)
+        }
+        teardown.attachAudioSessionDeactivateTask(task)
+        #endif
+    }
 
     private func refreshAvailableOutputsAsync() {
         #if os(iOS)
@@ -1493,6 +1719,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     private func updateNowPlayingInfo() {
+        // System Music daemon owns Lock Screen Now Playing whenever Apple Music backend is active
+        guard activeBackend != .appleMusic else { return }
         updateRemoteCommandAvailability()
         guard let track = queueManager.currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -2195,7 +2423,295 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         }
     }
 
+    // MARK: - Apple Music Integration (Mode 1 Catalog Fallback & Mode 2 Bidirectional Companion)
+
+    private func bindAppleMusicBridge() {
+        _appleMusicBridge.onInterpolatedProgress = { [weak self] posMs, durMs, isAdvancing in
+            guard let self, self.activeBackend == .appleMusic else { return }
+            let resolvedDur = durMs > 0 ? durMs : self.state.durationMs
+            // Isolated 200ms progress stream: NEVER writes stateSubject!
+            self.publishProgress(positionMs: posMs, durationMs: resolvedDur, isPlaying: isAdvancing)
+        }
+
+        _appleMusicBridge.onMode1TrackEnded = { [weak self] in
+            guard let self, self.activeBackend == .appleMusic, !self.isCompanionSession else { return }
+            self.handleTrackEnded()
+        }
+
+        _appleMusicBridge.onSnapshot = { [weak self] snapshot, artworkURI in
+            self?.handleAppleMusicSnapshot(snapshot, artworkURI: artworkURI)
+        }
+    }
+
+    private func loadAppleMusicTrack(
+        _ track: PlaybackTrack,
+        loadToken: UUID,
+        autoPlay: Bool,
+        seekToMs: Int64,
+        isAutoAdvance: Bool,
+        hadActiveLocalAudio: Bool
+    ) {
+        shouldResumeAfterInterruption = false
+        activeBackend = .appleMusic
+        isCompanionSession = false
+        companionTrack = nil
+
+        // Clear PrismFlow's Now Playing strictly BEFORE systemMusicPlayer.play() so we never overwrite Music.app's metadata
+        if hadActiveLocalAudio {
+            nowPlayingArtwork = nil
+            nowPlayingArtworkKey = nil
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            deactivateAudioSessionForAppleMusic()
+        }
+
+        publishProgress(positionMs: seekToMs, durationMs: track.durationMs, isPlaying: false)
+        publishState { s in
+            s.queue = queueManager.queue
+            s.currentIndex = queueManager.currentIndex
+            s.positionMs = seekToMs
+            s.durationMs = track.durationMs
+            s.isPlaying = false
+            s.isBuffering = true
+            s.shuffleEnabled = queueManager.shuffleEnabled
+            s.repeatMode = queueManager.repeatMode
+            s.error = nil
+            s.canSeek = false
+            s.canSkipPrevious = queueManager.canSkipPrevious
+            s.canSkipNext = queueManager.canSkipNext
+            s.playbackBackend = .appleMusic
+            s.isAppleMusicCompanion = false
+        }
+
+        let storeId = track.appleMusicStoreID
+        let persistentId = track.appleMusicPersistentID
+        let bridge = _appleMusicBridge
+        let task = Task { [weak self] in
+            let result = await bridge.playTrack(
+                storeId: storeId,
+                persistentId: persistentId,
+                title: track.title,
+                artist: track.artist,
+                fallbackDurationMs: track.durationMs,
+                seekToMs: seekToMs,
+                autoPlay: autoPlay
+            )
+            guard !Task.isCancelled,
+                  let self,
+                  self.currentLoadToken == loadToken,
+                  self.queueManager.currentTrack?.id == track.id else {
+                return
+            }
+
+            switch result {
+            case let .started(resolvedDurationMs):
+                self.consecutiveAutoAdvanceFailures = 0
+                let effectiveDur = resolvedDurationMs > 0 ? resolvedDurationMs : track.durationMs
+                // Honor pause() invoked while enqueueAndPrepare was in flight!
+                let wantPlay = self.isUserPlayingIntent
+                self.publishProgress(positionMs: seekToMs, durationMs: effectiveDur, isPlaying: wantPlay)
+                self.publishState { s in
+                    s.queue = self.queueManager.queue
+                    s.currentIndex = self.queueManager.currentIndex
+                    s.positionMs = seekToMs
+                    s.durationMs = effectiveDur
+                    s.isPlaying = wantPlay
+                    s.isBuffering = false
+                    s.error = nil
+                    s.canSeek = effectiveDur > 0
+                    s.canSkipPrevious = self.queueManager.canSkipPrevious
+                    s.canSkipNext = self.queueManager.canSkipNext
+                    s.playbackBackend = .appleMusic
+                    s.isAppleMusicCompanion = false
+                }
+                if wantPlay {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if self.lastStartedEventTrackId != track.id || (now - self.lastStartedEventUptime) >= 0.5 {
+                        self.lastStartedEventTrackId = track.id
+                        self.lastStartedEventUptime = now
+                        self.diagnostics?.record(.playbackStarted)
+                    }
+                    self.scheduleNextTrackPrecacheOnly(loadToken: loadToken)
+                }
+            case .cancelled:
+                return
+            case .unauthorized, .unavailable:
+                let message: String
+                if case .unauthorized = result {
+                    message = "请先在设置中授权 Apple Music"
+                } else if case let .unavailable(reason) = result {
+                    message = reason
+                } else {
+                    message = "Apple Music 无法播放该曲目"
+                }
+                self.diagnostics?.record(.mediaUnavailable)
+                self.diagnostics?.recordMessage(category: "AppleMusic", message: "Mode1 playback failed: \(message)")
+
+                let maxAutoSkipRetries = min(3, max(0, self.queueManager.queue.count - 1))
+                if isAutoAdvance,
+                   self.queueManager.repeatMode != .one,
+                   self.consecutiveAutoAdvanceFailures < maxAutoSkipRetries,
+                   self.queueManager.advanceNext(manual: false) != nil {
+                    self.consecutiveAutoAdvanceFailures += 1
+                    self.loadCurrentItem(autoPlay: true, seekToMs: 0, customHeaders: [:], isAutoAdvance: true)
+                    return
+                }
+
+                self.activeBackend = .avPlayer
+                self.isUserPlayingIntent = false
+                self.publishProgress(positionMs: 0, durationMs: track.durationMs, isPlaying: false)
+                self.publishState { s in
+                    s.queue = self.queueManager.queue
+                    s.currentIndex = self.queueManager.currentIndex
+                    s.isPlaying = false
+                    s.isBuffering = false
+                    s.canSeek = false
+                    s.canSkipPrevious = self.queueManager.canSkipPrevious
+                    s.canSkipNext = self.queueManager.canSkipNext
+                    s.playbackBackend = .avPlayer
+                    s.isAppleMusicCompanion = false
+                    s.error = message
+                }
+            }
+        }
+        teardown.setAppleMusicPlayTask(task)
+    }
+
+    private func handleAppleMusicSnapshot(_ snap: SystemAppleMusicSnapshot, artworkURI: String?) {
+        // Mode 1 active: reconcile discrete playing/duration transitions without altering PrismFlow's queue
+        if activeBackend == .appleMusic && !isCompanionSession {
+            guard !state.isBuffering, snap.hasSession else { return }
+            let durChanged = snap.durationMs > 0 && abs(state.durationMs - snap.durationMs) > 500
+            if state.isPlaying != snap.isPlaying || durChanged {
+                let effectiveDur = snap.durationMs > 0 ? snap.durationMs : state.durationMs
+                isUserPlayingIntent = snap.isPlaying
+                publishProgress(positionMs: snap.positionMs, durationMs: effectiveDur, isPlaying: snap.isPlaying)
+                publishState { s in
+                    s.isPlaying = snap.isPlaying
+                    s.positionMs = snap.positionMs
+                    s.durationMs = effectiveDur
+                    s.canSeek = effectiveDur > 0
+                }
+            }
+            return
+        }
+
+        // Mode 2 Bidirectional System Apple Music Companion Linkage
+        guard _appleMusicBridge.isCompanionSyncEnabled, snap.hasSession else { return }
+
+        var justAdopted = false
+        if !isCompanionSession {
+            // Non-intrusion rule: paused/stopped external Apple Music NEVER hijacks PrismFlow's AVPlayer or idle state
+            guard snap.isPlaying else { return }
+
+            let hadActiveLocalAudio = (player.currentItem != nil || activeFallbackPlayer() != nil || state.isPlaying)
+            shouldResumeAfterInterruption = false
+            currentLoadToken = UUID()
+            pendingEqualizerTapLoadToken = nil
+            pendingSeekMs = nil
+            activeCacheHitKey = nil
+            currentRemoteSourceForCache = nil
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            teardown.cleanupItemObservers(stopFallback: true)
+            teardown.setArtworkTask(nil)
+            releaseActiveResources()
+            nowPlayingArtwork = nil
+            nowPlayingArtworkKey = nil
+            if hadActiveLocalAudio {
+                // Clear PrismFlow's own Now Playing info strictly once on active local -> Mode 2 handoff
+                // before deactivating AVAudioSession so Lock Screen hands back cleanly to Music.app.
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+                deactivateAudioSessionForAppleMusic()
+            }
+
+            activeBackend = .appleMusic
+            isCompanionSession = true
+            isUserPlayingIntent = true
+            justAdopted = true
+            _appleMusicBridge.adoptCompanionSession(snapshot: snap)
+            // Notify PrismAppState so HITS Radio stops cleanly without dual-audio overlap
+            onExternalAppleMusicActivated?()
+        }
+
+        let companionId = "apple_music:\(snap.identity)"
+        let sameCompanionTrack = (companionTrack?.id == companionId)
+        let resolvedArtwork = artworkURI ?? (sameCompanionTrack ? companionTrack?.artworkUri : nil)
+        let companionURI: String
+        if let storeID = snap.storeID, !storeID.isEmpty {
+            companionURI = PlaybackTrack.appleMusicURI(storeId: storeID)
+        } else {
+            companionURI = "\(AppleMusicConstants.uriScheme)://companion/\(snap.persistentID)"
+        }
+        let cTrack = PlaybackTrack(
+            id: companionId,
+            title: snap.title,
+            artist: snap.artist,
+            album: snap.album,
+            uri: companionURI,
+            artworkUri: resolvedArtwork,
+            durationMs: snap.durationMs,
+            isLocal: false,
+            provider: AppleMusicConstants.providerId,
+            providerTrackId: snap.storeID
+        )
+        let trackChanged = (companionTrack != cTrack)
+        companionTrack = cTrack
+        isUserPlayingIntent = snap.isPlaying
+
+        // Always stream position ticks through decoupled progressPublisher (zero 120Hz state churn)
+        publishProgress(positionMs: snap.positionMs, durationMs: snap.durationMs, isPlaying: snap.isPlaying)
+
+        // Only publish discrete PlaybackState changes (track/artwork/play-state/duration/mode transitions)
+        let discreteChanged = justAdopted ||
+            trackChanged ||
+            state.isPlaying != snap.isPlaying ||
+            state.durationMs != snap.durationMs ||
+            state.playbackBackend != .appleMusic ||
+            !state.isAppleMusicCompanion
+        if discreteChanged {
+            // Publish companion track in PlaybackState WITHOUT mutating queueManager.queue or playback-snapshot-v1.json!
+            publishState { s in
+                s.queue = [cTrack]
+                s.currentIndex = 0
+                s.positionMs = snap.positionMs
+                s.durationMs = snap.durationMs
+                s.isPlaying = snap.isPlaying
+                s.isBuffering = false
+                s.error = nil
+                s.canSeek = snap.durationMs > 0
+                s.canSkipPrevious = true
+                s.canSkipNext = true
+                s.playbackBackend = .appleMusic
+                s.isAppleMusicCompanion = true
+            }
+        }
+    }
+
+    private func exitCompanionModeToQueue() {
+        guard isCompanionSession else { return }
+        activeBackend = .avPlayer
+        isCompanionSession = false
+        companionTrack = nil
+        isUserPlayingIntent = false
+        publishProgress(positionMs: 0, durationMs: queueManager.currentTrack?.durationMs ?? 0, isPlaying: false)
+        publishState { s in
+            s.queue = queueManager.queue
+            s.currentIndex = queueManager.currentIndex
+            s.positionMs = 0
+            s.durationMs = queueManager.currentTrack?.durationMs ?? 0
+            s.isPlaying = false
+            s.isBuffering = false
+            s.error = nil
+            s.canSeek = false
+            s.canSkipPrevious = queueManager.canSkipPrevious
+            s.canSkipNext = queueManager.canSkipNext
+            s.playbackBackend = .avPlayer
+            s.isAppleMusicCompanion = false
+        }
+    }
+
     private func syncQueueFlags() {
+        guard !isCompanionSession else { return }
         publishState { s in
             s.queue = queueManager.queue
             s.currentIndex = queueManager.currentIndex

@@ -71,7 +71,6 @@ private struct FullPlayPullTransformModifier: ViewModifier {
 public struct FullPlayPullContainer: View {
     public let hideArtwork: Bool
     public let chromeOpacity: Double
-    public let controlsOpacity: Double
     public let hasSettledOpen: Bool
     public let externalSafeAreaInsets: EdgeInsets
     public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
@@ -81,14 +80,12 @@ public struct FullPlayPullContainer: View {
     public init(
         hideArtwork: Bool = false,
         chromeOpacity: Double = 1.0,
-        controlsOpacity: Double = 1.0,
         hasSettledOpen: Bool = true,
         externalSafeAreaInsets: EdgeInsets = EdgeInsets(),
         onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
     ) {
         self.hideArtwork = hideArtwork
         self.chromeOpacity = chromeOpacity
-        self.controlsOpacity = controlsOpacity
         self.hasSettledOpen = hasSettledOpen
         self.externalSafeAreaInsets = externalSafeAreaInsets
         self.onDismiss = onDismiss
@@ -98,7 +95,6 @@ public struct FullPlayPullContainer: View {
         FullPlayView(
             hideArtwork: hideArtwork,
             chromeOpacity: chromeOpacity,
-            controlsOpacity: controlsOpacity,
             hasSettledOpen: hasSettledOpen,
             externalSafeAreaInsets: externalSafeAreaInsets,
             pullModel: pullModel,
@@ -118,7 +114,6 @@ public struct FullPlayView: View {
 
     public let hideArtwork: Bool
     public let chromeOpacity: Double
-    public let controlsOpacity: Double
     public let hasSettledOpen: Bool
     public let externalSafeAreaInsets: EdgeInsets
     private let pullModel: FullPlayPullModel
@@ -154,7 +149,6 @@ public struct FullPlayView: View {
     fileprivate init(
         hideArtwork: Bool = false,
         chromeOpacity: Double = 1.0,
-        controlsOpacity: Double = 1.0,
         hasSettledOpen: Bool = true,
         externalSafeAreaInsets: EdgeInsets = EdgeInsets(),
         pullModel: FullPlayPullModel,
@@ -162,7 +156,6 @@ public struct FullPlayView: View {
     ) {
         self.hideArtwork = hideArtwork
         self.chromeOpacity = chromeOpacity
-        self.controlsOpacity = controlsOpacity
         self.hasSettledOpen = hasSettledOpen
         self.externalSafeAreaInsets = externalSafeAreaInsets
         self.pullModel = pullModel
@@ -197,17 +190,6 @@ public struct FullPlayView: View {
         pullModel.isPulling = false
         withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
             pullModel.offset = 0
-        }
-    }
-
-    private func backdropScrimAlpha(isSplit: Bool) -> Double {
-        if isSplit {
-            return PrismFullPlayContrast.lyricsScrimAlpha * 0.72
-        }
-        switch currentPage {
-        case 0: return PrismFullPlayContrast.queueScrimAlpha
-        case 2: return PrismFullPlayContrast.lyricsScrimAlpha
-        default: return 0.0
         }
     }
 
@@ -250,7 +232,7 @@ public struct FullPlayView: View {
             VStack(spacing: 0) {
                 topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold)
                     .padding(.top, topInset)
-                    .opacity(controlsOpacity)
+                    .opacity(chromeOpacity)
 
                 if isSplit {
                     HStack(spacing: 0) {
@@ -268,6 +250,7 @@ public struct FullPlayView: View {
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .padding(.bottom, bottomInset)
+                            .opacity(chromeOpacity)
                         }
                     }
                 } else {
@@ -277,6 +260,7 @@ public struct FullPlayView: View {
                         Group {
                             if mountQueuePage || currentPage == 0 {
                                 queuePage(bottomInset: bottomInset)
+                                    .opacity(chromeOpacity)
                             } else {
                                 Color.clear
                             }
@@ -297,6 +281,7 @@ public struct FullPlayView: View {
                                     openLyricTools()
                                 }
                                 .padding(.bottom, bottomInset)
+                                .opacity(chromeOpacity)
                             } else {
                                 Color.clear
                             }
@@ -309,27 +294,34 @@ public struct FullPlayView: View {
             .padding(.horizontal, horizontalInset)
             .frame(width: size.width, height: size.height)
             .background {
-                // Full edge-to-edge Metal-accelerated fluid backdrop covers Dynamic Island & Home Indicator!
+                // Full edge-to-edge Metal-accelerated fluid backdrop — 100% identical vivid ambient
+                // color across Queue, Cover & Lyrics (zero black scrim, zero swipe animation pass!).
                 AmbientFluidBackdrop(
                     mesh: uiState.fullPlayMesh,
                     movingAllowed: hasSettledOpen && !pullModel.isPulling && chromeOpacity > 0.99,
-                    scrimAlpha: backdropScrimAlpha(isSplit: isSplit),
+                    scrimAlpha: 0.0,
                     landscape: isWide
                 )
                 .ignoresSafeArea()
                 .opacity(chromeOpacity)
-                .animation(animate ? .easeInOut(duration: 0.28) : nil, value: currentPage)
             }
             .onChange(of: isWide) { _, wide in
                 if !wide { wideSplitOptIn = false }
+            }
+            .onChange(of: isSplit) { _, split in
+                appActions?.setLyricsPageActive(split || currentPage == 2)
             }
         }
         .environment(\.colorScheme, .dark)
         .onAppear {
             seedPresentedTrackIfNeeded()
+            appActions?.setLyricsPageActive(currentPage == 2 || wideSplitOptIn)
             if hasSettledOpen {
                 scheduleStaggeredSecondaryMounts()
             }
+        }
+        .onDisappear {
+            appActions?.setLyricsPageActive(false)
         }
         .onChange(of: hasSettledOpen) { _, settled in
             if settled {
@@ -339,6 +331,7 @@ public struct FullPlayView: View {
         .onChange(of: currentPage) { _, page in
             if page == 0 && !mountQueuePage { mountQueuePage = true }
             if page == 2 && !mountLyricsPage { mountLyricsPage = true }
+            appActions?.setLyricsPageActive(page == 2 || wideSplitOptIn)
         }
         .onChange(of: uiState.currentTrackId) { _, newId in
             handleTrackChange(to: newId)
@@ -378,12 +371,14 @@ public struct FullPlayView: View {
                 Button(PrismL10n.tr("10段EQ", "10-Band EQ")) {
                     showEqualizerSheet = true
                 }
-                Button(PrismL10n.tr("添加到歌单", "Add to playlist")) {
-                    appActions?.activeSheet = .addToPlaylist(track: track)
-                }
-                let _ = uiState.favoriteIdsVersion
-                Button((appActions?.isFavorite(track.id) ?? false) ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite")) {
-                    appActions?.toggleFavorite(track)
+                if !uiState.playbackState.isAppleMusicCompanion {
+                    Button(PrismL10n.tr("添加到歌单", "Add to playlist")) {
+                        appActions?.activeSheet = .addToPlaylist(track: track)
+                    }
+                    let _ = uiState.favoriteIdsVersion
+                    Button((appActions?.isFavorite(track.id) ?? false) ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite")) {
+                        appActions?.toggleFavorite(track)
+                    }
                 }
             } else {
                 Button(PrismL10n.tr("10段EQ", "10-Band EQ")) {
@@ -416,7 +411,9 @@ public struct FullPlayView: View {
             ),
             titleVisibility: .visible
         ) {
-            if let idx = queueActionIndex, uiState.playbackState.queue.indices.contains(idx) {
+            if let idx = queueActionIndex,
+               !uiState.playbackState.isAppleMusicCompanion,
+               uiState.playbackState.queue.indices.contains(idx) {
                 Button(PrismL10n.tr("播放", "Play")) {
                     appActions?.playQueueIndex(idx)
                 }
@@ -618,47 +615,45 @@ public struct FullPlayView: View {
                 }
             )
 
-            PrismGlassContainer(spacing: 12) {
-                HStack {
-                    PrismGlassIconButton(
-                        systemName: currentPage == 1 || isSplit ? "chevron.down" : "chevron.left",
-                        accessibilityLabel: PrismL10n.tr("返回", "Back"),
-                        tint: .white,
-                        useGlass: true,
-                        glassKind: .mediaOverlay
-                    ) {
-                        if !isSplit && currentPage != 1 {
-                            withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
-                                currentPage = 1
-                            }
-                        } else {
-                            triggerAtomicDismiss()
+            HStack {
+                PrismGlassIconButton(
+                    systemName: currentPage == 1 || isSplit ? "chevron.down" : "chevron.left",
+                    accessibilityLabel: PrismL10n.tr("返回", "Back"),
+                    tint: .white,
+                    useGlass: true,
+                    glassKind: .mediaOverlay
+                ) {
+                    if !isSplit && currentPage != 1 {
+                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
+                            currentPage = 1
                         }
+                    } else {
+                        triggerAtomicDismiss()
                     }
-                    Spacer()
-                    HStack(spacing: 6) {
-                        if isWide {
-                            PrismGlassIconButton(
-                                systemName: isSplit ? "rectangle" : "rectangle.split.2x1",
-                                accessibilityLabel: isSplit
-                                    ? PrismL10n.tr("恢复单页", "Single page")
-                                    : PrismL10n.tr("并排显示封面与歌词", "Split cover & lyrics"),
-                                tint: .white,
-                                useGlass: true,
-                                glassKind: .mediaOverlay
-                            ) {
-                                wideSplitOptIn.toggle()
-                            }
-                        }
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    if isWide {
                         PrismGlassIconButton(
-                            systemName: "ellipsis",
-                            accessibilityLabel: PrismL10n.tr("播放选项", "Playback options"),
+                            systemName: isSplit ? "rectangle" : "rectangle.split.2x1",
+                            accessibilityLabel: isSplit
+                                ? PrismL10n.tr("恢复单页", "Single page")
+                                : PrismL10n.tr("并排显示封面与歌词", "Split cover & lyrics"),
                             tint: .white,
                             useGlass: true,
                             glassKind: .mediaOverlay
                         ) {
-                            showMoreMenu = true
+                            wideSplitOptIn.toggle()
                         }
+                    }
+                    PrismGlassIconButton(
+                        systemName: "ellipsis",
+                        accessibilityLabel: PrismL10n.tr("播放选项", "Playback options"),
+                        tint: .white,
+                        useGlass: true,
+                        glassKind: .mediaOverlay
+                    ) {
+                        showMoreMenu = true
                     }
                 }
             }
@@ -778,15 +773,33 @@ public struct FullPlayView: View {
                         Text(currentTitle)
                             .font(.system(size: compact ? 21 : 25, weight: .bold))
                             .foregroundStyle(.white)
+                            .shadow(color: Color.black.opacity(0.32), radius: 3, x: 0, y: 1.5)
                             .multilineTextAlignment(.center)
                             .lineLimit(2)
                             .minimumScaleFactor(0.88)
 
-                        if !currentArtist.isEmpty {
-                            Text(currentArtist)
-                                .font(.system(size: compact ? 13 : 16, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.84))
-                                .lineLimit(1)
+                        if !currentArtist.isEmpty || uiState.isAppleMusicActive {
+                            HStack(spacing: 5) {
+                                if uiState.isAppleMusicActive {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "applelogo")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text("Apple Music")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule().fill(Color.white.opacity(0.18)))
+                                }
+                                if !currentArtist.isEmpty {
+                                    Text(currentArtist)
+                                        .font(.system(size: compact ? 13 : 16, weight: .medium))
+                                        .foregroundStyle(Color.white.opacity(0.88))
+                                        .shadow(color: Color.black.opacity(0.28), radius: 2, x: 0, y: 1)
+                                        .lineLimit(1)
+                                }
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -795,7 +808,7 @@ public struct FullPlayView: View {
                 }
                 .frame(height: compact ? 58 : 80, alignment: .top)
                 .padding(.horizontal, 12)
-                .opacity(controlsOpacity)
+                .opacity(chromeOpacity)
                 .allowsHitTesting(false)
             }
             .frame(maxWidth: .infinity)
@@ -843,15 +856,21 @@ public struct FullPlayView: View {
                     .buttonStyle(PrismPressScaleButtonStyle())
                     .accessibilityLabel(PrismL10n.tr("播放队列", "Up Next"))
 
-                    if !mountAirPlayPicker {
-                        // Avoid synchronous AVRoutePickerView CoreMedia query (~10ms) on Frame 0 of .opening!
+                    // Permanent crisp SF Symbol icon + zero-ghost .opacity(0.02) AVRoutePickerView overlay
+                    // mounted after .open settles -> 0ms Frame-0 CoreMedia stall AND 0 visual swap flash!
+                    ZStack {
                         Image(systemName: "airplayaudio")
                             .font(.system(size: 17, weight: .medium))
                             .foregroundStyle(Color.white.opacity(0.82))
                             .frame(width: 44, height: 44)
-                    } else {
-                        AirPlayRoutePickerView(tintColor: .white)
-                            .frame(width: 44, height: 44)
+                            .accessibilityHidden(mountAirPlayPicker)
+
+                        if mountAirPlayPicker {
+                            AirPlayRoutePickerView(tintColor: .clear, activeTintColor: .clear)
+                                .frame(width: 44, height: 44)
+                                .opacity(0.02)
+                                .accessibilityLabel(PrismL10n.tr("隔空播放与输出设备", "AirPlay and output routes"))
+                        }
                     }
 
                     Button {
@@ -882,7 +901,8 @@ public struct FullPlayView: View {
                     }
                 }
             }
-            .opacity(controlsOpacity)
+            .offset(y: animate ? (1.0 - chromeOpacity) * 12.0 : 0)
+            .opacity(chromeOpacity)
 
             Spacer(minLength: 4)
         }
@@ -894,6 +914,8 @@ public struct FullPlayView: View {
 
     private func transportRow(compact: Bool) -> some View {
         let isRadioActive = uiState.radioState.active
+        let isAppleMusicCompanion = uiState.playbackState.isAppleMusicCompanion
+        let hideModeControl = isRadioActive || isAppleMusicCompanion
         let mode = uiState.playbackState.mode
         let modeSymbol: String = {
             switch mode {
@@ -915,79 +937,77 @@ public struct FullPlayView: View {
         let isFav = currentCatalogTrack.map { appActions?.isFavorite($0.id) ?? false } ?? false
         let playSize: CGFloat = compact ? 54 : 66
 
-        return PrismGlassContainer(spacing: 14) {
-            HStack {
-                if isRadioActive {
-                    // Hide playback mode control during live Radio while preserving centered Prev / Play / Next!
-                    Color.clear
-                        .frame(width: 46, height: 46)
-                        .accessibilityHidden(true)
-                } else {
-                    PrismGlassIconButton(
-                        systemName: modeSymbol,
-                        accessibilityLabel: modeLabel,
-                        tint: .white,
-                        size: 46,
-                        iconSize: 19
-                    ) {
-                        appActions?.cyclePlaybackMode()
-                    }
-                }
-                Spacer()
+        return HStack {
+            if hideModeControl {
+                // Hide playback mode control during live Radio & Apple Music companion mode while preserving centered Prev / Play / Next!
+                Color.clear
+                    .frame(width: 46, height: 46)
+                    .accessibilityHidden(true)
+            } else {
                 PrismGlassIconButton(
-                    systemName: "backward.end.fill",
-                    accessibilityLabel: PrismL10n.tr("上一首", "Previous"),
+                    systemName: modeSymbol,
+                    accessibilityLabel: modeLabel,
                     tint: .white,
-                    useGlass: true,
-                    glassKind: .mediaOverlay,
-                    isEnabled: !isRadioActive && uiState.playbackState.canSkipPrevious,
-                    size: 48,
-                    iconSize: 20
-                ) {
-                    appActions?.previousTrack()
-                }
-                Spacer()
-                Button {
-                    appActions?.togglePlayPause()
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(Color.white)
-                            .frame(width: playSize, height: playSize)
-                            .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
-                        Image(systemName: uiState.playbackState.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: compact ? 22 : 26, weight: .bold))
-                            .foregroundStyle(Color(prismHex: 0x181922))
-                            .offset(x: uiState.playbackState.isPlaying ? 0 : 1.5)
-                    }
-                }
-                .buttonStyle(PrismPressScaleButtonStyle())
-                .accessibilityLabel(uiState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"))
-                Spacer()
-                PrismGlassIconButton(
-                    systemName: "forward.end.fill",
-                    accessibilityLabel: PrismL10n.tr("下一首", "Next"),
-                    tint: .white,
-                    useGlass: true,
-                    glassKind: .mediaOverlay,
-                    isEnabled: !isRadioActive && uiState.playbackState.canSkipNext,
-                    size: 48,
-                    iconSize: 20
-                ) {
-                    appActions?.nextTrack()
-                }
-                Spacer()
-                PrismGlassIconButton(
-                    systemName: isFav ? "heart.fill" : "heart",
-                    accessibilityLabel: isFav ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite"),
-                    tint: isFav ? Color(prismHex: 0xFF7B93) : .white,
-                    isEnabled: currentCatalogTrack != nil,
                     size: 46,
-                    iconSize: 20
+                    iconSize: 19
                 ) {
-                    if let track = currentCatalogTrack {
-                        appActions?.toggleFavorite(track)
-                    }
+                    appActions?.cyclePlaybackMode()
+                }
+            }
+            Spacer()
+            PrismGlassIconButton(
+                systemName: "backward.end.fill",
+                accessibilityLabel: PrismL10n.tr("上一首", "Previous"),
+                tint: .white,
+                useGlass: true,
+                glassKind: .mediaOverlay,
+                isEnabled: !isRadioActive && uiState.playbackState.canSkipPrevious,
+                size: 48,
+                iconSize: 20
+            ) {
+                appActions?.previousTrack()
+            }
+            Spacer()
+            Button {
+                appActions?.togglePlayPause()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(Color.white)
+                        .frame(width: playSize, height: playSize)
+                        .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
+                    Image(systemName: uiState.playbackState.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: compact ? 22 : 26, weight: .bold))
+                        .foregroundStyle(Color(prismHex: 0x181922))
+                        .offset(x: uiState.playbackState.isPlaying ? 0 : 1.5)
+                }
+            }
+            .buttonStyle(PrismPressScaleButtonStyle())
+            .accessibilityLabel(uiState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"))
+            Spacer()
+            PrismGlassIconButton(
+                systemName: "forward.end.fill",
+                accessibilityLabel: PrismL10n.tr("下一首", "Next"),
+                tint: .white,
+                useGlass: true,
+                glassKind: .mediaOverlay,
+                isEnabled: !isRadioActive && uiState.playbackState.canSkipNext,
+                size: 48,
+                iconSize: 20
+            ) {
+                appActions?.nextTrack()
+            }
+            Spacer()
+            PrismGlassIconButton(
+                systemName: isFav ? "heart.fill" : "heart",
+                accessibilityLabel: isFav ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite"),
+                tint: isFav ? Color(prismHex: 0xFF7B93) : .white,
+                isEnabled: currentCatalogTrack != nil && !isAppleMusicCompanion,
+                size: 46,
+                iconSize: 20
+            ) {
+                if let track = currentCatalogTrack, !isAppleMusicCompanion {
+                    appActions?.toggleFavorite(track)
                 }
             }
         }
@@ -999,11 +1019,28 @@ public struct FullPlayView: View {
     private func queuePage(bottomInset: CGFloat) -> some View {
         let queue = uiState.playbackState.queue
         let currentIndex = uiState.playbackState.currentIndex
+        let isAppleMusicCompanion = uiState.playbackState.isAppleMusicCompanion
         let resolvedCovers = uiState.resolvedOnlineCovers
         let artRev = uiState.artworkRevision
         let onlineEnabled = uiState.settings.onlineMaterialsEnabled
 
         return VStack(spacing: 0) {
+            if isAppleMusicCompanion {
+                HStack(spacing: 6) {
+                    Image(systemName: "applelogo")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(PrismL10n.tr("Apple Music 联动中 · 队列由系统音乐控制", "Apple Music linked · Queue managed by Music.app"))
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(.white)
+                .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Capsule().fill(Color.white.opacity(0.16)))
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+            }
+
             if queue.isEmpty {
                 Spacer()
                 PrismEmptyStateView(
@@ -1012,6 +1049,7 @@ public struct FullPlayView: View {
                     systemName: "list.bullet",
                     foregroundOverride: .white
                 )
+                .shadow(color: Color.black.opacity(0.36), radius: 3, x: 0, y: 1.5)
                 Spacer()
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
@@ -1025,6 +1063,7 @@ public struct FullPlayView: View {
                             let isCurrent = index == currentIndex
                             HStack(spacing: 12) {
                                 Button {
+                                    guard !isAppleMusicCompanion else { return }
                                     appActions?.playQueueIndex(index)
                                 } label: {
                                     HStack(spacing: 12) {
@@ -1042,11 +1081,13 @@ public struct FullPlayView: View {
                                             Text(track.title)
                                                 .font(.system(size: 14, weight: .semibold))
                                                 .foregroundStyle(isCurrent ? Color(prismHex: 0xDAD8FF) : .white)
+                                                .shadow(color: Color.black.opacity(0.38), radius: 2.5, x: 0, y: 1)
                                                 .lineLimit(2)
                                             if !track.artist.isEmpty {
                                                 Text(track.artist)
                                                     .font(.system(size: 12))
-                                                    .foregroundStyle(Color.white.opacity(0.75))
+                                                    .foregroundStyle(Color.white.opacity(0.84))
+                                                    .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
                                                     .lineLimit(1)
                                             }
                                         }
@@ -1055,22 +1096,25 @@ public struct FullPlayView: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .disabled(isAppleMusicCompanion)
 
-                                PrismGlassIconButton(
-                                    systemName: "ellipsis",
-                                    accessibilityLabel: PrismL10n.tr("队列选项", "Queue options"),
-                                    tint: Color.white.opacity(0.82),
-                                    size: 44,
-                                    iconSize: 16
-                                ) {
-                                    queueActionIndex = index
+                                if !isAppleMusicCompanion {
+                                    PrismGlassIconButton(
+                                        systemName: "ellipsis",
+                                        accessibilityLabel: PrismL10n.tr("队列选项", "Queue options"),
+                                        tint: Color.white.opacity(0.86),
+                                        size: 44,
+                                        iconSize: 16
+                                    ) {
+                                        queueActionIndex = index
+                                    }
                                 }
                             }
                             .padding(.horizontal, 16)
                             .padding(.vertical, 6)
                             .background(
                                 RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(isCurrent ? Color.white.opacity(0.14) : Color.clear)
+                                    .fill(isCurrent ? Color.white.opacity(0.16) : Color.clear)
                             )
                             .padding(.horizontal, 8)
                         }
@@ -1080,52 +1124,60 @@ public struct FullPlayView: View {
             }
 
             if let current = uiState.playbackState.currentTrack {
-                HStack(spacing: 10) {
-                    ArtworkImageView(
-                        uri: resolvedCovers[current.id] ?? current.artworkUri,
-                        cornerRadius: 8,
-                        variantSeed: current.id,
-                        revision: artRev,
-                        targetPixelSize: 256,
-                        onlineAllowed: onlineEnabled
-                    )
-                    .frame(width: 40, height: 40)
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.16))
+                        .frame(height: 0.5)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(current.title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(current.artist)
-                            .font(.system(size: 11))
-                            .foregroundStyle(Color.white.opacity(0.78))
-                            .lineLimit(1)
+                    HStack(spacing: 10) {
+                        ArtworkImageView(
+                            uri: resolvedCovers[current.id] ?? current.artworkUri,
+                            cornerRadius: 8,
+                            variantSeed: current.id,
+                            revision: artRev,
+                            targetPixelSize: 256,
+                            onlineAllowed: onlineEnabled
+                        )
+                        .frame(width: 40, height: 40)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(current.title)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .shadow(color: Color.black.opacity(0.36), radius: 2, x: 0, y: 1)
+                                .lineLimit(1)
+                            Text(current.artist)
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color.white.opacity(0.84))
+                                .shadow(color: Color.black.opacity(0.30), radius: 2, x: 0, y: 1)
+                                .lineLimit(1)
+                        }
+                        Spacer()
+                        PrismGlassIconButton(
+                            systemName: uiState.playbackState.isPlaying ? "pause.fill" : "play.fill",
+                            accessibilityLabel: uiState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"),
+                            tint: .white,
+                            size: 44,
+                            iconSize: 18
+                        ) {
+                            appActions?.togglePlayPause()
+                        }
+                        PrismGlassIconButton(
+                            systemName: "forward.end.fill",
+                            accessibilityLabel: PrismL10n.tr("下一首", "Next"),
+                            tint: .white,
+                            isEnabled: !uiState.radioState.active && uiState.playbackState.canSkipNext,
+                            size: 44,
+                            iconSize: 17
+                        ) {
+                            appActions?.nextTrack()
+                        }
                     }
-                    Spacer()
-                    PrismGlassIconButton(
-                        systemName: uiState.playbackState.isPlaying ? "pause.fill" : "play.fill",
-                        accessibilityLabel: uiState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"),
-                        tint: .white,
-                        size: 44,
-                        iconSize: 18
-                    ) {
-                        appActions?.togglePlayPause()
-                    }
-                    PrismGlassIconButton(
-                        systemName: "forward.end.fill",
-                        accessibilityLabel: PrismL10n.tr("下一首", "Next"),
-                        tint: .white,
-                        isEnabled: !uiState.radioState.active && uiState.playbackState.canSkipNext,
-                        size: 44,
-                        iconSize: 17
-                    ) {
-                        appActions?.nextTrack()
-                    }
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, max(bottomInset, 10))
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 8)
-                .padding(.bottom, max(bottomInset, 10))
-                .background(Color.black.opacity(0.24))
+                .background(Color.white.opacity(0.06))
             }
         }
     }

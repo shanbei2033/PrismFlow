@@ -98,11 +98,11 @@ public struct PrismPaletteColors: Sendable {
 
 public enum PrismFullPlayContrast {
     public static let controlScrimAlpha: Double = 0.84
-    public static let lyricsScrimAlpha: Double = 0.50
-    public static let queueScrimAlpha: Double = 0.38
+    public static let lyricsScrimAlpha: Double = 0.0
+    public static let queueScrimAlpha: Double = 0.0
     public static let lyricActiveAlpha: Double = 1.0
-    public static let lyricMinAlpha: Double = 0.46
-    public static let translationAlphaFactor: Double = 0.82
+    public static let lyricMinAlpha: Double = 0.54
+    public static let translationAlphaFactor: Double = 0.86
 
     /// Upper-bound ambient luminance emitted by PrismOrganicFieldRaster after highlight compression.
     public static func organicCompressedLuminance(_ coverLuminance: Double) -> Double {

@@ -711,32 +711,26 @@ public struct AmbientFluidBackdrop: View {
                 }
             }
 
-            // Adaptive contrast guard scrim driven by peak luminance across all 6 swatches:
-            // opens vibrant cover colors behind artwork while ramping smoothly from y=0.48 through Title,
-            // Artist, and transport controls so white text always meets >= 4.5:1 WCAG AA contrast!
+            // Gentle shared adaptive contrast guard across Queue, Cover & Lyrics (100% identical vivid
+            // jewel-tone ambient color on all 3 pages — zero black scrim on Lyrics or Queue!).
             let brightFactor = min(max((mesh.maxSwatchLuminance - 0.30) / 0.42, 0.0), 1.0)
-            let topScrim = 0.22 + brightFactor * 0.18
-            let titleScrim = 0.26 + brightFactor * 0.24
-            let bottomMidScrim = 0.46 + brightFactor * 0.24
-            let bottomEdgeScrim = 0.58 + brightFactor * 0.22
+            let topScrim = 0.14 + brightFactor * 0.12
+            let titleScrim = 0.16 + brightFactor * 0.14
+            let bottomMidScrim = 0.24 + brightFactor * 0.16
+            let bottomEdgeScrim = 0.32 + brightFactor * 0.18
             LinearGradient(
                 stops: [
                     .init(color: Color.black.opacity(topScrim), location: 0.0),
-                    .init(color: Color.black.opacity(topScrim * 0.45), location: 0.11),
+                    .init(color: Color.black.opacity(topScrim * 0.40), location: 0.11),
                     .init(color: .clear, location: 0.24),
                     .init(color: .clear, location: 0.48),
                     .init(color: Color.black.opacity(titleScrim), location: 0.62),
-                    .init(color: Color.black.opacity(bottomMidScrim), location: 0.76),
+                    .init(color: Color.black.opacity(bottomMidScrim), location: 0.78),
                     .init(color: Color.black.opacity(bottomEdgeScrim), location: 1.0),
                 ],
                 startPoint: .top,
                 endPoint: .bottom
             )
-
-            // Continuous horizontal pager dimming (0 -> 0.50 for Lyrics, 0 -> 0.38 for Queue).
-            if scrimAlpha > 0.005 {
-                Color.black.opacity(min(max(scrimAlpha, 0), 0.85))
-            }
         }
         .ignoresSafeArea()
         .onChange(of: mesh) { oldValue, _ in

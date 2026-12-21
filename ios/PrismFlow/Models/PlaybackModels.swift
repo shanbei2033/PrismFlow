@@ -66,6 +66,58 @@ public struct PlaybackTrack: Identifiable, Codable, Hashable, Sendable {
         uri.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("online://")
     }
 
+    public static func appleMusicURI(storeId: String) -> String {
+        let digits = storeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(AppleMusicConstants.uriScheme)://track/\(digits)"
+    }
+
+    public var isAppleMusicURI: Bool {
+        uri.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("\(AppleMusicConstants.uriScheme)://")
+    }
+
+    public var appleMusicStoreID: String? {
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let prefix = "\(AppleMusicConstants.uriScheme)://"
+        if lower.hasPrefix(prefix) {
+            let remainder = String(trimmed.dropFirst(prefix.count))
+            let parts = remainder.split(separator: "/").map(String.init)
+            if parts.first?.lowercased() == "companion" {
+                return nil
+            }
+            if parts.count == 1, !parts[0].isEmpty, parts[0].allSatisfy(\.isNumber) {
+                return parts[0]
+            }
+            if parts.count == 2,
+               ["track", "store"].contains(parts[0].lowercased()),
+               !parts[1].isEmpty, parts[1].allSatisfy(\.isNumber) {
+                return parts[1]
+            }
+            return nil
+        }
+        let normProvider = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normProvider == AppleMusicConstants.providerId ||
+            normProvider == "applemusic" ||
+            normProvider == "apple music" ||
+            normProvider == "itunes" {
+            let pid = (providerTrackId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pid.isEmpty, pid.allSatisfy(\.isNumber) {
+                return pid
+            }
+        }
+        return nil
+    }
+
+    public var appleMusicPersistentID: String? {
+        let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let prefix = "\(AppleMusicConstants.uriScheme)://companion/"
+        guard lower.hasPrefix(prefix) else { return nil }
+        let remainder = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainder.isEmpty, remainder != "0", remainder.allSatisfy(\.isNumber) else { return nil }
+        return remainder
+    }
+
     public init?(
         catalogTrack: CatalogTrack,
         headers: [String: String] = [:],
@@ -212,6 +264,8 @@ public struct PlaybackState: Equatable, Sendable {
     public var canSeek: Bool
     public var canSkipPrevious: Bool
     public var canSkipNext: Bool
+    public var playbackBackend: PlaybackBackendKind
+    public var isAppleMusicCompanion: Bool
 
     public init(
         queue: [PlaybackTrack] = [],
@@ -225,7 +279,9 @@ public struct PlaybackState: Equatable, Sendable {
         error: String? = nil,
         canSeek: Bool = false,
         canSkipPrevious: Bool = false,
-        canSkipNext: Bool = false
+        canSkipNext: Bool = false,
+        playbackBackend: PlaybackBackendKind = .avPlayer,
+        isAppleMusicCompanion: Bool = false
     ) {
         self.queue = queue
         self.currentIndex = currentIndex
@@ -239,6 +295,8 @@ public struct PlaybackState: Equatable, Sendable {
         self.canSeek = canSeek
         self.canSkipPrevious = canSkipPrevious
         self.canSkipNext = canSkipNext
+        self.playbackBackend = playbackBackend
+        self.isAppleMusicCompanion = isAppleMusicCompanion
     }
 
     public var currentTrack: PlaybackTrack? {

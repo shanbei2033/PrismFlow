@@ -32,25 +32,31 @@ public struct LiquidGlassDock: View {
     public let resolvedArtworkUri: String?
     public let isPlaying: Bool
     public let isLiveRadio: Bool
+    public let isAppleMusicActive: Bool
     public let canSkipNext: Bool
     public let artworkRevision: Int
     public let onlineAllowed: Bool
     public let hideArtwork: Bool
+    public let includeGlassBackground: Bool
+    public let externalSwipeUpOffset: Binding<CGFloat>?
     public let onOpenFullPlay: () -> Void
     public let onTogglePlay: () -> Void
     public let onNext: () -> Void
 
-    @State private var swipeUpOffset: CGFloat = 0
+    @State private var localSwipeUpOffset: CGFloat = 0
 
     public init(
         track: PlaybackTrack?,
         resolvedArtworkUri: String? = nil,
         isPlaying: Bool,
         isLiveRadio: Bool = false,
+        isAppleMusicActive: Bool = false,
         canSkipNext: Bool,
         artworkRevision: Int = 0,
         onlineAllowed: Bool = true,
         hideArtwork: Bool = false,
+        includeGlassBackground: Bool = true,
+        externalSwipeUpOffset: Binding<CGFloat>? = nil,
         onOpenFullPlay: @escaping () -> Void,
         onTogglePlay: @escaping () -> Void,
         onNext: @escaping () -> Void
@@ -59,13 +65,25 @@ public struct LiquidGlassDock: View {
         self.resolvedArtworkUri = resolvedArtworkUri
         self.isPlaying = isPlaying
         self.isLiveRadio = isLiveRadio
+        self.isAppleMusicActive = isAppleMusicActive
         self.canSkipNext = canSkipNext
         self.artworkRevision = artworkRevision
         self.onlineAllowed = onlineAllowed
         self.hideArtwork = hideArtwork
+        self.includeGlassBackground = includeGlassBackground
+        self.externalSwipeUpOffset = externalSwipeUpOffset
         self.onOpenFullPlay = onOpenFullPlay
         self.onTogglePlay = onTogglePlay
         self.onNext = onNext
+    }
+
+    private var effectiveSwipeUpOffset: CGFloat {
+        externalSwipeUpOffset?.wrappedValue ?? localSwipeUpOffset
+    }
+
+    private func setSwipeUpOffset(_ value: CGFloat) {
+        localSwipeUpOffset = value
+        externalSwipeUpOffset?.wrappedValue = value
     }
 
     public var body: some View {
@@ -89,7 +107,7 @@ public struct LiquidGlassDock: View {
                             GeometryReader { geo in
                                 Color.clear.preference(
                                     key: PrismDockCoverFrameKey.self,
-                                    value: abs(swipeUpOffset) < 0.5
+                                    value: abs(effectiveSwipeUpOffset) < 0.5
                                         ? geo.frame(in: .global)
                                         : .zero
                                 )
@@ -106,14 +124,21 @@ public struct LiquidGlassDock: View {
                             .foregroundStyle(colors.onSurface)
                             .lineLimit(1)
 
-                            Text(
-                                track?.artist.isEmpty == false
-                                    ? (track?.artist ?? "")
-                                    : PrismL10n.tr("PrismFlow 音乐", "PrismFlow Music")
-                            )
-                            .font(.system(size: 12))
-                            .foregroundStyle(colors.onSurfaceVariant)
-                            .lineLimit(1)
+                            HStack(spacing: 4) {
+                                if isAppleMusicActive {
+                                    Image(systemName: "applelogo")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(colors.primary)
+                                }
+                                Text(
+                                    track?.artist.isEmpty == false
+                                        ? (track?.artist ?? "")
+                                        : PrismL10n.tr("PrismFlow 音乐", "PrismFlow Music")
+                                )
+                                .font(.system(size: 12))
+                                .foregroundStyle(colors.onSurfaceVariant)
+                                .lineLimit(1)
+                            }
                         }
                         Spacer(minLength: 2)
                     }
@@ -155,19 +180,26 @@ public struct LiquidGlassDock: View {
             .padding(.trailing, 6)
         }
         .frame(height: PrismMetrics.dockHeight)
-        .prismLiquidGlass(in: shape, kind: .player, interactive: true)
-        .offset(y: swipeUpOffset)
+        .background {
+            if includeGlassBackground {
+                Color.clear
+                    .prismLiquidGlass(in: shape, kind: .player, interactive: false)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(shape)
+        .offset(y: effectiveSwipeUpOffset)
         .gesture(
             DragGesture(minimumDistance: 12)
                 .onChanged { value in
                     guard value.translation.height < 0,
                           abs(value.translation.height) > abs(value.translation.width) else { return }
-                    swipeUpOffset = max(value.translation.height * 0.25, -14)
+                    setSwipeUpOffset(max(value.translation.height * 0.25, -14))
                 }
                 .onEnded { value in
                     let shouldOpen = value.translation.height < -28 || value.predictedEndTranslation.height < -70
                     withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.8)) {
-                        swipeUpOffset = 0
+                        setSwipeUpOffset(0)
                     }
                     if shouldOpen {
                         onOpenFullPlay()

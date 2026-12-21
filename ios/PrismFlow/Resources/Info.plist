@@ -71,6 +71,8 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>PrismFlow 使用 Apple Music 与媒体资料库权限以支持 Apple Music 曲目播放、同步系统 Apple Music 播放进度及自动匹配逐字歌词。</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>PrismFlow saves NetEase Cloud Music login QR codes to your Photo Library when you choose to save them.</string>
 	<key>NSAppTransportSecurity</key>

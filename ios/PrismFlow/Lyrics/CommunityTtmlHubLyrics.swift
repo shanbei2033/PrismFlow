@@ -1,19 +1,75 @@
 import Foundation
 
-// MARK: - Tier-1 Public Community TTML Word-Synced Hubs (LunaBeat TTML Hub + Zennmn am-lyrics + AMLL Static jsDelivr)
+// MARK: - Tier-1 Public Community TTML Word-Synced Hubs (LunaBeat TTML Hub + Zennmn am-lyrics + AMLL Static DB)
 
 public struct CommunityTtmlIndexEntry: Codable, Equatable, Sendable {
     public let path: String
     public let title: String
+    public let titles: [String]
     public let artist: String
+    public let artists: [String]
+    public let albums: [String]
     public let appleMusicId: String?
+    public let appleMusicIds: [String]
     public let durationMs: Int64?
 
-    public init(path: String, title: String, artist: String, appleMusicId: String? = nil, durationMs: Int64? = nil) {
+    public init(
+        path: String,
+        title: String,
+        artist: String,
+        appleMusicId: String? = nil,
+        durationMs: Int64? = nil
+    ) {
         self.path = path
         self.title = title
+        self.titles = title.isEmpty ? [] : [title]
         self.artist = artist
+        self.artists = artist.isEmpty ? [] : [artist]
+        self.albums = []
         self.appleMusicId = appleMusicId
+        self.appleMusicIds = appleMusicId.flatMap { $0.isEmpty ? nil : [$0] } ?? []
+        self.durationMs = durationMs
+    }
+
+    private static func deduplicateCaseInsensitive(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        out.reserveCapacity(items.count)
+        for raw in items {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed.lowercased()).inserted {
+                out.append(trimmed)
+            }
+        }
+        return out
+    }
+
+    public init(
+        path: String,
+        titles: [String],
+        artists: [String],
+        albums: [String] = [],
+        appleMusicIds: [String] = [],
+        durationMs: Int64? = nil
+    ) {
+        let cleanTitles = Self.deduplicateCaseInsensitive(titles)
+        let cleanArtists = Self.deduplicateCaseInsensitive(artists)
+        let cleanAlbums = Self.deduplicateCaseInsensitive(albums)
+        var seenIds = Set<String>()
+        let cleanIds = appleMusicIds.compactMap { raw -> String? in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty, t.allSatisfy({ $0 >= "0" && $0 <= "9" }), seenIds.insert(t).inserted else { return nil }
+            return t
+        }
+        self.path = path
+        self.titles = cleanTitles
+        self.title = cleanTitles.first ?? ""
+        self.artists = cleanArtists
+        self.artist = cleanArtists.joined(separator: ", ")
+        self.albums = cleanAlbums
+        self.appleMusicIds = cleanIds
+        self.appleMusicId = cleanIds.first
         self.durationMs = durationMs
     }
 }
@@ -26,15 +82,22 @@ public struct CommunityTtmlIndex: Sendable {
     public init(entries: [CommunityTtmlIndexEntry]) {
         var idMap: [String: [CommunityTtmlIndexEntry]] = [:]
         var titleMap: [String: [CommunityTtmlIndexEntry]] = [:]
-        idMap.reserveCapacity(entries.count / 2)
-        titleMap.reserveCapacity(entries.count / 2)
+        idMap.reserveCapacity(entries.count)
+        titleMap.reserveCapacity(entries.count)
         for entry in entries {
-            if let aid = entry.appleMusicId, !aid.isEmpty {
+            for aid in entry.appleMusicIds where !aid.isEmpty {
                 idMap[aid, default: []].append(entry)
             }
-            let titleKey = Self.normalizeLookupTitle(entry.title)
-            if !titleKey.isEmpty {
-                titleMap[titleKey, default: []].append(entry)
+            var indexedKeys = Set<String>()
+            for rawTitle in entry.titles where !rawTitle.isEmpty {
+                let norm = Self.normalizeLookupTitle(rawTitle)
+                if !norm.isEmpty, indexedKeys.insert(norm).inserted {
+                    titleMap[norm, default: []].append(entry)
+                }
+                let core = Self.normalizeLookupTitle(appleMusicCoreTitle(rawTitle))
+                if !core.isEmpty, indexedKeys.insert(core).inserted {
+                    titleMap[core, default: []].append(entry)
+                }
             }
         }
         self.byAppleMusicId = idMap
@@ -43,67 +106,164 @@ public struct CommunityTtmlIndex: Sendable {
     }
 
     public static func normalizeLookupTitle(_ raw: String) -> String {
-        normalizeTrackTag(stripTitleBracketsAndSuffixes(raw))
+        appleMusicNormalize(raw)
     }
 
-    /// O(1) lookup by `appleMusicIds` first, then normalized `(title, artist)` + optional duration tolerance (`<= 15s`).
-    public func findMatch(for key: OnlineLyricKey, appleMusicIds: [String]) -> CommunityTtmlIndexEntry? {
-        for aid in appleMusicIds {
+    /// O(1) lookup by `appleMusicIds` first, then O(1) normalized/core-title bucket disambiguation with
+    /// GlowMusic's 37-tag edition guard, Traditional->Simplified folding, and optional duration tolerance (`<= 15s`).
+    public func findMatch(
+        for key: OnlineLyricKey,
+        appleMusicIds: [String],
+        alternateKeys: [OnlineLyricKey] = []
+    ) -> CommunityTtmlIndexEntry? {
+        for aid in appleMusicIds where !aid.isEmpty {
             if let bucket = byAppleMusicId[aid], let first = bucket.first {
                 return first
             }
         }
-        let baseKey = key.withoutTrackNumber() ?? key
-        let titleKey = Self.normalizeLookupTitle(baseKey.title)
-        guard !titleKey.isEmpty, let bucket = byNormalizedTitle[titleKey], !bucket.isEmpty else {
-            return nil
-        }
-        let expectedMs = key.durationSeconds.map { Int64($0 * 1000.0) }
-        let matched = bucket.filter { entry in
-            if let artist = baseKey.artist, !entry.artist.isEmpty, !sameArtistEntity(artist, entry.artist) {
-                return false
+
+        let variants: [OnlineLyricKey] = ([key] + alternateKeys).map { $0.withoutTrackNumber() ?? $0 }
+        var candidates: [CommunityTtmlIndexEntry] = []
+        var seenPaths = Set<String>()
+        for q in variants {
+            let keys = [
+                Self.normalizeLookupTitle(q.title),
+                Self.normalizeLookupTitle(appleMusicCoreTitle(q.title)),
+                Self.normalizeLookupTitle(stripTitleBracketsAndSuffixes(q.title))
+            ]
+            for titleKey in keys where !titleKey.isEmpty {
+                if let bucket = byNormalizedTitle[titleKey] {
+                    for entry in bucket where seenPaths.insert(entry.path).inserted {
+                        candidates.append(entry)
+                    }
+                }
             }
+        }
+        guard !candidates.isEmpty else { return nil }
+
+        let expectedMs = key.durationSeconds.map { Int64($0 * 1000.0) }
+        let durationFiltered = candidates.filter { entry in
             if let expectedMs, expectedMs > 0, let dur = entry.durationMs, dur > 0, abs(dur - expectedMs) > 15_000 {
                 return false
             }
             return true
         }
-        if matched.count == 1 { return matched[0] }
-        if baseKey.artist == nil && matched.count > 1 {
-            // Avoid picking wrong artist when local artist is blank unless all entries share the same artist.
-            let firstArtist = matched[0].artist
-            if matched.allSatisfy({ sameArtistEntity(firstArtist, $0.artist) }) {
-                return matched[0]
+        guard !durationFiltered.isEmpty else { return nil }
+
+        var bestEntry: CommunityTtmlIndexEntry?
+        var bestScore: Double = 0
+        var artistlessMatches: [CommunityTtmlIndexEntry] = []
+
+        for entry in durationFiltered {
+            let entryTitles = entry.titles.isEmpty ? [entry.title] : entry.titles
+            let entryArtists = entry.artists.isEmpty ? (entry.artist.isEmpty ? [] : [entry.artist]) : entry.artists
+            for q in variants {
+                let score = appleMusicScoreCatalogEntry(
+                    queryTitle: q.title,
+                    queryArtist: q.artist,
+                    queryAlbum: q.album,
+                    entryTitles: entryTitles,
+                    entryArtists: entryArtists,
+                    entryAlbums: entry.albums
+                )
+                if q.artist == nil && score >= 82.0 {
+                    artistlessMatches.append(entry)
+                }
+                if score > bestScore && score >= 92.0 {
+                    bestScore = score
+                    bestEntry = entry
+                }
             }
-            return nil
         }
-        return matched.first
+
+        if let bestEntry {
+            return bestEntry
+        }
+
+        // Artist-less local tracks: accept only when all matching entries unambiguously share the same artist entity.
+        if key.artist == nil && !artistlessMatches.isEmpty {
+            let firstArtist = artistlessMatches[0].artist
+            if artistlessMatches.allSatisfy({ sameArtistEntity(firstArtist, $0.artist) }) {
+                return artistlessMatches[0]
+            }
+        }
+        return nil
     }
 }
 
-// MARK: - Pure Index Parsers (Unit-Testable)
+// MARK: - Pure Index Parsers (Unit-Testable, Live-Verified Against LunaBeat & Zennmn Schemas)
 
-/// Parses LunaBeat TTML Hub manifest (`{"songsIndex": "..."}` / `{"files": {"songs": "..."}}`) into a relative index path.
+private func isSafeRelativeTtmlPath(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains("\\") else { return false }
+    let segments = trimmed.split(separator: "/")
+    return !segments.contains { $0 == "." || $0 == ".." }
+}
+
+private func extractNumericIdArray(_ value: Any?) -> [String] {
+    var out: [String] = []
+    if let arr = value as? [Any] {
+        for item in arr {
+            let s = jsonStringOrNumber(item).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty && s.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+                out.append(s)
+            }
+        }
+    } else {
+        let s = jsonStringOrNumber(value).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !s.isEmpty && s.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+            out.append(s)
+        }
+    }
+    return out
+}
+
+private func extractStringList(_ value: Any?) -> [String] {
+    if let arr = value as? [Any] {
+        return arr.map(jsonString).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+    let single = jsonString(value).trimmingCharacters(in: .whitespacesAndNewlines)
+    return single.isEmpty ? [] : [single]
+}
+
+/// Parses live LunaBeat TTML Hub manifest (`{"schemaVersion":2,"index":"songs.json"}`) into a path relative
+/// to `https://2755337087.github.io/ttml-hub/` (resolving bare filenames like `"songs.json"` under `"api/v1/"`).
 public func parseLunaBeatManifestIndexPath(data: Data) -> String? {
     guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-    for key in ["songsIndex", "songs_index", "indexPath", "songs"] {
+
+    func normalizeManifestPath(_ candidate: String) -> String? {
+        let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.lowercased().hasSuffix(".json") else { return nil }
+        if trimmed.lowercased().hasPrefix("https://") {
+            return CommunityTtmlHubLyrics.isTrustedTtmlURL(trimmed) ? trimmed : nil
+        }
+        guard isSafeRelativeTtmlPath(trimmed) else { return nil }
+        let noLeading = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if noLeading.hasPrefix("api/v1/") {
+            return noLeading
+        }
+        return "api/v1/\(noLeading)"
+    }
+
+    // Live LunaBeat v2 manifest uses `"index": "songs.json"` (relative to `api/v1/`).
+    for key in ["index", "songsIndex", "songs_index", "songsUrl", "indexPath", "songs"] {
         let candidate = jsonString(root[key])
-        if !candidate.isEmpty && candidate.hasSuffix(".json") {
-            return candidate
+        if let resolved = normalizeManifestPath(candidate) {
+            return resolved
         }
     }
     if let files = root["files"] as? [String: Any] {
-        for key in ["songs", "index", "songsIndex"] {
+        for key in ["index", "songs", "songsIndex"] {
             let candidate = jsonString(files[key])
-            if !candidate.isEmpty && candidate.hasSuffix(".json") {
-                return candidate
+            if let resolved = normalizeManifestPath(candidate) {
+                return resolved
             }
         }
     }
-    return "api/v1/lunabeat-songs.json"
+    return "api/v1/songs.json"
 }
 
-/// Parses LunaBeat `lunabeat-songs.json` (array or `{"songs":[...]}` / `{"items":[...]}`) into an O(1) lookup index.
+/// Parses LunaBeat `api/v1/songs.json` (`{"songs":[{"title":...,"artists":[...],"albums":[...],"path":"lyrics/...","sourceIds":{"appleMusicId":[...]}}]}`).
 public func parseLunaBeatSongsIndex(data: Data) -> CommunityTtmlIndex? {
     guard let raw = try? JSONSerialization.jsonObject(with: data) else { return nil }
     let rows: [[String: Any]]
@@ -111,86 +271,111 @@ public func parseLunaBeatSongsIndex(data: Data) -> CommunityTtmlIndex? {
         rows = arr
     } else if let dict = raw as? [String: Any] {
         rows = (dict["songs"] as? [[String: Any]])
+            ?? (dict["entries"] as? [[String: Any]])
             ?? (dict["items"] as? [[String: Any]])
             ?? (dict["data"] as? [[String: Any]])
             ?? []
     } else {
         return nil
     }
+    return parseCommunityTtmlRows(rows)
+}
+
+private func parseCommunityTtmlRows(_ rows: [[String: Any]]) -> CommunityTtmlIndex? {
     guard !rows.isEmpty else { return nil }
     var entries: [CommunityTtmlIndexEntry] = []
     entries.reserveCapacity(rows.count)
     for row in rows {
+        if let enabled = row["enabled"] as? Bool, !enabled { continue }
         let path = [row["path"], row["ttmlPath"], row["file"], row["ttml"], row["url"]]
             .map(jsonString)
             .first(where: { !$0.isEmpty }) ?? ""
         guard !path.isEmpty else { continue }
-        let title = [row["title"], row["name"], row["musicName"], row["trackName"]]
-            .map(jsonString)
-            .first(where: { !$0.isEmpty }) ?? ""
-        let artist: String = {
-            if let arr = row["artists"] as? [Any] {
-                let joined = arr.map(jsonString).filter { !$0.isEmpty }.joined(separator: ", ")
-                if !joined.isEmpty { return joined }
+        if path.lowercased().hasPrefix("https://") {
+            guard CommunityTtmlHubLyrics.isTrustedTtmlURL(path) else { continue }
+        } else {
+            guard isSafeRelativeTtmlPath(path) else { continue }
+        }
+
+        var titles: [String] = []
+        for k in ["title", "name", "musicName", "trackName"] {
+            titles.append(contentsOf: extractStringList(row[k]))
+        }
+        titles.append(contentsOf: extractStringList(row["titles"]))
+
+        var artists: [String] = []
+        artists.append(contentsOf: extractStringList(row["artists"]))
+        for k in ["artist", "artistName", "singer"] {
+            artists.append(contentsOf: extractStringList(row[k]))
+        }
+
+        var albums: [String] = []
+        albums.append(contentsOf: extractStringList(row["album"]))
+        albums.append(contentsOf: extractStringList(row["albums"]))
+
+        var appleIds: [String] = []
+        if let sourceIds = row["sourceIds"] as? [String: Any] {
+            for k in ["appleMusicId", "apple_music_id", "amId", "itunesId"] {
+                appleIds.append(contentsOf: extractNumericIdArray(sourceIds[k]))
             }
-            return [row["artist"], row["artistName"], row["singer"]]
-                .map(jsonString)
-                .first(where: { !$0.isEmpty }) ?? ""
-        }()
-        let appleId: String? = {
-            for k in ["appleMusicId", "apple_music_id", "amId", "trackId", "itunesId"] {
-                let v = jsonStringOrNumber(row[k])
-                if !v.isEmpty && v.allSatisfy({ $0 >= "0" && $0 <= "9" }) { return v }
-            }
-            return nil
-        }()
+        }
+        for k in ["appleMusicId", "apple_music_id", "amId", "trackId", "itunesId", "alternateIds"] {
+            appleIds.append(contentsOf: extractNumericIdArray(row[k]))
+        }
+
         let durMs = jsonInt64(row["durationMs"], default: jsonInt64(row["duration"]))
         let normalizedDur: Int64? = durMs > 0 ? (durMs < 10_000 ? durMs * 1_000 : durMs) : nil
         entries.append(CommunityTtmlIndexEntry(
             path: path,
-            title: title,
-            artist: artist,
-            appleMusicId: appleId,
+            titles: titles,
+            artists: artists,
+            albums: albums,
+            appleMusicIds: appleIds,
             durationMs: normalizedDur
         ))
     }
     return entries.isEmpty ? nil : CommunityTtmlIndex(entries: entries)
 }
 
-/// Parses Zennmn `am-lyrics` `index.json` (array of song objects or string paths like `Artist - Title [123456].ttml`).
+/// Parses live Zennmn `am-lyrics` `index.json` (`{"version":1,"entries":[{"enabled":true,"appleMusicId":...,"alternateIds":[...],"titles":[...],"artists":[...],"path":"am-lyrics/..."}]}`).
 public func parseZennmnIndex(data: Data) -> CommunityTtmlIndex? {
     guard let raw = try? JSONSerialization.jsonObject(with: data) else { return nil }
     var entries: [CommunityTtmlIndexEntry] = []
 
     if let dict = raw as? [String: Any],
-       let songs = (dict["songs"] as? [[String: Any]]) ?? (dict["items"] as? [[String: Any]]) ?? (dict["files"] as? [[String: Any]]) {
-        return parseLunaBeatSongsIndex(data: (try? JSONSerialization.data(withJSONObject: songs)) ?? data)
+       let rows = (dict["entries"] as? [[String: Any]])
+        ?? (dict["songs"] as? [[String: Any]])
+        ?? (dict["items"] as? [[String: Any]])
+        ?? (dict["files"] as? [[String: Any]]) {
+        return parseCommunityTtmlRows(rows)
     }
-    if raw is [[String: Any]] {
-        return parseLunaBeatSongsIndex(data: data)
+    if let rows = raw as? [[String: Any]] {
+        return parseCommunityTtmlRows(rows)
     }
     if let dict = raw as? [String: Any] {
-        // Map style `{ "<appleMusicId>": "<path>" }` or `{ "<path>": { ... } }`
+        // Legacy map style `{ "<appleMusicId>": "<path>" }` or `{ "<path>": { ... } }`
         for (k, v) in dict {
-            if let path = v as? String, !path.isEmpty {
+            if let path = v as? String, !path.isEmpty, isSafeRelativeTtmlPath(path) {
                 let isNumericId = k.allSatisfy({ $0 >= "0" && $0 <= "9" }) && !k.isEmpty
-                let parsed = inferEntryFromFilename(path: path, fallbackAppleId: isNumericId ? k : nil)
-                entries.append(parsed)
+                entries.append(inferEntryFromFilename(path: path, fallbackAppleId: isNumericId ? k : nil))
             } else if let obj = v as? [String: Any] {
+                if let enabled = obj["enabled"] as? Bool, !enabled { continue }
                 let path = [obj["path"], obj["file"]].map(jsonString).first(where: { !$0.isEmpty }) ?? k
-                let title = [obj["title"], obj["name"]].map(jsonString).first(where: { !$0.isEmpty }) ?? ""
-                let artist = [obj["artist"], obj["artistName"]].map(jsonString).first(where: { !$0.isEmpty }) ?? ""
-                let aid = jsonStringOrNumber(obj["appleMusicId"]).isEmpty
-                    ? (k.allSatisfy({ $0 >= "0" && $0 <= "9" }) ? k : nil)
-                    : jsonStringOrNumber(obj["appleMusicId"])
-                entries.append(CommunityTtmlIndexEntry(path: path, title: title, artist: artist, appleMusicId: aid))
+                guard isSafeRelativeTtmlPath(path) else { continue }
+                let titles = extractStringList(obj["title"]) + extractStringList(obj["name"]) + extractStringList(obj["titles"])
+                let artists = extractStringList(obj["artist"]) + extractStringList(obj["artistName"]) + extractStringList(obj["artists"])
+                var aids = extractNumericIdArray(obj["appleMusicId"]) + extractNumericIdArray(obj["alternateIds"])
+                if aids.isEmpty && !k.isEmpty && k.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+                    aids.append(k)
+                }
+                entries.append(CommunityTtmlIndexEntry(path: path, titles: titles, artists: artists, appleMusicIds: aids))
             }
         }
         return entries.isEmpty ? nil : CommunityTtmlIndex(entries: entries)
     }
     if let paths = raw as? [String] {
         entries.reserveCapacity(paths.count)
-        for p in paths where p.lowercased().hasSuffix(".ttml") {
+        for p in paths where p.lowercased().hasSuffix(".ttml") && isSafeRelativeTtmlPath(p) {
             entries.append(inferEntryFromFilename(path: p, fallbackAppleId: nil))
         }
         return entries.isEmpty ? nil : CommunityTtmlIndex(entries: entries)
@@ -210,40 +395,70 @@ private func inferEntryFromFilename(path: String, fallbackAppleId: String?) -> C
     return CommunityTtmlIndexEntry(path: path, title: baseName, artist: "", appleMusicId: appleId)
 }
 
-/// Parses iTunes Search results (`hk`/`tw`/`us`) into top matching Apple Music `trackId`s (never `country=cn`!).
+/// Parses iTunes Search results into top matching Apple Music `trackId`s using GlowMusic's fuzzy + 37-tag scorer.
 public func parseITunesAppleMusicIds(data: Data, key: OnlineLyricKey) -> [String] {
-    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let rows = root["results"] as? [[String: Any]] else {
-        return []
-    }
     let baseKey = key.withoutTrackNumber() ?? key
-    let targetTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(baseKey.title))
-    guard !targetTitle.isEmpty else { return [] }
-    let expectedMs = key.durationSeconds.map { Int64($0 * 1000.0) }
+    let outcome = parseITunesCatalogSearchResponse(
+        data: data,
+        title: baseKey.title,
+        artist: baseKey.artist,
+        album: baseKey.album,
+        expectedDurationMs: Int64((key.durationSeconds ?? 0) * 1000.0),
+        storefront: "hk"
+    )
+    return Array(outcome.scoredIds.sorted { $0.value > $1.value }.prefix(6).map(\.key))
+}
 
-    var scored: [(id: String, score: Int)] = []
-    var seen = Set<String>()
-    for row in rows.prefix(12) {
-        let id = jsonStringOrNumber(row["trackId"])
-        guard !id.isEmpty, id.allSatisfy({ $0 >= "0" && $0 <= "9" }), seen.insert(id).inserted else { continue }
-        let title = jsonString(row["trackName"])
-        let artist = jsonString(row["artistName"])
-        let durMs = jsonInt64(row["trackTimeMillis"])
-        let candTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(title))
-        guard candTitle == targetTitle else { continue }
-        var score = 20
-        if let artistHint = baseKey.artist {
-            guard sameArtistEntity(artistHint, artist) else { continue }
-            score += 20
+private final class DetachedContinuationSlot<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T?, Never>?
+    private var cancelled = false
+
+    func install(_ continuation: CheckedContinuation<T?, Never>) -> Bool {
+        lock.withLock {
+            if cancelled { return false }
+            self.continuation = continuation
+            return true
         }
-        if let expectedMs, expectedMs > 0, durMs > 0 {
-            let diff = abs(durMs - expectedMs)
-            if diff > 15_000 { continue }
-            if diff <= 3_500 { score += 15 }
-        }
-        scored.append((id, score))
     }
-    return scored.sorted { $0.score > $1.score }.prefix(2).map(\.id)
+
+    func cancel() {
+        let cont: CheckedContinuation<T?, Never>? = lock.withLock {
+            cancelled = true
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        cont?.resume(returning: nil)
+    }
+
+    func resumeOnce(with value: T?) {
+        let cont: CheckedContinuation<T?, Never>? = lock.withLock {
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        cont?.resume(returning: value)
+    }
+}
+
+private func awaitDetachedWithoutCancelling<T: Sendable>(_ task: Task<T?, Never>) async -> T? {
+    if Task.isCancelled { return nil }
+    let slot = DetachedContinuationSlot<T>()
+    return await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+            guard slot.install(continuation) else {
+                continuation.resume(returning: nil)
+                return
+            }
+            Task.detached(priority: .utility) {
+                let value = await task.value
+                slot.resumeOnce(with: value)
+            }
+        }
+    } onCancel: {
+        slot.cancel()
+    }
 }
 
 // MARK: - CommunityTtmlHubLyrics Actor
@@ -253,18 +468,15 @@ public actor CommunityTtmlHubLyrics {
 
     public static let lunaBeatBaseURL = "https://2755337087.github.io/ttml-hub/"
     public static let zennmnMirrors: [String] = [
-        "https://fastly.jsdelivr.net/gh/Zennmn/am-lyrics@main/",
         "https://cdn.jsdelivr.net/gh/Zennmn/am-lyrics@main/",
+        "https://fastly.jsdelivr.net/gh/Zennmn/am-lyrics@main/",
         "https://raw.githubusercontent.com/Zennmn/am-lyrics/main/"
     ]
-    public static let amllStaticRepoMirrors: [[String]] = [
-        [
-            "https://fastly.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/am-lyrics/",
-            "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/am-lyrics/"
-        ],
-        [
-            "https://fastly.jsdelivr.net/gh/Steve-xmh/amll-ttml-db@main/am-lyrics/"
-        ]
+    /// Live-verified `amll-dev/amll-ttml-db@main/` mirrors hosting `ncm-lyrics/`, `qq-lyrics/`, and `am-lyrics/`.
+    /// (Note: `Steve-xmh/amll-ttml-db` redirects to `amll-dev/amll-ttml-db`, so we race `fastly`+`cdn` on `amll-dev` directly!)
+    public static let amllStaticMirrorBases: [String] = [
+        "https://fastly.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/",
+        "https://cdn.jsdelivr.net/gh/amll-dev/amll-ttml-db@main/"
     ]
     public static let trustedTtmlHosts: Set<String> = [
         "2755337087.github.io",
@@ -283,149 +495,171 @@ public actor CommunityTtmlHubLyrics {
 
     private static let indexMaxBytes = 8 * 1024 * 1024
     private static let indexTTLSeconds: TimeInterval = 7 * 24 * 3600
-    private static let hubTimeout = NetworkTimeoutBudget(connectMillis: 1_400, readMillis: 2_600, totalMillis: 4_000)
+    private static let hubTimeout = NetworkTimeoutBudget(connectMillis: 1_200, readMillis: 2_800, totalMillis: 4_000)
+    private static let indexTimeout = NetworkTimeoutBudget(connectMillis: 2_500, readMillis: 7_000, totalMillis: 12_000)
 
     private let client: ChinaWeakNetworkClient
+    private let catalog: AppleMusicCatalogService
     private let cacheDir: URL
-    private let indexCoalescer = InFlightRequestCoalescer<String, CommunityTtmlIndex>()
-    private let itunesCoalescer = InFlightRequestCoalescer<OnlineLyricKey, [String]>()
 
     private var lunaBeatIndex: CommunityTtmlIndex?
     private var zennmnIndex: CommunityTtmlIndex?
-    private var itunesIdCache: [OnlineLyricKey: [String]] = [:]
-    private var itunesIdOrder: [OnlineLyricKey] = []
+    private var lunaBeatLoadTask: Task<CommunityTtmlIndex?, Never>?
+    private var zennmnLoadTask: Task<CommunityTtmlIndex?, Never>?
 
     public init(
         client: ChinaWeakNetworkClient = .shared,
+        catalog: AppleMusicCatalogService = .shared,
         cacheDirectory: URL? = nil
     ) {
         self.client = client
+        self.catalog = catalog
         let base = cacheDirectory
             ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.cacheDir = base.appendingPathComponent("PrismFlow/LyricHubs", isDirectory: true)
     }
 
-    // MARK: - Shared iTunes Apple Music ID Lookup (HK -> TW -> US, NEVER country=CN)
+    /// Silently prewarms LunaBeat & Zennmn 7-day disk/memory indexes off-main so the first track tap hits O(1) maps in < 1ms.
+    public func prewarmIndexes() async {
+        guard OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline else { return }
+        async let lb = loadLunaBeatIndex()
+        async let zm = loadZennmnIndex()
+        _ = await (lb, zm)
+    }
+
+    // MARK: - Shared Apple Music ID Resolution (Delegates to Single-Flight AppleMusicCatalogService)
 
     public func resolveAppleMusicIds(for key: OnlineLyricKey) async -> [String] {
         guard OnlineMaterialsPolicy.isEnabled() else { return [] }
-        if let cached = itunesIdCache[key] { return cached }
-
-        let ids = await itunesCoalescer.run(key: key) { [self] in
-            await self.fetchAppleMusicIdsUncached(for: key)
-        } ?? []
-
-        if !ids.isEmpty {
-            itunesIdCache[key] = ids
-            itunesIdOrder.removeAll { $0 == key }
-            itunesIdOrder.append(key)
-            while itunesIdOrder.count > 128 {
-                let oldest = itunesIdOrder.removeFirst()
-                itunesIdCache.removeValue(forKey: oldest)
-            }
-        }
-        return ids
+        return await catalog.resolveIdentity(for: key)?.appleMusicIds ?? []
     }
 
-    private func fetchAppleMusicIdsUncached(for key: OnlineLyricKey) async -> [String] {
-        let baseKey = key.withoutTrackNumber() ?? key
-        let cleanTitle = stripTitleBracketsAndSuffixes(baseKey.title)
-        let term = [cleanTitle.isEmpty ? baseKey.title : cleanTitle, primaryArtistHint(baseKey.artist)]
-            .compactMap { $0 }
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return [] }
+    // MARK: - AMLL Static jsDelivr DB (`ncm-lyrics` + `qq-lyrics` 0ms Fast Path + `am-lyrics`)
 
-        let isCjk = containsCjk(term)
-        let countries = isCjk ? ["HK", "TW", "US"] : ["US", "HK"]
-        for country in countries.prefix(2) {
-            if Task.isCancelled { return [] }
-            guard let url = URL(string: "https://itunes.apple.com/search?term=\(urlEncodeQueryComponent(term))&country=\(country)&media=music&entity=song&limit=10") else {
-                continue
-            }
-            do {
-                let resp = try await client.get(
-                    url: url,
-                    headers: ["Accept": "application/json"],
-                    timeout: Self.hubTimeout,
-                    maxBytes: 512 * 1024,
-                    maxRetries: 0
-                )
-                guard resp.status == 200 else { continue }
-                let ids = parseITunesAppleMusicIds(data: resp.data, key: key)
-                if !ids.isEmpty { return ids }
-            } catch {
-                continue
-            }
-        }
-        return []
-    }
-
-    // MARK: - AMLL Static jsDelivr Fallback (Gated by amllLyricsEnabled)
-
-    public func lookupAmllStatic(for key: OnlineLyricKey) async -> OnlineLyricResult {
+    public func lookupAmllStatic(
+        for key: OnlineLyricKey,
+        ids: AmllIds = AmllIds(),
+        preResolvedIdentity: AppleMusicCatalogIdentity? = nil
+    ) async -> OnlineLyricResult {
         guard OnlineMaterialsPolicy.isEnabled() else { return .unavailable(.accessDenied) }
         if Task.isCancelled { return .unavailable(.timeout) }
-        let ids = await resolveAppleMusicIds(for: key)
-        guard !ids.isEmpty else { return .unavailable(.notFound) }
 
-        for aid in ids.prefix(2) {
-            for repoMirrors in Self.amllStaticRepoMirrors {
-                for mirrorBase in repoMirrors {
-                    if Task.isCancelled { return .unavailable(.timeout) }
-                    guard let url = URL(string: "\(mirrorBase)\(aid).ttml"),
-                          let host = url.host?.lowercased() else { continue }
-                    if await client.circuitBreaker.isDegraded(host: host) { continue }
-                    do {
-                        let resp = try await client.get(
-                            url: url,
-                            headers: ["Accept": "application/xml, text/xml, text/plain;q=0.8"],
-                            timeout: Self.hubTimeout,
-                            maxBytes: 384 * 1024,
-                            maxRetries: 0
-                        )
-                        // HTTP 404 is normal "not in static DB" — NEVER trip host circuit breaker,
-                        // and skip sibling CDN mirrors for the exact same repo+ID!
-                        if resp.status == 404 { break }
-                        guard resp.status == 200,
-                              let xml = String(data: resp.data, encoding: .utf8),
-                              let parsed = parseAmllTtml(xml),
-                              !parsed.lines.isEmpty else { continue }
-                        let credit = OnlineLyricCredit(
-                            sourceUrl: "https://github.com/amll-dev/amll-ttml-db",
-                            contributor: "AMLL",
-                            contributorUrl: "https://github.com/amll-dev/amll-ttml-db",
-                            sourceName: "AMLL 静态库"
-                        )
-                        return .found(lines: parsed.lines, plainLines: [], credit: credit)
-                    } catch is CancellationError {
-                        return .unavailable(.timeout)
-                    } catch {
-                        // Only transport/timeout errors trip 180s host cooldown; try next CDN mirror for this repo.
-                        continue
-                    }
-                }
+        let credit = OnlineLyricCredit(
+            sourceUrl: "https://github.com/amll-dev/amll-ttml-db",
+            contributor: "AMLL",
+            contributorUrl: "https://github.com/amll-dev/amll-ttml-db",
+            sourceName: "AMLL 静态库"
+        )
+
+        // 1. 0ms China & Direct-ID fast path: ncm-lyrics/{ncmId}.ttml, qq-lyrics/{qqMid}.ttml, and already-known Apple IDs!
+        var immediatePaths: [String] = []
+        if let ncm = ids.ncm, ncm.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil {
+            immediatePaths.append("ncm-lyrics/\(ncm).ttml")
+        }
+        if let qqMid = ids.qqMid, qqMid.range(of: #"^[A-Za-z0-9]{8,32}$"#, options: .regularExpression) != nil {
+            immediatePaths.append("qq-lyrics/\(qqMid).ttml")
+        }
+        for aid in ids.appleMusicIds.prefix(3) where aid.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil {
+            immediatePaths.append("am-lyrics/\(aid).ttml")
+        }
+        if !immediatePaths.isEmpty {
+            if let directHit = await fetchFirstAmllStaticPath(immediatePaths, credit: credit) {
+                return directHit
             }
+        }
+        if Task.isCancelled { return .unavailable(.timeout) }
+
+        // 2. Fallback to iTunes Apple Music IDs (reusing shared single-flight identity if provided).
+        let identity: AppleMusicCatalogIdentity?
+        if let preResolvedIdentity {
+            identity = preResolvedIdentity
+        } else {
+            identity = await catalog.resolveIdentity(for: key)
+        }
+        let knownSet = Set(ids.appleMusicIds)
+        let extraAppleIds = (identity?.appleMusicIds ?? [])
+            .filter { !knownSet.contains($0) && $0.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil }
+        guard !extraAppleIds.isEmpty else { return .unavailable(.notFound) }
+
+        let amPaths = extraAppleIds.prefix(3).map { "am-lyrics/\($0).ttml" }
+        if let amHit = await fetchFirstAmllStaticPath(amPaths, credit: credit) {
+            return amHit
         }
         return .unavailable(.notFound)
     }
 
+    private func fetchFirstAmllStaticPath(_ relativePaths: [String], credit: OnlineLyricCredit) async -> OnlineLyricResult? {
+        guard !relativePaths.isEmpty else { return nil }
+        return await withTaskGroup(of: OnlineLyricResult?.self) { group in
+            for relPath in relativePaths {
+                group.addTask { [self] in
+                    let urls = Self.amllStaticMirrorBases.compactMap { URL(string: $0 + relPath) }
+                    return await self.fetchTtmlFromMirrors(urls: urls, credit: credit)
+                }
+            }
+            for await outcome in group {
+                if let outcome, case .found = outcome {
+                    group.cancelAll()
+                    return outcome
+                }
+            }
+            return nil
+        }
+    }
+
     // MARK: - LunaBeat TTML Hub + Zennmn am-lyrics (Gated by unisonLyricsEnabled)
 
-    public func lookupCommunityTtmlHubs(for key: OnlineLyricKey) async -> OnlineLyricResult {
+    public func lookupCommunityTtmlHubs(
+        for key: OnlineLyricKey,
+        directAppleMusicIds: [String] = [],
+        preResolvedIdentity: AppleMusicCatalogIdentity? = nil
+    ) async -> OnlineLyricResult {
         guard OnlineMaterialsPolicy.isEnabled() else { return .unavailable(.accessDenied) }
         if Task.isCancelled { return .unavailable(.timeout) }
 
-        let appleIds = await resolveAppleMusicIds(for: key)
+        // Start iTunes Apple Music ID resolution in parallel ONLY if caller didn't supply preResolvedIdentity or direct IDs,
+        // so 0ms prewarmed RAM lookups by title+artist or direct Apple ID NEVER stall behind itunes.apple.com!
+        let identityTask: Task<AppleMusicCatalogIdentity?, Never>? = (preResolvedIdentity == nil && directAppleMusicIds.isEmpty)
+            ? Task { [catalog] in await catalog.resolveIdentity(for: key) }
+            : nil
+        defer { identityTask?.cancel() }
+
+        let initialIds = preResolvedIdentity?.appleMusicIds ?? directAppleMusicIds
+        let initialAltKeys: [OnlineLyricKey] = preResolvedIdentity?.localizedLyricKey(comparedTo: key).map { [$0] } ?? []
+        let immediate = await queryHubsConcurrently(key: key, appleMusicIds: initialIds, alternateKeys: initialAltKeys)
+        if case let .found(lines, _, _) = immediate, lines.hasWordTiming {
+            return immediate
+        }
         if Task.isCancelled { return .unavailable(.timeout) }
 
-        return await withTaskGroup(of: OnlineLyricResult.self) { group in
+        // Pass 2: if immediate lookup missed (or lacked word timing) and iTunes returned new Apple Music IDs or
+        // a Simplified Chinese localized key, re-check the already-loaded O(1) indexes!
+        if let identity = await identityTask?.value {
+            let knownSet = Set(initialIds)
+            let extraIds = identity.appleMusicIds.filter { !knownSet.contains($0) }
+            let extraAlts = identity.localizedLyricKey(comparedTo: key).map { [$0] } ?? []
+            if !extraIds.isEmpty || !extraAlts.isEmpty {
+                let enriched = await queryHubsConcurrently(key: key, appleMusicIds: extraIds, alternateKeys: extraAlts)
+                if case .found = enriched {
+                    return enriched
+                }
+            }
+        }
+        return immediate
+    }
+
+    private func queryHubsConcurrently(
+        key: OnlineLyricKey,
+        appleMusicIds: [String],
+        alternateKeys: [OnlineLyricKey]
+    ) async -> OnlineLyricResult {
+        await withTaskGroup(of: OnlineLyricResult.self) { group in
             group.addTask { [self] in
-                await self.lookupLunaBeat(key: key, appleMusicIds: appleIds)
+                await self.lookupLunaBeat(key: key, appleMusicIds: appleMusicIds, alternateKeys: alternateKeys)
             }
             group.addTask { [self] in
-                await self.lookupZennmn(key: key, appleMusicIds: appleIds)
+                await self.lookupZennmn(key: key, appleMusicIds: appleMusicIds, alternateKeys: alternateKeys)
             }
             var fallback: OnlineLyricResult = .unavailable(.notFound)
             for await outcome in group {
@@ -441,9 +675,13 @@ public actor CommunityTtmlHubLyrics {
         }
     }
 
-    private func lookupLunaBeat(key: OnlineLyricKey, appleMusicIds: [String]) async -> OnlineLyricResult {
+    private func lookupLunaBeat(
+        key: OnlineLyricKey,
+        appleMusicIds: [String],
+        alternateKeys: [OnlineLyricKey]
+    ) async -> OnlineLyricResult {
         guard let index = await loadLunaBeatIndex(),
-              let entry = index.findMatch(for: key, appleMusicIds: appleMusicIds) else {
+              let entry = index.findMatch(for: key, appleMusicIds: appleMusicIds, alternateKeys: alternateKeys) else {
             return .unavailable(.notFound)
         }
         let targetURLString: String
@@ -452,7 +690,7 @@ public actor CommunityTtmlHubLyrics {
             targetURLString = entry.path
         } else {
             let trimmed = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !trimmed.isEmpty, !trimmed.contains("..") else { return .unavailable(.invalidResponse) }
+            guard isSafeRelativeTtmlPath(trimmed) else { return .unavailable(.invalidResponse) }
             targetURLString = Self.lunaBeatBaseURL + Self.encodePathSegments(trimmed)
         }
         guard let url = URL(string: targetURLString),
@@ -471,13 +709,17 @@ public actor CommunityTtmlHubLyrics {
         )
     }
 
-    private func lookupZennmn(key: OnlineLyricKey, appleMusicIds: [String]) async -> OnlineLyricResult {
+    private func lookupZennmn(
+        key: OnlineLyricKey,
+        appleMusicIds: [String],
+        alternateKeys: [OnlineLyricKey]
+    ) async -> OnlineLyricResult {
         guard let index = await loadZennmnIndex(),
-              let entry = index.findMatch(for: key, appleMusicIds: appleMusicIds) else {
+              let entry = index.findMatch(for: key, appleMusicIds: appleMusicIds, alternateKeys: alternateKeys) else {
             return .unavailable(.notFound)
         }
         let trimmedPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !trimmedPath.isEmpty, !trimmedPath.contains("..") else { return .unavailable(.invalidResponse) }
+        guard isSafeRelativeTtmlPath(trimmedPath) else { return .unavailable(.invalidResponse) }
         let encodedRel = Self.encodePathSegments(trimmedPath)
         let credit = OnlineLyricCredit(
             sourceUrl: "https://github.com/Zennmn/am-lyrics",
@@ -485,17 +727,45 @@ public actor CommunityTtmlHubLyrics {
             contributorUrl: "https://github.com/Zennmn/am-lyrics",
             sourceName: "Zennmn TTML"
         )
-        for mirror in Self.zennmnMirrors {
-            if Task.isCancelled { return .unavailable(.timeout) }
-            guard let url = URL(string: mirror + encodedRel),
-                  let host = url.host?.lowercased(),
-                  !(await client.circuitBreaker.isDegraded(host: host)) else {
-                continue
+        let urls = Self.zennmnMirrors.compactMap { URL(string: $0 + encodedRel) }
+        return await fetchTtmlFromMirrors(urls: urls, credit: credit) ?? .unavailable(.notFound)
+    }
+
+    /// Concurrently races healthy CDN mirrors for the exact same TTML file:
+    /// - First HTTP 200 valid TTML cancels all sibling mirrors immediately.
+    /// - HTTP 404 is treated as authoritative "not in repo" and cancels sibling CDN mirrors for the same file without tripping circuit breaker!
+    private func fetchTtmlFromMirrors(urls: [URL], credit: OnlineLyricCredit) async -> OnlineLyricResult? {
+        var healthy: [URL] = []
+        for url in urls {
+            if let host = url.host?.lowercased(), !(await client.circuitBreaker.isDegraded(host: host)) {
+                healthy.append(url)
             }
-            let hit = await fetchTtmlFile(url: url, credit: credit)
-            if case .found = hit { return hit }
         }
-        return .unavailable(.notFound)
+        guard !healthy.isEmpty else { return nil }
+        if healthy.count == 1 {
+            let res = await fetchTtmlFile(url: healthy[0], credit: credit)
+            if case .found = res { return res }
+            return nil
+        }
+        return await withTaskGroup(of: OnlineLyricResult.self) { group in
+            for url in healthy {
+                group.addTask { [self] in
+                    await self.fetchTtmlFile(url: url, credit: credit)
+                }
+            }
+            for await res in group {
+                if case .found = res {
+                    group.cancelAll()
+                    return res
+                }
+                // Authoritative 404 from one jsDelivr/GitHub mirror of the exact same path -> stop redundant sibling mirrors!
+                if case .unavailable(.notFound) = res {
+                    group.cancelAll()
+                    return nil
+                }
+            }
+            return nil
+        }
     }
 
     private func fetchTtmlFile(url: URL, credit: OnlineLyricCredit) async -> OnlineLyricResult {
@@ -507,6 +777,7 @@ public actor CommunityTtmlHubLyrics {
                 maxBytes: 384 * 1024,
                 maxRetries: 0
             )
+            // HTTP 404 is normal "not in static DB" — NEVER trip host circuit breaker!
             if resp.status == 404 { return .unavailable(.notFound) }
             guard resp.status == 200,
                   let xml = String(data: resp.data, encoding: .utf8),
@@ -524,109 +795,179 @@ public actor CommunityTtmlHubLyrics {
         }
     }
 
-    // MARK: - Single-Flight 7-Day Disk-Cached Index Loaders (Off-Main Atomic I/O)
+    // MARK: - Decoupled 7-Day Disk-Cached Index Loaders (Survive Track Skips & Fast NetEase Wins!)
+
+    private func finishLunaBeatLoad(_ loaded: CommunityTtmlIndex?) {
+        if let loaded { lunaBeatIndex = loaded }
+        lunaBeatLoadTask = nil
+    }
+
+    private func finishZennmnLoad(_ loaded: CommunityTtmlIndex?) {
+        if let loaded { zennmnIndex = loaded }
+        zennmnLoadTask = nil
+    }
 
     private func loadLunaBeatIndex() async -> CommunityTtmlIndex? {
         if let lunaBeatIndex { return lunaBeatIndex }
-        let loaded = await indexCoalescer.run(key: "lunabeat") { [self] in
-            if let diskData = await self.readDiskCache(fileName: "lunabeat-songs.json"),
-               let parsed = parseLunaBeatSongsIndex(data: diskData) {
-                return parsed
+        let task: Task<CommunityTtmlIndex?, Never>
+        if let existing = lunaBeatLoadTask {
+            task = existing
+        } else {
+            let clientRef = client
+            let dir = cacheDir
+            let created = Task.detached(priority: .utility) { [weak self] () -> CommunityTtmlIndex? in
+                let result = await Self.fetchOrReadLunaBeatIndex(client: clientRef, cacheDir: dir)
+                await self?.finishLunaBeatLoad(result)
+                return result
             }
-            if await self.client.circuitBreaker.isDegraded(host: "2755337087.github.io") {
-                return nil
-            }
-            guard let manifestURL = URL(string: Self.lunaBeatBaseURL + "api/v1/manifest.json") else { return nil }
-            let relativePath: String
-            if let mResp = try? await self.client.get(
-                url: manifestURL,
-                headers: ["Accept": "application/json"],
-                timeout: Self.hubTimeout,
-                maxBytes: 256 * 1024,
-                maxRetries: 0
-            ), mResp.status == 200, let p = parseLunaBeatManifestIndexPath(data: mResp.data) {
-                relativePath = p
-            } else {
-                relativePath = "api/v1/lunabeat-songs.json"
-            }
-            let indexURLString = relativePath.lowercased().hasPrefix("https://")
-                ? relativePath
-                : Self.lunaBeatBaseURL + Self.encodePathSegments(relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
-            guard Self.isTrustedTtmlURL(indexURLString),
-                  !relativePath.contains(".."),
-                  let indexURL = URL(string: indexURLString),
-                  let resp = try? await self.client.get(
-                    url: indexURL,
-                    headers: ["Accept": "application/json"],
-                    timeout: Self.hubTimeout,
-                    maxBytes: Self.indexMaxBytes,
-                    maxRetries: 0
-                  ),
-                  resp.status == 200,
-                  let parsed = parseLunaBeatSongsIndex(data: resp.data) else {
-                return nil
-            }
-            await self.writeDiskCache(data: resp.data, fileName: "lunabeat-songs.json")
-            return parsed
+            lunaBeatLoadTask = created
+            task = created
         }
-        if let loaded { lunaBeatIndex = loaded }
-        return loaded
+        return await awaitDetachedWithoutCancelling(task)
     }
 
     private func loadZennmnIndex() async -> CommunityTtmlIndex? {
         if let zennmnIndex { return zennmnIndex }
-        let loaded = await indexCoalescer.run(key: "zennmn") { [self] in
-            if let diskData = await self.readDiskCache(fileName: "zennmn-index.json"),
-               let parsed = parseZennmnIndex(data: diskData) {
-                return parsed
+        let task: Task<CommunityTtmlIndex?, Never>
+        if let existing = zennmnLoadTask {
+            task = existing
+        } else {
+            let clientRef = client
+            let dir = cacheDir
+            let created = Task.detached(priority: .utility) { [weak self] () -> CommunityTtmlIndex? in
+                let result = await Self.fetchOrReadZennmnIndex(client: clientRef, cacheDir: dir)
+                await self?.finishZennmnLoad(result)
+                return result
             }
-            for mirror in Self.zennmnMirrors {
-                if Task.isCancelled { return nil }
-                guard let url = URL(string: mirror + "index.json"),
-                      let host = url.host?.lowercased(),
-                      !(await self.client.circuitBreaker.isDegraded(host: host)) else { continue }
-                guard let resp = try? await self.client.get(
-                    url: url,
-                    headers: ["Accept": "application/json"],
-                    timeout: Self.hubTimeout,
-                    maxBytes: Self.indexMaxBytes,
-                    maxRetries: 0
-                ), resp.status == 200,
-                let parsed = parseZennmnIndex(data: resp.data) else { continue }
-                await self.writeDiskCache(data: resp.data, fileName: "zennmn-index.json")
-                return parsed
+            zennmnLoadTask = created
+            task = created
+        }
+        return await awaitDetachedWithoutCancelling(task)
+    }
+
+    private static func fetchOrReadLunaBeatIndex(client: ChinaWeakNetworkClient, cacheDir: URL) async -> CommunityTtmlIndex? {
+        if let diskData = readDiskCacheSync(cacheDir: cacheDir, fileName: "lunabeat-songs.json", allowExpired: false),
+           let parsed = parseLunaBeatSongsIndex(data: diskData) {
+            return parsed
+        }
+        if await client.circuitBreaker.isDegraded(host: "2755337087.github.io") {
+            if let stale = readDiskCacheSync(cacheDir: cacheDir, fileName: "lunabeat-songs.json", allowExpired: true) {
+                return parseLunaBeatSongsIndex(data: stale)
             }
             return nil
         }
-        if let loaded { zennmnIndex = loaded }
-        return loaded
-    }
-
-    private func readDiskCache(fileName: String) async -> Data? {
-        let url = cacheDir.appendingPathComponent(fileName)
-        let maxBytes = Self.indexMaxBytes
-        let ttl = Self.indexTTLSeconds
-        return await Task.detached(priority: .utility) {
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let modDate = attrs[.modificationDate] as? Date,
-                  Date().timeIntervalSince(modDate) <= ttl,
-                  let size = attrs[.size] as? NSNumber,
-                  size.intValue > 0 && size.intValue <= maxBytes,
-                  let data = try? Data(contentsOf: url) else {
+        guard let manifestURL = URL(string: lunaBeatBaseURL + "api/v1/manifest.json") else { return nil }
+        let relativePath: String
+        if let mResp = try? await client.get(
+            url: manifestURL,
+            headers: ["Accept": "application/json"],
+            timeout: hubTimeout,
+            maxBytes: 256 * 1024,
+            maxRetries: 0
+        ), mResp.status == 200, let p = parseLunaBeatManifestIndexPath(data: mResp.data) {
+            relativePath = p
+        } else {
+            // If manifest timed out, 2755337087.github.io is now degraded -> skip songs.json and fall back to stale disk cache!
+            if await client.circuitBreaker.isDegraded(host: "2755337087.github.io") {
+                if let stale = readDiskCacheSync(cacheDir: cacheDir, fileName: "lunabeat-songs.json", allowExpired: true) {
+                    return parseLunaBeatSongsIndex(data: stale)
+                }
                 return nil
             }
-            return data
-        }.value
+            relativePath = "api/v1/songs.json"
+        }
+        let indexURLString = relativePath.lowercased().hasPrefix("https://")
+            ? relativePath
+            : lunaBeatBaseURL + encodePathSegments(relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+        if isTrustedTtmlURL(indexURLString),
+           isSafeRelativeTtmlPath(relativePath) || relativePath.lowercased().hasPrefix("https://"),
+           let indexURL = URL(string: indexURLString),
+           let resp = try? await client.get(
+                url: indexURL,
+                headers: ["Accept": "application/json"],
+                timeout: indexTimeout,
+                maxBytes: indexMaxBytes,
+                maxRetries: 0
+           ),
+           resp.status == 200,
+           let parsed = parseLunaBeatSongsIndex(data: resp.data) {
+            writeDiskCacheSync(cacheDir: cacheDir, data: resp.data, fileName: "lunabeat-songs.json")
+            return parsed
+        }
+        if let stale = readDiskCacheSync(cacheDir: cacheDir, fileName: "lunabeat-songs.json", allowExpired: true) {
+            return parseLunaBeatSongsIndex(data: stale)
+        }
+        return nil
     }
 
-    private func writeDiskCache(data: Data, fileName: String) async {
-        guard data.count <= Self.indexMaxBytes else { return }
-        let dir = cacheDir
-        let url = dir.appendingPathComponent(fileName)
-        await Task.detached(priority: .utility) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? data.write(to: url, options: .atomic)
-        }.value
+    private static func fetchOrReadZennmnIndex(client: ChinaWeakNetworkClient, cacheDir: URL) async -> CommunityTtmlIndex? {
+        if let diskData = readDiskCacheSync(cacheDir: cacheDir, fileName: "zennmn-index.json", allowExpired: false),
+           let parsed = parseZennmnIndex(data: diskData) {
+            return parsed
+        }
+        var healthyMirrors: [URL] = []
+        for mirror in zennmnMirrors {
+            if let url = URL(string: mirror + "index.json"),
+               let host = url.host?.lowercased(),
+               !(await client.circuitBreaker.isDegraded(host: host)) {
+                healthyMirrors.append(url)
+            }
+        }
+        if !healthyMirrors.isEmpty {
+            let winner: (Data, CommunityTtmlIndex)? = await withTaskGroup(of: (Data, CommunityTtmlIndex)?.self) { group in
+                for url in healthyMirrors {
+                    group.addTask {
+                        guard let resp = try? await client.get(
+                            url: url,
+                            headers: ["Accept": "application/json"],
+                            timeout: indexTimeout,
+                            maxBytes: indexMaxBytes,
+                            maxRetries: 0
+                        ),
+                        resp.status == 200,
+                        let parsed = parseZennmnIndex(data: resp.data) else {
+                            return nil
+                        }
+                        return (resp.data, parsed)
+                    }
+                }
+                for await hit in group {
+                    if let hit {
+                        group.cancelAll()
+                        return hit
+                    }
+                }
+                return nil
+            }
+            if let (data, parsed) = winner {
+                writeDiskCacheSync(cacheDir: cacheDir, data: data, fileName: "zennmn-index.json")
+                return parsed
+            }
+        }
+        if let stale = readDiskCacheSync(cacheDir: cacheDir, fileName: "zennmn-index.json", allowExpired: true) {
+            return parseZennmnIndex(data: stale)
+        }
+        return nil
+    }
+
+    private static func readDiskCacheSync(cacheDir: URL, fileName: String, allowExpired: Bool) -> Data? {
+        let url = cacheDir.appendingPathComponent(fileName)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let modDate = attrs[.modificationDate] as? Date,
+              (allowExpired || Date().timeIntervalSince(modDate) <= indexTTLSeconds),
+              let size = attrs[.size] as? NSNumber,
+              size.intValue > 0 && size.intValue <= indexMaxBytes,
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        return data
+    }
+
+    private static func writeDiskCacheSync(cacheDir: URL, data: Data, fileName: String) {
+        guard data.count <= indexMaxBytes else { return }
+        let url = cacheDir.appendingPathComponent(fileName)
+        try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
     }
 
     private static func encodePathSegments(_ path: String) -> String {

@@ -80,7 +80,20 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
         let dark = colorScheme == .dark || kind == .mediaOverlay
         let highContrast = contrast == .increased
 
-        if !isGlassActive {
+        if kind == .mediaOverlay {
+            // Pure optical translucent disc for FullPlay media overlay controls:
+            // eliminates iOS 26 `.glassEffect(.clear)` opacity-snap flash on FullPlay enter/exit,
+            // saves 4 CABackdropLayer passes over AmbientFluidBackdrop, and honors Reduce Transparency & Increase Contrast!
+            let fillColor: Color = reduceTransparency
+                ? Color.black.opacity(0.62)
+                : Color.white.opacity(highContrast ? 0.24 : 0.14)
+            let rimColor = Color.white.opacity(highContrast ? 0.55 : (reduceTransparency ? 0.32 : 0.24))
+            content
+                .background(fillColor, in: shape)
+                .overlay(
+                    shape.strokeBorder(rimColor, lineWidth: highContrast ? 1.1 : 0.75)
+                )
+        } else if !isGlassActive {
             content
                 .background(plainBackground(dark: dark), in: shape)
                 .overlay(

@@ -6,16 +6,39 @@ public struct AmllIds: Hashable, Sendable {
     public let qqMid: String?
     public let ncm: String?
     public let isrc: String?
+    public let appleMusicIds: [String]
 
-    public init(qqMid: String? = nil, ncm: String? = nil, isrc: String? = nil) {
+    public init(qqMid: String? = nil, ncm: String? = nil, isrc: String? = nil, appleMusicIds: [String] = []) {
         self.qqMid = qqMid
         self.ncm = ncm
         self.isrc = isrc
+        self.appleMusicIds = appleMusicIds
     }
 
     public static func from(track: CatalogTrack?) -> AmllIds {
         let qqMid = (track?.provider?.caseInsensitiveCompare("qq") == .orderedSame) ? track?.providerTrackId : nil
-        return AmllIds(qqMid: qqMid, ncm: netEaseTrackId(from: track), isrc: track?.isrc)
+        var amIds: [String] = []
+        if let track {
+            let normProvider = normalizeOnlineProvider(track.provider)
+            if normProvider == AppleMusicProviderID,
+               let pid = track.providerTrackId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               pid.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil {
+                amIds.append(pid)
+            } else if let uri = track.playbackUri,
+                      let range = uri.range(of: #"^applemusic://track/([1-9][0-9]{0,19})$"#, options: .regularExpression) {
+                let idPart = String(uri[range].dropFirst("applemusic://track/".count))
+                if !idPart.isEmpty { amIds.append(idPart) }
+            }
+        }
+        return AmllIds(qqMid: qqMid, ncm: netEaseTrackId(from: track), isrc: track?.isrc, appleMusicIds: amIds)
+    }
+
+    public func withAppleMusicIds(_ extraIds: [String]) -> AmllIds {
+        var merged = appleMusicIds
+        for id in extraIds where !merged.contains(id) {
+            merged.append(id)
+        }
+        return AmllIds(qqMid: qqMid, ncm: ncm, isrc: isrc, appleMusicIds: merged)
     }
 
     public func lookups() -> [(String, String)] {
@@ -25,6 +48,9 @@ public struct AmllIds: Hashable, Sendable {
         }
         if let ncm, ncm.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil {
             pairs.append(("ncmMusicId", ncm))
+        }
+        for aid in appleMusicIds.prefix(3) where aid.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil {
+            pairs.append(("appleMusicId", aid))
         }
         if let isrc {
             let cleaned = isrc.replacingOccurrences(of: "-", with: "").uppercased()
@@ -59,10 +85,19 @@ private func amllNames(in dict: [String: Any], field: String) -> [String] {
 
 private func amllAccepts(_ dict: [String: Any], key: OnlineLyricKey) -> Bool {
     let musicNames = amllNames(in: dict, field: "musicNames")
-    let targetTitle = OnlineLyricKey.canonical(key.title)
+    let foldedTitle = foldChineseToSimplified(key.title)
+    let targetTitle = OnlineLyricKey.canonical(foldedTitle)
+    let targetNorm = appleMusicNormalize(foldedTitle)
+    let targetCore = appleMusicNormalize(appleMusicCoreTitle(foldedTitle))
+    let targetVersions = appleMusicVersionTags(foldedTitle)
     let titleOk = musicNames.contains { name in
-        OnlineLyricKey.canonical(name) == targetTitle ||
-            normalizeTrackTag(stripTitleBracketsAndSuffixes(name)) == normalizeTrackTag(stripTitleBracketsAndSuffixes(key.title))
+        let foldedName = foldChineseToSimplified(name)
+        if OnlineLyricKey.canonical(foldedName) == targetTitle { return true }
+        if appleMusicVersionTags(foldedName) != targetVersions { return false }
+        let nameNorm = appleMusicNormalize(foldedName)
+        let nameCore = appleMusicNormalize(appleMusicCoreTitle(foldedName))
+        return (!targetNorm.isEmpty && nameNorm == targetNorm)
+            || (!targetCore.isEmpty && !nameCore.isEmpty && nameCore == targetCore)
     }
     guard titleOk else { return false }
 
@@ -70,9 +105,14 @@ private func amllAccepts(_ dict: [String: Any], key: OnlineLyricKey) -> Bool {
     guard !artistNames.isEmpty else { return false }
     guard let artist = key.artist else { return true }
 
-    let joinedArtist = artistNames.joined(separator: ", ")
-    return artistNames.contains { OnlineLyricKey.canonical($0) == OnlineLyricKey.canonical(artist) || sameArtistEntity($0, artist) } ||
-        sameArtistEntity(artist, joinedArtist)
+    let foldedArtist = foldChineseToSimplified(artist)
+    let joinedArtist = foldChineseToSimplified(artistNames.joined(separator: ", "))
+    return artistNames.contains { rawArtist in
+        let fa = foldChineseToSimplified(rawArtist)
+        return OnlineLyricKey.canonical(fa) == OnlineLyricKey.canonical(foldedArtist)
+            || sameArtistEntity(fa, foldedArtist)
+            || appleMusicArtistsCompatible(rawWanted: foldedArtist, rawFound: fa)
+    } || sameArtistEntity(foldedArtist, joinedArtist) || appleMusicArtistsCompatible(rawWanted: foldedArtist, rawFound: joinedArtist)
 }
 
 public actor AmllOnlineLyrics {
@@ -81,6 +121,8 @@ public actor AmllOnlineLyrics {
     private struct CacheKey: Hashable {
         let key: OnlineLyricKey
         let ids: AmllIds
+        let alternateKeys: [OnlineLyricKey]
+        let skipPrimarySearch: Bool
     }
     private struct CacheEntry {
         let expiresAtMs: Int64
@@ -102,8 +144,13 @@ public actor AmllOnlineLyrics {
         cacheOrder.removeAll()
     }
 
-    public func get(_ key: OnlineLyricKey, ids: AmllIds = AmllIds()) async -> OnlineLyricResult {
-        let cacheKey = CacheKey(key: key, ids: ids)
+    public func get(
+        _ key: OnlineLyricKey,
+        ids: AmllIds = AmllIds(),
+        alternateKeys: [OnlineLyricKey] = [],
+        skipPrimarySearch: Bool = false
+    ) async -> OnlineLyricResult {
+        let cacheKey = CacheKey(key: key, ids: ids, alternateKeys: alternateKeys, skipPrimarySearch: skipPrimarySearch)
         if let cached = cache[cacheKey], monotonicMillis() < cached.expiresAtMs {
             return cached.result
         }
@@ -132,12 +179,17 @@ public actor AmllOnlineLyrics {
                 }
             }
 
-            if let hit = try await search(key: key) { return remember(hit) }
-            let numbered = key.withoutTrackNumber()
-            if let numbered, let hit = try await search(key: numbered) { return remember(hit) }
-            if let unbracketed = (numbered ?? key).withoutDecorativeBrackets(),
-               let hit = try await search(key: unbracketed) {
-                return remember(hit)
+            if !skipPrimarySearch {
+                if let hit = try await search(key: key) { return remember(hit) }
+                let numbered = key.withoutTrackNumber()
+                if let numbered, let hit = try await search(key: numbered) { return remember(hit) }
+                if let unbracketed = (numbered ?? key).withoutDecorativeBrackets(),
+                   let hit = try await search(key: unbracketed) {
+                    return remember(hit)
+                }
+            }
+            for alt in alternateKeys.prefix(2) {
+                if let hit = try await search(key: alt) { return remember(hit) }
             }
             return .unavailable(idFault?.issue ?? .notFound)
         } catch is CancellationError {
@@ -173,7 +225,7 @@ public actor AmllOnlineLyrics {
             throw AmllFault(.invalidResponse)
         }
         let expectedMs = key.durationSeconds.map { Int64($0 * 1000.0) }
-        if let expectedMs, let lastStart = parsed.lines.last?.startMs, lastStart > expectedMs + 3_000 {
+        if let expectedMs, let lastStart = parsed.lines.last?.startMs, lastStart > expectedMs + 15_000 {
             throw AmllFault(.mismatch)
         }
         if pair.0 == "id" && key.artist == nil {

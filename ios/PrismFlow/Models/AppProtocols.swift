@@ -51,6 +51,18 @@ public extension LocalCatalogRepositoryProtocol {
 // MARK: - Audio Playback & Cache Protocols
 
 @MainActor
+public protocol AppleMusicBridgeProtocol: AnyObject {
+    var authorizationStatus: AppleMusicAuthorizationStatus { get }
+    var authorizationStatusPublisher: AnyPublisher<AppleMusicAuthorizationStatus, Never> { get }
+    var isCompanionSyncEnabled: Bool { get }
+    func refreshAuthorizationStatus() -> AppleMusicAuthorizationStatus
+    func requestAuthorization() async -> AppleMusicAuthorizationStatus
+    func setCompanionSyncEnabled(_ enabled: Bool)
+    func setAppForeground(_ isForeground: Bool, highFrequency: Bool)
+    func probeExternalPlaybackIfNeeded()
+}
+
+@MainActor
 public protocol PlaybackEngineProtocol: AnyObject {
     var state: PlaybackState { get }
     var statePublisher: AnyPublisher<PlaybackState, Never> { get }
@@ -59,6 +71,8 @@ public protocol PlaybackEngineProtocol: AnyObject {
     var availableOutputs: [AudioOutputRoute] { get }
     var onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)? { get set }
     var cacheQualityTag: String { get set }
+    var appleMusicBridge: AppleMusicBridgeProtocol? { get }
+    var onExternalAppleMusicActivated: (() -> Void)? { get set }
 
     func play(track: PlaybackTrack)
     func playQueue(_ tracks: [PlaybackTrack], startIndex: Int, autoPlay: Bool)
@@ -84,6 +98,8 @@ public protocol PlaybackEngineProtocol: AnyObject {
     func applyEqualizer(enabled: Bool, gains: [Int])
     func upcomingTracks(limit: Int) -> [PlaybackTrack]
     func retryCurrentTrack()
+    func setAppleMusicCompanionEnabled(_ enabled: Bool)
+    func setAppForeground(_ isForeground: Bool, highFrequencyLyrics: Bool)
     func saveSnapshot()
     func restoreSnapshot() -> Bool
 }
@@ -127,6 +143,17 @@ public extension PlaybackEngineProtocol {
         get { "320k" }
         set {}
     }
+
+    var appleMusicBridge: AppleMusicBridgeProtocol? { nil }
+
+    var onExternalAppleMusicActivated: (() -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func setAppleMusicCompanionEnabled(_ enabled: Bool) {}
+
+    func setAppForeground(_ isForeground: Bool, highFrequencyLyrics: Bool) {}
 }
 
 public protocol AudioCacheManagerProtocol: AnyObject, Sendable {

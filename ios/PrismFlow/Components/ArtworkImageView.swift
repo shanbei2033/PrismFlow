@@ -135,17 +135,25 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
+        let isRemote = raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://")
         let localURL: URL?
-        if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
+        if isRemote {
             localURL = ArtworkCacheManager.shared.cachedRemoteCoverURLSync(for: raw)
         } else {
             localURL = Self.resolveLocalFileURL(raw)
         }
-        guard let localURL, let decoded = downsampleLocalFile(at: localURL, maxPixelSize: Self.bucketedPixelSize(targetPixelSize)) else {
+        let requestedBucket = Self.bucketedPixelSize(targetPixelSize)
+        guard let localURL, let decoded = downsampleLocalFile(at: localURL, maxPixelSize: requestedBucket) else {
             return nil
         }
-        let bucket = Self.bucketedPixelSize(targetPixelSize)
-        let key = Self.memoryKey(raw: raw, targetPixelSize: bucket, revision: revision)
+        // Never poison high-res buckets (640/1024) with a low-res (< 600px) cached thumbnail!
+        let needsUpgrade = isRemote && ArtworkCacheManager.shared.needsRemoteCoverHDUpgrade(
+            for: raw,
+            diskURL: localURL,
+            targetPixelSize: requestedBucket
+        )
+        let storeBucket = needsUpgrade ? 256 : requestedBucket
+        let key = Self.memoryKey(raw: raw, targetPixelSize: storeBucket, revision: revision)
         let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
         memoryCache.setObject(decoded, forKey: key, cost: max(cost, 1))
         return decoded
@@ -160,24 +168,34 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     ) {
         let unique = Array(Set(uris.filter { !$0.isEmpty }))
         guard !unique.isEmpty else { return }
+        let requestedBucket = Self.bucketedPixelSize(targetPixelSize)
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
             for raw in unique {
-                let key = Self.memoryKey(raw: raw, targetPixelSize: targetPixelSize, revision: revision)
-                if self.memoryCache.object(forKey: key) != nil { continue }
+                let targetKey = Self.memoryKey(raw: raw, targetPixelSize: requestedBucket, revision: revision)
+                if self.memoryCache.object(forKey: targetKey) != nil { continue }
+                let isRemote = raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://")
                 let fileURL: URL?
-                if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
+                if isRemote {
                     fileURL = ArtworkCacheManager.shared.cachedRemoteCoverURLSync(for: raw)
                 } else {
                     fileURL = Self.resolveLocalFileURL(raw)
                 }
                 guard let fileURL,
-                      let decoded = self.downsampleLocalFile(at: fileURL, maxPixelSize: Self.bucketedPixelSize(targetPixelSize)) else {
+                      let decoded = self.downsampleLocalFile(at: fileURL, maxPixelSize: requestedBucket) else {
                     continue
                 }
+                let needsUpgrade = isRemote && ArtworkCacheManager.shared.needsRemoteCoverHDUpgrade(
+                    for: raw,
+                    diskURL: fileURL,
+                    targetPixelSize: requestedBucket
+                )
+                let storeKey = needsUpgrade
+                    ? Self.memoryKey(raw: raw, targetPixelSize: 256, revision: revision)
+                    : targetKey
                 let prepared = await decoded.byPreparingForDisplay() ?? decoded
                 let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
-                self.memoryCache.setObject(prepared, forKey: key, cost: max(cost, 1))
+                self.memoryCache.setObject(prepared, forKey: storeKey, cost: max(cost, 1))
             }
         }
     }
@@ -200,22 +218,83 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         }
 
         let decoded: UIImage?
+        var storeBucket = bucket
         if raw.lowercased().hasPrefix("http://") || raw.lowercased().hasPrefix("https://") {
-            // Check persistent RemoteCovers disk cache FIRST (survives app restarts — instant 0ms network!).
-            if let diskURL = ArtworkCacheManager.shared.cachedRemoteCoverURLSync(for: raw) {
-                let diskDecoded = await Task.detached(priority: .userInitiated) { [self] in
+            // Run RemoteCovers disk lookup, header-only pixel-edge inspection, and !needsUpgrade decode
+            // strictly OFF @MainActor in one Task.detached block (zero main-thread disk syscalls!).
+            let diskOutcome: (diskURL: URL?, needsUpgrade: Bool, decoded: UIImage?) = await Task.detached(priority: .userInitiated) { [self] in
+                guard let diskURL = ArtworkCacheManager.shared.cachedRemoteCoverURLSync(for: raw) else {
+                    return (nil, false, nil)
+                }
+                let needsUpgrade = ArtworkCacheManager.shared.needsRemoteCoverHDUpgrade(
+                    for: raw,
+                    diskURL: diskURL,
+                    targetPixelSize: bucket
+                )
+                if !needsUpgrade {
+                    return (diskURL, false, self.downsampleLocalFile(at: diskURL, maxPixelSize: bucket))
+                }
+                return (diskURL, true, nil)
+            }.value
+
+            if let diskDecoded = diskOutcome.decoded {
+                let prepared = await diskDecoded.byPreparingForDisplay() ?? diskDecoded
+                let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
+                memoryCache.setObject(prepared, forKey: cacheKey, cost: max(cost, 1))
+                return prepared
+            }
+
+            if let diskURL = diskOutcome.diskURL, diskOutcome.needsUpgrade {
+                // Disk file is a low-res (<600px) thumbnail while caller wants HD (>=600px).
+                // Try online HD upgrade first; if offline or transient error, decode at full native pixels
+                // (`maxPixelSize: bucket`) and cache STRICTLY under bucket 256 (NEVER 1024!) without marking attempted!
+                if onlineAllowed {
+                    let sized = sizedArtworkURL(raw, targetPixels: bucket)
+                    if let url = URL(string: sized) ?? URL(string: raw),
+                       let hdImage = await fetchRemoteImage(url: url, cacheKeyURL: raw, maxPixelSize: bucket, timeoutSeconds: timeoutSeconds) {
+                        let hdMaxEdge = Int(max(hdImage.size.width * hdImage.scale, hdImage.size.height * hdImage.scale).rounded())
+                        if hdMaxEdge < 600 {
+                            // Upstream genuinely caps below 600px — avoid repeating HD requests this session.
+                            ArtworkCacheManager.shared.markRemoteCoverUpgradeAttempted(for: raw)
+                        }
+                        let prepared = await hdImage.byPreparingForDisplay() ?? hdImage
+                        let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
+                        memoryCache.setObject(prepared, forKey: cacheKey, cost: max(cost, 1))
+                        return prepared
+                    }
+                }
+                let fallbackDecoded = await Task.detached(priority: .userInitiated) { [self] in
                     self.downsampleLocalFile(at: diskURL, maxPixelSize: bucket)
                 }.value
-                if let diskDecoded {
-                    let prepared = await diskDecoded.byPreparingForDisplay() ?? diskDecoded
+                if let fallbackDecoded {
+                    let prepared = await fallbackDecoded.byPreparingForDisplay() ?? fallbackDecoded
+                    let thumbKey = Self.memoryKey(raw: raw, targetPixelSize: 256, revision: revision)
                     let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
-                    memoryCache.setObject(prepared, forKey: cacheKey, cost: max(cost, 1))
+                    memoryCache.setObject(prepared, forKey: thumbKey, cost: max(cost, 1))
                     return prepared
                 }
             }
+
+            // Cold miss (no disk file yet): fetch sized HD URL first, falling back once to `raw` if `sized != raw` fails.
             let sized = sizedArtworkURL(raw, targetPixels: bucket)
-            guard onlineAllowed, let url = URL(string: sized) ?? URL(string: raw) else { return nil }
-            decoded = await fetchRemoteImage(url: url, cacheKeyURL: raw, maxPixelSize: bucket, timeoutSeconds: timeoutSeconds)
+            guard onlineAllowed else { return nil }
+            var fetched: UIImage?
+            var usedRawFallback = false
+            if let sizedURL = URL(string: sized) {
+                fetched = await fetchRemoteImage(url: sizedURL, cacheKeyURL: raw, maxPixelSize: bucket, timeoutSeconds: timeoutSeconds)
+            }
+            if fetched == nil, sized != raw, let rawURL = URL(string: raw) {
+                usedRawFallback = true
+                fetched = await fetchRemoteImage(url: rawURL, cacheKeyURL: raw, maxPixelSize: bucket, timeoutSeconds: timeoutSeconds)
+            }
+            if let fetched, usedRawFallback, bucket >= 600 {
+                let edge = Int(max(fetched.size.width * fetched.scale, fetched.size.height * fetched.scale).rounded())
+                if edge < 600 {
+                    // Never poison bucket 1024 with a low-res raw fallback after a transient primary-HD failure!
+                    storeBucket = 256
+                }
+            }
+            decoded = fetched
         } else {
             guard let fileURL = Self.resolveLocalFileURL(raw) else { return nil }
             decoded = await Task.detached(priority: .userInitiated) { [self] in
@@ -225,8 +304,11 @@ public final class PrismArtworkLoader: @unchecked Sendable {
 
         guard let decoded else { return nil }
         let prepared = await decoded.byPreparingForDisplay() ?? decoded
+        let finalKey = storeBucket == bucket
+            ? cacheKey
+            : Self.memoryKey(raw: raw, targetPixelSize: storeBucket, revision: revision)
         let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
-        memoryCache.setObject(prepared, forKey: cacheKey, cost: max(cost, 1))
+        memoryCache.setObject(prepared, forKey: finalKey, cost: max(cost, 1))
         return prepared
     }
 

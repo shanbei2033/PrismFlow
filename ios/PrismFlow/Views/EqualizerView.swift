@@ -46,6 +46,32 @@ public struct EqualizerView: View {
             VStack(alignment: .leading, spacing: 14) {
                 headerView
 
+                if appState.playbackState.playbackBackend == .appleMusic {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(colors.primary)
+                            .padding(.top, 1)
+                        Text(
+                            PrismL10n.tr(
+                                "当前由系统 Apple Music 播放（DRM 保护），10段EQ 仅作用于本地及非 DRM 在线曲目。",
+                                "Playing via system Apple Music (DRM-protected). 10-Band EQ applies to local and non-DRM online tracks."
+                            )
+                        )
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(colors.primaryContainer.opacity(0.42))
+                    )
+                    .padding(.horizontal, PrismMetrics.horizontalPadding)
+                }
+
                 // Master Enable + Headroom Protection Card
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {

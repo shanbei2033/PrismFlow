@@ -417,7 +417,9 @@ public final class PlaybackQueueManager {
         repeatMode: PlaybackRepeatMode
     ) -> PlaybackSnapshot {
         let indexedLocals = queue.enumerated().filter {
-            !$0.element.isVirtualOnlineURI && ($0.element.isLocal || $0.element.uri.lowercased().hasPrefix("file://"))
+            !$0.element.isVirtualOnlineURI &&
+                !$0.element.isAppleMusicURI &&
+                ($0.element.isLocal || $0.element.uri.lowercased().hasPrefix("file://"))
         }
         let focusedLocalPos = indexedLocals.firstIndex(where: { $0.offset == currentIndex }) ?? -1
 

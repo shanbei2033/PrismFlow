@@ -59,7 +59,11 @@ private struct ConditionalGlassCircleModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if useGlass {
-            content.prismLiquidGlass(in: Circle(), kind: kind, interactive: true)
+            content.background {
+                Color.clear
+                    .prismLiquidGlass(in: Circle(), kind: kind, interactive: kind != .mediaOverlay)
+                    .allowsHitTesting(false)
+            }
         } else {
             content
         }
@@ -241,6 +245,7 @@ public struct PrismFloatingTabBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let selectedPage: PrismPage
+    public let includeGlassBackground: Bool
     public let onSelect: (PrismPage) -> Void
 
     @GestureState private var isDragGestureLive = false
@@ -280,8 +285,13 @@ public struct PrismFloatingTabBar: View {
         items.firstIndex(where: { $0.page == activeTab }) ?? 0
     }
 
-    public init(selectedPage: PrismPage, onSelect: @escaping (PrismPage) -> Void) {
+    public init(
+        selectedPage: PrismPage,
+        includeGlassBackground: Bool = true,
+        onSelect: @escaping (PrismPage) -> Void
+    ) {
         self.selectedPage = selectedPage
+        self.includeGlassBackground = includeGlassBackground
         self.onSelect = onSelect
     }
 
@@ -289,10 +299,8 @@ public struct PrismFloatingTabBar: View {
         let barShape = Capsule(style: .continuous)
         let dark = colorScheme == .dark
 
-        // Layer 0 (strictly BEHIND icons): Isolated PrismGlassContainer holding the Liquid Glass bar
-        // capsule + draggable interactive Liquid Glass slider thumb.
-        // Layer 1 (strictly ABOVE & OUTSIDE PrismGlassContainer): crisp high-contrast 5 tab buttons so
-        // iOS 26 glass compositing NEVER fogs or washes out the tab icons!
+        // Foreground icons & labels ALWAYS render 100% OUTSIDE & ABOVE any `.glassEffect` /
+        // `GlassEffectContainer` so iOS 26 glass compositing NEVER blurs or washes out tab glyphs!
         GeometryReader { proxy in
             let horizontalInset: CGFloat = 5
             let innerWidth = max(proxy.size.width - horizontalInset * 2, 1)
@@ -305,12 +313,7 @@ public struct PrismFloatingTabBar: View {
             let highlightedIndex = isDraggingSlider ? lastHoveredIndex : activeIndex
 
             ZStack {
-                // Layer 0 (outer `.regular` Liquid Glass capsule — sole `.regular` layer per Apple HIG).
-                Color.clear
-                    .prismLiquidGlass(in: barShape, kind: .navigation, interactive: false)
-                    .allowsHitTesting(false)
-
-                // Layer 1 (clear refractive Liquid Glass lens sliding smoothly BEHIND the crisp icons).
+                // Optical specular sliding lens BEHIND the crisp icons.
                 PrismGlassSliderThumb(isDragging: isDraggingSlider)
                     .frame(width: max(slotWidth - 4, 44), height: proxy.size.height - 10)
                     .scaleEffect(isDraggingSlider && !reduceMotion ? 1.08 : 1.0)
@@ -356,6 +359,13 @@ public struct PrismFloatingTabBar: View {
                     }
                 }
                 .padding(.horizontal, horizontalInset)
+            }
+            .background {
+                if includeGlassBackground {
+                    Color.clear
+                        .prismLiquidGlass(in: barShape, kind: .navigation, interactive: false)
+                        .allowsHitTesting(false)
+                }
             }
             .contentShape(barShape)
             .simultaneousGesture(

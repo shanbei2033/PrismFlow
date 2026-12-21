@@ -181,8 +181,10 @@ private enum FullPlayFlightPhase: Equatable {
 
 private struct PrismThemeHostView: View {
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
     /// Captures the true system color scheme when FullPlay is NOT overriding `.preferredColorScheme(.dark)`
     /// so the 5 background tabs & Dock stay in Light Mode even while pulling down FullPlay!
@@ -229,6 +231,10 @@ private struct PrismThemeHostView: View {
                     baseSystemScheme = systemColorScheme
                     didCaptureBaseScheme = true
                 }
+                appActions?.setAppForeground(scenePhase == .active)
+            }
+            .onChange(of: scenePhase) { _, nextPhase in
+                appActions?.setAppForeground(nextPhase == .active)
             }
             .onChange(of: systemColorScheme) { _, newScheme in
                 if !fullPlaySettledOpen {
@@ -282,7 +288,6 @@ public struct PrismRootShellView: View {
     @State private var heroClipRadius: CGFloat = 18
     @State private var heroShadowOpacity: Double = 0.34
     @State private var fullPlayChromeOpacity: Double = 0
-    @State private var fullPlayControlsOpacity: Double = 0
     @State private var hasStartedHeroFlight: Bool = false
     @State private var flightToken: Int = 0
 
@@ -391,13 +396,13 @@ public struct PrismRootShellView: View {
                             }
                             .ignoresSafeArea(edges: .top)
                         )
-                        .opacity(isFullPlayMounted ? 0 : 1)
+                        .opacity(max(0.0, min(1.0, 1.0 - fullPlayChromeOpacity)))
                         .allowsHitTesting(false)
                 }
 
-                // Floating Functional Layer: Liquid Glass Dock + Draggable Sliding 5-Tab Bar
-                // Wrapped in PrismGlassContainer(spacing: 0) so iOS 26 shares ONE GPU backdrop pass
-                // across both floating bars with ZERO metaball merging across the 8pt gap!
+                // Floating Functional Layer: 1-Pass Shared GPU Glass (Layer 0 inside PrismGlassContainer)
+                // STRICTLY BEHIND crisp foreground Dock & 5-Tab Bar buttons (Layer 1 OUTSIDE GlassEffectContainer)!
+                // Stays stationary at opacity 1.0 behind FullPlay (.zIndex 10) -> ZERO iOS 26 glass opacity flash!
                 let chromeBottomPadding: CGFloat = rootProxy.safeAreaInsets.bottom >= 20
                     ? PrismMetrics.chromeBottomMarginFaceID
                     : PrismMetrics.chromeBottomMarginCompact
@@ -405,27 +410,22 @@ public struct PrismRootShellView: View {
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
 
-                    PrismGlassContainer(spacing: 0) {
-                        VStack(spacing: PrismMetrics.chromeGap) {
-                            LiquidGlassDock(
-                                track: currentTrack,
-                                resolvedArtworkUri: resolvedDockArt,
-                                isPlaying: uiState.playbackState.isPlaying,
-                                isLiveRadio: uiState.radioState.active,
-                                canSkipNext: !uiState.radioState.active && uiState.playbackState.canSkipNext,
-                                artworkRevision: uiState.artworkRevision,
-                                onlineAllowed: uiState.settings.onlineMaterialsEnabled,
-                                hideArtwork: flightPhase != .closed,
-                                onOpenFullPlay: { openFullPlay(in: rootProxy) },
-                                onTogglePlay: { appActions?.togglePlayPause() },
-                                onNext: { appActions?.nextTrack() }
-                            )
-
-                            PrismFloatingTabBar(selectedPage: activeTab) { page in
-                                selectTopTab(page)
-                            }
-                        }
-                    }
+                    PrismFloatingChromeBar(
+                        track: currentTrack,
+                        resolvedArtworkUri: resolvedDockArt,
+                        isPlaying: uiState.playbackState.isPlaying,
+                        isLiveRadio: uiState.radioState.active,
+                        isAppleMusicActive: uiState.isAppleMusicActive,
+                        canSkipNext: !uiState.radioState.active && uiState.playbackState.canSkipNext,
+                        artworkRevision: uiState.artworkRevision,
+                        onlineAllowed: uiState.settings.onlineMaterialsEnabled,
+                        hideDockArtwork: isHeroCoverFlying,
+                        activeTab: activeTab,
+                        onOpenFullPlay: { openFullPlay(in: rootProxy) },
+                        onTogglePlay: { appActions?.togglePlayPause() },
+                        onNext: { appActions?.nextTrack() },
+                        onSelectTab: { page in selectTopTab(page) }
+                    )
                     .padding(.horizontal, 16)
                     .padding(.bottom, chromeBottomPadding)
                     .background(alignment: .bottom) {
@@ -441,7 +441,6 @@ public struct PrismRootShellView: View {
                         .frame(height: chromeBottomPadding + 36)
                         .allowsHitTesting(false)
                     }
-                    .opacity(max(0.0, min(1.0, 1.0 - fullPlayChromeOpacity)))
                     .allowsHitTesting(flightPhase == .closed)
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
@@ -453,7 +452,6 @@ public struct PrismRootShellView: View {
                     FullPlayPullContainer(
                         hideArtwork: isHeroCoverFlying,
                         chromeOpacity: fullPlayChromeOpacity,
-                        controlsOpacity: fullPlayControlsOpacity,
                         hasSettledOpen: flightPhase == .open,
                         externalSafeAreaInsets: rootProxy.safeAreaInsets
                     ) { pullOffsetY, activePage in
@@ -599,8 +597,8 @@ public struct PrismRootShellView: View {
                 flightPhase = .closed
                 fullPlaySettledOpen = false
                 fullPlayChromeOpacity = 0
-                fullPlayControlsOpacity = 0
                 appActions?.isFullPlayPresented = false
+                appActions?.setLyricsPageActive(false)
             }
         }
     }
@@ -849,7 +847,6 @@ public struct PrismRootShellView: View {
         if !animate || dockCoverFrame.width <= 10 {
             hasStartedHeroFlight = false
             fullPlayChromeOpacity = 1.0
-            fullPlayControlsOpacity = 1.0
             flightPhase = .open
             fullPlaySettledOpen = true
             appActions?.isFullPlayPresented = true
@@ -874,18 +871,17 @@ public struct PrismRootShellView: View {
             heroClipRadius = startClipRadius
             heroShadowOpacity = 0.22
             fullPlayChromeOpacity = 0.0
-            fullPlayControlsOpacity = 0.0
             flightPhase = .opening
             appActions?.isFullPlayPresented = true
         }
 
-        // Commit Frame 0 at dockCoverFrame, then launch the single uninterrupted GPU spring immediately
-        // (zero 32ms fallback delay, zero mid-flight re-layout!)
+        // Commit Frame 0 at dockCoverFrame, then launch ONE single unified GPU spring immediately
+        // (zero delayed 85ms controls kick, zero mid-flight re-layout, zero glass flash!)
         DispatchQueue.main.async {
             guard flightToken == token, flightPhase == .opening, !hasStartedHeroFlight else { return }
             hasStartedHeroFlight = true
 
-            withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
+            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
                 heroScale = 1.0
                 heroCenter = endCenter
                 heroClipRadius = 18
@@ -894,16 +890,8 @@ public struct PrismRootShellView: View {
             } completion: {
                 guard flightToken == token, flightPhase == .opening else { return }
                 hasStartedHeroFlight = false
-                fullPlayControlsOpacity = 1.0
                 flightPhase = .open
                 fullPlaySettledOpen = true
-            }
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.085) {
-                guard flightToken == token, flightPhase == .opening || flightPhase == .open else { return }
-                withAnimation(.easeOut(duration: 0.22)) {
-                    fullPlayControlsOpacity = 1.0
-                }
             }
         }
     }
@@ -919,8 +907,8 @@ public struct PrismRootShellView: View {
             flightPhase = .closed
             fullPlaySettledOpen = false
             fullPlayChromeOpacity = 0.0
-            fullPlayControlsOpacity = 0.0
             appActions?.isFullPlayPresented = false
+            appActions?.setLyricsPageActive(false)
             return
         }
 
@@ -953,9 +941,6 @@ public struct PrismRootShellView: View {
             DispatchQueue.main.async {
                 guard flightToken == token, flightPhase == .closing else { return }
                 hasStartedHeroFlight = true
-                withAnimation(.easeOut(duration: 0.14)) {
-                    fullPlayControlsOpacity = 0.0
-                }
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
                     heroScale = endScale
                     heroCenter = endCenter
@@ -965,10 +950,10 @@ public struct PrismRootShellView: View {
                 } completion: {
                     guard flightToken == token, flightPhase == .closing else { return }
                     hasStartedHeroFlight = false
-                    fullPlayControlsOpacity = 0.0
                     flightPhase = .closed
                     fullPlaySettledOpen = false
                     appActions?.isFullPlayPresented = false
+                    appActions?.setLyricsPageActive(false)
                 }
             }
         } else {
@@ -984,16 +969,84 @@ public struct PrismRootShellView: View {
             DispatchQueue.main.async {
                 guard flightToken == token, flightPhase == .closing else { return }
                 withAnimation(.easeInOut(duration: 0.22)) {
-                    fullPlayControlsOpacity = 0.0
                     fullPlayChromeOpacity = 0.0
                 } completion: {
                     guard flightToken == token, flightPhase == .closing else { return }
-                    fullPlayControlsOpacity = 0.0
                     flightPhase = .closed
                     fullPlaySettledOpen = false
                     appActions?.isFullPlayPresented = false
+                    appActions?.setLyricsPageActive(false)
                 }
             }
+        }
+    }
+}
+
+/// 1-Pass Shared GPU Liquid Glass Chrome Bar:
+/// - Layer 0 (`.background`): ONE `PrismGlassContainer(spacing: 0)` containing ONLY two `Color.clear`
+///   shapes (`Dock` height `PrismMetrics.dockHeight` + `TabBar` height `PrismMetrics.navigationHeight`).
+/// - Layer 1 (Foreground): 100% OUTSIDE & ABOVE `PrismGlassContainer` so iOS 26 glass compositing
+///   NEVER blurs or fogs the 5 tab button icons/labels or Dock artwork/text/buttons!
+private struct PrismFloatingChromeBar: View {
+    let track: PlaybackTrack?
+    let resolvedArtworkUri: String?
+    let isPlaying: Bool
+    let isLiveRadio: Bool
+    let isAppleMusicActive: Bool
+    let canSkipNext: Bool
+    let artworkRevision: Int
+    let onlineAllowed: Bool
+    let hideDockArtwork: Bool
+    let activeTab: PrismPage
+    let onOpenFullPlay: () -> Void
+    let onTogglePlay: () -> Void
+    let onNext: () -> Void
+    let onSelectTab: (PrismPage) -> Void
+
+    @State private var dockSwipeUpOffset: CGFloat = 0
+
+    var body: some View {
+        let dockShape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let tabBarShape = Capsule(style: .continuous)
+
+        VStack(spacing: PrismMetrics.chromeGap) {
+            LiquidGlassDock(
+                track: track,
+                resolvedArtworkUri: resolvedArtworkUri,
+                isPlaying: isPlaying,
+                isLiveRadio: isLiveRadio,
+                isAppleMusicActive: isAppleMusicActive,
+                canSkipNext: canSkipNext,
+                artworkRevision: artworkRevision,
+                onlineAllowed: onlineAllowed,
+                hideArtwork: hideDockArtwork,
+                includeGlassBackground: false,
+                externalSwipeUpOffset: $dockSwipeUpOffset,
+                onOpenFullPlay: onOpenFullPlay,
+                onTogglePlay: onTogglePlay,
+                onNext: onNext
+            )
+
+            PrismFloatingTabBar(
+                selectedPage: activeTab,
+                includeGlassBackground: false,
+                onSelect: onSelectTab
+            )
+        }
+        .background {
+            PrismGlassContainer(spacing: 0) {
+                VStack(spacing: PrismMetrics.chromeGap) {
+                    Color.clear
+                        .frame(height: PrismMetrics.dockHeight)
+                        .prismLiquidGlass(in: dockShape, kind: .player, interactive: false)
+                        .offset(y: dockSwipeUpOffset)
+
+                    Color.clear
+                        .frame(height: PrismMetrics.navigationHeight)
+                        .prismLiquidGlass(in: tabBarShape, kind: .navigation, interactive: false)
+                }
+            }
+            .allowsHitTesting(false)
         }
     }
 }

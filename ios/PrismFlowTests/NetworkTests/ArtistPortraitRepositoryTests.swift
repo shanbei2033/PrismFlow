@@ -177,9 +177,9 @@ final class ArtistPortraitRepositoryTests: XCTestCase {
         )
         XCTAssertEqual(
             sizedArtworkURL("https://p1.music.126.net/abc/123.jpg?param=480y480", targetPixels: 1024),
-            "https://p1.music.126.net/abc/123.jpg?param=800y800"
+            "https://p1.music.126.net/abc/123.jpg?param=1000y1000"
         )
-        XCTAssertNotNil(allowedMetadataUrl("https://p1.music.126.net/abc/123.jpg?param=800y800", image: true))
+        XCTAssertNotNil(allowedMetadataUrl("https://p1.music.126.net/abc/123.jpg?param=1000y1000", image: true))
 
         // QQ Music album & portrait sizing
         XCTAssertEqual(
@@ -198,7 +198,7 @@ final class ArtistPortraitRepositoryTests: XCTestCase {
         )
         XCTAssertEqual(
             sizedArtworkURL("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb.jpg", targetPixels: 900),
-            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/800x800bb.jpg"
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1200x1200bb.jpg"
         )
 
         // Deezer portrait timeout capped <= 2.5s (never stalls 8s) and trips circuit breaker after 1 failure
@@ -211,6 +211,93 @@ final class ArtistPortraitRepositoryTests: XCTestCase {
         await breaker.recordTransientFailure(host: "music.163.com")
         let neDegraded = await breaker.isDegraded(host: "music.163.com")
         XCTAssertFalse(neDegraded)
+    }
+
+    func testRound10AllCdnArtworkSizingAndAntiThumbnailRemoteCoverCache() throws {
+        // 1. Signed NetEase URLs preserved verbatim; mzstatic >=1200 never downgraded; -60.webp upgraded.
+        let signedNE = "https://p1.music.126.net/abc/123.jpg?auth_key=XYZ&param=300y300"
+        XCTAssertEqual(sizedArtworkURL(signedNE, targetPixels: 1024), signedNE)
+        XCTAssertEqual(
+            sizedArtworkURL("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1500x1500bb.jpg", targetPixels: 1024),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1500x1500bb.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb-60.webp", targetPixels: 1024),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1200x1200bb.jpg"
+        )
+        // 2. Deezer, Kugou, Kuwo, GDStudio, CoverArtArchive & Audius HD upgrades.
+        XCTAssertEqual(
+            sizedArtworkURL("https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg", targetPixels: 1024),
+            "https://e-cdns-images.dzcdn.net/images/cover/abc/1000x1000-000000-80-0-0.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://api.deezer.com/album/123/image", targetPixels: 1024),
+            "https://api.deezer.com/album/123/image?size=xl"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://imge.kugou.com/stdmusic/150/a.jpg", targetPixels: 1024),
+            "https://imge.kugou.com/stdmusic/480/a.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("http://imge.kugou.com/stdmusic/{size}/a.jpg", targetPixels: 1024),
+            "https://imge.kugou.com/stdmusic/480/a.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://img2.kuwo.cn/star/albumcover/120/a.jpg", targetPixels: 1024),
+            "https://img2.kuwo.cn/star/albumcover/500/a.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://music-api.gdstudio.xyz/api.php?types=pic&source=netease&id=1&size=300", targetPixels: 1024),
+            "https://music-api.gdstudio.xyz/api.php?types=pic&source=netease&id=1&size=500"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://coverartarchive.org/release/abc/1-250.jpg", targetPixels: 1024),
+            "https://coverartarchive.org/release/abc/1-1200.jpg"
+        )
+        XCTAssertEqual(
+            sizedArtworkURL("https://creatornode.audius.co/ipfs/QmAbc/150x150.jpg", targetPixels: 1024),
+            "https://creatornode.audius.co/ipfs/QmAbc/1000x1000.jpg"
+        )
+        // Non-Audius host ending in /150x150.png must NOT be blindly rewritten to .jpg!
+        XCTAssertEqual(
+            sizedArtworkURL("https://example.com/assets/150x150.png", targetPixels: 1024),
+            "https://example.com/assets/150x150.png"
+        )
+        // 1px-wide corrupt image strip must be rejected by isValidImageData.
+        XCTAssertFalse(ArtworkCacheManager.isValidImageData(makeTestJPEG(width: 1, height: 600)))
+
+        // 3. RemoteCovers anti-downgrade & FullPlay HD upgrade detection.
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("prismflow-rc-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let mgr = ArtworkCacheManager(cachesBase: tmp, supportBase: tmp)
+        let urlKey = "https://p1.music.126.net/test/cover.jpg"
+
+        let thumbData = makeTestJPEG(width: 300, height: 300)
+        let thumbFile = try XCTUnwrap(mgr.storeRemoteCover(thumbData, for: urlKey))
+        XCTAssertEqual(mgr.remoteCoverMaxPixelEdge(at: thumbFile, for: urlKey), 300)
+        XCTAssertTrue(mgr.needsRemoteCoverHDUpgrade(for: urlKey, diskURL: thumbFile, targetPixelSize: 1024))
+        XCTAssertFalse(mgr.needsRemoteCoverHDUpgrade(for: urlKey, diskURL: thumbFile, targetPixelSize: 256))
+
+        // Upgrading with 1000x1000 HD overwrites the 300px thumbnail cleanly.
+        let hdData = makeTestJPEG(width: 1000, height: 1000)
+        let hdFile = try XCTUnwrap(mgr.storeRemoteCover(hdData, for: urlKey))
+        XCTAssertEqual(mgr.remoteCoverMaxPixelEdge(at: hdFile, for: urlKey), 1000)
+        XCTAssertFalse(mgr.needsRemoteCoverHDUpgrade(for: urlKey, diskURL: hdFile, targetPixelSize: 1024))
+
+        // Later list-row 256px download MUST NOT downgrade the persisted 1000x1000 HD file!
+        let smallerThumb = makeTestJPEG(width: 256, height: 256)
+        _ = mgr.storeRemoteCover(smallerThumb, for: urlKey)
+        XCTAssertEqual(ArtworkCacheManager.imageMaxPixelEdge(fileURL: hdFile), 1000)
+
+        // Genuine small upstream cover (<600px): markRemoteCoverUpgradeAttempted prevents infinite re-downloads,
+        // and clearRemoteCoversCache resets both maxEdge and upgradeAttempted state.
+        let smallKey = "https://p1.music.126.net/test/small.jpg"
+        let smallFile = try XCTUnwrap(mgr.storeRemoteCover(makeTestJPEG(width: 400, height: 400), for: smallKey))
+        XCTAssertTrue(mgr.needsRemoteCoverHDUpgrade(for: smallKey, diskURL: smallFile, targetPixelSize: 1024))
+        mgr.markRemoteCoverUpgradeAttempted(for: smallKey)
+        XCTAssertFalse(mgr.needsRemoteCoverHDUpgrade(for: smallKey, diskURL: smallFile, targetPixelSize: 1024))
+        mgr.clearRemoteCoversCache()
+        XCTAssertFalse(mgr.isRemoteCoverUpgradeAttempted(for: smallKey))
     }
 
     private func makeTestJPEG(width: Int, height: Int) -> Data {

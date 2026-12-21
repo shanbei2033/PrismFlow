@@ -50,6 +50,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var audioCacheLimitGB: Double
     public var preferredLanguage: String
     public var onlineQuality: OnlineQualityPreference
+    public var appleMusicSourceEnabled: Bool
+    public var appleMusicCompanionSyncEnabled: Bool
 
     public init(
         themeMode: PrismThemeMode = .dark,
@@ -66,7 +68,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         lyricOffsetMs: Int64 = 0,
         audioCacheLimitGB: Double = 2.0,
         preferredLanguage: String = "zh-Hans",
-        onlineQuality: OnlineQualityPreference = .high320
+        onlineQuality: OnlineQualityPreference = .high320,
+        appleMusicSourceEnabled: Bool = false,
+        appleMusicCompanionSyncEnabled: Bool = false
     ) {
         self.themeMode = themeMode
         self.liquidGlassEnabled = liquidGlassEnabled
@@ -83,12 +87,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.audioCacheLimitGB = min(max(audioCacheLimitGB, 0.25), 16.0)
         self.preferredLanguage = preferredLanguage
         self.onlineQuality = onlineQuality
+        self.appleMusicSourceEnabled = appleMusicSourceEnabled
+        self.appleMusicCompanionSyncEnabled = appleMusicCompanionSyncEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
         case themeMode, liquidGlassEnabled, reduceAnimations, onlineMaterialsEnabled, autoEnrichmentEnabled
         case amllLyricsEnabled, netEaseLyricsEnabled, qqLyricsEnabled, lrcLibLyricsEnabled, unisonLyricsEnabled
         case lyricFontSizePt, lyricOffsetMs, audioCacheLimitGB, preferredLanguage, onlineQuality
+        case appleMusicSourceEnabled, appleMusicCompanionSyncEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -108,6 +115,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.audioCacheLimitGB = min(max(try c.decodeIfPresent(Double.self, forKey: .audioCacheLimitGB) ?? 2.0, 0.25), 16.0)
         self.preferredLanguage = try c.decodeIfPresent(String.self, forKey: .preferredLanguage) ?? "zh-Hans"
         self.onlineQuality = try c.decodeIfPresent(OnlineQualityPreference.self, forKey: .onlineQuality) ?? .high320
+        self.appleMusicSourceEnabled = try c.decodeIfPresent(Bool.self, forKey: .appleMusicSourceEnabled) ?? false
+        self.appleMusicCompanionSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .appleMusicCompanionSyncEnabled) ?? false
     }
 }
 

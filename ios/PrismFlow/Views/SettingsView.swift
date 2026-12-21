@@ -9,21 +9,24 @@ import UIKit
 
 public struct AirPlayRoutePickerView: UIViewRepresentable {
     public let tintColor: UIColor
+    public let activeTintColor: UIColor
 
-    public init(tintColor: UIColor = .label) {
+    public init(tintColor: UIColor = .label, activeTintColor: UIColor = .systemIndigo) {
         self.tintColor = tintColor
+        self.activeTintColor = activeTintColor
     }
 
     public func makeUIView(context: Context) -> AVRoutePickerView {
         let picker = AVRoutePickerView()
         picker.tintColor = tintColor
-        picker.activeTintColor = .systemIndigo
+        picker.activeTintColor = activeTintColor
         picker.prioritizesVideoDevices = false
         return picker
     }
 
     public func updateUIView(_ uiView: AVRoutePickerView, context: Context) {
         uiView.tintColor = tintColor
+        uiView.activeTintColor = activeTintColor
     }
 }
 
@@ -217,6 +220,12 @@ public struct SettingsView: View {
                 PrismSectionHeader(title: PrismL10n.tr("网易云音乐账号", "NetEase Cloud Music Account"))
 
                 netEaseAccountCard
+                    .padding(.horizontal, PrismMetrics.horizontalPadding)
+
+                // MARK: Apple Music (System Playback Fallback & Companion Linkage)
+                PrismSectionHeader(title: PrismL10n.tr("Apple Music", "Apple Music"))
+
+                appleMusicCard
                     .padding(.horizontal, PrismMetrics.horizontalPadding)
 
                 // MARK: Online Materials, Sources & Auto Enrichment
@@ -628,6 +637,139 @@ public struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
+    }
+
+    private var appleMusicStatusText: (String, Color, Color) {
+        switch appState.appleMusicAuthStatus {
+        case .authorized:
+            return (PrismL10n.tr("已授权", "Authorized"), colors.onPrimaryContainer, colors.primaryContainer)
+        case .notDetermined:
+            return (PrismL10n.tr("未授权", "Not authorized"), colors.onSurfaceVariant, colors.surface)
+        case .denied:
+            return (PrismL10n.tr("已拒绝", "Denied"), colors.error, colors.error.opacity(0.14))
+        case .restricted:
+            return (PrismL10n.tr("权限受限", "Restricted"), colors.onSurfaceVariant, colors.surface)
+        case .unavailable:
+            return (PrismL10n.tr("不可用", "Unavailable"), colors.onSurfaceVariant, colors.surface)
+        }
+    }
+
+    private var appleMusicCard: some View {
+        let (badgeText, badgeFg, badgeBg) = appleMusicStatusText
+        let auth = appState.appleMusicAuthStatus
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color(prismHex: 0xFA233B).opacity(0.16))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "applelogo")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(Color(prismHex: 0xFA233B))
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Apple Music")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(colors.onSurface)
+                        Text(badgeText)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(badgeFg)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(badgeBg))
+                    }
+                    Text(
+                        auth == .authorized
+                            ? PrismL10n.tr("媒体资料库已就绪，可开启音源补齐或系统联动", "Media library ready for catalog fallback and companion sync")
+                            : PrismL10n.tr("授权媒体与 Apple Music 权限以启用播放补齐与系统联动", "Authorize Media & Apple Music access for playback & linkage")
+                    )
+                    .font(.system(size: 12))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                }
+
+                Spacer(minLength: 4)
+
+                if auth == .notDetermined {
+                    PrismGlassPillButton(title: PrismL10n.tr("授权", "Authorize")) {
+                        Task { await appState.requestAppleMusicAuthorization() }
+                    }
+                } else if auth == .denied {
+                    PrismGlassPillButton(title: PrismL10n.tr("去设置", "Settings")) {
+                        #if canImport(UIKit)
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                        #endif
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider().overlay(colors.outlineVariant.opacity(0.45))
+
+            Toggle(isOn: Binding(
+                get: { appState.settings.appleMusicSourceEnabled },
+                set: { value in appState.setAppleMusicSourceEnabled(value) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(PrismL10n.tr("Apple Music 音源补齐 / 在线兜底", "Apple Music Source Fallback"))
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(colors.onSurface)
+                    Text(PrismL10n.tr("在线曲目暂无可用音源时通过系统 Apple Music 播放（需订阅）", "Fall back to system Apple Music playback when online sources fail (subscription required)"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                }
+            }
+            .tint(colors.primary)
+            .disabled(auth == .unavailable || auth == .restricted)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            Divider().overlay(colors.outlineVariant.opacity(0.45))
+
+            Toggle(isOn: Binding(
+                get: { appState.settings.appleMusicCompanionSyncEnabled },
+                set: { value in appState.setAppleMusicCompanionSyncEnabled(value) }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(PrismL10n.tr("系统 Apple Music 播控联动", "System Apple Music Companion Sync"))
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(colors.onSurface)
+                    Text(PrismL10n.tr("在系统音乐 App 播放时自动同步封面、进度与逐字歌词", "Automatically sync artwork, timeline & word-synced lyrics when playing in Music.app"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(colors.onSurfaceVariant)
+                }
+            }
+            .tint(colors.primary)
+            .disabled(auth == .unavailable || auth == .restricted)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            Divider().overlay(colors.outlineVariant.opacity(0.45))
+
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .padding(.top, 1)
+                Text(
+                    PrismL10n.tr(
+                        "Apple Music 曲目由系统音乐服务播放（受 DRM 保护），不经过应用内 10段EQ 与本地音频缓存。",
+                        "Apple Music tracks play via the system Music daemon (DRM-protected) and bypass in-app 10-Band EQ and local audio cache."
+                    )
+                )
+                .font(.system(size: 11.5))
+                .foregroundStyle(colors.onSurfaceVariant)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
     }

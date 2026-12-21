@@ -217,11 +217,34 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
 
         var sources: [(name: String, lookup: LyricSourceLookup)] = []
         if prefs.amll {
-            sources.append(("amll", { [amll] k in await amll.get(k, ids: amllIds) }))
-            sources.append(("amll-static", { [ttmlHubs] k in await ttmlHubs.lookupAmllStatic(for: k) }))
+            sources.append(("amll", { [amll] k in
+                let first = await amll.get(k, ids: amllIds)
+                if case .found = first { return first }
+                if case let .unavailable(issue) = first,
+                   issue == .throttled || issue == .accessDenied || issue == .timeout || issue == .network {
+                    return first
+                }
+                guard amllIds.appleMusicIds.isEmpty, !Task.isCancelled else { return first }
+                guard let identity = await AppleMusicCatalogService.shared.resolveIdentity(for: k),
+                      !identity.appleMusicIds.isEmpty || identity.localizedLyricKey(comparedTo: k) != nil else {
+                    return first
+                }
+                let altKeys = identity.localizedLyricKey(comparedTo: k).map { [$0] } ?? []
+                return await amll.get(
+                    k,
+                    ids: AmllIds(appleMusicIds: identity.appleMusicIds),
+                    alternateKeys: altKeys,
+                    skipPrimarySearch: true
+                )
+            }))
+            sources.append(("amll-static", { [ttmlHubs] k in
+                await ttmlHubs.lookupAmllStatic(for: k, ids: amllIds)
+            }))
         }
         if prefs.unisonTtmlHubs {
-            sources.append(("community-ttml", { [ttmlHubs] k in await ttmlHubs.lookupCommunityTtmlHubs(for: k) }))
+            sources.append(("community-ttml", { [ttmlHubs] k in
+                await ttmlHubs.lookupCommunityTtmlHubs(for: k, directAppleMusicIds: amllIds.appleMusicIds)
+            }))
         }
         if prefs.netEase {
             sources.append(("netease-lyrics", { [netEase] k in await netEase.lookup(k, providerTrackId: providerTrackId).result }))
@@ -279,7 +302,26 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         async let qqKugouList: [OnlineLyricCandidate] = prefs.qqPublicLrc ? await chinaPublicLrc.searchCandidates(for: key, qqSongMid: qqSongMid) : []
         async let amllSingle: OnlineLyricCandidate? = {
             guard prefs.amll else { return nil }
-            let res = await amll.get(key, ids: AmllIds.from(track: track))
+            let trackIds = AmllIds.from(track: track)
+            var res = await amll.get(key, ids: trackIds)
+            var shouldSkipPass2 = false
+            switch res {
+            case .found:
+                shouldSkipPass2 = true
+            case let .unavailable(issue):
+                shouldSkipPass2 = issue == .throttled || issue == .accessDenied || issue == .timeout || issue == .network
+            }
+            if !shouldSkipPass2, trackIds.appleMusicIds.isEmpty,
+               let identity = await AppleMusicCatalogService.shared.resolveIdentity(for: key),
+               !identity.appleMusicIds.isEmpty || identity.localizedLyricKey(comparedTo: key) != nil {
+                let altKeys = identity.localizedLyricKey(comparedTo: key).map { [$0] } ?? []
+                res = await amll.get(
+                    key,
+                    ids: AmllIds(appleMusicIds: identity.appleMusicIds),
+                    alternateKeys: altKeys,
+                    skipPrimarySearch: true
+                )
+            }
             if case let .found(lines, plainLines, credit) = res, !lines.isEmpty || !plainLines.isEmpty {
                 return OnlineLyricCandidate(
                     id: "amll:\(key.title):\(key.artist ?? "")",
@@ -297,7 +339,8 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         }()
         async let communitySingle: OnlineLyricCandidate? = {
             guard prefs.unisonTtmlHubs else { return nil }
-            let res = await ttmlHubs.lookupCommunityTtmlHubs(for: key)
+            let trackIds = AmllIds.from(track: track)
+            let res = await ttmlHubs.lookupCommunityTtmlHubs(for: key, directAppleMusicIds: trackIds.appleMusicIds)
             if case let .found(lines, plainLines, credit) = res, !lines.isEmpty || !plainLines.isEmpty {
                 return OnlineLyricCandidate(
                     id: "community-ttml:\(key.title):\(key.artist ?? "")",

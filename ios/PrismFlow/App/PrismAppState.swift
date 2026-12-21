@@ -49,6 +49,8 @@ public final class PrismUIState {
     public var playbackState: PlaybackState = PlaybackState()
     public var currentTrackId: String?
     public var resolvingTrackId: String?
+    public var isAppleMusicActive: Bool = false
+    public var appleMusicAuthStatus: AppleMusicAuthorizationStatus = .notDetermined
     public var fullPlayArtworkImage: UIImage?
     public var fullPlayArtworkTrackId: String?
     public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
@@ -202,6 +204,9 @@ public final class PrismAppState: ObservableObject {
         didSet { if uiState.notice != notice { uiState.notice = notice } }
     }
     @Published public var netEaseAccount: NetEaseAccountSnapshot = .disconnected
+    @Published public private(set) var appleMusicAuthStatus: AppleMusicAuthorizationStatus = .notDetermined {
+        didSet { if uiState.appleMusicAuthStatus != appleMusicAuthStatus { uiState.appleMusicAuthStatus = appleMusicAuthStatus } }
+    }
     @Published public var equalizerState: EqualizerState = .default
     @Published public private(set) var lastTrackTransitionDirection: TrackTransitionDirection = .neutral {
         didSet { if uiState.lastTrackTransitionDirection != lastTrackTransitionDirection { uiState.lastTrackTransitionDirection = lastTrackTransitionDirection } }
@@ -395,6 +400,8 @@ public final class PrismAppState: ObservableObject {
     private var pendingTransitionDirection: TrackTransitionDirection?
     private var eqPersistTask: Task<Void, Never>?
     private var noticeDismissTask: Task<Void, Never>?
+    private var isAppForeground: Bool = true
+    private var isLyricsPageActive: Bool = false
     private var didBootstrap = false
 
     public func bindLocalLibraryMirror(_ mirror: @escaping @Sendable ([CatalogTrack]) -> Void) {
@@ -447,13 +454,23 @@ public final class PrismAppState: ObservableObject {
         self.uiState.settings = settingsStore.settings
         self.equalizerState = equalizerStore.state
         self.netEaseAccount = netEaseAccountService.snapshot
+        let initialAppleMusicAuth = playbackEngine.appleMusicBridge?.authorizationStatus ?? .unavailable
+        self.appleMusicAuthStatus = initialAppleMusicAuth
+        self.uiState.appleMusicAuthStatus = initialAppleMusicAuth
+        let initialFallbackAllowed = settingsStore.settings.onlineMaterialsEnabled
+            && settingsStore.settings.appleMusicSourceEnabled
+            && initialAppleMusicAuth.isAuthorized
         let prefsBox = LockedRuntimePreferencesBox(
             quality: settingsStore.settings.onlineQuality,
-            lyricPrefs: LyricSourcePreferences(settings: settingsStore.settings)
+            lyricPrefs: LyricSourcePreferences(settings: settingsStore.settings),
+            appleMusicFallbackEnabled: initialFallbackAllowed
         )
         self.runtimePrefsBox = prefsBox
         if let concreteLyrics = lyricsService as? LyricCoordinator {
             concreteLyrics.setSourcePreferencesProvider { prefsBox.lyricPrefs }
+        }
+        if let concreteResolver = playbackResolver as? OnlinePlaybackResolver {
+            concreteResolver.setAppleMusicFallbackEnabledProvider { prefsBox.appleMusicFallbackEnabled }
         }
         self.stationController = StationController(
             repository: radioService,
@@ -465,6 +482,9 @@ public final class PrismAppState: ObservableObject {
         OnlineMaterialsPolicy.setEnabled(settingsStore.settings.onlineMaterialsEnabled)
         audioCache.isOnlineAllowed = { OnlineMaterialsPolicy.isEnabled() }
         playbackEngine.applyEqualizer(enabled: equalizerStore.state.enabled, gains: equalizerStore.state.gains)
+        playbackEngine.setAppleMusicCompanionEnabled(
+            settingsStore.settings.appleMusicCompanionSyncEnabled && initialAppleMusicAuth.isAuthorized
+        )
         self.progressState = PlaybackProgressState(engine: playbackEngine)
         self.enrichmentQueue = MetadataEnrichmentQueue(
             repository: (metadataService as? TitleMetadataRepository) ?? TitleMetadataRepository.shared
@@ -476,9 +496,13 @@ public final class PrismAppState: ObservableObject {
         self.playbackState = playbackEngine.state
         self.uiState.playbackState = playbackEngine.state
         self.uiState.currentTrackId = playbackEngine.state.currentTrack?.id
+        self.uiState.isAppleMusicActive = (playbackEngine.state.playbackBackend == .appleMusic)
         self.availableOutputs = playbackEngine.availableOutputs
         self.cacheUsageText = ""
 
+        playbackEngine.onExternalAppleMusicActivated = { [weak self] in
+            self?.stopRadioIfActive()
+        }
         syncCacheQualityTag()
         rebuildCachedCollections()
         bindOnlineStreamResolver()
@@ -585,13 +609,30 @@ public final class PrismAppState: ObservableObject {
                 let onlineChanged = self.settings.onlineMaterialsEnabled != updated.onlineMaterialsEnabled
                 let cacheLimitChanged = self.settings.audioCacheLimitGB != updated.audioCacheLimitGB
                 let qualityChanged = self.settings.onlineQuality != updated.onlineQuality
+                let appleMusicSourceChanged = self.settings.appleMusicSourceEnabled != updated.appleMusicSourceEnabled
+                let appleMusicCompanionChanged = self.settings.appleMusicCompanionSyncEnabled != updated.appleMusicCompanionSyncEnabled
                 let previousLyricPrefs = LyricSourcePreferences(settings: self.settings)
                 let updatedLyricPrefs = LyricSourcePreferences(settings: updated)
                 let lyricSourcesChanged = previousLyricPrefs != updatedLyricPrefs
-                self.runtimePrefsBox.update(quality: updated.onlineQuality, lyricPrefs: updatedLyricPrefs)
+                let nextFallbackAllowed = updated.onlineMaterialsEnabled
+                    && updated.appleMusicSourceEnabled
+                    && self.appleMusicAuthStatus.isAuthorized
+                self.runtimePrefsBox.update(
+                    quality: updated.onlineQuality,
+                    lyricPrefs: updatedLyricPrefs,
+                    appleMusicFallbackEnabled: nextFallbackAllowed
+                )
                 self.settings = updated
                 if onlineChanged {
                     OnlineMaterialsPolicy.setEnabled(updated.onlineMaterialsEnabled)
+                }
+                if appleMusicSourceChanged || onlineChanged {
+                    (self.playbackResolver as? OnlinePlaybackResolver)?.invalidateCache()
+                }
+                if appleMusicCompanionChanged {
+                    self.playbackEngine.setAppleMusicCompanionEnabled(
+                        updated.appleMusicCompanionSyncEnabled && self.appleMusicAuthStatus.isAuthorized
+                    )
                 }
                 if qualityChanged {
                     self.syncCacheQualityTag()
@@ -619,6 +660,7 @@ public final class PrismAppState: ObservableObject {
                     }
                 }
                 if onlineChanged && updated.onlineMaterialsEnabled {
+                    self.refreshFullPlayArtwork(for: self.playbackState.currentTrack)
                     Task { await self.refreshHome(explicitRetry: false) }
                     if updated.autoEnrichmentEnabled {
                         self.syncEnrichmentQueueCatalog(autoStart: true)
@@ -688,6 +730,16 @@ public final class PrismAppState: ObservableObject {
             }
             .store(in: &cancellables)
 
+        if let bridge = playbackEngine.appleMusicBridge {
+            bridge.authorizationStatusPublisher
+                .receive(on: RunLoop.main)
+                .sink { [weak self] status in
+                    guard let self else { return }
+                    self.applyAppleMusicAuthorizationStatus(status)
+                }
+                .store(in: &cancellables)
+        }
+
         playbackEngine.statePublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] updated in
@@ -697,6 +749,11 @@ public final class PrismAppState: ObservableObject {
                 let previousIndex = self.playbackState.currentIndex
                 let previousError = self.playbackState.error
                 self.playbackState = updated
+
+                let isAmActive = (updated.playbackBackend == .appleMusic)
+                if self.uiState.isAppleMusicActive != isAmActive {
+                    self.uiState.isAppleMusicActive = isAmActive
+                }
 
                 if let error = updated.error, !error.isEmpty, error != previousError,
                    let failedTrack = updated.currentTrack, failedTrack.id.hasPrefix("hits:") {
@@ -735,7 +792,7 @@ public final class PrismAppState: ObservableObject {
                 }
 
                 if current?.id != previousTrackId {
-                    if let current {
+                    if let current, !updated.isAppleMusicCompanion {
                         self.collectionsStore.recordRecent(current.toCatalogTrack())
                         self.recentTracks = self.collectionsStore.recentTracks
                         self.enrichmentQueue.prioritize(currentId: current.id, visibleIds: self.visibleLibraryIds)
@@ -743,14 +800,16 @@ public final class PrismAppState: ObservableObject {
                     self.loadLyricsForCurrentTrack(forceOnline: false)
                 }
 
-                let nextUpcomingId = self.playbackEngine.upcomingTracks(limit: 1).first?.id ?? ""
-                let prefetchKey = "\(updated.currentIndex)|\(updated.queue.count)|\(updated.queue.first?.id ?? "")|\(nextUpcomingId)|\(updated.repeatMode.rawValue)|\(updated.shuffleEnabled)"
-                if current?.id != previousTrackId || prefetchKey != self.lastPrefetchKey {
-                    self.lastPrefetchKey = prefetchKey
-                    self.prefetchUpcomingOnlineTracks(in: updated)
-                }
-                if let current, updated.durationMs > 0 {
-                    self.enrichmentQueue.notifyDurationDiscovered(trackId: current.id, durationMs: updated.durationMs)
+                if !updated.isAppleMusicCompanion {
+                    let nextUpcomingId = self.playbackEngine.upcomingTracks(limit: 1).first?.id ?? ""
+                    let prefetchKey = "\(updated.currentIndex)|\(updated.queue.count)|\(updated.queue.first?.id ?? "")|\(nextUpcomingId)|\(updated.repeatMode.rawValue)|\(updated.shuffleEnabled)"
+                    if current?.id != previousTrackId || prefetchKey != self.lastPrefetchKey {
+                        self.lastPrefetchKey = prefetchKey
+                        self.prefetchUpcomingOnlineTracks(in: updated)
+                    }
+                    if let current, updated.durationMs > 0 {
+                        self.enrichmentQueue.notifyDurationDiscovered(trackId: current.id, durationMs: updated.durationMs)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -796,6 +855,11 @@ public final class PrismAppState: ObservableObject {
             }.value
             if let cachedFeed {
                 applyHomeFeed(cachedFeed)
+            }
+            // Silent off-main TTML hub index prewarm AFTER cachedFeed & restoreSnapshot so
+            // cold-start Time-to-First-Frame stays 0ms blocked while eliminating 1.5s first-song TTML delay!
+            Task.detached(priority: .utility) {
+                await CommunityTtmlHubLyrics.shared.prewarmIndexes()
             }
             if netEaseAccount.isAuthenticated {
                 Task { [weak self] in
@@ -1284,6 +1348,7 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func playQueueIndex(_ index: Int) {
+        guard !playbackState.isAppleMusicCompanion else { return }
         if index > playbackState.currentIndex {
             pendingTransitionDirection = .forward
         } else if index < playbackState.currentIndex {
@@ -1300,7 +1365,7 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func cyclePlaybackMode() {
-        guard !radioState.active else { return }
+        guard !radioState.active, !playbackState.isAppleMusicCompanion else { return }
         playbackEngine.cyclePlaybackMode()
     }
 
@@ -2287,19 +2352,20 @@ public final class PrismAppState: ObservableObject {
         }
         let effectiveArtUri = resolvedArtworkURI(for: track)
         let hasArtworkURI = !(effectiveArtUri?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let key = "\(track.id)|\(effectiveArtUri ?? "")|\(artworkRevision)"
+        let key = "\(track.id)|\(effectiveArtUri ?? "")|\(artworkRevision)|\(settings.onlineMaterialsEnabled)"
         guard key != lastArtworkKey else { return }
         lastArtworkKey = key
 
         let isSameTrack = (fullPlayArtworkTrackId == track.id)
 
-        // Synchronously seed from O(1) NSCache (including 256px row/Dock buckets!) so FullPlay open
-        // and track skips NEVER flash a placeholder while 1024px high-res decodes asynchronously!
+        // Synchronously seed from O(1) NSCache on track switch (or when blank) so FullPlay open
+        // and track skips NEVER flash a placeholder while 1024px high-res loads asynchronously,
+        // without ever downgrading an already-loaded HD image on same-track refresh!
         let memHit = PrismArtworkLoader.shared.cachedImageInMemory(
             uri: effectiveArtUri,
-            targetPixelSize: 512,
+            targetPixelSize: 1024,
             revision: artworkRevision,
-            allowSmallerFallback: true
+            allowSmallerFallback: !isSameTrack || fullPlayArtworkImage == nil
         )
         if let memHit {
             if fullPlayArtworkImage !== memHit || fullPlayArtworkTrackId != track.id {
@@ -2348,6 +2414,116 @@ public final class PrismAppState: ObservableObject {
                 self.fullPlayMesh = mesh
             }
         }
+    }
+
+    // MARK: - Apple Music System Playback & Bidirectional Companion Linkage
+
+    private func applyAppleMusicAuthorizationStatus(_ status: AppleMusicAuthorizationStatus) {
+        let changed = (appleMusicAuthStatus != status)
+        if changed {
+            appleMusicAuthStatus = status
+        }
+        let nextFallbackAllowed = settings.onlineMaterialsEnabled
+            && settings.appleMusicSourceEnabled
+            && status.isAuthorized
+        let prevFallbackAllowed = runtimePrefsBox.appleMusicFallbackEnabled
+        if nextFallbackAllowed != prevFallbackAllowed {
+            runtimePrefsBox.update(
+                quality: settings.onlineQuality,
+                lyricPrefs: LyricSourcePreferences(settings: settings),
+                appleMusicFallbackEnabled: nextFallbackAllowed
+            )
+            (playbackResolver as? OnlinePlaybackResolver)?.invalidateCache()
+        }
+        if changed {
+            playbackEngine.setAppleMusicCompanionEnabled(
+                settings.appleMusicCompanionSyncEnabled && status.isAuthorized
+            )
+        }
+    }
+
+    /// Zero-churn foreground lifecycle passthrough for `AppleMusicBridge` (writes 0 `@Published`/`@Observable` state).
+    public func setAppForeground(_ isForeground: Bool) {
+        isAppForeground = isForeground
+        playbackEngine.setAppForeground(isForeground, highFrequencyLyrics: isLyricsPageActive)
+        if isForeground, let refreshed = playbackEngine.appleMusicBridge?.refreshAuthorizationStatus() {
+            applyAppleMusicAuthorizationStatus(refreshed)
+        }
+    }
+
+    /// Zero-churn Lyrics-page active passthrough (switches Apple Music XPC sync between 0.75s lyrics vs 1.0s normal).
+    public func setLyricsPageActive(_ active: Bool) {
+        guard isLyricsPageActive != active else { return }
+        isLyricsPageActive = active
+        playbackEngine.setAppForeground(isAppForeground, highFrequencyLyrics: active)
+    }
+
+    @discardableResult
+    public func requestAppleMusicAuthorization() async -> AppleMusicAuthorizationStatus {
+        guard let bridge = playbackEngine.appleMusicBridge else {
+            applyAppleMusicAuthorizationStatus(.unavailable)
+            return .unavailable
+        }
+        let status = await bridge.requestAuthorization()
+        applyAppleMusicAuthorizationStatus(status)
+        if status == .authorized {
+            showNotice(PrismL10n.tr("已授权 Apple Music 权限", "Apple Music authorized"))
+        } else if status == .denied {
+            showNotice(PrismL10n.tr("请在系统「设置 → PrismFlow」开启媒体与 Apple Music 权限", "Enable Media & Apple Music in iOS Settings"))
+        } else if status == .restricted || status == .unavailable {
+            showNotice(PrismL10n.tr("当前设备不支持或已限制 Apple Music 权限", "Apple Music access is restricted or unavailable"))
+        }
+        return status
+    }
+
+    public func setAppleMusicSourceEnabled(_ enabled: Bool) {
+        if !enabled {
+            settingsStore.update { $0.appleMusicSourceEnabled = false }
+            return
+        }
+        let currentStatus = playbackEngine.appleMusicBridge?.refreshAuthorizationStatus() ?? appleMusicAuthStatus
+        applyAppleMusicAuthorizationStatus(currentStatus)
+        if currentStatus.isAuthorized {
+            settingsStore.update { $0.appleMusicSourceEnabled = true }
+            return
+        }
+        if currentStatus == .notDetermined {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let granted = await self.requestAppleMusicAuthorization()
+                self.settingsStore.update { $0.appleMusicSourceEnabled = granted.isAuthorized }
+            }
+            return
+        }
+        settingsStore.update { $0.appleMusicSourceEnabled = false }
+        showNotice(PrismL10n.tr("请先在系统设置授权 Apple Music 权限", "Authorize Apple Music in iOS Settings first"))
+    }
+
+    public func setAppleMusicCompanionSyncEnabled(_ enabled: Bool) {
+        if !enabled {
+            settingsStore.update { $0.appleMusicCompanionSyncEnabled = false }
+            playbackEngine.setAppleMusicCompanionEnabled(false)
+            return
+        }
+        let currentStatus = playbackEngine.appleMusicBridge?.refreshAuthorizationStatus() ?? appleMusicAuthStatus
+        applyAppleMusicAuthorizationStatus(currentStatus)
+        if currentStatus.isAuthorized {
+            settingsStore.update { $0.appleMusicCompanionSyncEnabled = true }
+            playbackEngine.setAppleMusicCompanionEnabled(true)
+            return
+        }
+        if currentStatus == .notDetermined {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let granted = await self.requestAppleMusicAuthorization()
+                self.settingsStore.update { $0.appleMusicCompanionSyncEnabled = granted.isAuthorized }
+                self.playbackEngine.setAppleMusicCompanionEnabled(granted.isAuthorized)
+            }
+            return
+        }
+        settingsStore.update { $0.appleMusicCompanionSyncEnabled = false }
+        playbackEngine.setAppleMusicCompanionEnabled(false)
+        showNotice(PrismL10n.tr("请先在系统设置授权 Apple Music 权限", "Authorize Apple Music in iOS Settings first"))
     }
 
     // MARK: - NetEase Cloud Music Account (QR Code + Cookie + VIP Priority)
@@ -2823,10 +2999,16 @@ private final class LockedRuntimePreferencesBox: @unchecked Sendable {
     private let lock = NSLock()
     private var _quality: OnlineQualityPreference
     private var _lyricPrefs: LyricSourcePreferences
+    private var _appleMusicFallbackEnabled: Bool
 
-    init(quality: OnlineQualityPreference, lyricPrefs: LyricSourcePreferences) {
+    init(
+        quality: OnlineQualityPreference,
+        lyricPrefs: LyricSourcePreferences,
+        appleMusicFallbackEnabled: Bool = false
+    ) {
         self._quality = quality
         self._lyricPrefs = lyricPrefs
+        self._appleMusicFallbackEnabled = appleMusicFallbackEnabled
     }
 
     var quality: OnlineQualityPreference {
@@ -2837,10 +3019,19 @@ private final class LockedRuntimePreferencesBox: @unchecked Sendable {
         lock.withLock { _lyricPrefs }
     }
 
-    func update(quality: OnlineQualityPreference, lyricPrefs: LyricSourcePreferences) {
+    var appleMusicFallbackEnabled: Bool {
+        lock.withLock { _appleMusicFallbackEnabled }
+    }
+
+    func update(
+        quality: OnlineQualityPreference,
+        lyricPrefs: LyricSourcePreferences,
+        appleMusicFallbackEnabled: Bool
+    ) {
         lock.withLock {
             _quality = quality
             _lyricPrefs = lyricPrefs
+            _appleMusicFallbackEnabled = appleMusicFallbackEnabled
         }
     }
 }
