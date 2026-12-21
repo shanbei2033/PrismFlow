@@ -65,8 +65,8 @@ class Round9GlowMusicAndChinaLyricsTest {
         )
         assertEquals(OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND), amllStatic.get(foreignKey))
         assertFalse(guard.isDegraded("fastly.jsdelivr.net"))
-        // 1 call to amll-dev fastly (skips redundant amll-dev cdn on 404) + 1 call to steve-xmh = 2 calls
-        assertEquals(2, calls)
+        // 1 call to amll-dev fastly (skips redundant sibling cdn mirror on 404; Steve-xmh redirects to same repo)
+        assertEquals(1, calls)
 
         // Transport timeout trips 180s cooldown
         val failing = AmllStaticTtmlLyrics(
@@ -236,7 +236,7 @@ class Round9GlowMusicAndChinaLyricsTest {
         val qqTrack = searchParsed.items.single().track
         assertEquals("Midnights", qqTrack.album)
         assertEquals(174_000L, qqTrack.durationMs)
-        assertEquals("https://y.gtimg.cn/music/photo_new/T002R300x300M00000Alb123.jpg", qqTrack.artworkUri)
+        assertEquals("https://y.gtimg.cn/music/photo_new/T002R800x800M00000Alb123.jpg", qqTrack.artworkUri)
 
         // Kugou Public LRC Base64 decoding
         val lrcBase64 = Base64.getEncoder().encodeToString("[00:02.50]Midnight rain falls".toByteArray(Charsets.UTF_8))

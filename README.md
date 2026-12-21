@@ -6,7 +6,7 @@
   </p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="GPLv3"></a>
-    <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.3-green" alt="Pre-Release"></a>
+    <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.4-green" alt="Pre-Release"></a>
     <img src="https://img.shields.io/badge/Android-10%2B%20(Compose%20%2B%20Media3)-3DDC84" alt="Android">
     <img src="https://img.shields.io/badge/iOS-17%2B%20(SwiftUI%20%2B%20Liquid%20Glass)-000000" alt="iOS">
   </p>
@@ -20,7 +20,7 @@ PrismFlow 把本地音乐库、多源在线流媒体、逐字卡拉 OK 歌词、
 
 - **120Hz 液态玻璃交互与沉浸式全屏播放**
   - 悬浮式 Liquid Glass 底部播放栏（Dock）与贴合底部安全区的五标签栏（首页 / 艺人 / 曲库 / 歌单 / 更多）；iOS 端开启 Release WMO (`-O`)、`CADisableMinimumFrameDurationOnPhone` 与 `@Observable` 细粒度属性隔离，实现 120Hz ProMotion 丝滑滚动、0 帧死区封面缩放进出全屏与零重绘下拉收起；Android 端引入 `@Immutable` 独立播放时钟与零重组顶栏。
-  - Full Play 全屏播放页基于专辑封面提取高饱和动态流体背景（iOS 18+/26 使用 GPU `MeshGradient`，Android 使用连续噪声水波），支持带方向感且零闪烁的切歌动效、下拉缩回 Dock、左滑逐字歌词、右滑播放队列。
+  - Full Play 全屏播放页基于专辑封面提取高饱和动态流体背景（iOS 18+/26 使用 GPU `MeshGradient`，Android 使用连续噪声水波），队列页 / 封面页 / 歌词页三页统一鲜活背景色无黑幕压暗，支持带方向感且零闪烁的切歌动效、下拉缩回 Dock、左滑逐字歌词、右滑播放队列。
 - **本地曲库与无损标签解析**
   - 支持目录授权与单文件导入，增量指纹扫描（按大小与修改时间跳过未改文件）。
   - 内置 MP3（ID3v2.2/2.3/2.4）、M4A/MP4/ALAC、FLAC、OGG 与 WAV（RIFF INFO 及内嵌 ID3v2）标签、封面与歌词提取，支持外置侧边封面与同名 LRC / YRC / QRC / TXT 歌词，以及 4 曲歌单 2×2 封面拼图。
@@ -28,9 +28,10 @@ PrismFlow 把本地音乐库、多源在线流媒体、逐字卡拉 OK 歌词、
 - **中国大陆弱网全自动资料补齐**
   - **歌曲元数据与封面**：网易云 + Apple iTunes（HK/TW/US）+ GDStudio 首波并发竞速，MusicBrainz / Deezer / TheAudioDB 回退；合并合作主艺人、过滤翻唱/伴奏/致敬干扰，5 并发优先级队列全自动补齐并持久化落盘。
   - **艺人头像**：网易云 → QQ 音乐 Smartbox（过滤默认占位图并升级 500×500 高清图）→ Deezer → TheAudioDB，带权重消歧与营销号反垃圾守卫，冷启动首帧直接命中本地缓存零闪烁。
-  - **逐字 / 逐行歌词与中文译文回填**：本地侧边与内嵌歌词优先；在线支持独立「歌词来源与显示」设置页按源开关，并发竞速 **AMLL 社区 TTML**（`api.amll.dev` + 静态 jsDelivr 镜像）、**LunaBeat TTML Hub**、**Zennmn `am-lyrics`**、**网易云直连 YRC**、**QQ 音乐公开 LRC**、**酷狗公开 LRC**、**LRCLIB** 与 **GDStudio（兜底）**，支持 Apple `<itunes:translations>` 与内联翻译解析及外语逐字歌词 $O(L+T)$ 单调中文译文回填；支持逐字高亮、未唱景深模糊、20–44 pt 字号与时间偏移微调。
-- **可用、秒播的在线模式、实时电台与真磁盘音频缓存**
+  - **逐字 / 逐行歌词与中文译文回填**：本地侧边与内嵌歌词优先；在线支持独立「歌词来源与显示」设置页按源开关，并发竞速 **AMLL 社区 TTML**（`api.amll.dev` + `amll-dev/amll-ttml-db` 静态直连 `ncm-lyrics`/`qq-lyrics`/`am-lyrics`）、**LunaBeat TTML Hub**、**Zennmn `am-lyrics`**（接入多区 iTunes `appleMusicId` 与繁简归一 37-tag 匹配）、**网易云直连 YRC**、**QQ 音乐公开 LRC**、**酷狗公开 LRC**、**LRCLIB** 与 **GDStudio（兜底）**，支持 Apple `<itunes:translations>` 与内联翻译解析及外语逐字歌词 $O(L+T)$ 单调中文译文回填；支持逐字高亮、未唱景深模糊、20–44 pt 字号与时间偏移微调。
+- **可用、秒播的在线模式、实时电台、Apple Music 联动与真磁盘音频缓存**
   - 对齐桌面版 [PrismWave](https://github.com/shanbei2033/PrismWave) 音源架构：内置 8 组互补大陆音源预设（网易云直连、GDStudio 多平台、酷我/咪咕/酷狗/QQ 原厂直连与 `shc6` 检索、OIAPI、Xunhuisi、Meting），主源 300 ms 未返回即并发跨平台竞速，严格拦截 30 秒 VIP 试听片段，并支持在线歌单/「为你推荐」/趋势榜虚拟 `online://` 完整「接下来播放」队列。
+  - **iOS 原生 Apple Music 双模式开关（免付费开发者账号可用）**：支持「Apple Music 音源补齐 / 在线兜底」与「系统 Apple Music 双向播控联动」（基于 `MPMusicPlayerController.systemMusicPlayer` 离主线程 XPC，与本地 `AVPlayer` 严格互斥，自动同步封面、流体背景与逐字 TTML 歌词）。
   - **真在线音频缓存与下一首无缝预热**：双端均以不可变曲目+音质/VIP 键落盘缓存完整校验音频（iOS 流式落盘至 `AudioCacheManager` 并支持 NetEase FLAC `AVURLAssetOverrideMIMETypeKey` 精准寻址；Android 写入 Media3 `SimpleCache`），设置页实时展示已用容量；当前曲目起播后自动后台预解析并预缓存下一首，再次播放与离线回放 0 ms 秒开。
   - **大陆优化 HITS 实时电台**：优先走大陆音源解析并规避海外 `audius.co` 超时，自动后台预热下一档电台曲目实现无缝衔接；电台全屏页展示真实已播/总时长进度（锁定拖动与切歌）并自动隐藏随机/循环模式按钮。
   - 支持在独立「在线音源管理」页面切换音质（128k / 320k / FLAC）、一键多曲测速、导入或 HTTPS 订阅**落雪音乐（LX Music）`.js` / `.json` 音源**（iOS 原生 `JavaScriptCore`、Android `QuickJS` 沙盒运行）。
@@ -44,7 +45,7 @@ PrismFlow 把本地音乐库、多源在线流媒体、逐字卡拉 OK 歌词、
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/shanbei2033/PrismFlow/releases) 下载最新 Pre-Release（如 `v0.2.0-beta.3`）：
+前往 [GitHub Releases](https://github.com/shanbei2033/PrismFlow/releases) 下载最新 Pre-Release（如 `v0.2.0-beta.4`）：
 
 - **Android（`.apk`）**：直接下载 `PrismFlow-Android-*.apk` 安装（要求 Android 10 / API 29 及以上）。
 - **iOS（`.ipa`）**：下载 `PrismFlow-iOS.ipa`（未签名 Release 包，要求 iOS 17.0 及以上，iOS 26 自动启用原生 Liquid Glass），可通过 **Sideloadly**、**SideStore**、**AltStore**、**TrollStore** 或个人开发者证书签名安装。
@@ -121,7 +122,7 @@ xcodebuild build \
 
 | 项目 | 仓库 | 对 PrismFlow 的参考与贡献 |
 | :--- | :--- | :--- |
-| **PrismWave** | [shanbei2033/PrismWave](https://github.com/shanbei2033/PrismWave) | 桌面端核心架构、10 段 EQ 分享码（`PW-EQ1:`）、网易云登录与大陆音源解析基线。 |
+| **PrismWave** | [shanbei2033/PrismWave](https://github.com/shanbei2033/PrismWave) | 桌面端核心架构、10 段 EQ 分享码（`PW-EQ1:`）、网易云登录与大陆音源解析基线；移动端反哺 PC 的同步开发指南见 [PrismWave PC 同步施工指南](docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md)。 |
 | **GlowMusic** | [yulongc659-del/GlowMusic](https://github.com/yulongc659-del/GlowMusic) | 多源逐字歌词路由（LunaBeat TTML Hub、Zennmn `am-lyrics`、AMLL 静态镜像、双格式 TTML 翻译与 $O(L+T)$ 中文译文回填）、QQ `shc6` 检索、iOS FLAC `AVURLAssetOverrideMIMETypeKey` 寻址及跨平台音源研究参考；详见 [GlowMusic 音源与歌词源技术分析报告](docs/GLOWMUSIC-SOURCE-LYRICS-REPORT.md)。 |
 | **AndroidLiquidGlass** | [Kyant0/AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass) | Android 端 Backdrop 液态玻璃渲染组件参考。 |
 

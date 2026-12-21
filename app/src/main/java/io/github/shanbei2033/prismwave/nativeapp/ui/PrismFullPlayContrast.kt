@@ -1,11 +1,11 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 internal const val PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA = .48f
-internal const val PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA = .44f
-internal const val PRISM_FULL_PLAY_QUEUE_SCRIM_ALPHA = .32f
+internal const val PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA = 0f
+internal const val PRISM_FULL_PLAY_QUEUE_SCRIM_ALPHA = 0f
 internal const val PRISM_FULL_PLAY_LYRIC_ACTIVE_ALPHA = 1f
-internal const val PRISM_FULL_PLAY_LYRIC_MIN_ALPHA = .46f
-internal const val PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR = .82f
+internal const val PRISM_FULL_PLAY_LYRIC_MIN_ALPHA = .54f
+internal const val PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR = .86f
 
 /** Upper-bound ambient luminance emitted by PrismOrganicFieldRaster after highlight compression. */
 internal fun prismOrganicCompressedLuminance(coverLuminance: Float): Float {

@@ -128,7 +128,7 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
                 ?: row.optNonNullString("albumname")
             val albumMid = albumObj?.optNonNullString("mid")?.takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) }
                 ?: row.optNonNullString("albummid").takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) }
-            val coverUrl = albumMid?.let { "https://y.gtimg.cn/music/photo_new/T002R300x300M000$it.jpg" }
+            val coverUrl = albumMid?.let { "https://y.gtimg.cn/music/photo_new/T002R800x800M000$it.jpg" }
             val durationMs = row.optLong("interval", 0L).coerceAtLeast(0L) * 1000L
             val track = CatalogTrack("qq:$mid", name, singer, albumName, durationMs,
                 artworkUri = coverUrl, provider = "qq", providerTrackId = mid)

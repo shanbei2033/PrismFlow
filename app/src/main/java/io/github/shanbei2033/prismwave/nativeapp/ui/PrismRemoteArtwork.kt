@@ -33,8 +33,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 internal val LocalArtworkOnline = compositionLocalOf { false }
-private val deezerAlbumPath = Regex("""/album/\d+/image""")
-private val appleSmall = Regex("""/(?:60|100|170|200|250|300|400|500|600)x\d+bb\.(?:png|jpg|jpeg)$""")
+
+internal fun isRemoteArtworkUri(uri: String): Boolean {
+    val trimmed = uri.trim()
+    return trimmed.startsWith("https://", ignoreCase = true) ||
+        trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("//")
+}
 
 internal fun normalizeRemoteCoverUrl(url: String): String {
     val trimmed = url.trim()
@@ -44,6 +49,24 @@ internal fun normalizeRemoteCoverUrl(url: String): String {
         else -> trimmed
     }
 }
+
+internal fun remoteCoverMeetsMinEdge(
+    width: Int,
+    height: Int,
+    minEdge: Int,
+    hdAttempted: Boolean,
+): Boolean = minEdge <= 0 || hdAttempted || maxOf(width, height) >= minEdge
+
+internal fun remoteCoverShouldUpgradeMemory(
+    existingMax: Int,
+    existingHardware: Boolean,
+    incomingMax: Int,
+    incomingHardware: Boolean,
+): Boolean = !(existingMax > incomingMax ||
+    (existingMax == incomingMax && !existingHardware && incomingHardware))
+
+internal fun remoteCoverShouldOverwriteDisk(existingMax: Int, incomingMax: Int): Boolean =
+    existingMax < 32 || incomingMax > existingMax
 
 internal fun remoteCoverCacheKey(url: String): String {
     val normalized = normalizeRemoteCoverUrl(url)
@@ -63,12 +86,40 @@ internal object RemoteCoverDiskCache {
     private const val MAX_BYTES = 48L * 1024 * 1024
     private const val MIN_FILE_BYTES = 10L
     private const val MAX_FILE_BYTES = 4L * 1024 * 1024
+    private const val MAX_ENCODE_EDGE = 1200
+    private const val MAX_HD_ATTEMPTED = 256
 
     private val memory = object : LruCache<String, Bitmap>(12 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount.coerceAtLeast(1)
     }
 
     private val writeLock = Any()
+    private val hdLock = Any()
+    private val hdAttemptedKeys = LinkedHashSet<String>(64)
+
+    fun markHdAttempted(url: String) {
+        val key = remoteCoverCacheKey(fullQualityArtwork(url))
+        synchronized(hdLock) {
+            hdAttemptedKeys.remove(key)
+            hdAttemptedKeys.add(key)
+            if (hdAttemptedKeys.size > MAX_HD_ATTEMPTED) {
+                hdAttemptedKeys.iterator().let { it.next(); it.remove() }
+            }
+        }
+    }
+
+    fun isHdAttempted(url: String): Boolean {
+        val key = remoteCoverCacheKey(fullQualityArtwork(url))
+        return synchronized(hdLock) { key in hdAttemptedKeys }
+    }
+
+    internal fun evictHdAttemptedKey(keyHash: String) {
+        synchronized(hdLock) { hdAttemptedKeys.remove(keyHash) }
+    }
+
+    internal fun clearHdAttemptedForTests() {
+        synchronized(hdLock) { hdAttemptedKeys.clear() }
+    }
 
     internal fun directory(app: Context): File {
         val base = app.noBackupFilesDir ?: app.cacheDir
@@ -80,16 +131,28 @@ internal object RemoteCoverDiskCache {
         return file.takeIf { it.isFile && it.length() in MIN_FILE_BYTES..MAX_FILE_BYTES }
     }
 
-    fun getMemorySync(url: String, requireSoftware: Boolean = false): Bitmap? {
+    fun getMemorySync(url: String, requireSoftware: Boolean = false, minEdge: Int = 0): Bitmap? {
         val key = remoteCoverCacheKey(url)
         val hit = memory.get(key)?.takeUnless { it.isRecycled } ?: return null
         if (requireSoftware && hit.config == Bitmap.Config.HARDWARE) return null
+        if (!remoteCoverMeetsMinEdge(hit.width, hit.height, minEdge, isHdAttempted(url))) return null
         return hit
     }
 
     fun putMemory(url: String, bitmap: Bitmap) {
         if (bitmap.isRecycled || minOf(bitmap.width, bitmap.height) < 32) return
-        memory.put(remoteCoverCacheKey(url), bitmap)
+        val key = remoteCoverCacheKey(url)
+        val existing = memory.get(key)?.takeUnless { it.isRecycled }
+        if (existing != null && !remoteCoverShouldUpgradeMemory(
+                existingMax = maxOf(existing.width, existing.height),
+                existingHardware = existing.config == Bitmap.Config.HARDWARE,
+                incomingMax = maxOf(bitmap.width, bitmap.height),
+                incomingHardware = bitmap.config == Bitmap.Config.HARDWARE,
+            )
+        ) {
+            return
+        }
+        memory.put(key, bitmap)
     }
 
     fun getCachedBitmapSync(
@@ -99,6 +162,7 @@ internal object RemoteCoverDiskCache {
         allowDiskDecode: Boolean,
         maxEdge: Int = 512,
         requireSoftware: Boolean = false,
+        minEdge: Int = 0,
     ): Bitmap? {
         if (choices.isEmpty()) return null
         val ranked = if (section != null) {
@@ -113,16 +177,17 @@ internal object RemoteCoverDiskCache {
         // Pass 1: O(1) in-memory LRU hit (all callers, zero disk or SharedPreferences I/O on rows)
         for (url in ranked) {
             val full = fullQualityArtwork(url)
-            getMemorySync(full, requireSoftware)?.let { return it }
-            if (full != url) getMemorySync(url, requireSoftware)?.let { return it }
+            getMemorySync(full, requireSoftware, minEdge)?.let { return it }
+            if (full != url) getMemorySync(url, requireSoftware, minEdge)?.let { return it }
         }
 
         if (!allowDiskDecode) return null
 
-        // Pass 2: Frame-0 synchronous disk hit strictly for Hero cards (today / daily album)
+        // Pass 2: Disk hit (strictly Hero Frame-0 or IO thread) with optional minEdge resolution gate
         val dir = directory(app)
         for (url in ranked) {
             val full = fullQualityArtwork(url)
+            val effectiveMinEdge = if (minEdge > 0 && !isHdAttempted(full) && !isHdAttempted(url)) minEdge else 0
             val file = cachedFile(dir, full)
                 ?: (if (full != url) cachedFile(dir, url) else null)
                 ?: PublicArtworkSeeds[url]?.let { hint ->
@@ -132,7 +197,7 @@ internal object RemoteCoverDiskCache {
                         ?.takeIf { it.isFile && it.length() in MIN_FILE_BYTES..MAX_FILE_BYTES }
                 }
             if (file != null) {
-                decodeFileSync(file, maxEdge)?.let { bmp ->
+                decodeFileSync(file, maxEdge, minEdge = effectiveMinEdge)?.let { bmp ->
                     putMemory(full, bmp)
                     if (full != url) putMemory(url, bmp)
                     return bmp
@@ -142,12 +207,13 @@ internal object RemoteCoverDiskCache {
         return null
     }
 
-    private fun decodeFileSync(file: File, maxEdge: Int): Bitmap? = runCatching {
+    private fun decodeFileSync(file: File, maxEdge: Int, minEdge: Int = 0): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.absolutePath, bounds)
         val srcW = bounds.outWidth
         val srcH = bounds.outHeight
         if (srcW < 32 || srcH < 32) return null
+        if (minEdge > 0 && maxOf(srcW, srcH) < minEdge) return null
         var sample = 1
         while (maxOf(srcW / sample, srcH / sample) > maxEdge * 2) sample *= 2
         val opts = BitmapFactory.Options().apply {
@@ -162,13 +228,23 @@ internal object RemoteCoverDiskCache {
         putMemory(url, bitmap)
         val full = fullQualityArtwork(url)
         if (full != url) putMemory(full, bitmap)
+        val incomingMax = maxOf(bitmap.width, bitmap.height)
+        if (incomingMax >= 640) {
+            val hdKey = remoteCoverCacheKey(full)
+            synchronized(hdLock) { hdAttemptedKeys.remove(hdKey) }
+        }
         synchronized(writeLock) {
             runCatching {
                 val dir = directory(app)
                 val target = File(dir, "${remoteCoverCacheKey(full)}.jpg")
                 if (target.isFile && target.length() in MIN_FILE_BYTES..MAX_FILE_BYTES) {
-                    target.setLastModified(System.currentTimeMillis())
-                    return
+                    val existingBounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(target.absolutePath, existingBounds)
+                    val existingMax = maxOf(existingBounds.outWidth, existingBounds.outHeight)
+                    if (!remoteCoverShouldOverwriteDisk(existingMax, incomingMax)) {
+                        target.setLastModified(System.currentTimeMillis())
+                        return
+                    }
                 }
                 dir.mkdirs()
                 val source = if (bitmap.config == Bitmap.Config.HARDWARE) {
@@ -178,8 +254,8 @@ internal object RemoteCoverDiskCache {
                 }
                 val toEncode = try {
                     val maxDim = maxOf(source.width, source.height)
-                    if (maxDim > 1024) {
-                        val scale = 1024f / maxDim
+                    if (maxDim > MAX_ENCODE_EDGE) {
+                        val scale = MAX_ENCODE_EDGE.toFloat() / maxDim
                         Bitmap.createScaledBitmap(
                             source,
                             (source.width * scale).toInt().coerceAtLeast(32),
@@ -224,6 +300,7 @@ internal object RemoteCoverDiskCache {
             if (total <= MAX_BYTES && count <= MAX_FILES) break
             val len = old.length()
             if (old.delete()) {
+                evictHdAttemptedKey(old.nameWithoutExtension)
                 total -= len
                 count--
             }
@@ -237,6 +314,7 @@ internal object RemoteCoverDiskCache {
 
     fun clear(app: Context) {
         memory.evictAll()
+        synchronized(hdLock) { hdAttemptedKeys.clear() }
         synchronized(writeLock) {
             runCatching {
                 val dir = directory(app)
@@ -248,20 +326,8 @@ internal object RemoteCoverDiskCache {
     }
 }
 
-/** Same size-independent URI for Coil's disk key and Full Play. Preserve signed URLs verbatim. */
-internal fun fullQualityArtwork(uri: String): String {
-    val u = runCatching { URI(uri) }.getOrNull() ?: return uri
-    if (u.scheme != "https" || u.rawQuery != null || u.rawUserInfo != null ||
-        u.rawFragment != null || u.port !in setOf(-1,443)) return uri
-    val host = u.host?.lowercase(Locale.ROOT) ?: return uri
-    return when {
-        // Desktop RemoteCoverStore: bare album/image returns a small thumbnail.
-        host == "api.deezer.com" && deezerAlbumPath.matches(u.rawPath.orEmpty()) -> "$uri?size=xl"
-        host.endsWith(".mzstatic.com") && u.rawPath.orEmpty().startsWith("/image/thumb/") ->
-            uri.replace(appleSmall, "/1200x1200bb.jpg")
-        else -> uri
-    }
-}
+/** Same size-independent HD URI for Coil's disk key and Full Play. Preserves signed URLs verbatim. */
+internal fun fullQualityArtwork(uri: String): String = upgradeHdArtworkUrl(uri)
 
 @Composable
 internal fun RemoteArtwork(
@@ -382,6 +448,9 @@ internal object ArtworkLookup {
                 val ranked = if (winner == null) choices else choices.sortedByDescending { hash(it) == winner }
                 val software = edgeOverride != null
                 val edge = edgeOverride?.coerceIn(32, 2048) ?: if (section != null) 1024 else 384
+                val minEdge = if (online && edge >= 640) minOf(edge, 640) else 0
+                fun meetsMin(url: String, bitmap: Bitmap): Boolean =
+                    remoteCoverMeetsMinEdge(bitmap.width, bitmap.height, minEdge, RemoteCoverDiskCache.isHdAttempted(url))
                 fun aliasKey(url: String) = "alt:" + hash(url)
                 fun alias(url: String): String? {
                     if (!SupplementalArt.enabled(app)) return null
@@ -390,8 +459,11 @@ internal object ArtworkLookup {
                 }
                 fun routes(url: String) = listOfNotNull(alias(url), fullQualityArtwork(url),
                     url.takeUnless { software && online }).distinct()
-                fun selected(url: String, bitmap: Bitmap): Bitmap {
+                fun selected(url: String, bitmap: Bitmap, markHdIfSmall: Boolean = false): Bitmap {
                     if (sectionKey != null) remember(prefs, sectionKey, hash(url))
+                    if (markHdIfSmall && edge >= 640 && maxOf(bitmap.width, bitmap.height) < 640) {
+                        RemoteCoverDiskCache.markHdAttempted(url)
+                    }
                     RemoteCoverDiskCache.persist(app, url, bitmap)
                     return bitmap
                 }
@@ -402,16 +474,21 @@ internal object ArtworkLookup {
                     allowDiskDecode = true,
                     maxEdge = edge,
                     requireSoftware = software,
+                    minEdge = minEdge,
                 )?.let {
                     return@withContext it
                 }
                 for (url in ranked) {
                     for (candidate in routes(url)) {
-                        image(app, candidate, edge, false, software)?.let { return@withContext selected(url, it) }
+                        image(app, candidate, edge, false, software)
+                            ?.takeIf { meetsMin(url, it) }
+                            ?.let { return@withContext selected(url, it) }
                     }
                     PublicArtworkSeeds[url]?.let { hint ->
                         OnlineCoverFallback.cachedFileUri(app, hint.title, hint.artist)?.let { localUri ->
-                            image(app, localUri, edge, false, software)?.let { return@withContext selected(url, it) }
+                            image(app, localUri, edge, false, software)
+                                ?.takeIf { meetsMin(url, it) }
+                                ?.let { return@withContext selected(url, it) }
                         }
                     }
                 }
@@ -419,32 +496,58 @@ internal object ArtworkLookup {
                 val origins = ranked.distinctBy { runCatching { URI(it).host }.getOrNull() }.take(3)
                 val plan = (origins + ranked).distinct()
                 for ((index,url) in plan.withIndex()) {
+                    var fetchedPrimaryHd = false
                     val bitmap = locks[Math.floorMod(url.hashCode(),locks.size)].withLock {
                         for (candidate in routes(url)) {
-                            image(app,candidate,edge,false,software)?.let { return@withLock it }
+                            image(app, candidate, edge, false, software)
+                                ?.takeIf { meetsMin(url, it) }
+                                ?.let { return@withLock it }
                         }
                         suspend fun fetch(candidate: String): Bitmap? =
-                            withTimeoutOrNull(if (edge > 512) 4_500L else 3_500L) { image(app,candidate,edge,true,software) }
+                            withTimeoutOrNull(if (edge > 512) 4_500L else 3_500L) {
+                                image(app, candidate, edge, true, software)
+                            }
                         val primary = fullQualityArtwork(url)
-                        val saved = alias(url)
+                        val saved = alias(url)?.let(::fullQualityArtwork)
                         if (saved != null && SupplementalArt.enabled(app)) {
-                            fetch(saved)?.takeIf { SupplementalArt.enabled(app) }?.let { return@withLock it }
+                            fetch(saved)?.takeIf { SupplementalArt.enabled(app) }?.let {
+                                fetchedPrimaryHd = true
+                                return@withLock it
+                            }
                         }
-                        fetch(primary)?.let { return@withLock it }
+                        fetch(primary)?.let {
+                            fetchedPrimaryHd = true
+                            return@withLock it
+                        }
                         if (index < 3 && SupplementalArt.enabled(app)) {
                             alternate(app,url,saved,::fetch)?.let { (alternative, art) ->
                                 remember(prefs,aliasKey(url),alternative)
                                 return@withLock art
                             }
                         }
+                        // Never mark hdAttempted on downgraded raw-URL fallback after primary HD failed/timed out.
                         if (primary != url) fetch(url)?.let { return@withLock it }
                         val hint = PublicArtworkSeeds[url]
                         if (hint != null && index < 3) {
                             val fallbackFile = OnlineCoverFallback.resolve(app, hint.title, hint.artist, hint.album, hint.durationMs)
-                            if (fallbackFile != null) image(app, fallbackFile, edge, false, software) else null
+                            if (fallbackFile != null) {
+                                image(app, fallbackFile, edge, false, software)
+                            } else null
                         } else null
                     }
-                    if (bitmap != null) return@withContext selected(url,bitmap)
+                    if (bitmap != null) return@withContext selected(url, bitmap, markHdIfSmall = fetchedPrimaryHd)
+                }
+                // If online HD fetch failed transiently, gracefully fall back to any cached thumbnail.
+                if (minEdge > 0) {
+                    RemoteCoverDiskCache.getCachedBitmapSync(
+                        app = app,
+                        choices = ranked,
+                        section = section,
+                        allowDiskDecode = true,
+                        maxEdge = edge,
+                        requireSoftware = software,
+                        minEdge = 0,
+                    )?.let { return@withContext it }
                 }
                 null
             } catch (cancelled: CancellationException) { throw cancelled }

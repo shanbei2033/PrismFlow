@@ -170,7 +170,8 @@ internal object OnlineCoverFallback {
                     val artistMatch = hint.artist.isBlank() || sameArtistEntity(hint.artist, row.artist)
                     titleMatch && artistMatch && !isCoverOrTributeNoise(row.title, row.album, row.artist)
                 } ?: rows.firstOrNull()
-                best?.coverUrl ?: best?.picId?.let { gdStudio.resolvePic("netease", it, 500) }
+                best?.coverUrl?.let(::upgradeHdArtworkUrl)
+                    ?: best?.picId?.let { gdStudio.resolvePic("netease", it, 500)?.let(::upgradeHdArtworkUrl) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -179,11 +180,11 @@ internal object OnlineCoverFallback {
             if (gdHit != null && allowedMetadataUrl(gdHit, true) != null) return gdHit
         }
 
-        // 3. iTunes HK / US fallback
+        // 3. iTunes HK / US fallback (upgraded to 1200x1200bb.jpg HD cover)
         if (query.isNotEmpty()) {
             val country = if (containsCjk(hint.title) || containsCjk(hint.artist)) "HK" else "US"
             val itunesHit = try {
-                itunesLookup(query, country)
+                itunesLookup(query, country)?.let(::upgradeHdArtworkUrl)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -219,6 +220,76 @@ internal object OnlineCoverFallback {
         } finally {
             conn.disconnect()
         }
+    }
+}
+
+private val hdAppleThumbRegex = Regex("""/(\d{2,4})x(\d{2,4})bb(?:-\d+)?\.(?:png|jpe?g|webp)$""", RegexOption.IGNORE_CASE)
+private val hdNetEaseParamRegex = Regex("""^param=(\d{2,4})y(\d{2,4})(?:&quality=\d{1,3})?$""", RegexOption.IGNORE_CASE)
+private val hdQqThumbRegex = Regex("""T00([12])R(?:68|90|120|150|180|300|500)x\d+""", RegexOption.IGNORE_CASE)
+private val hdDeezerAlbumPathRegex = Regex("""/album/\d+/image""")
+private val hdDzcdnThumbRegex = Regex("""/(?:56|120|250|500)x(?:56|120|250|500)-""")
+private val hdKugouSizePlaceholderRegex = Regex("""/\{size\}/""", RegexOption.IGNORE_CASE)
+private val hdKugouThumbRegex = Regex("""/stdmusic/(?:100|150|200|240|400|\{size\})/""", RegexOption.IGNORE_CASE)
+private val hdKuwoThumbRegex = Regex("""/star/albumcover/(?:70|100|120|150|240|300)/""", RegexOption.IGNORE_CASE)
+
+/**
+ * Single source of truth for upgrading known public cover CDN thumbnail URLs to HD (800px–1200px).
+ * Never downgrades already-larger images and preserves signed/authenticated query URLs verbatim.
+ */
+internal fun upgradeHdArtworkUrl(uri: String): String {
+    val trimmed = uri.trim()
+    if (trimmed.isEmpty()) return uri
+    val rawNormalized = when {
+        trimmed.startsWith("//") -> "https:$trimmed"
+        trimmed.startsWith("http://", ignoreCase = true) -> "https://" + trimmed.substring(7)
+        else -> trimmed
+    }
+    // Kugou APIs often emit literal `{size}` templates which fail strict java.net.URI parsing unless substituted first.
+    val normalized = if (rawNormalized.contains("{size}", ignoreCase = true) &&
+        rawNormalized.contains(".kugou.com", ignoreCase = true)
+    ) {
+        hdKugouSizePlaceholderRegex.replace(rawNormalized, "/480/")
+    } else rawNormalized
+    val parsed = runCatching { URI(normalized) }.getOrNull() ?: return uri
+    if (parsed.scheme != "https" || parsed.rawUserInfo != null ||
+        parsed.rawFragment != null || parsed.port !in setOf(-1, 443)
+    ) return uri
+    val host = parsed.host?.lowercase(Locale.ROOT) ?: return uri
+    val path = parsed.rawPath.orEmpty()
+    val query = parsed.rawQuery
+
+    if (host.endsWith(".music.126.net")) {
+        if (query != null) {
+            val match = hdNetEaseParamRegex.matchEntire(query) ?: return normalized
+            val w = match.groupValues[1].toIntOrNull() ?: return normalized
+            val h = match.groupValues[2].toIntOrNull() ?: return normalized
+            return if (minOf(w, h) < 1000) normalized.substringBefore('?') else normalized
+        }
+        return normalized
+    }
+
+    if (query != null) return normalized
+
+    return when {
+        host.endsWith(".mzstatic.com") && path.startsWith("/image/thumb/") -> {
+            val match = hdAppleThumbRegex.find(normalized) ?: return normalized
+            val w = match.groupValues[1].toIntOrNull() ?: return normalized
+            val h = match.groupValues[2].toIntOrNull() ?: return normalized
+            if (maxOf(w, h) < 1200) {
+                normalized.substring(0, match.range.first) + "/1200x1200bb.jpg"
+            } else normalized
+        }
+        host == "y.gtimg.cn" || host == "y.qq.com" || host.endsWith(".gtimg.cn") ->
+            hdQqThumbRegex.replace(normalized) { m -> "T00${m.groupValues[1]}R800x800" }
+        host == "api.deezer.com" && hdDeezerAlbumPathRegex.matches(path) ->
+            "$normalized?size=xl"
+        host.endsWith(".dzcdn.net") ->
+            hdDzcdnThumbRegex.replace(normalized, "/1000x1000-")
+        host.endsWith(".kugou.com") ->
+            hdKugouThumbRegex.replace(normalized, "/stdmusic/480/")
+        host.endsWith(".kuwo.cn") ->
+            hdKuwoThumbRegex.replace(normalized, "/star/albumcover/500/")
+        else -> normalized
     }
 }
 

@@ -15,8 +15,13 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,17 +70,22 @@ internal fun PrismLyricsEmpty(state: PrismUiState, action: (PrismAction) -> Unit
 internal fun PrismPlainLyrics(lines: List<String>, tools: () -> Unit, credit: PrismLyricCredit?, size: Int) {
     val heading = tr("纯文本歌词", "Plain-text lyrics")
     val toolsLabel = tr("歌词工具", "Lyric tools")
+    val shadowRadius = with(LocalDensity.current) { 2.5.dp.toPx() }
+    val textShadow = remember(shadowRadius) {
+        Shadow(Color.Black.copy(alpha = .42f), Offset(0f, 1.5f), shadowRadius * 1.4f)
+    }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = 30.dp, bottom = 84.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
             Text(heading, modifier = Modifier.padding(bottom = 4.dp),
-                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                style = MaterialTheme.typography.labelMedium.copy(shadow = textShadow),
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         itemsIndexed(lines, key = { i, _ -> i }) { _, line ->
             Text(line, modifier = Modifier.fillMaxWidth().combinedClickable(onClick = tools,
                 onLongClick = tools, onLongClickLabel = toolsLabel),
                 fontSize = size.sp, lineHeight = (size + 8).sp, fontWeight = FontWeight.SemiBold,
-                color = Color.White)
+                color = Color.White, style = TextStyle(shadow = textShadow))
         }
         if (credit != null) item { PrismLyricsCredit(credit) }
     }
@@ -84,12 +94,16 @@ internal fun PrismPlainLyrics(lines: List<String>, tools: () -> Unit, credit: Pr
 @Composable
 internal fun PrismLyricsCredit(credit: PrismLyricCredit) {
     val uri = LocalUriHandler.current
+    val shadowRadius = with(LocalDensity.current) { 2.5.dp.toPx() }
+    val creditShadow = remember(shadowRadius) {
+        Shadow(Color.Black.copy(alpha = .40f), Offset(0f, 1f), shadowRadius)
+    }
     Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
         TextButton(onClick = { runCatching { uri.openUri(credit.sourceUrl) } }) {
-            Text(tr("歌词来自 ", "Lyrics from ") + credit.sourceName, color = Color.White)
+            Text(tr("歌词来自 ", "Lyrics from ") + credit.sourceName, color = Color.White, style = TextStyle(shadow = creditShadow))
         }
         TextButton(onClick = { runCatching { uri.openUri(credit.contributorUrl) } }) {
-            Text(tr("提交者：", "Submitted by: ") + credit.contributor, color = Color.White)
+            Text(tr("提交者：", "Submitted by: ") + credit.contributor, color = Color.White, style = TextStyle(shadow = creditShadow))
         }
     }
 }

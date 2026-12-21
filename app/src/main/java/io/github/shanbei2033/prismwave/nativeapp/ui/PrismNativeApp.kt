@@ -434,7 +434,10 @@ internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: D
     val context = androidx.compose.ui.platform.LocalContext.current
     val cacheRevision by ArtworkCache.revision.collectAsState()
     val cleanUri = uri?.takeIf(String::isNotBlank)
-    val isRemote = cleanUri?.startsWith("https://", ignoreCase = true) == true
+    val remoteUrl = remember(cleanUri) {
+        cleanUri?.takeIf(::isRemoteArtworkUri)?.let(::normalizeRemoteCoverUrl)
+    }
+    val isRemote = remoteUrl != null
     val localRequest = remember(context, cleanUri, isRemote, cacheRevision) {
         if (cleanUri == null || isRemote) null
         else {
@@ -454,7 +457,7 @@ internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: D
     Box(modifier.clip(RoundedCornerShape(radius))) {
         when {
             cleanUri == null -> AbstractCover(Modifier.matchParentSize(), variant)
-            isRemote -> RemoteArtwork(listOf(cleanUri), Modifier.matchParentSize()) {
+            remoteUrl != null -> RemoteArtwork(listOf(remoteUrl), Modifier.matchParentSize()) {
                 AbstractCover(Modifier.matchParentSize(), variant)
             }
             else -> {

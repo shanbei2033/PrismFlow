@@ -229,8 +229,14 @@ internal class OnlineLyricSources(
             val fallback = mutableListOf<LyricLookup>()
             val primaryNames = mutableListOf<String>()
             val fallbackNames = mutableListOf<String>()
-            if (amll != null) { primary.add { key -> amll.get(key, amllIds) }; primaryNames.add("amll") }
-            if (amllStatic != null) { primary.add { key -> amllStatic.get(key) }; primaryNames.add("amll-static") }
+            if (amll != null) {
+                primary.add { key -> amll.get(key, amllIds, ItunesAppleMusicIdLookup.shared) }
+                primaryNames.add("amll")
+            }
+            if (amllStatic != null) {
+                primary.add { key -> amllStatic.get(key, amllIds) }
+                primaryNames.add("amll-static")
+            }
             if (lunaBeat != null) { primary.add { key -> lunaBeat.get(key) }; primaryNames.add("lunabeat") }
             if (zennmn != null) { primary.add { key -> zennmn.get(key) }; primaryNames.add("zennmn") }
             if (netEase != null) { primary.add { key -> netEase.lookup(key, providerTrackId).result }; primaryNames.add("netease-lyrics") }

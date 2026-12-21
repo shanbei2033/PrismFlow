@@ -14,16 +14,27 @@ private const val AMLL_HOST = "api.amll.dev"
 private const val MAX_ID = 9_007_199_254_740_991L
 private val isrcPattern = Regex("[A-Z]{2}[A-Z0-9]{3}[0-9]{7}")
 
-internal data class AmllIds(val qqMid: String? = null, val ncm: String? = null, val isrc: String? = null) {
-    fun lookups(): List<Pair<String, String>> = listOfNotNull(
-        qqMid?.takeIf { it.matches(Regex("[A-Za-z0-9]{14}")) }?.let { "qqMusicId" to it },
-        ncm?.takeIf { it.matches(Regex("[1-9][0-9]{0,19}")) }?.let { "ncmMusicId" to it },
-        isrc?.replace("-", "")?.uppercase()?.takeIf(isrcPattern::matches)?.let { "isrc" to it }
-    )
+internal data class AmllIds(
+    val qqMid: String? = null,
+    val ncm: String? = null,
+    val isrc: String? = null,
+    val appleMusicIds: List<String> = emptyList(),
+) {
+    fun lookups(): List<Pair<String, String>> = buildList {
+        qqMid?.takeIf { it.matches(Regex("[A-Za-z0-9]{14}")) }?.let { add("qqMusicId" to it) }
+        ncm?.takeIf { it.matches(Regex("[1-9][0-9]{0,19}")) }?.let { add("ncmMusicId" to it) }
+        isrc?.replace("-", "")?.uppercase()?.takeIf(isrcPattern::matches)?.let { add("isrc" to it) }
+        appleMusicIds.asSequence()
+            .filter { it.matches(Regex("[1-9][0-9]{0,19}")) }
+            .distinct()
+            .take(3)
+            .forEach { add("appleMusicId" to it) }
+    }
     companion object {
         fun from(track: CatalogTrack?) = AmllIds(
             qqMid = track?.takeIf { it.provider.equals("qq", true) }?.providerTrackId,
-            ncm = netEaseTrackId(track), isrc = track?.isrc
+            ncm = netEaseTrackId(track),
+            isrc = track?.isrc,
         )
     }
 }
@@ -38,16 +49,25 @@ private fun JSONObject.names(field: String): List<String> {
 private val amllArtistSplit = Regex("""(?:\s*(?:[,，、;；&＆~～]|\b(?:feat\.?|ft\.?|featuring)\b)\s*|\s*/\s*)""", RegexOption.IGNORE_CASE)
 
 private fun JSONObject.accepts(key: OnlineLyricKey): Boolean {
-    if (names("musicNames").none { canonical(it) == canonical(key.title) }) return false
+    val targetTitle = canonical(foldToSimplifiedChinese(key.title))
+    val targetCore = ttmlNormalizedKey(key.title)
+    val targetVersions = ttmlVersionTags(key.title)
+    val titleOk = names("musicNames").any { cand ->
+        val folded = canonical(foldToSimplifiedChinese(cand))
+        folded == targetTitle || (key.artist != null && targetCore.isNotEmpty() &&
+            ttmlNormalizedKey(cand) == targetCore && ttmlVersionTags(cand) == targetVersions)
+    }
+    if (!titleOk) return false
     val rawArtists = names("artistNames")
-    val artists = rawArtists.map(::canonical)
+    val artists = rawArtists.map { canonical(foldToSimplifiedChinese(it)) }
     if (artists.isEmpty()) return false
     val artist = key.artist ?: return true
-    if (canonical(artist) in artists) return true
-    val parts = artist.split(amllArtistSplit).map(::canonical).filter { it.isNotEmpty() }
+    val foldedArtist = canonical(foldToSimplifiedChinese(artist))
+    if (foldedArtist in artists) return true
+    val parts = artist.split(amllArtistSplit).map { canonical(foldToSimplifiedChinese(it)) }.filter { it.isNotEmpty() }
     if (parts.isNotEmpty() && artists.containsAll(parts)) return true
     val joinedUpstream = rawArtists.joinToString(", ")
-    return sameArtistEntity(artist, joinedUpstream)
+    return sameArtistEntity(foldToSimplifiedChinese(artist), foldToSimplifiedChinese(joinedUpstream))
 }
 
 private fun JSONObject.anchors() = sequenceOf("qqMusicIds", "ncmMusicIds", "isrcs", "spotifyIds", "appleMusicIds")
@@ -114,7 +134,7 @@ internal class AmllOnlineLyrics(
         val payload = item.opt("lyrics") as? String ?: malformed()
         val parsed = parseAmllTtml(payload) ?: malformed()
         val expected = key.durationSeconds?.times(1000)?.toLong()
-        if (expected != null && parsed.lines.last().startMs > expected + 3000) throw AmllFault(OnlineLyricIssue.MISMATCH)
+        if (expected != null && parsed.lines.last().startMs > expected + 15_000L) throw AmllFault(OnlineLyricIssue.MISMATCH)
         if (id.first == "id" && key.artist == null) {
             val duration = parsed.durationMs
             if (duration == null || expected == null || abs(duration - expected) > 2500)
@@ -155,7 +175,11 @@ internal class AmllOnlineLyrics(
         return byId("id" to id.toString(), key)
     }
 
-    suspend fun get(key: OnlineLyricKey, ids: AmllIds = AmllIds()): OnlineLyricResult = lock.withLock {
+    suspend fun get(
+        key: OnlineLyricKey,
+        ids: AmllIds = AmllIds(),
+        appleIdLookup: ItunesAppleMusicIdLookup? = null,
+    ): OnlineLyricResult = lock.withLock {
         val cacheKey = key to ids
         cache[cacheKey]?.takeIf { clock() < it.first }?.let { return@withLock it.second }
         fun remember(hit: OnlineLyricResult.Found): OnlineLyricResult.Found {
@@ -172,6 +196,26 @@ internal class AmllOnlineLyrics(
                 } catch (fault: AmllFault) {
                     if (fault.issue == OnlineLyricIssue.THROTTLED || fault.issue == OnlineLyricIssue.ACCESS_DENIED) throw fault
                     if (idFault == null) idFault = fault
+                }
+            }
+            // Share single-flight iTunes appleMusicId lookup asynchronously after direct catalog IDs miss.
+            if (appleIdLookup != null && ids.appleMusicIds.isEmpty()) {
+                val resolvedAppleIds = try {
+                    appleIdLookup.lookupIdentity(key)?.appleMusicIds.orEmpty()
+                        .filter { it.matches(Regex("[1-9][0-9]{0,19}")) }
+                        .take(3)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                for (aid in resolvedAppleIds) {
+                    try {
+                        byId("appleMusicId" to aid, key)?.let { return@withLock remember(it) }
+                    } catch (fault: AmllFault) {
+                        if (fault.issue == OnlineLyricIssue.THROTTLED || fault.issue == OnlineLyricIssue.ACCESS_DENIED) throw fault
+                        if (idFault == null) idFault = fault
+                    }
                 }
             }
             search(key)?.let { return@withLock remember(it) }

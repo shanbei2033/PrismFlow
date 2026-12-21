@@ -69,6 +69,38 @@ internal fun lookupCachedPlayerArtSync(track: PrismTrack, widthPx: Int): PrismPl
     return recentPlayerArtCache.get(key)?.takeUnless { it.bitmap?.isRecycled == true }
 }
 
+internal fun isPlayerArtDimensionHdReady(
+    width: Int,
+    height: Int,
+    uri: String?,
+    edge: Int,
+    online: Boolean,
+    hdAttempted: Boolean,
+): Boolean {
+    val clean = uri?.takeIf(String::isNotBlank) ?: return true
+    if (!online || edge < 640 || !isRemoteArtworkUri(clean)) return true
+    return remoteCoverMeetsMinEdge(width, height, minOf(edge, 640), hdAttempted)
+}
+
+private fun isPlayerArtHdReady(
+    art: PrismPlayerArt,
+    uri: String?,
+    edge: Int,
+    online: Boolean,
+): Boolean {
+    val bmp = art.bitmap?.takeUnless { it.isRecycled } ?: return false
+    val clean = uri?.takeIf(String::isNotBlank) ?: return true
+    val normalized = if (isRemoteArtworkUri(clean)) normalizeRemoteCoverUrl(clean) else clean
+    return isPlayerArtDimensionHdReady(
+        width = bmp.width,
+        height = bmp.height,
+        uri = normalized,
+        edge = edge,
+        online = online,
+        hdAttempted = RemoteCoverDiskCache.isHdAttempted(normalized),
+    )
+}
+
 /**
  * Pre-warms neighbor queue tracks (both remote HTTPS and local file/content artwork) into
  * [recentPlayerArtCache] off the main thread for zero-flash Next/Prev skips.
@@ -77,17 +109,19 @@ internal suspend fun prewarmPlayerArt(context: Context, track: PrismTrack, width
     val uri = track.artworkUri?.takeIf(String::isNotBlank) ?: return
     val edge = quantizedPlayerArtEdge(widthPx)
     val key = recentPlayerArtKey(track.id, uri, edge, ArtworkCache.revision.value)
-    if (recentPlayerArtCache.get(key)?.bitmap?.isRecycled == false) return
-    val parsed = Uri.parse(uri)
-    if (parsed.scheme.equals("https", ignoreCase = true)) {
+    val existing = recentPlayerArtCache.get(key)
+    if (existing != null && isPlayerArtHdReady(existing, uri, edge, online)) return
+    if (isRemoteArtworkUri(uri)) {
+        val normalizedUri = normalizeRemoteCoverUrl(uri)
         // ArtworkLookup.load checks RemoteCoverDiskCache + Coil disk cache even when offline.
-        val remote = ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge) ?: return
+        val remote = ArtworkLookup.load(context, listOf(normalizedUri), null, online, edgeOverride = edge) ?: return
         val resolved = withContext(Dispatchers.Default) {
             PrismPlayerArt(remote, bitmapPalette(remote))
         }
         recentPlayerArtCache.put(key, resolved)
         return
     }
+    val parsed = Uri.parse(uri)
     val resolved = withContext(Dispatchers.IO) {
         val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
         val revision = file?.let {
@@ -183,12 +217,18 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
         val loadedUri = remember(track.id) { mutableStateOf<String?>(null) }
         val initialArt = remember(track.id) {
             recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true }
-                ?.also { loadedUri.value = uri }
+                ?.also { hit ->
+                    if (isPlayerArtHdReady(hit, uri, edge, online)) {
+                        loadedUri.value = uri?.let { if (isRemoteArtworkUri(it)) normalizeRemoteCoverUrl(it) else it }
+                    }
+                }
                 ?: uri?.takeIf(String::isNotBlank)?.let { targetUri ->
-                    if (targetUri.startsWith("https://", ignoreCase = true)) {
-                        // Allow HARDWARE bitmaps for Frame-0 render; bitmapPalette copies off-main safely.
-                        val mem = RemoteCoverDiskCache.getMemorySync(fullQualityArtwork(targetUri), requireSoftware = false)
-                            ?: RemoteCoverDiskCache.getMemorySync(targetUri, requireSoftware = false)
+                    if (isRemoteArtworkUri(targetUri)) {
+                        val normalized = normalizeRemoteCoverUrl(targetUri)
+                        // Allow any cached resolution / HARDWARE bitmap for instant Frame-0 render;
+                        // produceState upgrades thumbnails to crisp HD off-main with zero flash.
+                        val mem = RemoteCoverDiskCache.getMemorySync(fullQualityArtwork(normalized), requireSoftware = false, minEdge = 0)
+                            ?: RemoteCoverDiskCache.getMemorySync(normalized, requireSoftware = false, minEdge = 0)
                         mem?.let { PrismPlayerArt(it, fallback.mesh) }
                     } else {
                         val coilMem = context.imageLoader.memoryCache
@@ -208,13 +248,19 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
             }
             val exactHit = recentPlayerArtCache.get(memoryKey)?.takeUnless { it.bitmap?.isRecycled == true }
             if (exactHit != null) {
-                loadedUri.value = uri
-                value = exactHit
-                return@produceState
+                val normalizedExact = if (isRemoteArtworkUri(uri)) normalizeRemoteCoverUrl(uri) else uri
+                if (isPlayerArtHdReady(exactHit, uri, edge, online)) {
+                    loadedUri.value = normalizedExact
+                    value = exactHit
+                    return@produceState
+                }
+                // Keep showing offline/thumbnail hit on screen while upgrading to HD online below.
+                if (value.bitmap == null || value.mesh === fallback.mesh) {
+                    value = exactHit
+                }
             }
-            val parsed = Uri.parse(uri)
-            val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
-            if (parsed.scheme.equals("https", ignoreCase = true)) {
+            if (isRemoteArtworkUri(uri)) {
+                val normalizedUri = normalizeRemoteCoverUrl(uri)
                 val seedBitmap = value.bitmap?.takeUnless { it.isRecycled }
                 // If seeded from a thumbnail/hardware cache hit, compute palette immediately while keeping it displayed.
                 if (seedBitmap != null && value.mesh === fallback.mesh) {
@@ -223,10 +269,14 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
                     }
                     value = seeded
                 }
-                val sameUri = loadedUri.value == uri
-                val needsFullRes = !sameUri || seedBitmap == null || maxOf(seedBitmap.width, seedBitmap.height) < edge
+                val sameUri = loadedUri.value == normalizedUri
+                val minHdEdge = minOf(edge, 640)
+                val seedTooSmall = seedBitmap != null && online &&
+                    maxOf(seedBitmap.width, seedBitmap.height) < minHdEdge &&
+                    !RemoteCoverDiskCache.isHdAttempted(normalizedUri)
+                val needsFullRes = !sameUri || seedBitmap == null || seedTooSmall
                 val fullRes = if (needsFullRes) {
-                    ArtworkLookup.load(context, listOf(uri), null, online, edgeOverride = edge) ?: seedBitmap
+                    ArtworkLookup.load(context, listOf(normalizedUri), null, online, edgeOverride = edge) ?: seedBitmap
                 } else {
                     seedBitmap
                 }
@@ -238,12 +288,14 @@ internal fun rememberPlayerArt(track: PrismTrack, widthPx: Int): State<PrismPlay
                             PrismPlayerArt(fullRes, bitmapPalette(fullRes))
                         }
                     }
-                    loadedUri.value = uri
+                    loadedUri.value = normalizedUri
                     recentPlayerArtCache.put(memoryKey, resolved)
                     value = resolved
                 }
                 return@produceState
             }
+            val parsed = Uri.parse(uri)
+            val file = parsed.path?.takeIf { parsed.scheme.equals("file", ignoreCase = true) }?.let(::File)
             var loadedRevision: String? = null
             var attempts = 0
             while (isActive && foreground) {

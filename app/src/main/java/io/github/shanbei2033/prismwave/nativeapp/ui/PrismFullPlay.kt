@@ -46,7 +46,6 @@ import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -356,23 +355,9 @@ internal fun PrismFullPlay(
             anchors.scene = it
             refreshArtworkBounds()
         }) {
+            // Queue, Cover, Lyrics and split mode all share the exact same vivid ambient backdrop
+            // with zero dark/black page scrim; text legibility uses local drop shadows instead.
             PrismOrganicAmbientField(Modifier.matchParentSize(), ambientMesh, movingAllowed = ambientMovingAllowed, landscape = isWide)
-            // One continuous full-screen scrim driven by pager position eliminates any hard vertical
-            // seam between the cover, queue and lyrics pages during horizontal swipes.
-            Box(Modifier.matchParentSize().drawBehind {
-                val scrimAlpha = if (split) {
-                    PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA * .72f
-                } else {
-                    val pagePosition = (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 2f)
-                    val lyricsProgress = (pagePosition - 1f).coerceIn(0f, 1f)
-                    val queueProgress = (1f - pagePosition).coerceIn(0f, 1f)
-                    maxOf(
-                        lyricsProgress * PRISM_FULL_PLAY_LYRICS_SCRIM_ALPHA,
-                        queueProgress * PRISM_FULL_PLAY_QUEUE_SCRIM_ALPHA,
-                    )
-                }
-                if (scrimAlpha > .005f) drawRect(Color.Black.copy(alpha = scrimAlpha))
-            })
             PlayerForeground {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     Box(Modifier.fillMaxWidth().height(54.dp).fullPlayPullDown(pull).padding(horizontal = 11.dp),
@@ -1081,9 +1066,9 @@ private fun LyricsPage(
                     val alpha = baseMinAlpha + (PRISM_FULL_PLAY_LYRIC_ACTIVE_ALPHA - baseMinAlpha) * intensity
                     val lineColor = lerp(inactiveInk, Color.White, intensity).copy(alpha = alpha)
                     val textShadow = when {
-                        emphasize -> Shadow(Color.Black.copy(alpha = .42f), Offset(0f, 1.5f), shadowRadius * 1.4f)
-                        !canBlur && !browsing -> Shadow(inactiveInk.copy(alpha = .32f * (1f - intensity)), Offset.Zero, shadowRadius * 1.6f)
-                        else -> Shadow(Color.Black.copy(alpha = .24f), Offset.Zero, shadowRadius)
+                        emphasize -> Shadow(Color.Black.copy(alpha = .55f), Offset(0f, 2f), shadowRadius * 1.8f)
+                        !canBlur && !browsing -> Shadow(Color.Black.copy(alpha = .38f), Offset(0f, 1f), shadowRadius * 1.5f)
+                        else -> Shadow(Color.Black.copy(alpha = .36f), Offset(0f, 1f), shadowRadius * 1.3f)
                     }
                     val rowBlur = if (canBlur && blurDp > .08f)
                         Modifier.blur(blurDp.dp, BlurredEdgeTreatment.Unbounded) else Modifier
@@ -1119,9 +1104,10 @@ private fun LyricsPage(
                 lines.none { it.words.isNotEmpty() }) {
                 Text(tr("正在匹配逐字歌词…", "Looking for word timing…"),
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
-                        .background(Color.Black.copy(alpha = .40f), RoundedCornerShape(16.dp))
+                        .background(Color.White.copy(alpha = .16f), RoundedCornerShape(16.dp))
                         .padding(horizontal = 12.dp, vertical = 5.dp),
-                    fontSize = 12.sp, color = Color.White)
+                    fontSize = 12.sp, color = Color.White,
+                    style = TextStyle(shadow = Shadow(Color.Black.copy(alpha = .45f), Offset(0f, 1f), shadowRadius)))
             }
         }
     }
@@ -1131,6 +1117,10 @@ private fun LyricsPage(
 private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkipHint: (Int) -> Unit = {}) {
     var choice by remember { mutableStateOf<Int?>(null) }
     val listState = rememberLazyListState()
+    val queueShadowRadius = with(LocalDensity.current) { 2.5.dp.toPx() }
+    val queueTextShadow = remember(queueShadowRadius) {
+        Shadow(Color.Black.copy(alpha = .40f), Offset(0f, 1f), queueShadowRadius)
+    }
     val currentId = state.current?.id
     val currentIdx = remember(state.queue, currentId) {
         if (currentId == null) -1 else state.queue.indexOfFirst { it.id == currentId }
@@ -1153,6 +1143,7 @@ private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkip
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = TextStyle(shadow = queueTextShadow),
                 )
             }
             itemsIndexed(state.queue, key = { index, track -> index.toString() + ":" + track.id }, contentType = { _, _ -> "queue_item" }) { index, track ->
@@ -1189,6 +1180,7 @@ private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkip
                                 color = if (active) MaterialTheme.colorScheme.primary else Color.White,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
+                                style = TextStyle(shadow = queueTextShadow),
                             )
                             val sub = buildString {
                                 if (active) append(tr("正在播放", "Now playing"))
@@ -1204,6 +1196,7 @@ private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkip
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    style = TextStyle(shadow = queueTextShadow),
                                 )
                             }
                         }
@@ -1230,12 +1223,18 @@ private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkip
 
 @Composable
 private fun MiniPlayerFooter(state: PrismUiState, action: (PrismAction) -> Unit, onSkipHint: (Int) -> Unit = {}) {
-    val track=state.current?:return
+    val track = state.current ?: return
+    val shadowRadius = with(LocalDensity.current) { 2.5.dp.toPx() }
+    val footerShadow = remember(shadowRadius) {
+        Shadow(Color.Black.copy(alpha = .40f), Offset(0f, 1f), shadowRadius)
+    }
     Row(Modifier.fillMaxWidth().padding(start=20.dp,end=15.dp,bottom=8.dp,top=3.dp).heightIn(min=49.dp),verticalAlignment=Alignment.CenterVertically) {
         PrismArtwork(track.artworkUri,Modifier.size(39.dp),radius=8.dp)
         Column(Modifier.weight(1f).padding(start=10.dp)) {
-            Text(track.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)
-            Text(track.artist,fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Text(track.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis,
+                style = TextStyle(shadow = footerShadow))
+            Text(track.artist,fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis,
+                style = TextStyle(shadow = footerShadow))
         }
         IconTap(if(state.playing)Glyph.Pause else Glyph.Play,if(state.playing)tr("暂停","Pause")else tr("播放","Play")){action(PrismAction.TogglePlay)}
         IconTap(Glyph.Next,tr("下一首","Next"),enabled=state.canSkipNext){

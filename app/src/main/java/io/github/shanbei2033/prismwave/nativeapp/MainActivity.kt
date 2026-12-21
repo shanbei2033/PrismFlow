@@ -398,6 +398,8 @@ class MainActivity : ComponentActivity() {
             if (initialOnline) {
                 publishCatalog(snapshot)
                 considerEnrichment()
+                LunaBeatTtmlLyrics.shared.prewarm()
+                ZennmnTtmlLyrics.shared.prewarm()
                 requestOnlineLyricsForCurrent()
                 refreshHome()
                 if (netEaseAccount.currentProfile != null) {
@@ -415,12 +417,20 @@ class MainActivity : ComponentActivity() {
                 if (available && !wasAvailable) {
                     ArtworkLookup.resetBackoff()
                     titleMetadata.resetProviderHealth()
+                    ItunesAppleMusicIdLookup.shared.resetCooldown()
+                    LunaBeatTtmlLyrics.shared.resetCooldown()
+                    ZennmnTtmlLyrics.shared.resetCooldown()
+                    AmllStaticTtmlLyrics.shared.resetCooldown()
                     enrichmentRetry.resume()
                     considerEnrichment()
+                    LunaBeatTtmlLyrics.shared.prewarm()
+                    ZennmnTtmlLyrics.shared.prewarm()
                     requestOnlineLyricsForCurrent()
                     refreshHome()
                     if (lastSearch.isNotBlank()) search(lastSearch)
                 } else if (!available && wasAvailable) {
+                    LunaBeatTtmlLyrics.shared.cancelInFlightIndexLoad()
+                    ZennmnTtmlLyrics.shared.cancelInFlightIndexLoad()
                     enrichmentJob?.cancel()
                     enrichmentJob = null
                     enrichmentFlushJob?.cancel()
