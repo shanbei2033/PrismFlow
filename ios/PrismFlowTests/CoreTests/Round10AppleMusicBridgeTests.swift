@@ -699,7 +699,13 @@ final class Round10AppleMusicBridgeTests: XCTestCase {
             artworkData: fakeJpeg
         )))
         transport.emitChangeNotification()
-        try? await Task.sleep(nanoseconds: 90_000_000)
+        for _ in 0..<80 {
+            if engine.state.isAppleMusicCompanion,
+               engine.state.currentTrack?.artworkUri?.hasPrefix("file://") == true {
+                break
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
 
         XCTAssertEqual(engine.state.playbackBackend, .appleMusic)
         XCTAssertTrue(engine.state.isAppleMusicCompanion)
