@@ -2,6 +2,16 @@ import Foundation
 
 // MARK: - Daily Album Repository (Asia/Shanghai Daily Rotation + Atomic Disk Cache)
 
+public func shanghaiDateString(for date: Date = Date()) -> String {
+    let tz = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+    let formatter = DateFormatter()
+    formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.timeZone = tz
+    formatter.dateFormat = "yyyy-MM-dd"
+    return formatter.string(from: date)
+}
+
 public func isValidNetEaseNumericId(_ id: String) -> Bool {
     (1...19).contains(id.count) &&
         id.allSatisfy({ $0 >= "0" && $0 <= "9" }) &&
@@ -158,11 +168,7 @@ public final class DailyAlbumRepository: @unchecked Sendable {
     private func shanghaiDateInfo() -> (dayString: String, epochDay: Int64) {
         let now = Date()
         let tz = TimeZone(identifier: "Asia/Shanghai") ?? TimeZone(secondsFromGMT: 8 * 3600)!
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.timeZone = tz
-        formatter.dateFormat = "yyyy-MM-dd"
-        let dayString = formatter.string(from: now)
+        let dayString = shanghaiDateString(for: now)
         let localSeconds = Int64(now.timeIntervalSince1970) + Int64(tz.secondsFromGMT(for: now))
         return (dayString, localSeconds / 86_400)
     }

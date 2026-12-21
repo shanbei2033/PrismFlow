@@ -663,6 +663,193 @@ final class OnlineAndLxSourceTests: XCTestCase {
         XCTAssertLessThanOrEqual(NetworkTimeoutBudget.publicSearch.totalMillis, 2_000)
         XCTAssertLessThanOrEqual(NetworkTimeoutBudget.audiusSearch.totalMillis, 1_400)
     }
+
+    func testRound8VirtualOnlineDescriptorsCoalescingHomeAndHitsFixes() async throws {
+        // 1. Virtual queue URIs (online://resolve/..., online://editorial/...) are treated as unpinned (trackId == nil)
+        // while preserving track.provider & producing identical cache keys between pre-queue and virtual-queue states.
+        let editorialTrack = CatalogTrack(
+            id: "editorial:ch:0",
+            title: "Night Drive",
+            artist: "Synth Artist",
+            playbackUri: "online://editorial/editorial%3Ach%3A0",
+            provider: nil,
+            providerTrackId: nil
+        )
+        let editorialDesc = OnlinePlaybackResolver.extractDescriptor(for: editorialTrack)
+        XCTAssertEqual(editorialDesc.provider, "online")
+        XCTAssertNil(editorialDesc.trackId)
+
+        let preQueueWithProvider = CatalogTrack(
+            id: "rec:42",
+            title: "晴天",
+            artist: "周杰伦",
+            playbackUri: nil,
+            provider: "netease",
+            providerTrackId: nil
+        )
+        let virtualResolveWithProvider = CatalogTrack(
+            id: "rec:42",
+            title: "晴天",
+            artist: "周杰伦",
+            playbackUri: "online://resolve/rec%3A42",
+            provider: "netease",
+            providerTrackId: nil
+        )
+        let resolveDesc = OnlinePlaybackResolver.extractDescriptor(for: virtualResolveWithProvider)
+        XCTAssertEqual(resolveDesc.provider, "netease")
+        XCTAssertNil(resolveDesc.trackId)
+        XCTAssertEqual(
+            OnlinePlaybackResolver.resolutionCacheKey(for: preQueueWithProvider, quality: .high320),
+            OnlinePlaybackResolver.resolutionCacheKey(for: virtualResolveWithProvider, quality: .high320),
+            "Prefetch and virtual-queue playback MUST share identical cache keys"
+        )
+
+        // Real pinned online:// descriptor decodes percent-encoded special characters cleanly once.
+        let encodedTrack = CatalogTrack(
+            id: "qq:a/b?c#d",
+            title: "Special",
+            artist: "Singer",
+            playbackUri: "online://qq/a%2Fb%3Fc%23d",
+            provider: "qq",
+            providerTrackId: "a/b?c#d"
+        )
+        let encodedDesc = OnlinePlaybackResolver.extractDescriptor(for: encodedTrack)
+        XCTAssertEqual(encodedDesc.provider, "qq")
+        XCTAssertEqual(encodedDesc.trackId, "a/b?c#d")
+
+        // 2. PublicHome & HITS percent-encode special characters in providerTrackId, support numeric IDs,
+        // upgrade http:// HITS covers, emit online://editorial/... when provider_track_id is missing, and use en_US_POSIX dates.
+        let specialHomeRaw = """
+        {
+          "schemaVersion": 2,
+          "editionDate": "2026-12-21",
+          "topPlaylist": {
+            "id": "trending",
+            "title": "Trends",
+            "tracks": [
+              {"title": "Track A", "artist": "Artist A", "audioProvider": "qq", "providerTrackId": "id/1?x=2#3"},
+              {"title": "Track B", "artist": "Artist B", "audioProvider": "netease", "providerTrackId": 65528}
+            ]
+          },
+          "sections": [
+            {
+              "id": "ch-1",
+              "title": "Channel 1",
+              "tracks": [
+                {"title": "Same Song", "artist": "Same Artist"},
+                {"title": "Same Song", "artist": "Same Artist", "audioProvider": "netease", "providerTrackId": "998877", "coverUrl": "https://p1.music.126.net/rich.jpg"}
+              ]
+            }
+          ]
+        }
+        """
+        let specialFeed = try parsePublicHome(raw: specialHomeRaw, language: "zh-Hans")
+        XCTAssertEqual(specialFeed.trending?.tracks[0].playbackUri, "online://qq/id%2F1%3Fx%3D2%233")
+        XCTAssertEqual(specialFeed.trending?.tracks[1].playbackUri, "online://netease/65528")
+        XCTAssertEqual(specialFeed.trending?.tracks[1].providerTrackId, "65528")
+
+        // Home recommendations & distinctRails prefer pinned provider+cover duplicate over unpinned editorial duplicate.
+        let recs = mixHomeRecommendations(feed: specialFeed, library: CatalogSnapshot(), history: [], online: true, limit: 7)
+        let sameSongRec = recs.tracks.first(where: { $0.title == "Same Song" })
+        XCTAssertEqual(sameSongRec?.provider, "netease")
+        XCTAssertEqual(sameSongRec?.providerTrackId, "998877")
+        XCTAssertEqual(sameSongRec?.artworkUri, "https://p1.music.126.net/rich.jpg")
+
+        let hitsRaw = """
+        {
+          "schema_version": 1,
+          "edition_date": "2026-12-21",
+          "tracks": [
+            {
+              "station_track_id": "s1",
+              "title": "Song 1",
+              "artist": "Artist 1",
+              "audio_provider": "qq",
+              "provider_track_id": "mid/1?k=2",
+              "cover_url": "http://y.gtimg.cn/music/cover.jpg",
+              "start_at": "2026-12-21T10:00:00Z",
+              "end_at": "2026-12-21T10:04:00Z",
+              "duration_ms": 240000
+            },
+            {
+              "station_track_id": "s2",
+              "title": "Editorial Slot",
+              "artist": "Artist 2",
+              "audio_provider": "HITS",
+              "cover_url": "//p1.music.126.net/c2.jpg",
+              "start_at": "2026-12-21T10:04:00Z",
+              "end_at": "2026-12-21T10:08:00Z",
+              "duration_ms": 240000
+            }
+          ]
+        }
+        """
+        let hitsSchedule = try parseHitsSchedule(raw: hitsRaw)
+        XCTAssertEqual(hitsSchedule.programs.count, 2)
+        XCTAssertEqual(hitsSchedule.programs[0].audioUrl, "online://qq/mid%2F1%3Fk%3D2")
+        XCTAssertEqual(hitsSchedule.programs[0].coverUrl, "https://y.gtimg.cn/music/cover.jpg")
+        XCTAssertEqual(hitsSchedule.programs[1].audioUrl, "online://editorial/s2")
+        XCTAssertEqual(hitsSchedule.programs[1].coverUrl, "https://p1.music.126.net/c2.jpg")
+
+        let fixedDate = Date(timeIntervalSince1970: 1_766_275_200) // 2025-12-21T00:00:00Z
+        XCTAssertEqual(utcDateString(for: fixedDate), "2025-12-21")
+        XCTAssertEqual(shanghaiDateString(for: fixedDate), "2025-12-21")
+
+        // 3. Overseas circuit-breaker host coverage & <= 4.5s overseas lyrics budget.
+        XCTAssertTrue(isSlowOverseasHost("r2.theaudiodb.com"))
+        XCTAssertTrue(isSlowOverseasHost("www.theaudiodb.com"))
+        XCTAssertTrue(isSlowOverseasHost("api.amll.dev"))
+        XCTAssertTrue(isSlowOverseasHost("lrclib.net"))
+        XCTAssertLessThanOrEqual(NetworkTimeoutBudget.overseasLyrics.totalMillis, 4_500)
+
+        // 4. InFlightRequestCoalescer deduplicates concurrent prefetch + foreground resolve into 1 execution,
+        // and cancelling one waiter returns nil immediately without cancelling the other waiter.
+        let coalescer = InFlightRequestCoalescer<String, String>()
+        let executions = OnlineTestCounter()
+        async let first = coalescer.run(key: "netease:65528:320k") {
+            executions.increment()
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            return "https://cdn.example.com/65528.mp3"
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        let second = await coalescer.run(key: "netease:65528:320k") {
+            executions.increment()
+            return "https://cdn.example.com/duplicate.mp3"
+        }
+        let firstVal = await first
+        XCTAssertEqual(executions.value, 1, "Concurrent prefetch + playback must coalesce to a single network resolution")
+        XCTAssertEqual(firstVal, "https://cdn.example.com/65528.mp3")
+        XCTAssertEqual(second, "https://cdn.example.com/65528.mp3")
+
+        // Individual caller cancellation returns immediately while surviving waiter still gets the result.
+        let surviving = Task {
+            await coalescer.run(key: "netease:999:320k") {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                return "https://cdn.example.com/999.mp3"
+            }
+        }
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        let cancelledCaller = Task {
+            await coalescer.run(key: "netease:999:320k") {
+                return "unused"
+            }
+        }
+        try? await Task.sleep(nanoseconds: 10_000_000)
+        let cancelStart = monotonicMillis()
+        cancelledCaller.cancel()
+        let cancelledVal = await cancelledCaller.value
+        XCTAssertNil(cancelledVal)
+        XCTAssertLessThan(monotonicMillis() - cancelStart, 80)
+        let survivingVal = await surviving.value
+        XCTAssertEqual(survivingVal, "https://cdn.example.com/999.mp3")
+    }
+}
+
+private final class OnlineTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.lock(); count += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
 }
 
 private final class OnlineTestFlag: @unchecked Sendable {

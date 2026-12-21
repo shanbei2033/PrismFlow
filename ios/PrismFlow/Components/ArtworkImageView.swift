@@ -86,10 +86,13 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     /// Pure O(1) in-memory NSCache lookup (0.01ms, ZERO disk I/O on Main Thread!).
     /// Falls back to larger cached buckets (512, 1024) on a smaller-bucket miss so dismissing
     /// FullPlay back to the 44x44 Dock never flashes a placeholder for 1-3 frames.
+    /// When `allowSmallerFallback` is true (used strictly for Frame-0 display while high-res decodes),
+    /// also falls back to a 256px bucket already decoded by Home/Library/Dock rows.
     public func cachedImageInMemory(
         uri: String?,
         targetPixelSize: Int = 256,
-        revision: Int = 0
+        revision: Int = 0,
+        allowSmallerFallback: Bool = false
     ) -> UIImage? {
         guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
@@ -105,6 +108,16 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         if requestedBucket < 1024,
            let large = memoryCache.object(forKey: Self.memoryKey(raw: raw, targetPixelSize: 1024, revision: revision)) {
             return large
+        }
+        if allowSmallerFallback {
+            if requestedBucket > 512,
+               let medium = memoryCache.object(forKey: Self.memoryKey(raw: raw, targetPixelSize: 512, revision: revision)) {
+                return medium
+            }
+            if requestedBucket > 256,
+               let thumb = memoryCache.object(forKey: Self.memoryKey(raw: raw, targetPixelSize: 256, revision: revision)) {
+                return thumb
+            }
         }
         return nil
     }
@@ -481,13 +494,19 @@ public struct ArtworkImageView: View {
         self.onLoadFailed = onLoadFailed
         // O(1) pure in-memory NSCache hit only — zero disk I/O on Main Thread!
         let initialKey = "\(uri ?? "")|\(revision)|\(targetPixelSize)"
-        let memHit = PrismArtworkLoader.shared.cachedImageInMemory(
+        let exactHit = PrismArtworkLoader.shared.cachedImageInMemory(
             uri: uri,
             targetPixelSize: targetPixelSize,
             revision: revision
         )
-        _image = State(initialValue: memHit)
-        _loadedKey = State(initialValue: memHit != nil ? initialKey : "")
+        let previewHit = exactHit ?? PrismArtworkLoader.shared.cachedImageInMemory(
+            uri: uri,
+            targetPixelSize: targetPixelSize,
+            revision: revision,
+            allowSmallerFallback: true
+        )
+        _image = State(initialValue: previewHit)
+        _loadedKey = State(initialValue: exactHit != nil ? initialKey : "")
     }
 
     public var body: some View {
@@ -496,7 +515,8 @@ public struct ArtworkImageView: View {
         let displayedImage = (loadedKey == key ? image : nil) ?? PrismArtworkLoader.shared.cachedImageInMemory(
             uri: uri,
             targetPixelSize: targetPixelSize,
-            revision: revision
+            revision: revision,
+            allowSmallerFallback: true
         )
 
         Color.clear
@@ -592,10 +612,7 @@ public struct EditorialArtworkView: View {
     public var body: some View {
         let key = currentKey
         let displayedImage = (loadedKey == key ? image : nil) ?? candidates.lazy.compactMap { uri -> UIImage? in
-            if allowSyncDiskLookup {
-                return PrismArtworkLoader.shared.cachedImageInMemoryOrSyncDisk(uri: uri, targetPixelSize: 640, revision: 0)
-            }
-            return PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
+            PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
         }.first
 
         Color.clear

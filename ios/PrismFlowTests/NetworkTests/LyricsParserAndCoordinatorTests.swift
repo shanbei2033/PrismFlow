@@ -226,6 +226,43 @@ final class LyricsParserAndCoordinatorTests: XCTestCase {
         }
         XCTAssertTrue(fakeCancelledFailures.isEmpty, "Cancelled losing lyric sources must NOT log failure=transient: \(fakeCancelledFailures)")
     }
+
+    func testLocalSidecarDiscoveryHandlesUppercaseLrcAndTtml() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("prismflow-sidecar-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let audioLrc = tempDir.appendingPathComponent("TestTrack.mp3")
+        try Data([0x00]).write(to: audioLrc)
+        let upperLrc = tempDir.appendingPathComponent("TestTrack.LRC")
+        try "[00:01.00]Hello Uppercase LRC\n[00:03.00]Second Line".data(using: .utf8)!.write(to: upperLrc)
+
+        let loadedLrc = loadLocalSidecarLyrics(forAudioURL: audioLrc)
+        XCTAssertEqual(loadedLrc.lines.count, 2)
+        XCTAssertEqual(loadedLrc.lines[0].text, "Hello Uppercase LRC")
+
+        let audioTtml = tempDir.appendingPathComponent("WordTrack.mp3")
+        try Data([0x00]).write(to: audioTtml)
+        let upperTtml = tempDir.appendingPathComponent("WordTrack.TTML")
+        let ttmlPayload = """
+        <tt xmlns="http://www.w3.org/ns/ttml">
+          <body>
+            <div>
+              <p begin="00:01.000" end="00:02.000">
+                <span begin="00:01.000" end="00:01.500">Word </span><span begin="00:01.500" end="00:02.000">Sync</span>
+              </p>
+            </div>
+          </body>
+        </tt>
+        """
+        try ttmlPayload.data(using: .utf8)!.write(to: upperTtml)
+
+        let loadedTtml = loadLocalSidecarLyrics(forAudioURL: audioTtml)
+        XCTAssertEqual(loadedTtml.lines.count, 1)
+        XCTAssertTrue(loadedTtml.lines.hasWordTiming)
+        XCTAssertEqual(loadedTtml.lines[0].text, "Word Sync")
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

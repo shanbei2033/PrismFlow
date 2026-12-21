@@ -151,6 +151,45 @@ public final class PlaybackQueueManager {
         }
     }
 
+    @discardableResult
+    public func updateResolvedStream(
+        at index: Int,
+        trackId: String,
+        uri: String,
+        headers: [String: String],
+        artworkUri: String? = nil,
+        durationMs: Int64? = nil
+    ) -> PlaybackTrack? {
+        let targetIndex: Int
+        if index >= 0 && index < queue.count && queue[index].id == trackId {
+            targetIndex = index
+        } else if let matched = queue.firstIndex(where: { $0.id == trackId }) {
+            targetIndex = matched
+        } else {
+            return nil
+        }
+
+        queue[targetIndex].uri = uri
+        queue[targetIndex].headers = headers
+        if let art = artworkUri, !art.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           (queue[targetIndex].artworkUri?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+            queue[targetIndex].artworkUri = art
+        }
+        if let dur = durationMs, dur > 0, queue[targetIndex].durationMs <= 0 {
+            queue[targetIndex].durationMs = dur
+        }
+        return queue[targetIndex]
+    }
+
+    @discardableResult
+    public func resetToVirtualOnlineURI(at index: Int) -> PlaybackTrack? {
+        guard index >= 0 && index < queue.count, !queue[index].isLocal else { return nil }
+        let virtualURI = PlaybackTrack.virtualOnlineURI(for: queue[index].toCatalogTrack())
+        queue[index].uri = virtualURI
+        queue[index].headers = [:]
+        return queue[index]
+    }
+
     public func clear() {
         queue = []
         currentIndex = -1
@@ -271,6 +310,54 @@ public final class PlaybackQueueManager {
         return queue[prev]
     }
 
+    /// Returns up to `limit` upcoming queue indices honoring `shuffleOrder` and `.repeatAll` wrap-around.
+    public func upcomingTrackIndices(limit: Int = 2) -> [Int] {
+        guard limit > 0, !queue.isEmpty, currentIndex >= 0, currentIndex < queue.count else { return [] }
+        let maxCount = min(limit, max(0, queue.count - 1))
+        guard maxCount > 0 else { return [] }
+
+        var result: [Int] = []
+        if shuffleEnabled {
+            if shuffleOrder.count != queue.count {
+                rebuildShuffleOrder(anchorIndex: currentIndex)
+            }
+            guard let pos = shuffleOrder.firstIndex(of: currentIndex) else { return [] }
+            for step in 1...maxCount {
+                let nextPos = pos + step
+                if nextPos < shuffleOrder.count {
+                    result.append(shuffleOrder[nextPos])
+                } else if repeatMode == .all {
+                    let wrapped = shuffleOrder[nextPos % shuffleOrder.count]
+                    if wrapped != currentIndex && !result.contains(wrapped) {
+                        result.append(wrapped)
+                    }
+                } else {
+                    break
+                }
+            }
+            return result
+        }
+
+        for step in 1...maxCount {
+            let candidate = currentIndex + step
+            if candidate < queue.count {
+                result.append(candidate)
+            } else if repeatMode == .all {
+                let wrapped = candidate % queue.count
+                if wrapped != currentIndex && !result.contains(wrapped) {
+                    result.append(wrapped)
+                }
+            } else {
+                break
+            }
+        }
+        return result
+    }
+
+    public func upcomingTracks(limit: Int = 2) -> [PlaybackTrack] {
+        upcomingTrackIndices(limit: limit).map { queue[$0] }
+    }
+
     // MARK: - Context Queue Policy (Android Parity)
 
     public static func contextPlaybackQueue(
@@ -329,7 +416,9 @@ public final class PlaybackQueueManager {
         shuffle: Bool,
         repeatMode: PlaybackRepeatMode
     ) -> PlaybackSnapshot {
-        let indexedLocals = queue.enumerated().filter { $0.element.isLocal || $0.element.uri.hasPrefix("file://") }
+        let indexedLocals = queue.enumerated().filter {
+            !$0.element.isVirtualOnlineURI && ($0.element.isLocal || $0.element.uri.lowercased().hasPrefix("file://"))
+        }
         let focusedLocalPos = indexedLocals.firstIndex(where: { $0.offset == currentIndex }) ?? -1
 
         let offset: Int

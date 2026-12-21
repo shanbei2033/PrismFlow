@@ -43,14 +43,38 @@ private func discoveryTrackKeys(_ track: CatalogTrack) -> Set<String> {
     return keys
 }
 
+private func discoveryRichnessScore(_ track: CatalogTrack) -> Int {
+    var score = 0
+    if track.isLocal { score += 4 }
+    let normalizedProvider = normalizeOnlineProvider(track.provider)
+    let hasPinnedProvider = normalizedProvider != "online" &&
+        !(track.providerTrackId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    if hasPinnedProvider { score += 4 }
+    if let uri = track.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       uri.hasPrefix("https://") || uri.hasPrefix("http://") || uri.hasPrefix("file://") {
+        score += 2
+    }
+    if !(track.artworkUri?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+        score += 2
+    }
+    if track.durationMs > 0 { score += 1 }
+    return score
+}
+
 private func distinctDiscoverySongs(_ items: [CatalogTrack]) -> [CatalogTrack] {
-    var seen = Set<String>()
+    var seenKeyToIndex: [String: Int] = [:]
     var out: [CatalogTrack] = []
     for item in items {
         let keys = discoveryTrackKeys(item)
-        if keys.isDisjoint(with: seen) {
-            seen.formUnion(keys)
+        if let existingIdx = keys.compactMap({ seenKeyToIndex[$0] }).first {
+            if discoveryRichnessScore(item) > discoveryRichnessScore(out[existingIdx]) {
+                out[existingIdx] = item
+                for k in keys { seenKeyToIndex[k] = existingIdx }
+            }
+        } else {
+            let idx = out.count
             out.append(item)
+            for k in keys { seenKeyToIndex[k] = idx }
         }
     }
     return out
@@ -210,15 +234,24 @@ public extension PublicHomeFeed {
         var claimed = Set<String>()
         var playableByKey: [String: CatalogTrack] = [:]
         for track in (explore + channels).flatMap(\.tracks) where track.isPlayable {
-            for key in discoveryTrackKeys(track) where playableByKey[key] == nil {
-                playableByKey[key] = track
+            for key in discoveryTrackKeys(track) {
+                if let existing = playableByKey[key] {
+                    if discoveryRichnessScore(track) > discoveryRichnessScore(existing) {
+                        playableByKey[key] = track
+                    }
+                } else {
+                    playableByKey[key] = track
+                }
             }
         }
 
         func take(_ section: PublicHomeSection) -> PublicHomeSection? {
             let rows = section.tracks.map { row -> CatalogTrack in
-                if row.playbackUri == nil {
-                    return discoveryTrackKeys(row).compactMap { playableByKey[$0] }.first ?? row
+                let best = discoveryTrackKeys(row)
+                    .compactMap { playableByKey[$0] }
+                    .max { discoveryRichnessScore($0) < discoveryRichnessScore($1) }
+                if let best, row.playbackUri == nil || discoveryRichnessScore(best) > discoveryRichnessScore(row) {
+                    return best
                 }
                 return row
             }

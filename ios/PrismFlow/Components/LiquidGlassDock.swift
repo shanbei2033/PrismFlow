@@ -29,6 +29,7 @@ public struct LiquidGlassDock: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let track: PlaybackTrack?
+    public let resolvedArtworkUri: String?
     public let isPlaying: Bool
     public let isLiveRadio: Bool
     public let canSkipNext: Bool
@@ -43,6 +44,7 @@ public struct LiquidGlassDock: View {
 
     public init(
         track: PlaybackTrack?,
+        resolvedArtworkUri: String? = nil,
         isPlaying: Bool,
         isLiveRadio: Bool = false,
         canSkipNext: Bool,
@@ -54,6 +56,7 @@ public struct LiquidGlassDock: View {
         onNext: @escaping () -> Void
     ) {
         self.track = track
+        self.resolvedArtworkUri = resolvedArtworkUri
         self.isPlaying = isPlaying
         self.isLiveRadio = isLiveRadio
         self.canSkipNext = canSkipNext
@@ -73,9 +76,9 @@ public struct LiquidGlassDock: View {
                 Button(action: onOpenFullPlay) {
                     HStack(spacing: 10) {
                         ArtworkImageView(
-                            uri: track?.artworkUri,
+                            uri: resolvedArtworkUri ?? track?.artworkUri,
                             cornerRadius: 10,
-                            variantSeed: track?.title ?? "PrismFlow",
+                            variantSeed: track?.id ?? "PrismFlow",
                             revision: artworkRevision,
                             targetPixelSize: 256,
                             onlineAllowed: onlineAllowed
@@ -150,13 +153,6 @@ public struct LiquidGlassDock: View {
             }
             .padding(.leading, 10)
             .padding(.trailing, 6)
-
-            if let track {
-                DockProgressBarView(
-                    fallbackDurationMs: track.durationMs,
-                    isLiveRadio: isLiveRadio
-                )
-            }
         }
         .frame(height: PrismMetrics.dockHeight)
         .prismLiquidGlass(in: shape, kind: .player, interactive: true)
@@ -178,38 +174,5 @@ public struct LiquidGlassDock: View {
                     }
                 }
         )
-    }
-}
-
-private struct DockProgressBarView: View {
-    @Environment(\.prismColors) private var colors
-    @EnvironmentObject private var progressState: PlaybackProgressState
-
-    let fallbackDurationMs: Int64
-    let isLiveRadio: Bool
-
-    private var fraction: CGFloat {
-        guard !isLiveRadio else { return 1.0 }
-        let total = progressState.durationMs > 0 ? progressState.durationMs : fallbackDurationMs
-        guard total > 0 else { return 0 }
-        return CGFloat(min(max(Double(progressState.positionMs) / Double(total), 0), 1))
-    }
-
-    var body: some View {
-        GeometryReader { proxy in
-            let width = max(0, proxy.size.width - 36)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(colors.onSurface.opacity(0.12))
-                    .frame(width: width, height: 2.5)
-                Capsule()
-                    .fill(colors.primary)
-                    .frame(width: width * fraction, height: 2.5)
-            }
-            .frame(maxWidth: .infinity, alignment: .center)
-        }
-        .frame(height: 3)
-        .padding(.bottom, 3)
-        .allowsHitTesting(false)
     }
 }

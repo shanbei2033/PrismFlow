@@ -61,9 +61,8 @@ public struct HomeView: View {
 
                 let feed = appState.homeFeed
                 let trending = feed?.trending
-                let rails = feed?.distinctRails(language: PrismL10n.isChinese ? "zh-Hans" : "en-US")
-                let channels = rails?.channels ?? []
-                let explore = rails?.explore ?? []
+                let channels = appState.homeChannels
+                let explore = appState.homeExplore
 
                 if !appState.settings.onlineMaterialsEnabled
                     && trending == nil && channels.isEmpty && explore.isEmpty && dailyAlbumSection == nil {
@@ -147,26 +146,25 @@ public struct HomeView: View {
                             .padding(.bottom, 4)
 
                             let picks = Array(appState.recommendations.prefix(7))
-                            ForEach(picks) { track in
-                                let art = appState.resolvedOnlineCover(for: track)
-                                let displayTrack: CatalogTrack = {
-                                    var copy = track
-                                    copy.artworkUri = art
-                                    return copy
-                                }()
+                            let displayPicks: [CatalogTrack] = picks.map { track in
+                                var copy = track
+                                copy.artworkUri = appState.resolvedOnlineCover(for: track)
+                                return copy
+                            }
+                            ForEach(displayPicks) { displayTrack in
                                 PrismTrackRowView(
                                     track: displayTrack,
-                                    isCurrent: appState.playbackState.currentTrack?.id == track.id,
-                                    isResolving: appState.resolvingTrackId == track.id,
+                                    isCurrent: appState.playbackState.currentTrack?.id == displayTrack.id,
+                                    isResolving: appState.resolvingTrackId == displayTrack.id,
                                     artworkRevision: appState.artworkRevision,
                                     onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                                    onPlay: { appState.playTrack(displayTrack, inContext: picks) },
-                                    onMenu: { appState.activeSheet = .trackOptions(track: displayTrack, contextTracks: picks) },
-                                    onArtworkLoadFailed: { appState.requestOnlineCoverFallback(for: track) }
+                                    onPlay: { appState.playTrack(displayTrack, inContext: displayPicks) },
+                                    onMenu: { appState.activeSheet = .trackOptions(track: displayTrack, contextTracks: displayPicks) },
+                                    onArtworkLoadFailed: { appState.requestOnlineCoverFallback(for: displayTrack) }
                                 )
                                 .onAppear {
                                     if displayTrack.artworkUri?.isEmpty ?? true {
-                                        appState.requestOnlineCoverFallback(for: track)
+                                        appState.requestOnlineCoverFallback(for: displayTrack)
                                     }
                                 }
                             }

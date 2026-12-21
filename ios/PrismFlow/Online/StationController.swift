@@ -131,7 +131,8 @@ public final class StationController: ObservableObject {
             let resolvedURL: String
             var headers: [String: String] = [:]
 
-            if let direct = program.audioUrl, direct.hasPrefix("https://") {
+            if let direct = program.audioUrl,
+               (direct.lowercased().hasPrefix("https://") || direct.lowercased().hasPrefix("http://")) {
                 resolvedURL = direct
             } else {
                 let catalogTrack = CatalogTrack(
@@ -158,6 +159,9 @@ public final class StationController: ObservableObject {
             }
 
             if Task.isCancelled || !self.session.isActive { return }
+            let now = Date()
+            if now >= program.window.end { return }
+            let liveOffsetMs = max(0, Int64(now.timeIntervalSince(program.window.start) * 1000.0))
             let track = PlaybackTrack(
                 id: "hits:\(program.id)",
                 title: program.title,
@@ -170,7 +174,7 @@ public final class StationController: ObservableObject {
                 provider: program.provider,
                 headers: headers
             )
-            engine.playStream(track: track, offsetMs: offsetMs, headers: headers)
+            engine.playStream(track: track, offsetMs: liveOffsetMs, headers: headers)
         }
         tasksBox.setPlayResolve(task)
     }

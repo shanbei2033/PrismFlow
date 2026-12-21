@@ -44,16 +44,47 @@ public struct PlaybackTrack: Identifiable, Codable, Hashable, Sendable {
         self.headers = headers
     }
 
-    public init?(catalogTrack: CatalogTrack, headers: [String: String] = [:]) {
-        guard let playbackUri = catalogTrack.playbackUri,
-              !playbackUri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    public static func virtualOnlineURI(for catalogTrack: CatalogTrack) -> String {
+        let provider = (catalogTrack.provider ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let trackId = (catalogTrack.providerTrackId ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var segmentAllowed = CharacterSet.urlPathAllowed
+        segmentAllowed.remove(charactersIn: "/?#")
+        if !provider.isEmpty && !trackId.isEmpty {
+            let encodedId = trackId.addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? trackId
+            return "online://\(provider)/\(encodedId)"
+        }
+        let safeId = catalogTrack.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawId = safeId.isEmpty ? UUID().uuidString : safeId
+        let encodedId = rawId.addingPercentEncoding(withAllowedCharacters: segmentAllowed) ?? rawId
+        return "online://resolve/\(encodedId)"
+    }
+
+    public var isVirtualOnlineURI: Bool {
+        uri.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("online://")
+    }
+
+    public init?(
+        catalogTrack: CatalogTrack,
+        headers: [String: String] = [:],
+        allowVirtualOnline: Bool = true
+    ) {
+        let trimmedURI = catalogTrack.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedURI: String
+        if !trimmedURI.isEmpty {
+            resolvedURI = trimmedURI
+        } else if allowVirtualOnline && !catalogTrack.isLocal {
+            resolvedURI = Self.virtualOnlineURI(for: catalogTrack)
+        } else {
             return nil
         }
         self.id = catalogTrack.id
         self.title = catalogTrack.title
         self.artist = catalogTrack.artist
         self.album = catalogTrack.album
-        self.uri = playbackUri
+        self.uri = resolvedURI
         self.artworkUri = catalogTrack.artworkUri
         self.durationMs = catalogTrack.durationMs
         self.isLocal = catalogTrack.isLocal

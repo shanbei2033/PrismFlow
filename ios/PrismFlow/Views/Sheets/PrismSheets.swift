@@ -912,6 +912,7 @@ public struct ManageSourcesSheet: View {
 
     @State private var showFolderPicker = false
     @State private var showFilesPicker = false
+    @State private var pendingRemovalSource: CatalogSource?
 
     public var body: some View {
         NavigationStack {
@@ -933,10 +934,12 @@ public struct ManageSourcesSheet: View {
                             }
                             Spacer()
                             Button(role: .destructive) {
-                                Task { await appState.removeSource(id: source.id) }
+                                pendingRemovalSource = source
                             } label: {
                                 Image(systemName: "trash")
                             }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(PrismL10n.tr("移除来源", "Remove source"))
                         }
                     }
                 }
@@ -956,6 +959,24 @@ public struct ManageSourcesSheet: View {
             }
             .navigationTitle(PrismL10n.tr("管理音乐来源", "Manage music sources"))
             .navigationBarTitleDisplayMode(.inline)
+            .alert(
+                PrismL10n.tr("移除音乐来源？", "Remove music source?"),
+                isPresented: Binding(
+                    get: { pendingRemovalSource != nil },
+                    set: { if !$0 { pendingRemovalSource = nil } }
+                ),
+                presenting: pendingRemovalSource
+            ) { source in
+                Button(PrismL10n.tr("移除", "Remove"), role: .destructive) {
+                    Task { await appState.removeSource(id: source.id) }
+                    pendingRemovalSource = nil
+                }
+                Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) {
+                    pendingRemovalSource = nil
+                }
+            } message: { source in
+                Text(PrismL10n.tr("将从曲库移除「\(source.displayName)」，不会删除设备上的原文件。", "Removes \"\(source.displayName)\" from your library without deleting files on your device."))
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(PrismL10n.tr("完成", "Done")) { dismiss() }

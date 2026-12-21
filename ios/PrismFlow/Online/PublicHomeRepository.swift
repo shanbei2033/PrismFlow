@@ -66,12 +66,14 @@ public func parsePublicHome(raw: String, language: String = "zh-Hans") throws ->
         for (i, row) in records.prefix(limit).enumerated() {
             let title = jsonString(row["title"])
             guard !title.isEmpty else { continue }
-            let provider = {
-                let p = jsonString(row["audioProvider"])
-                return p.isEmpty ? nil : p
+            let provider: String? = {
+                let raw = jsonString(row["audioProvider"])
+                guard !raw.isEmpty else { return nil }
+                let normalized = normalizeOnlineProvider(raw)
+                return normalized == "online" ? nil : normalized
             }()
-            let trackId = {
-                let tid = jsonString(row["providerTrackId"])
+            let trackId: String? = {
+                let tid = jsonStringOrNumber(row["providerTrackId"])
                 return tid.isEmpty ? nil : tid
             }()
             let id = (trackId != nil && provider != nil) ? "\(provider!):\(trackId!)" : "editorial:\(key):\(i)"
@@ -95,7 +97,7 @@ public func parsePublicHome(raw: String, language: String = "zh-Hans") throws ->
             if let directAudius {
                 playbackUri = directAudius
             } else if let provider, let trackId {
-                playbackUri = "online://\(normalizeOnlineProvider(provider))/\(trackId)"
+                playbackUri = "online://\(normalizeOnlineProvider(provider))/\(urlEncodeQueryComponent(trackId))"
             } else {
                 playbackUri = "online://editorial/\(urlEncodeQueryComponent(id))"
             }

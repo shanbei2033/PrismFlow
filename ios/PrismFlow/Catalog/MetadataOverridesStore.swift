@@ -193,8 +193,10 @@ public final class MetadataOverridesStore: MetadataOverridesStoreProtocol, @unch
         let key = Self.normalizeArtistKey(artistName)
         guard !key.isEmpty else { return nil }
         lock.lock()
-        defer { lock.unlock() }
-        return state.manualArtistPortraits[key]
+        let raw = state.manualArtistPortraits[key]
+        lock.unlock()
+        guard let raw else { return nil }
+        return SandboxPathRebaser.rebaseManagedFileURI(raw, storageDirectory: storageDirectory)
     }
 
     public func setManualArtistPortrait(artistName: String, portraitUri: String?) {
@@ -212,8 +214,10 @@ public final class MetadataOverridesStore: MetadataOverridesStoreProtocol, @unch
 
     public func allManualArtistPortraits() -> [String: String] {
         lock.lock()
-        defer { lock.unlock() }
-        return state.manualArtistPortraits
+        let snapshot = state.manualArtistPortraits
+        lock.unlock()
+        let dir = storageDirectory
+        return snapshot.mapValues { SandboxPathRebaser.rebaseManagedFileURI($0, storageDirectory: dir) }
     }
 
     // MARK: - Persistence Helpers

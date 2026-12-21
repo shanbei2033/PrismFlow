@@ -43,6 +43,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         var remoteCommandTargets: [(command: MPRemoteCommand, target: Any)] = []
         var artworkLoadTask: Task<Void, Never>?
         var equalizerTapTask: Task<Void, Never>?
+        var virtualResolveTask: Task<Void, Never>?
         var activeScopedURLs: [URL] = []
         var fallbackAudioPlayer: AVAudioPlayer?
         var fallbackTimer: DispatchSourceTimer?
@@ -63,6 +64,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 stopFallbackPlayer()
             }
             setEqualizerTapTask(nil)
+            setVirtualResolveTask(nil)
             lock.lock()
             let sObs = itemStatusObservation; itemStatusObservation = nil
             let bObs = itemBufferEmptyObservation; itemBufferEmptyObservation = nil
@@ -113,6 +115,14 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             previous?.cancel()
         }
 
+        func setVirtualResolveTask(_ task: Task<Void, Never>?) {
+            lock.lock()
+            let previous = virtualResolveTask
+            virtualResolveTask = task
+            lock.unlock()
+            previous?.cancel()
+        }
+
         func teardownAll() {
             cleanupItemObservers(stopFallback: true)
             setArtworkTask(nil)
@@ -159,6 +169,11 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     private var lastStartedEventUptime: TimeInterval = 0
     private var currentLoadToken = UUID()
     private var pendingEqualizerTapLoadToken: UUID?
+    private var consecutiveAutoAdvanceFailures = 0
+    private var retriedExpiredTrackId: String?
+    private var retriedFormatCorrectionTrackId: String?
+
+    public var onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)?
 
     public var state: PlaybackState {
         stateSubject.value
@@ -197,11 +212,13 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         audioCache: AudioCacheManagerProtocol? = nil,
         diagnostics: DiagnosticsStoreProtocol? = nil,
         scopedAccessResolver: ((URL) -> [URL])? = nil,
-        resolvedAccessProvider: ((URL) -> (url: URL, scopedRoots: [URL]))? = nil
+        resolvedAccessProvider: ((URL) -> (url: URL, scopedRoots: [URL]))? = nil,
+        onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)? = nil
     ) {
         self.queueManager = queueManager
         self.audioCache = audioCache
         self.diagnostics = diagnostics
+        self.onlineStreamResolver = onlineStreamResolver
         if let resolvedAccessProvider {
             self.resolvedAccessProvider = resolvedAccessProvider
         } else if let scopedAccessResolver {
@@ -289,6 +306,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             return
         }
         if (player.currentItem == nil || player.currentItem?.status == .failed), queueManager.currentTrack != nil {
+            if state.isBuffering && queueManager.currentTrack?.isVirtualOnlineURI == true {
+                return
+            }
             loadCurrentItem(autoPlay: true, seekToMs: progress.positionMs, customHeaders: [:])
             return
         }
@@ -313,7 +333,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 s.positionMs = posMs
             }
             publishProgress(positionMs: posMs, durationMs: state.durationMs, isPlaying: false)
-            saveSnapshot()
+            queueManager.saveSnapshotAsync(positionMs: posMs)
             updateNowPlayingInfo()
             return
         }
@@ -324,7 +344,7 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             s.positionMs = latestPos
         }
         publishProgress(positionMs: latestPos, durationMs: state.durationMs, isPlaying: false)
-        saveSnapshot()
+        queueManager.saveSnapshotAsync(positionMs: latestPos)
         updateNowPlayingInfo()
     }
 
@@ -454,25 +474,39 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     public func setPlaybackMode(_ mode: PlaybackMode) {
         queueManager.setMode(mode)
         syncQueueFlags()
-        saveSnapshot()
+        queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
     }
 
     public func cyclePlaybackMode() {
         _ = queueManager.cycleMode()
         syncQueueFlags()
-        saveSnapshot()
+        queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
     }
 
     public func toggleShuffle() {
         queueManager.setShuffle(!queueManager.shuffleEnabled)
         syncQueueFlags()
-        saveSnapshot()
+        queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
     }
 
     public func cycleRepeatMode() {
         queueManager.setRepeatMode(queueManager.repeatMode.next())
         syncQueueFlags()
-        saveSnapshot()
+        queueManager.saveSnapshotAsync(positionMs: progress.positionMs)
+    }
+
+    public func upcomingTracks(limit: Int = 2) -> [PlaybackTrack] {
+        queueManager.upcomingTracks(limit: limit)
+    }
+
+    public func retryCurrentTrack() {
+        guard let current = queueManager.currentTrack else { return }
+        retriedExpiredTrackId = nil
+        retriedFormatCorrectionTrackId = nil
+        if !current.isLocal && onlineStreamResolver != nil {
+            queueManager.resetToVirtualOnlineURI(at: queueManager.currentIndex)
+        }
+        loadCurrentItem(autoPlay: true, seekToMs: progress.positionMs, customHeaders: [:])
     }
 
     public func updateTrackMetadata(_ track: PlaybackTrack) {
@@ -505,7 +539,13 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
 
     // MARK: - Item Loading & Observers
 
-    private func loadCurrentItem(autoPlay: Bool, seekToMs: Int64, customHeaders: [String: String]) {
+    private func loadCurrentItem(
+        autoPlay: Bool,
+        seekToMs: Int64,
+        customHeaders: [String: String],
+        isAutoAdvance: Bool = false,
+        allowRemoteReResolve: Bool = true
+    ) {
         // Immediately stop any previous audio source so old audio can NEVER keep playing on early failure
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -515,11 +555,51 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         let loadToken = UUID()
         currentLoadToken = loadToken
         pendingEqualizerTapLoadToken = nil
+        if !isAutoAdvance {
+            consecutiveAutoAdvanceFailures = 0
+        }
         isUserPlayingIntent = autoPlay
         pendingSeekMs = seekToMs > 0 ? seekToMs : nil
 
-        guard let track = queueManager.currentTrack,
-              let sourceURL = Self.parseTrackURL(track.uri) else {
+        guard let track = queueManager.currentTrack else {
+            isUserPlayingIntent = false
+            pendingSeekMs = nil
+            publishState { s in
+                s.queue = queueManager.queue
+                s.currentIndex = queueManager.currentIndex
+                s.positionMs = 0
+                s.durationMs = 0
+                s.isPlaying = false
+                s.isBuffering = false
+                s.canSeek = false
+                s.canSkipPrevious = queueManager.canSkipPrevious
+                s.canSkipNext = queueManager.canSkipNext
+                s.error = "无法解析音频地址"
+            }
+            publishProgress(positionMs: 0, durationMs: 0, isPlaying: false)
+            updateNowPlayingInfo()
+            diagnostics?.record(.mediaUnavailable)
+            return
+        }
+
+        if track.id != retriedExpiredTrackId {
+            retriedExpiredTrackId = nil
+        }
+        if track.id != retriedFormatCorrectionTrackId {
+            retriedFormatCorrectionTrackId = nil
+        }
+
+        if track.isVirtualOnlineURI {
+            resolveVirtualOnlineTrack(
+                track,
+                loadToken: loadToken,
+                seekToMs: seekToMs,
+                isAutoAdvance: isAutoAdvance
+            )
+            return
+        }
+
+        guard let sourceURL = Self.parseTrackURL(track.uri) else {
             isUserPlayingIntent = false
             pendingSeekMs = nil
             publishState { s in
@@ -576,13 +656,6 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                 updateNowPlayingInfo()
                 return
             }
-
-            // Sniff first bytes for container/extension mismatch (e.g. MP3/FLAC/WAV named .m4a)
-            let sniffed = Self.resolveFormatCorrectedURL(for: playbackURL)
-            playbackURL = sniffed.url
-            if let fromExt = sniffed.correctedFrom, let toExt = sniffed.correctedTo {
-                diagnostics?.recordMessage(category: "Playback", message: "FormatFix ext=\(fromExt) -> \(toExt)")
-            }
         } else if let cache = audioCache, AudioCacheManager.canCache(url: sourceURL, headers: mergedHeaders) {
             if let cached = cache.cachedURL(for: sourceURL) {
                 playbackURL = cached
@@ -618,7 +691,8 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             item,
             loadToken: loadToken,
             fileExt: playbackURL.isFileURL ? playbackURL.pathExtension.lowercased() : "remote",
-            localPlaybackURL: playbackURL.isFileURL ? playbackURL : nil
+            localPlaybackURL: playbackURL.isFileURL ? playbackURL : nil,
+            allowRemoteReResolve: allowRemoteReResolve
         )
         player.replaceCurrentItem(with: item)
         if !isRemote && equalizerProcessor.isEnabled {
@@ -668,13 +742,16 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
         _ item: AVPlayerItem,
         loadToken: UUID,
         fileExt: String,
-        localPlaybackURL: URL?
+        localPlaybackURL: URL?,
+        allowRemoteReResolve: Bool = true
     ) {
         let statusObs = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.currentLoadToken == loadToken else { return }
                 switch item.status {
                 case .readyToPlay:
+                    self.retriedExpiredTrackId = nil
+                    self.retriedFormatCorrectionTrackId = nil
                     if item.audioMix == nil && self.equalizerProcessor.isEnabled {
                         self.attachEqualizerTap(to: item, loadToken: loadToken)
                     }
@@ -704,30 +781,71 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
                     }
                     self.updateNowPlayingInfo()
                 case .failed:
-                    if let localURL = localPlaybackURL,
-                       self.tryEngageFallbackAudioPlayer(
-                           url: localURL,
-                           avPlayerError: item.error,
-                           fileExt: fileExt
-                       ) {
+                    if let localURL = localPlaybackURL {
+                        let currentId = self.queueManager.currentTrack?.id
+                        if let currentId, self.retriedFormatCorrectionTrackId != currentId {
+                            self.retriedFormatCorrectionTrackId = currentId
+                            let failedError = item.error
+                            let resumePos = self.progress.positionMs
+                            Task.detached(priority: .userInitiated) { [weak self] in
+                                let sniffed = Self.resolveFormatCorrectedURL(for: localURL)
+                                await MainActor.run {
+                                    guard let self, self.currentLoadToken == loadToken else { return }
+                                    if let fromExt = sniffed.correctedFrom, let toExt = sniffed.correctedTo, sniffed.url != localURL {
+                                        self.diagnostics?.recordMessage(category: "Playback", message: "FormatFix ext=\(fromExt) -> \(toExt)")
+                                        self.reloadCorrectedLocalURL(
+                                            sniffed.url,
+                                            autoPlay: self.isUserPlayingIntent,
+                                            seekToMs: self.pendingSeekMs ?? resumePos
+                                        )
+                                        return
+                                    }
+                                    if self.tryEngageFallbackAudioPlayer(
+                                        url: localURL,
+                                        avPlayerError: failedError,
+                                        fileExt: fileExt
+                                    ) {
+                                        return
+                                    }
+                                    self.publishPlaybackFailure(
+                                        error: failedError,
+                                        fileExt: fileExt,
+                                        localPlaybackURL: localURL
+                                    )
+                                }
+                            }
+                            return
+                        }
+                        if self.tryEngageFallbackAudioPlayer(
+                            url: localURL,
+                            avPlayerError: item.error,
+                            fileExt: fileExt
+                        ) {
+                            return
+                        }
+                    } else if allowRemoteReResolve,
+                              let current = self.queueManager.currentTrack,
+                              !current.isLocal,
+                              !current.isVirtualOnlineURI,
+                              self.onlineStreamResolver != nil,
+                              self.retriedExpiredTrackId != current.id {
+                        // Auto-refresh expired signed CDN URL once in-place without dropping the queue
+                        self.retriedExpiredTrackId = current.id
+                        self.queueManager.resetToVirtualOnlineURI(at: self.queueManager.currentIndex)
+                        self.loadCurrentItem(
+                            autoPlay: self.isUserPlayingIntent,
+                            seekToMs: self.progress.positionMs,
+                            customHeaders: [:],
+                            isAutoAdvance: false,
+                            allowRemoteReResolve: false
+                        )
                         return
                     }
-                    self.isUserPlayingIntent = false
-                    let errorDetail = Self.describePlayerError(item.error, fileExt: fileExt, localURL: localPlaybackURL)
-                    let message = item.error?.localizedDescription ?? "音频加载失败"
-                    self.publishProgress(
-                        positionMs: self.progress.positionMs,
-                        durationMs: self.state.durationMs,
-                        isPlaying: false
+                    self.publishPlaybackFailure(
+                        error: item.error,
+                        fileExt: fileExt,
+                        localPlaybackURL: localPlaybackURL
                     )
-                    self.publishState { s in
-                        s.isPlaying = false
-                        s.isBuffering = false
-                        s.error = message
-                    }
-                    self.updateNowPlayingInfo()
-                    self.diagnostics?.recordMessage(category: "PlaybackError", message: errorDetail)
-                    self.diagnostics?.record(.playbackError)
                 case .unknown:
                     break
                 @unknown default:
@@ -868,7 +986,105 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             updateNowPlayingInfo()
             return
         }
-        loadCurrentItem(autoPlay: true, seekToMs: 0, customHeaders: [:])
+        loadCurrentItem(autoPlay: true, seekToMs: 0, customHeaders: [:], isAutoAdvance: true)
+    }
+
+    private func resolveVirtualOnlineTrack(
+        _ track: PlaybackTrack,
+        loadToken: UUID,
+        seekToMs: Int64,
+        isAutoAdvance: Bool
+    ) {
+        publishProgress(positionMs: seekToMs, durationMs: track.durationMs, isPlaying: false)
+        publishState { s in
+            s.queue = queueManager.queue
+            s.currentIndex = queueManager.currentIndex
+            s.positionMs = seekToMs
+            s.durationMs = track.durationMs
+            s.isPlaying = false
+            s.isBuffering = true
+            s.shuffleEnabled = queueManager.shuffleEnabled
+            s.repeatMode = queueManager.repeatMode
+            s.error = nil
+            s.canSeek = false
+            s.canSkipPrevious = queueManager.canSkipPrevious
+            s.canSkipNext = queueManager.canSkipNext
+        }
+        updateNowPlayingInfo()
+        loadNowPlayingArtwork(for: track, forceReload: false)
+
+        guard let resolver = onlineStreamResolver else {
+            isUserPlayingIntent = false
+            publishState { s in
+                s.isBuffering = false
+                s.error = "暂时未能解析音源"
+            }
+            diagnostics?.record(.mediaUnavailable)
+            return
+        }
+
+        let task = Task { [weak self] in
+            let resolution = await resolver(track)
+            guard !Task.isCancelled,
+                  let self,
+                  self.currentLoadToken == loadToken,
+                  self.queueManager.currentTrack?.id == track.id else {
+                return
+            }
+
+            let resolvedURL = resolution?.playbackUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let resolution,
+               !resolvedURL.isEmpty,
+               !resolvedURL.lowercased().hasPrefix("online://"),
+               Self.parseTrackURL(resolvedURL) != nil {
+                self.consecutiveAutoAdvanceFailures = 0
+                let mergedHeaders = track.headers.merging(resolution.headers) { _, new in new }
+                let updated = self.queueManager.updateResolvedStream(
+                    at: self.queueManager.currentIndex,
+                    trackId: track.id,
+                    uri: resolvedURL,
+                    headers: mergedHeaders,
+                    artworkUri: resolution.coverUrl,
+                    durationMs: resolution.durationMs
+                )
+                guard let updated, !updated.isVirtualOnlineURI else { return }
+                let targetSeekMs = self.pendingSeekMs ?? seekToMs
+                self.loadCurrentItem(
+                    autoPlay: self.isUserPlayingIntent,
+                    seekToMs: targetSeekMs,
+                    customHeaders: mergedHeaders,
+                    isAutoAdvance: isAutoAdvance,
+                    allowRemoteReResolve: false
+                )
+                return
+            }
+
+            self.diagnostics?.record(.mediaUnavailable)
+            let maxAutoSkipRetries = min(3, max(0, self.queueManager.queue.count - 1))
+            if isAutoAdvance,
+               self.queueManager.repeatMode != .one,
+               self.consecutiveAutoAdvanceFailures < maxAutoSkipRetries,
+               self.queueManager.advanceNext(manual: false) != nil {
+                self.consecutiveAutoAdvanceFailures += 1
+                self.loadCurrentItem(autoPlay: true, seekToMs: 0, customHeaders: [:], isAutoAdvance: true)
+                return
+            }
+
+            self.isUserPlayingIntent = false
+            self.publishProgress(positionMs: 0, durationMs: track.durationMs, isPlaying: false)
+            self.publishState { s in
+                s.queue = self.queueManager.queue
+                s.currentIndex = self.queueManager.currentIndex
+                s.isPlaying = false
+                s.isBuffering = false
+                s.canSeek = false
+                s.canSkipPrevious = self.queueManager.canSkipPrevious
+                s.canSkipNext = self.queueManager.canSkipNext
+                s.error = "暂时未能解析音源"
+            }
+            self.updateNowPlayingInfo()
+        }
+        teardown.setVirtualResolveTask(task)
     }
 
     private func releaseActiveResources() {
@@ -1102,6 +1318,9 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
             } else {
                 var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 5.0)
                 req.setValue("Mozilla/5.0 PrismFlow/1.0", forHTTPHeaderField: "User-Agent")
+                if let referer = Self.artworkReferer(for: url) {
+                    req.setValue(referer, forHTTPHeaderField: "Referer")
+                }
                 data = try? await URLSession.shared.data(for: req).0
             }
             guard !Task.isCancelled, let data, let image = UIImage(data: data) else { return }
@@ -1117,6 +1336,75 @@ public final class PlaybackEngine: NSObject, PlaybackEngineProtocol, AVAudioPlay
     }
 
     // MARK: - Helpers
+
+    private func reloadCorrectedLocalURL(_ correctedURL: URL, autoPlay: Bool, seekToMs: Int64) {
+        let loadToken = UUID()
+        currentLoadToken = loadToken
+        pendingEqualizerTapLoadToken = nil
+        pendingSeekMs = seekToMs > 0 ? seekToMs : nil
+        teardown.cleanupItemObservers(stopFallback: true)
+        if autoPlay {
+            activateAudioSession()
+        }
+        let asset = AVURLAsset(url: correctedURL, options: nil)
+        let item = AVPlayerItem(asset: asset)
+        observePlayerItem(
+            item,
+            loadToken: loadToken,
+            fileExt: correctedURL.pathExtension.lowercased(),
+            localPlaybackURL: correctedURL
+        )
+        player.replaceCurrentItem(with: item)
+        if equalizerProcessor.isEnabled {
+            attachEqualizerTap(to: item, loadToken: loadToken)
+        }
+        if seekToMs > 0 {
+            let target = CMTime(value: seekToMs, timescale: 1000)
+            player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        if autoPlay {
+            player.play()
+        }
+    }
+
+    private func publishPlaybackFailure(error: Error?, fileExt: String, localPlaybackURL: URL?) {
+        isUserPlayingIntent = false
+        let errorDetail = Self.describePlayerError(error, fileExt: fileExt, localURL: localPlaybackURL)
+        let message = error?.localizedDescription ?? "音频加载失败"
+        publishProgress(
+            positionMs: progress.positionMs,
+            durationMs: state.durationMs,
+            isPlaying: false
+        )
+        publishState { s in
+            s.isPlaying = false
+            s.isBuffering = false
+            s.error = message
+        }
+        updateNowPlayingInfo()
+        diagnostics?.recordMessage(category: "PlaybackError", message: errorDetail)
+        diagnostics?.record(.playbackError)
+    }
+
+    nonisolated private static func artworkReferer(for url: URL) -> String? {
+        guard let host = url.host?.lowercased() else { return nil }
+        if host.contains("126.net") || host.contains("163.com") {
+            return "https://music.163.com/"
+        }
+        if host.contains("gtimg.cn") || host.contains("qq.com") {
+            return "https://y.qq.com/"
+        }
+        if host.contains("kuwo.cn") {
+            return "https://www.kuwo.cn/"
+        }
+        if host.contains("migu.cn") {
+            return "https://music.migu.cn/"
+        }
+        if host.contains("kugou.com") {
+            return "https://www.kugou.com/"
+        }
+        return nil
+    }
 
     nonisolated private static func parseTrackURL(_ uriString: String) -> URL? {
         SandboxPathRebaser.parseFileURL(uriString)

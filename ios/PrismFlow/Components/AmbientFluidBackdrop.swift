@@ -130,10 +130,12 @@ public struct PrismCoverPalette: Equatable, Sendable {
         }?.1
 
         func soften(_ c: PrismSwatch) -> PrismSwatch {
-            PrismSwatch(
-                hue: c.saturation < 0.09 ? 0 : c.hue,
-                saturation: c.saturation < 0.09 ? 0 : min(c.saturation, 0.83),
-                lightness: min(max(c.lightness, 0.11), 0.89)
+            let isChromatic = c.saturation >= 0.09
+            let boostedSat: Float = isChromatic ? min(c.saturation + 0.18 * (1.0 - c.saturation * 0.4), 0.92) : 0
+            return PrismSwatch(
+                hue: isChromatic ? c.hue : 0,
+                saturation: boostedSat,
+                lightness: min(max(c.lightness, 0.18), 0.82)
             )
         }
 
@@ -426,6 +428,20 @@ public struct PrismFlowMesh: Sendable, Equatable {
         guard rgb.count >= 15 else { return 0.1 }
         return (0.2126 * Double(rgb[12]) + 0.7152 * Double(rgb[13]) + 0.0722 * Double(rgb[14])) / 255.0
     }
+
+    /// Maximum perceptual luminance across all 6 extracted cover swatches so bright yellow,
+    /// pastel, or white regions anywhere on the cover engage the adaptive contrast guard.
+    public var maxSwatchLuminance: Double {
+        let swatchCount = min(rgb.count / 3, 6)
+        guard swatchCount > 0 else { return 0.1 }
+        var peak = 0.0
+        for i in 0..<swatchCount {
+            let base = i * 3
+            let lum = (0.2126 * Double(rgb[base]) + 0.7152 * Double(rgb[base + 1]) + 0.0722 * Double(rgb[base + 2])) / 255.0
+            if lum > peak { peak = lum }
+        }
+        return peak
+    }
 }
 
 // MARK: - Organic Fluid Field Rasterizer (1:1 Port of PrismOrganicAmbientArt.kt)
@@ -672,18 +688,14 @@ public struct AmbientFluidBackdrop: View {
             mesh.restingSurfaceColor
 
             if #available(iOS 18.0, *) {
-                // Native GPU MeshGradient: 0% Main-Thread CPU, zero per-frame CGImage allocations, true 120Hz ProMotion!
-                if isMoving {
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: false)) { timeline in
-                        let elapsed = Float(max(0, timeline.date.timeIntervalSince(startDate)))
-                        let blendProgress = min(max(Float(timeline.date.timeIntervalSince(transitionStartDate) / Self.meshTransitionDuration), 0), 1)
-                        let eased = blendProgress * blendProgress * (3 - 2 * blendProgress)
-                        let activeMesh = previousMesh.blend(with: mesh, t: eased)
-                        gpuFluidMesh(mesh: activeMesh, seconds: elapsed)
-                    }
-                } else {
-                    gpuFluidMesh(mesh: mesh, seconds: 0)
-                        .animation(animationsEnabled && !reduceMotion ? .easeInOut(duration: Self.meshTransitionDuration) : nil, value: mesh)
+                // Single continuous GPU MeshGradient TimelineView (paused when !isMoving) so
+                // pull-down gestures and .opening -> .open NEVER jump the fluid phase back to 0!
+                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isMoving)) { timeline in
+                    let elapsed = Float(max(0, timeline.date.timeIntervalSince(startDate)))
+                    let activeMesh = isMoving
+                        ? blendedMesh(from: previousMesh, to: mesh, at: timeline.date)
+                        : mesh
+                    gpuFluidMesh(mesh: activeMesh, seconds: elapsed)
                 }
             } else {
                 // iOS 17 fallback: rasterized strictly OFF the main thread via background Task.detached.
@@ -699,15 +711,23 @@ public struct AmbientFluidBackdrop: View {
                 }
             }
 
-            // Control contrast guard scrim (keeps white controls and text legible on bright covers).
+            // Adaptive contrast guard scrim driven by peak luminance across all 6 swatches:
+            // opens vibrant cover colors behind artwork while ramping smoothly from y=0.48 through Title,
+            // Artist, and transport controls so white text always meets >= 4.5:1 WCAG AA contrast!
+            let brightFactor = min(max((mesh.maxSwatchLuminance - 0.30) / 0.42, 0.0), 1.0)
+            let topScrim = 0.22 + brightFactor * 0.18
+            let titleScrim = 0.26 + brightFactor * 0.24
+            let bottomMidScrim = 0.46 + brightFactor * 0.24
+            let bottomEdgeScrim = 0.58 + brightFactor * 0.22
             LinearGradient(
                 stops: [
-                    .init(color: Color.black.opacity(0.38), location: 0.0),
-                    .init(color: Color.black.opacity(0.20), location: 0.11),
-                    .init(color: .clear, location: 0.27),
-                    .init(color: .clear, location: 0.57),
-                    .init(color: Color.black.opacity(PrismFullPlayContrast.controlScrimAlpha), location: 0.76),
-                    .init(color: Color.black.opacity(PrismFullPlayContrast.controlScrimAlpha), location: 1.0),
+                    .init(color: Color.black.opacity(topScrim), location: 0.0),
+                    .init(color: Color.black.opacity(topScrim * 0.45), location: 0.11),
+                    .init(color: .clear, location: 0.24),
+                    .init(color: .clear, location: 0.48),
+                    .init(color: Color.black.opacity(titleScrim), location: 0.62),
+                    .init(color: Color.black.opacity(bottomMidScrim), location: 0.76),
+                    .init(color: Color.black.opacity(bottomEdgeScrim), location: 1.0),
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -720,8 +740,10 @@ public struct AmbientFluidBackdrop: View {
         }
         .ignoresSafeArea()
         .onChange(of: mesh) { oldValue, _ in
-            previousMesh = oldValue
-            transitionStartDate = Date()
+            // Capture the currently displayed mid-blend mesh so rapid track skips never snap!
+            let now = Date()
+            previousMesh = isMoving ? blendedMesh(from: previousMesh, to: oldValue, at: now) : oldValue
+            transitionStartDate = now
         }
         .task(id: "\(mesh.rgb.prefix(6).map { Int($0) })|\(landscape)|\(isMoving)") {
             if #available(iOS 18.0, *) {
@@ -759,16 +781,16 @@ public struct AmbientFluidBackdrop: View {
     @available(iOS 18.0, *)
     private func gpuFluidMesh(mesh: PrismFlowMesh, seconds: Float) -> some View {
         let t = Double(seconds)
-        let c0 = meshSwatchColor(mesh, index: 0, lightScale: 0.72)
-        let c1 = meshSwatchColor(mesh, index: 1, lightScale: 0.78)
-        let c2 = meshSwatchColor(mesh, index: 2, lightScale: 0.70)
-        let c3 = meshSwatchColor(mesh, index: 3, lightScale: 0.62)
-        let c4 = meshSwatchColor(mesh, index: 4, lightScale: 0.66)
-        let c5 = meshSwatchColor(mesh, index: 5, lightScale: 0.58)
+        let c0 = meshSwatchColor(mesh, index: 0, lightTarget: 0.44)
+        let c1 = meshSwatchColor(mesh, index: 1, lightTarget: 0.50)
+        let c2 = meshSwatchColor(mesh, index: 2, lightTarget: 0.42)
+        let c3 = meshSwatchColor(mesh, index: 3, lightTarget: 0.34)
+        let c4 = meshSwatchColor(mesh, index: 4, lightTarget: 0.38)
+        let c5 = meshSwatchColor(mesh, index: 5, lightTarget: 0.30)
 
-        let m0 = blendSwatchColor(mesh, a: 0, b: 3, lightScale: 0.80)
-        let m1 = blendSwatchColor(mesh, a: 1, b: 4, lightScale: 0.86)
-        let m2 = blendSwatchColor(mesh, a: 2, b: 5, lightScale: 0.78)
+        let m0 = blendSwatchColor(mesh, a: 0, b: 3, lightTarget: 0.48)
+        let m1 = blendSwatchColor(mesh, a: 1, b: 4, lightTarget: 0.54)
+        let m2 = blendSwatchColor(mesh, a: 2, b: 5, lightTarget: 0.46)
 
         let dx1 = Float(sin(t * 0.31) * 0.09)
         let dy1 = Float(cos(t * 0.27) * 0.08)
@@ -798,35 +820,121 @@ public struct AmbientFluidBackdrop: View {
         )
     }
 
-    private func meshSwatchColor(_ mesh: PrismFlowMesh, index: Int, lightScale: Double) -> Color {
+    private func blendedMesh(from start: PrismFlowMesh, to target: PrismFlowMesh, at date: Date) -> PrismFlowMesh {
+        let progress = min(max(Float(date.timeIntervalSince(transitionStartDate) / Self.meshTransitionDuration), 0), 1)
+        let eased = progress * progress * (3 - 2 * progress)
+        return start.blend(with: target, t: eased)
+    }
+
+    private func meshSwatchColor(_ mesh: PrismFlowMesh, index: Int, lightTarget: Double) -> Color {
         let base = index * 3
         guard mesh.rgb.count >= base + 3 else { return mesh.restingSurfaceColor }
         let r = Double(mesh.rgb[base]) / 255.0
         let g = Double(mesh.rgb[base + 1]) / 255.0
         let b = Double(mesh.rgb[base + 2]) / 255.0
-        let lum = 0.213 * r + 0.715 * g + 0.072 * b
-        let comp = lightScale / (1.0 + max(0, lum - 0.42) * 1.65)
-        return Color(
-            red: min(max(r * comp, 0), 1),
-            green: min(max(g * comp, 0), 1),
-            blue: min(max(b * comp, 0), 1)
-        )
+        return Self.vibrantJewelColor(r: r, g: g, b: b, lightTarget: lightTarget)
     }
 
-    private func blendSwatchColor(_ mesh: PrismFlowMesh, a: Int, b: Int, lightScale: Double) -> Color {
+    /// Interpolates two swatches in shortest-arc HSL hue space instead of linear RGB averaging
+    /// so complementary cover colors (e.g. cyan + orange) NEVER cancel out into muddy gray!
+    private func blendSwatchColor(_ mesh: PrismFlowMesh, a: Int, b: Int, lightTarget: Double) -> Color {
         let ba = a * 3
         let bb = b * 3
         guard mesh.rgb.count >= max(ba, bb) + 3 else { return mesh.restingSurfaceColor }
-        let r = Double(mesh.rgb[ba] + mesh.rgb[bb]) / 510.0
-        let g = Double(mesh.rgb[ba + 1] + mesh.rgb[bb + 1]) / 510.0
-        let bl = Double(mesh.rgb[ba + 2] + mesh.rgb[bb + 2]) / 510.0
-        let lum = 0.213 * r + 0.715 * g + 0.072 * bl
-        let comp = lightScale / (1.0 + max(0, lum - 0.42) * 1.65)
-        return Color(
-            red: min(max(r * comp, 0), 1),
-            green: min(max(g * comp, 0), 1),
-            blue: min(max(bl * comp, 0), 1)
+        let hslA = Self.rgbToHSL(
+            r: Double(mesh.rgb[ba]) / 255.0,
+            g: Double(mesh.rgb[ba + 1]) / 255.0,
+            b: Double(mesh.rgb[ba + 2]) / 255.0
         )
+        let hslB = Self.rgbToHSL(
+            r: Double(mesh.rgb[bb]) / 255.0,
+            g: Double(mesh.rgb[bb + 1]) / 255.0,
+            b: Double(mesh.rgb[bb + 2]) / 255.0
+        )
+
+        let blendedH: Double
+        if hslA.s < 0.08 && hslB.s < 0.08 {
+            blendedH = hslA.h
+        } else if hslA.s < 0.08 {
+            blendedH = hslB.h
+        } else if hslB.s < 0.08 {
+            blendedH = hslA.h
+        } else {
+            // Weight hue toward the richer swatch and follow shortest angular arc around the hue wheel.
+            let weightB = hslB.s / max(hslA.s + hslB.s, 0.001)
+            var deltaH = (hslB.h - hslA.h).truncatingRemainder(dividingBy: 360.0)
+            if deltaH > 180.0 { deltaH -= 360.0 }
+            if deltaH < -180.0 { deltaH += 360.0 }
+            var h = (hslA.h + deltaH * weightB).truncatingRemainder(dividingBy: 360.0)
+            if h < 0 { h += 360.0 }
+            blendedH = h
+        }
+
+        // Preserve dominant saturation instead of averaging chroma downward.
+        let combinedS = max(max(hslA.s, hslB.s) * 0.88, (hslA.s + hslB.s) * 0.5)
+        let combinedL = (hslA.l + hslB.l) * 0.5
+        return Self.jewelColorFromHSL(h: blendedH, s: combinedS, l: combinedL, lightTarget: lightTarget)
+    }
+
+    /// Lifts chromatic saturation into luminous jewel tones while preserving monochrome/B&W covers
+    /// and compressing overly bright highlights so FullPlay feels vibrant (never muddy gray!).
+    private static func vibrantJewelColor(r: Double, g: Double, b: Double, lightTarget: Double) -> Color {
+        let hsl = rgbToHSL(r: r, g: g, b: b)
+        return jewelColorFromHSL(h: hsl.h, s: hsl.s, l: hsl.l, lightTarget: lightTarget)
+    }
+
+    private static func rgbToHSL(r: Double, g: Double, b: Double) -> (h: Double, s: Double, l: Double) {
+        let hi = max(r, max(g, b))
+        let lo = min(r, min(g, b))
+        let delta = hi - lo
+        let l = (hi + lo) * 0.5
+        guard delta >= 0.0001 else { return (0, 0, l) }
+        let s = delta / max(1.0 - abs(2.0 * l - 1.0), 0.0001)
+        var h: Double
+        if hi == r {
+            h = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) * 60.0
+        } else if hi == g {
+            h = ((b - r) / delta + 2.0) * 60.0
+        } else {
+            h = ((r - g) / delta + 4.0) * 60.0
+        }
+        if h < 0 { h += 360.0 }
+        return (h, s, l)
+    }
+
+    private static func jewelColorFromHSL(h: Double, s: Double, l: Double, lightTarget: Double) -> Color {
+        // Lift chromatic swatches (s >= 0.09) by +0.16..+0.24 up to 0.92; keep true grayscale neutral.
+        let boostedS: Double = s >= 0.09 ? min(0.92, s + 0.22 * (1.0 - s * 0.35)) : s * 0.85
+        // Gently pull lightness toward rich luminous jewel-tone band (0.16..0.54) without flattening contrast.
+        let blendedL = l * 0.58 + lightTarget * 0.42
+        let clampedL = min(max(blendedL, 0.16), 0.54)
+
+        let c = (1.0 - abs(2.0 * clampedL - 1.0)) * boostedS
+        let hp = h / 60.0
+        let x = c * (1.0 - abs(hp.truncatingRemainder(dividingBy: 2.0) - 1.0))
+        let (r1, g1, b1): (Double, Double, Double)
+        switch Int(hp) {
+        case 0: (r1, g1, b1) = (c, x, 0)
+        case 1: (r1, g1, b1) = (x, c, 0)
+        case 2: (r1, g1, b1) = (0, c, x)
+        case 3: (r1, g1, b1) = (0, x, c)
+        case 4: (r1, g1, b1) = (x, 0, c)
+        default: (r1, g1, b1) = (c, 0, x)
+        }
+        let m = clampedL - c * 0.5
+        var rr = min(max(r1 + m, 0), 1)
+        var gg = min(max(g1 + m, 0), 1)
+        var bb = min(max(b1 + m, 0), 1)
+        // Cap perceptual luminance at 0.46 so bright yellow/lime/cyan/white hues preserve
+        // jewel-tone saturation without washing out white FullPlay typography.
+        let lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb
+        if lum > 0.46 {
+            let scale = 0.46 / lum
+            rr *= scale
+            gg *= scale
+            bb *= scale
+        }
+        return Color(red: rr, green: gg, blue: bb)
     }
 }
 

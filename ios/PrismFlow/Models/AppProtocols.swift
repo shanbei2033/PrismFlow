@@ -57,6 +57,7 @@ public protocol PlaybackEngineProtocol: AnyObject {
     var progress: PlaybackProgressSnapshot { get }
     var progressPublisher: AnyPublisher<PlaybackProgressSnapshot, Never> { get }
     var availableOutputs: [AudioOutputRoute] { get }
+    var onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)? { get set }
 
     func play(track: PlaybackTrack)
     func playQueue(_ tracks: [PlaybackTrack], startIndex: Int, autoPlay: Bool)
@@ -80,6 +81,8 @@ public protocol PlaybackEngineProtocol: AnyObject {
     func cycleRepeatMode()
     func updateTrackMetadata(_ track: PlaybackTrack)
     func applyEqualizer(enabled: Bool, gains: [Int])
+    func upcomingTracks(limit: Int) -> [PlaybackTrack]
+    func retryCurrentTrack()
     func saveSnapshot()
     func restoreSnapshot() -> Bool
 }
@@ -109,6 +112,15 @@ public extension PlaybackEngineProtocol {
     }
 
     func applyEqualizer(enabled: Bool, gains: [Int]) {}
+
+    func upcomingTracks(limit: Int) -> [PlaybackTrack] { [] }
+
+    func retryCurrentTrack() { play() }
+
+    var onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)? {
+        get { nil }
+        set {}
+    }
 }
 
 public protocol AudioCacheManagerProtocol: AnyObject, Sendable {

@@ -266,11 +266,14 @@ public actor OfficialOnlineLyrics {
     }
 
     public func searchCandidates(for key: OnlineLyricKey) async -> [OnlineLyricCandidate] {
+        guard OnlineMaterialsPolicy.isEnabled() else { return [] }
+        if let backoffUntilMs, monotonicMillis() < backoffUntilMs { return [] }
+        if await client.circuitBreaker.isDegraded(host: "lrclib.net") { return [] }
         guard let url = searchURL(for: key) else { return [] }
         guard let response = try? await client.get(
             url: url,
             headers: ["Accept": "application/json"],
-            timeout: .lyrics,
+            timeout: .overseasLyrics,
             maxBytes: lrclibMaxResponseBytes,
             maxRetries: 0
         ), response.status == 200,
@@ -302,6 +305,9 @@ public actor OfficialOnlineLyrics {
         decode: (OnlineLyricKey, Int, Data?) -> OnlineLyricResult
     ) async -> OnlineLyricResult {
         guard let url else { return .unavailable(.invalidResponse) }
+        if await client.circuitBreaker.isDegraded(host: "lrclib.net") {
+            return .unavailable(.timeout)
+        }
         let now = monotonicMillis()
         if let backoffUntilMs, now < backoffUntilMs { return .unavailable(.throttled) }
         if let nextRequestAtMs, now < nextRequestAtMs {
@@ -315,7 +321,7 @@ public actor OfficialOnlineLyrics {
             let response = try await client.get(
                 url: url,
                 headers: ["Accept": "application/json"],
-                timeout: .lyrics,
+                timeout: .overseasLyrics,
                 maxBytes: lrclibMaxResponseBytes,
                 maxRetries: 0
             )

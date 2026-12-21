@@ -49,7 +49,7 @@ public struct DirectChinaTrack: Equatable, Hashable, Sendable {
             album: album,
             durationMs: durationMs,
             artworkUri: coverUrl,
-            playbackUri: directAudioUrl ?? "online://\(provider)/\(id)",
+            playbackUri: directAudioUrl ?? "online://\(normalizeOnlineProvider(provider))/\(urlEncodeQueryComponent(id))",
             provider: provider,
             providerTrackId: id,
             isLocal: false,

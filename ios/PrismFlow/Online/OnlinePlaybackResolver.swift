@@ -43,8 +43,101 @@ public func normalizeOnlineProvider(_ value: String?) -> String {
     case "joox": return "joox"
     case "百度", "baidu", "taihe": return "taihe"
     case "audius": return "audius"
+    case "online", "editorial", "resolve", "virtual", "unknown", "hits", "search": return "online"
     case let other? where !other.isEmpty: return other
     default: return "online"
+    }
+}
+
+/// Deduplicates concurrent async requests for the same key (e.g. background next-track prefetch + foreground playback)
+/// while ensuring an individual caller's cancellation resumes immediately with `nil` without stalling UI or aborting other waiters.
+public final class InFlightRequestCoalescer<Key: Hashable & Sendable, Value: Sendable>: @unchecked Sendable {
+    private struct Entry {
+        let token: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<Value?, Never>]
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: Entry] = [:]
+
+    public init() {}
+
+    public func run(
+        key: Key,
+        operation: @escaping @Sendable () async -> Value?
+    ) async -> Value? {
+        if Task.isCancelled { return nil }
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let resumeImmediately: Bool = lock.withLock {
+                    if Task.isCancelled {
+                        return true
+                    }
+                    if var existing = entries[key] {
+                        existing.waiters[waiterId] = continuation
+                        entries[key] = existing
+                    } else {
+                        let token = UUID()
+                        let task = Task { [weak self] in
+                            let value = await operation()
+                            self?.finish(key: key, token: token, value: value)
+                        }
+                        entries[key] = Entry(token: token, task: task, waiters: [waiterId: continuation])
+                    }
+                    return false
+                }
+                if resumeImmediately {
+                    continuation.resume(returning: nil)
+                }
+            }
+        } onCancel: {
+            self.cancelWaiter(key: key, waiterId: waiterId)
+        }
+    }
+
+    private func finish(key: Key, token: UUID, value: Value?) {
+        let waiters: [CheckedContinuation<Value?, Never>] = lock.withLock {
+            guard let entry = entries[key], entry.token == token else { return [] }
+            entries.removeValue(forKey: key)
+            return Array(entry.waiters.values)
+        }
+        for continuation in waiters {
+            continuation.resume(returning: value)
+        }
+    }
+
+    private func cancelWaiter(key: Key, waiterId: UUID) {
+        let outcome: (CheckedContinuation<Value?, Never>?, Task<Void, Never>?) = lock.withLock {
+            guard var entry = entries[key],
+                  let continuation = entry.waiters.removeValue(forKey: waiterId) else {
+                return (nil, nil)
+            }
+            if entry.waiters.isEmpty {
+                entries.removeValue(forKey: key)
+                return (continuation, entry.task)
+            } else {
+                entries[key] = entry
+                return (continuation, nil)
+            }
+        }
+        outcome.1?.cancel()
+        outcome.0?.resume(returning: nil)
+    }
+
+    public func cancelAll() {
+        let snapshot: [Entry] = lock.withLock {
+            let all = Array(entries.values)
+            entries.removeAll()
+            return all
+        }
+        for entry in snapshot {
+            entry.task.cancel()
+            for continuation in entry.waiters.values {
+                continuation.resume(returning: nil)
+            }
+        }
     }
 }
 
@@ -101,7 +194,9 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
 
     private let lock = NSLock()
     private var resolutionCache: [String: (resolution: OnlinePlaybackResolution, expiresAtMs: Int64)] = [:]
+    private var cacheEpoch: Int = 0
     private var inFlightPrefetchKeys: Set<String> = []
+    private let resolutionCoalescer = InFlightRequestCoalescer<String, OnlinePlaybackResolution>()
     private let prefetchSemaphore = AsyncSemaphore(value: 2)
     private let cacheTTLMs: Int64 = 5 * 60_000
 
@@ -143,12 +238,18 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
     }
 
     public func invalidateCache(for url: String? = nil) {
-        lock.lock()
-        defer { lock.unlock() }
-        if let url {
-            resolutionCache = resolutionCache.filter { $0.value.resolution.playbackUrl != url }
-        } else {
-            resolutionCache.removeAll()
+        let shouldCancelCoalesced = lock.withLock { () -> Bool in
+            if let url {
+                resolutionCache = resolutionCache.filter { $0.value.resolution.playbackUrl != url }
+                return false
+            } else {
+                resolutionCache.removeAll()
+                cacheEpoch &+= 1
+                return true
+            }
+        }
+        if shouldCancelCoalesced {
+            resolutionCoalescer.cancelAll()
         }
     }
 
@@ -182,9 +283,9 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         }
 
         // Parse descriptor (online://provider/id or track.provider + track.providerTrackId).
-        let (provider, providerTrackId) = extractDescriptor(for: track)
+        let (provider, providerTrackId) = Self.extractDescriptor(for: track)
 
-        let cacheKey = "\(provider):\(providerTrackId ?? track.id):\(quality.rawValue)"
+        let cacheKey = Self.resolutionCacheKey(for: track, quality: quality)
         if let cached = cachedResolution(for: cacheKey) {
             return cached
         }
@@ -199,14 +300,28 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                 durationMs: track.durationMs > 0 ? track.durationMs : nil,
                 candidateKey: "audius:\(id)"
             )
-            storeResolution(res, for: cacheKey)
+            storeResolution(res, for: cacheKey, expectedEpoch: currentCacheEpoch())
             return res
         }
 
-        // 3. Online multi-source race: enabled SourceGroups (GDStudio, OIAPI, Xunhuisi, Custom JSON, LX JS) + cross-source search fallback.
+        // 3. Coalesced online multi-source race: deduplicates concurrent prefetch + user playback for the same track.
         if OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline {
-            if let resolved = await resolveOnline(track: track, provider: provider, trackId: providerTrackId, quality: quality) {
-                storeResolution(resolved, for: cacheKey)
+            let epochAtStart = currentCacheEpoch()
+            if let resolved = await resolutionCoalescer.run(key: cacheKey, operation: { [self] in
+                if let hit = self.cachedResolution(for: cacheKey) {
+                    return hit
+                }
+                guard let fresh = await self.resolveOnline(
+                    track: track,
+                    provider: provider,
+                    trackId: providerTrackId,
+                    quality: quality
+                ) else {
+                    return nil
+                }
+                self.storeResolution(fresh, for: cacheKey, expectedEpoch: epochAtStart)
+                return fresh
+            }) {
                 return resolved
             }
         }
@@ -233,14 +348,16 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         guard OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline else { return }
         let eligible = tracks.filter { !$0.isLocal }.prefix(max(1, maxCount))
         for track in eligible {
-            let (provider, providerTrackId) = extractDescriptor(for: track)
-            if let direct = track.playbackUri, direct.hasPrefix("https://") { continue }
-            let cacheKey = "\(provider):\(providerTrackId ?? track.id):\(quality.rawValue)"
+            if let direct = track.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               direct.hasPrefix("https://") || direct.hasPrefix("http://") || direct.hasPrefix("file://") {
+                continue
+            }
+            let cacheKey = Self.resolutionCacheKey(for: track, quality: quality)
             if cachedResolution(for: cacheKey) != nil { continue }
 
-            lock.lock()
-            let inserted = inFlightPrefetchKeys.insert(cacheKey).inserted
-            lock.unlock()
+            let inserted = lock.withLock {
+                inFlightPrefetchKeys.insert(cacheKey).inserted
+            }
             guard inserted else { continue }
 
             Task.detached(priority: .utility) { [weak self] in
@@ -300,7 +417,7 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         var probes: [(track: CatalogTrack, provider: String, trackId: String)] = []
 
         if let sample = sampleTrack {
-            let (rawProvider, rawId) = extractDescriptor(for: sample)
+            let (rawProvider, rawId) = Self.extractDescriptor(for: sample)
             if let trackId = rawId, !trackId.isEmpty,
                group.sources.contains(where: { $0.provider == rawProvider }) {
                 probes.append((sample, rawProvider, trackId))
@@ -1443,18 +1560,44 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         )
     }
 
-    private func extractDescriptor(for track: CatalogTrack) -> (provider: String, trackId: String?) {
-        let fallback = normalizeOnlineProvider(track.provider)
-        if let uriStr = track.playbackUri, let url = URL(string: uriStr),
-           let scheme = url.scheme?.lowercased(), scheme == "online" || scheme == "hits" {
-            let hostProvider = normalizeOnlineProvider(url.host)
-            let p = hostProvider == "online" ? fallback : hostProvider
-            let pathId = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).removingPercentEncoding
-            if let pathId, !pathId.isEmpty {
-                return (p, pathId)
+    private static let placeholderVirtualHosts: Set<String> = [
+        "online", "editorial", "resolve", "virtual", "unknown", "hits", "search"
+    ]
+
+    /// Extracts canonical `(provider, providerTrackId)` for an online track while treating placeholder
+    /// virtual hosts (`online://resolve/...`, `online://editorial/...`) as unpinned descriptors so
+    /// cross-platform / NetEase VIP search runs immediately without a wasted pinned hop.
+    public static func extractDescriptor(for track: CatalogTrack) -> (provider: String, trackId: String?) {
+        let fallbackProvider = normalizeOnlineProvider(track.provider)
+        let fallbackTrackId: String? = {
+            let trimmed = track.providerTrackId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }()
+
+        if let uriStr = track.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let components = URLComponents(string: uriStr),
+           let scheme = components.scheme?.lowercased(),
+           scheme == "online" || scheme == "hits" {
+            let rawHost = components.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let hostProvider = normalizeOnlineProvider(rawHost)
+            let isPlaceholder = rawHost.isEmpty || placeholderVirtualHosts.contains(rawHost) || hostProvider == "online"
+            if !isPlaceholder {
+                let rawPath = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let decodedId = (rawPath.removingPercentEncoding ?? rawPath)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decodedId.isEmpty {
+                    return (hostProvider, decodedId)
+                }
+                return (hostProvider, fallbackTrackId)
             }
         }
-        return (fallback, track.providerTrackId?.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        return (fallbackProvider, fallbackTrackId)
+    }
+
+    public static func resolutionCacheKey(for track: CatalogTrack, quality: OnlineQualityPreference) -> String {
+        let (provider, providerTrackId) = extractDescriptor(for: track)
+        return "\(provider):\(providerTrackId ?? track.id):\(quality.rawValue)"
     }
 
     private func sameNormalizedTitle(_ a: String, _ b: String) -> Bool {
@@ -1520,24 +1663,29 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         )
     }
 
-    private func cachedResolution(for key: String) -> OnlinePlaybackResolution? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let entry = resolutionCache[key] else { return nil }
-        if monotonicMillis() < entry.expiresAtMs {
-            return entry.resolution
-        }
-        resolutionCache.removeValue(forKey: key)
-        return nil
+    private func currentCacheEpoch() -> Int {
+        lock.withLock { cacheEpoch }
     }
 
-    private func storeResolution(_ resolution: OnlinePlaybackResolution, for key: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        resolutionCache[key] = (resolution, monotonicMillis() + cacheTTLMs)
-        if resolutionCache.count > 256 {
-            let now = monotonicMillis()
-            resolutionCache = resolutionCache.filter { $0.value.expiresAtMs > now }
+    private func cachedResolution(for key: String) -> OnlinePlaybackResolution? {
+        lock.withLock {
+            guard let entry = resolutionCache[key] else { return nil }
+            if monotonicMillis() < entry.expiresAtMs {
+                return entry.resolution
+            }
+            resolutionCache.removeValue(forKey: key)
+            return nil
+        }
+    }
+
+    private func storeResolution(_ resolution: OnlinePlaybackResolution, for key: String, expectedEpoch: Int) {
+        lock.withLock {
+            guard cacheEpoch == expectedEpoch else { return }
+            resolutionCache[key] = (resolution, monotonicMillis() + cacheTTLMs)
+            if resolutionCache.count > 256 {
+                let now = monotonicMillis()
+                resolutionCache = resolutionCache.filter { $0.value.expiresAtMs > now }
+            }
         }
     }
 }

@@ -379,33 +379,44 @@ public func decodeLocalLyricText(_ raw: Data) -> LocalLyricText {
 }
 
 /// Discovers sidecar lyric files next to a local audio file URL, prioritized: `.qrc`, `.yrc`, `.ttml`, `.lrc`, `.txt`.
+/// Handles symlinked `/var` vs `/private/var` paths, case-insensitive extensions (`.LRC`, `.TTML`), and GB18030 Chinese sidecars.
 public func loadLocalSidecarLyrics(forAudioURL audioURL: URL) -> LocalLyricText {
     guard audioURL.isFileURL else { return LocalLyricText() }
-    let baseURL = audioURL.deletingPathExtension()
-    let extensions = ["qrc", "yrc", "ttml", "lrc", "txt"]
-    var best = LocalLyricText()
-    for ext in extensions {
-        let candidate = baseURL.appendingPathExtension(ext)
-        guard let data = try? Data(contentsOf: candidate), data.count <= maxLyricBytes else { continue }
-        let decoded: LocalLyricText
-        if ext == "ttml" {
-            if let text = String(data: data, encoding: .utf8), let ttml = parseAmllTtml(text) {
-                decoded = LocalLyricText(lines: ttml.lines)
-            } else {
-                decoded = LocalLyricText()
-            }
-        } else {
-            let d = decodeLocalLyricText(data)
-            if (ext == "qrc" || ext == "yrc") && !d.lines.hasWordTiming {
-                decoded = LocalLyricText()
-            } else {
-                decoded = d
-            }
-        }
+    var best = LocalSidecarLyricsReader.loadSidecarLyrics(for: audioURL)
+    if best.lines.hasWordTiming { return best }
+
+    let resolvedAudioURL = audioURL.resolvingSymlinksInPath()
+    let directory = resolvedAudioURL.deletingLastPathComponent()
+    let stem = resolvedAudioURL.deletingPathExtension().lastPathComponent
+    guard !stem.isEmpty,
+          let contents = try? FileManager.default.contentsOfDirectory(
+              at: directory,
+              includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+              options: [.skipsHiddenFiles]
+          ) else {
+        return best
+    }
+
+    let expectedTtml = "\(stem).ttml"
+    let ttmlMatches = contents.prefix(10_000).filter { url in
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        return !isDir && url.lastPathComponent.caseInsensitiveCompare(expectedTtml) == .orderedSame
+    }
+    let chosenTtml: URL? = {
+        let exact = ttmlMatches.filter { $0.lastPathComponent == expectedTtml }
+        if exact.count == 1 { return exact.first }
+        return ttmlMatches.count == 1 ? ttmlMatches.first : nil
+    }()
+
+    if let ttmlURL = chosenTtml,
+       let data = try? Data(contentsOf: ttmlURL),
+       data.count <= maxLyricBytes,
+       let text = String(data: data, encoding: .utf8),
+       let ttml = parseAmllTtml(text) {
+        let decoded = LocalLyricText(lines: ttml.lines)
         if decoded.quality > best.quality {
             best = decoded
         }
-        if best.lines.hasWordTiming { break }
     }
     return best
 }

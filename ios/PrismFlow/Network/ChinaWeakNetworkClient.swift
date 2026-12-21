@@ -80,6 +80,7 @@ public struct NetworkTimeoutBudget: Sendable, Equatable {
     public static let metadataImage = NetworkTimeoutBudget(connectMillis: 3_000, readMillis: 5_000, totalMillis: 8_000)
     public static let artistPortrait = NetworkTimeoutBudget(connectMillis: 3_000, readMillis: 5_000, totalMillis: 8_000)
     public static let lyrics = NetworkTimeoutBudget(connectMillis: 4_000, readMillis: 5_000, totalMillis: 8_000)
+    public static let overseasLyrics = NetworkTimeoutBudget(connectMillis: 1_500, readMillis: 3_000, totalMillis: 4_500)
     public static let publicHome = NetworkTimeoutBudget(connectMillis: 9_000, readMillis: 12_000, totalMillis: 20_000)
     public static let hitsSchedule = NetworkTimeoutBudget(connectMillis: 8_500, readMillis: 11_000, totalMillis: 18_000)
     public static let publicSearch = NetworkTimeoutBudget(connectMillis: 1_000, readMillis: 1_400, totalMillis: 2_000)
@@ -95,9 +96,11 @@ public func isSlowOverseasHost(_ host: String) -> Bool {
     let lower = host.lowercased()
     return lower == "api.deezer.com" ||
         lower == "api.audius.co" ||
+        lower == "api.amll.dev" ||
+        lower == "lrclib.net" ||
         lower == "musicbrainz.org" ||
-        lower == "www.theaudiodb.com" ||
         lower == "theaudiodb.com" ||
+        lower.hasSuffix(".theaudiodb.com") ||
         lower == "coverartarchive.org" ||
         lower.hasSuffix(".dzcdn.net")
 }

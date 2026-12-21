@@ -278,7 +278,7 @@ public struct FullPlayView: View {
         ) {
             if let idx = queueActionIndex, appState.playbackState.queue.indices.contains(idx) {
                 Button(PrismL10n.tr("播放", "Play")) {
-                    appState.playbackEngine.playQueueIndex(idx)
+                    appState.playQueueIndex(idx)
                 }
                 if idx > 0 {
                     Button(PrismL10n.tr("上移", "Move up")) {
@@ -601,13 +601,13 @@ public struct FullPlayView: View {
                         if animate {
                             withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
                                 coverProgress = 1.0
+                            }
+                            withAnimation(.spring(response: 0.40, dampingFraction: 0.86).delay(0.035)) {
+                                titleProgress = 1.0
                             } completion: {
                                 guard trackAnimToken == token else { return }
                                 outgoingSeed = nil
                                 outgoingImage = nil
-                            }
-                            withAnimation(.spring(response: 0.40, dampingFraction: 0.86).delay(0.035)) {
-                                titleProgress = 1.0
                             }
                         } else {
                             withAnimation(.easeInOut(duration: 0.18)) {
@@ -821,9 +821,9 @@ public struct FullPlayView: View {
                                 } label: {
                                     HStack(spacing: 12) {
                                         ArtworkImageView(
-                                            uri: track.artworkUri,
+                                            uri: appState.resolvedOnlineCovers[track.id] ?? track.artworkUri,
                                             cornerRadius: 8,
-                                            variantSeed: track.title,
+                                            variantSeed: track.id,
                                             revision: appState.artworkRevision,
                                             targetPixelSize: 256,
                                             onlineAllowed: appState.settings.onlineMaterialsEnabled
@@ -874,9 +874,9 @@ public struct FullPlayView: View {
             if let current = appState.playbackState.currentTrack {
                 HStack(spacing: 10) {
                     ArtworkImageView(
-                        uri: current.artworkUri,
+                        uri: appState.resolvedOnlineCovers[current.id] ?? current.artworkUri,
                         cornerRadius: 8,
-                        variantSeed: current.title,
+                        variantSeed: current.id,
                         revision: appState.artworkRevision,
                         targetPixelSize: 256,
                         onlineAllowed: appState.settings.onlineMaterialsEnabled

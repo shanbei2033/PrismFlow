@@ -56,23 +56,25 @@ public func parseHitsSchedule(raw: String) throws -> HitsSchedule {
             let p = jsonString(item["audio_provider"])
             return p.isEmpty ? "HITS" : p
         }()
-        let explicitURL = isValidHTTPSURL(jsonString(item["audio_url"]))?.absoluteString
-        let providerTrackId = jsonString(item["provider_track_id"])
+        let explicitURL = normalizeAudioStreamURL(jsonString(item["audio_url"]))
+        let providerTrackId = jsonStringOrNumber(item["provider_track_id"])
         let validAudiusId = providerTrackId.range(of: #"^[A-Za-z0-9_-]{1,64}$"#, options: .regularExpression) != nil
             ? providerTrackId : nil
+        let normalizedProvider = normalizeOnlineProvider(provider)
         let audioURL: String?
         if let explicitURL {
             audioURL = explicitURL
-        } else if provider.caseInsensitiveCompare("audius") == .orderedSame, let aid = validAudiusId {
+        } else if normalizedProvider == "audius", let aid = validAudiusId {
             audioURL = "https://api.audius.co/v1/tracks/\(aid)/stream"
-        } else if !providerTrackId.isEmpty {
+        } else if !providerTrackId.isEmpty && normalizedProvider != "online" {
             // Virtual descriptor resolved on-demand via OnlinePlaybackResolver so HITS tracks stay playable!
-            audioURL = "online://\(normalizeOnlineProvider(provider))/\(providerTrackId)"
+            audioURL = "online://\(normalizedProvider)/\(urlEncodeQueryComponent(providerTrackId))"
         } else {
-            audioURL = nil
+            // Editorial virtual descriptor resolved cross-platform by (title, artist) so HITS never dead-ends!
+            audioURL = "online://editorial/\(urlEncodeQueryComponent(id))"
         }
 
-        let coverURL = isValidHTTPSURL(jsonString(item["cover_url"]))?.absoluteString
+        let coverURL = normalizeOnlineMediaURL(jsonString(item["cover_url"]))
         return HitsProgram(
             id: id,
             title: title,
@@ -93,6 +95,7 @@ public func parseHitsSchedule(raw: String) throws -> HitsSchedule {
 public func utcDateString(for date: Date) -> String {
     let formatter = DateFormatter()
     formatter.calendar = Calendar(identifier: .gregorian)
+    formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.timeZone = TimeZone(secondsFromGMT: 0)
     formatter.dateFormat = "yyyy-MM-dd"
     return formatter.string(from: date)

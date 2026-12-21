@@ -57,12 +57,13 @@ public struct LibraryView: View {
     @State private var sortOrder: TrackSortOrder = .titleAscending
     @State private var showFolderPicker = false
     @State private var showFilesPicker = false
+    @State private var displayedTracks: [CatalogTrack] = []
 
     public init(onOpenSettings: @escaping () -> Void) {
         self.onOpenSettings = onOpenSettings
     }
 
-    private var filteredTracks: [CatalogTrack] {
+    private func rebuildDisplayedTracks() {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let base: [CatalogTrack]
         if trimmed.isEmpty {
@@ -72,20 +73,20 @@ public struct LibraryView: View {
         }
         switch sortOrder {
         case .titleAscending:
-            return base.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+            displayedTracks = base.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .artistAscending:
-            return base.sorted { $0.artist.localizedCaseInsensitiveCompare($1.artist) == .orderedAscending }
+            displayedTracks = base.sorted { $0.artist.localizedCaseInsensitiveCompare($1.artist) == .orderedAscending }
         case .albumAscending:
-            return base.sorted { $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending }
+            displayedTracks = base.sorted { $0.album.localizedCaseInsensitiveCompare($1.album) == .orderedAscending }
         case .durationDescending:
-            return base.sorted { $0.durationMs > $1.durationMs }
+            displayedTracks = base.sorted { $0.durationMs > $1.durationMs }
         case .recentlyAdded:
-            return base.sorted { ($0.modifiedAtMs ?? 0) > ($1.modifiedAtMs ?? 0) }
+            displayedTracks = base.sorted { ($0.modifiedAtMs ?? 0) > ($1.modifiedAtMs ?? 0) }
         }
     }
 
     public var body: some View {
-        let tracks = filteredTracks
+        let tracks = displayedTracks
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 PrismPageHeader(
@@ -274,6 +275,18 @@ public struct LibraryView: View {
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
         .background(colors.background)
+        .onAppear {
+            rebuildDisplayedTracks()
+        }
+        .onChange(of: appState.snapshot.tracks) { _, _ in
+            rebuildDisplayedTracks()
+        }
+        .onChange(of: query) { _, _ in
+            rebuildDisplayedTracks()
+        }
+        .onChange(of: sortOrder) { _, _ in
+            rebuildDisplayedTracks()
+        }
         .sheet(isPresented: $showFolderPicker) {
             DocumentPickerView(contentTypes: [.folder], allowsMultipleSelection: false) { urls in
                 Task { await appState.importURLs(urls) }

@@ -20,7 +20,7 @@ public struct GDStudioTrack: Equatable, Hashable, Sendable {
             album: album,
             durationMs: 0,
             artworkUri: coverUrl,
-            playbackUri: "online://\(provider)/\(id)",
+            playbackUri: "online://\(normalizeOnlineProvider(provider))/\(urlEncodeQueryComponent(id))",
             provider: provider,
             providerTrackId: id,
             isLocal: false,

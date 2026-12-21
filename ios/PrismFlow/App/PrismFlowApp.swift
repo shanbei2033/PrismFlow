@@ -260,7 +260,6 @@ public struct PrismRootShellView: View {
     @State private var fullPlayControlsOpacity: Double = 0
     @State private var hasStartedHeroFlight: Bool = false
     @State private var flightToken: Int = 0
-    @State private var flightCompletionTask: Task<Void, Never>?
 
     public init() {}
 
@@ -344,30 +343,57 @@ public struct PrismRootShellView: View {
                 }
 
                 // Floating Functional Layer: Liquid Glass Dock + Draggable Sliding 5-Tab Bar
-                // Kept outside a shared outer GlassEffectContainer so PrismFloatingTabBar's crisp foreground
-                // tab buttons render strictly ABOVE iOS 26's Liquid Glass compositing layer (zero white fog!).
-                VStack(spacing: PrismMetrics.chromeGap) {
-                    LiquidGlassDock(
-                        track: appState.playbackState.currentTrack,
-                        isPlaying: appState.playbackState.isPlaying,
-                        isLiveRadio: appState.radioState.active,
-                        canSkipNext: appState.playbackState.canSkipNext,
-                        artworkRevision: appState.artworkRevision,
-                        onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                        hideArtwork: flightPhase != .closed,
-                        onOpenFullPlay: { openFullPlay(in: rootProxy) },
-                        onTogglePlay: { appState.togglePlayPause() },
-                        onNext: { appState.nextTrack() }
-                    )
+                // Sits closely above the Home Indicator (~17pt on Face ID iPhones, 10pt on non-Face ID)
+                // with a subtle bottom fade so scrolled content never pokes awkwardly beneath the Tab Bar!
+                let chromeBottomPadding: CGFloat = rootProxy.safeAreaInsets.bottom >= 20
+                    ? PrismMetrics.chromeBottomMarginFaceID
+                    : PrismMetrics.chromeBottomMarginCompact
 
-                    PrismFloatingTabBar(selectedPage: activeTab) { page in
-                        selectTopTab(page)
+                // Vertically-greedy wrapper with `.ignoresSafeArea(.container, edges: .bottom)` so the
+                // container genuinely expands into the 34pt bottom safe area (anchoring the Tab Bar at
+                // 17pt from physical screen bottom — 4pt above the Home Indicator — while Spacer passes
+                // all upper touches cleanly through to the 5 tabs!).
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+
+                    VStack(spacing: PrismMetrics.chromeGap) {
+                        LiquidGlassDock(
+                            track: appState.playbackState.currentTrack,
+                            resolvedArtworkUri: appState.resolvedArtworkURI(for: appState.playbackState.currentTrack),
+                            isPlaying: appState.playbackState.isPlaying,
+                            isLiveRadio: appState.radioState.active,
+                            canSkipNext: appState.playbackState.canSkipNext,
+                            artworkRevision: appState.artworkRevision,
+                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            hideArtwork: flightPhase != .closed,
+                            onOpenFullPlay: { openFullPlay(in: rootProxy) },
+                            onTogglePlay: { appState.togglePlayPause() },
+                            onNext: { appState.nextTrack() }
+                        )
+
+                        PrismFloatingTabBar(selectedPage: activeTab) { page in
+                            selectTopTab(page)
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, chromeBottomPadding)
+                    .background(alignment: .bottom) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: colors.background.opacity(0.0), location: 0.0),
+                                .init(color: colors.background.opacity(0.82), location: 0.58),
+                                .init(color: colors.background, location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        .frame(height: chromeBottomPadding + 36)
+                        .allowsHitTesting(false)
+                    }
+                    .opacity(max(0.0, min(1.0, 1.0 - fullPlayChromeOpacity)))
+                    .allowsHitTesting(flightPhase == .closed)
                 }
-                .padding(.horizontal, 16)
-                .padding(.bottom, PrismMetrics.chromeBottomMargin)
-                .opacity(max(0.0, min(1.0, 1.0 - fullPlayChromeOpacity)))
-                .allowsHitTesting(flightPhase == .closed)
+                .ignoresSafeArea(.container, edges: .bottom)
 
                 // Full Play Overlay: shares exact PrismRootSpace safe-area origin (only backdrop ignores safe area)
                 // Defers TabView/Queue/Lyrics mounting during `.opening` zoom flight for zero-lag 120Hz entry!
@@ -397,7 +423,7 @@ public struct PrismRootShellView: View {
                                 .clipped()
                         } else {
                             ArtworkImageView(
-                                uri: track.artworkUri,
+                                uri: appState.resolvedArtworkURI(for: track),
                                 cornerRadius: heroCornerRadius,
                                 variantSeed: track.id,
                                 revision: appState.artworkRevision,
@@ -423,7 +449,14 @@ public struct PrismRootShellView: View {
             .onPreferenceChange(PrismDockCoverFrameKey.self) { globalFrame in
                 if globalFrame.width > 10 && globalFrame.height > 10 {
                     let rootOrigin = rootProxy.frame(in: .global).origin
-                    dockCoverFrame = globalFrame.offsetBy(dx: -rootOrigin.x, dy: -rootOrigin.y)
+                    let localFrame = globalFrame.offsetBy(dx: -rootOrigin.x, dy: -rootOrigin.y)
+                    let changed = abs(localFrame.minX - dockCoverFrame.minX) > 0.5
+                        || abs(localFrame.minY - dockCoverFrame.minY) > 0.5
+                        || abs(localFrame.width - dockCoverFrame.width) > 0.5
+                        || abs(localFrame.height - dockCoverFrame.height) > 0.5
+                    if changed {
+                        dockCoverFrame = localFrame
+                    }
                 }
             }
             .onPreferenceChange(PrismFullPlayCoverFrameKey.self) { globalFrame in
@@ -492,17 +525,19 @@ public struct PrismRootShellView: View {
             .animation(animate ? .easeInOut(duration: 0.22) : nil, value: appState.notice)
         }
         .sheet(item: $appState.activeSheet) { sheet in
+            let sheetColors: PrismPaletteColors = appState.isFullPlayPresented ? .dark : colors
+            let sheetScheme: ColorScheme = sheetColors.isDark ? .dark : .light
             PrismSheetRouterView(sheet: sheet)
                 .environmentObject(appState)
                 .environmentObject(appState.progressState)
-                .environment(\.prismColors, colors)
+                .environment(\.prismColors, sheetColors)
+                .environment(\.colorScheme, sheetScheme)
                 .environment(\.prismLiquidGlassEnabled, appState.settings.liquidGlassEnabled)
                 .environment(\.prismAnimationsEnabled, !appState.settings.reduceAnimations)
         }
         .onChange(of: appState.playbackState.currentTrack == nil) { _, isNil in
             if isNil && flightPhase != .closed {
                 flightToken &+= 1
-                flightCompletionTask?.cancel()
                 hasStartedHeroFlight = false
                 flightPhase = .closed
                 fullPlayChromeOpacity = 0
@@ -762,7 +797,6 @@ public struct PrismRootShellView: View {
             return
         }
 
-        flightCompletionTask?.cancel()
         flightToken &+= 1
         let token = flightToken
         appState.activeSheet = nil
@@ -807,7 +841,6 @@ public struct PrismRootShellView: View {
     private func dismissFullPlay(pullOffsetY: CGFloat, activePage: Int, in rootProxy: GeometryProxy) {
         guard flightPhase == .open || flightPhase == .opening else { return }
         let wasOpeningInFlight = (flightPhase == .opening && hasStartedHeroFlight && heroCoverRect.width > 10)
-        flightCompletionTask?.cancel()
         flightToken &+= 1
         let token = flightToken
 

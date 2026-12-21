@@ -5,7 +5,7 @@ import Foundation
 public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendable {
     public static let maxRecentTracks: Int = 100
 
-    private struct PersistedState: Codable {
+    private struct PersistedState: Codable, Sendable {
         var version: Int = 3
         var favoriteIds: Set<String> = []
         var favoriteOrder: [String] = []
@@ -35,6 +35,7 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
     private let storageDirectory: URL
     private let fileURL: URL
     private let lock = NSLock()
+    private let writeQueue = DispatchQueue(label: "io.prismflow.collections.write", qos: .utility)
     private var state: PersistedState
 
     public var favoriteIds: Set<String> {
@@ -399,14 +400,15 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
 
     public func recordRecent(_ track: CatalogTrack) {
         lock.lock()
-        defer { lock.unlock() }
         let safe = Self.sanitizedSnapshot(from: track)
         state.recents.removeAll { $0.id == safe.id }
         state.recents.insert(safe, at: 0)
         if state.recents.count > Self.maxRecentTracks {
             state.recents = Array(state.recents.prefix(Self.maxRecentTracks))
         }
-        saveLocked()
+        // Enqueue onto serial writeQueue BEFORE unlocking so FIFO order vs saveLocked() is strictly preserved.
+        writeSnapshotAsync(state)
+        lock.unlock()
     }
 
     // MARK: - Internal Helpers
@@ -532,7 +534,19 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
     }
 
     private func saveLocked() {
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        let snapshot = state
+        let targetURL = fileURL
+        writeQueue.sync {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: targetURL, options: .atomic)
+        }
+    }
+
+    private func writeSnapshotAsync(_ snapshot: PersistedState) {
+        let targetURL = fileURL
+        writeQueue.async {
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            try? data.write(to: targetURL, options: .atomic)
+        }
     }
 }

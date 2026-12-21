@@ -233,6 +233,9 @@ public actor AmllOnlineLyrics {
 
     private func readData(route: String, arguments: [(String, String)]) async throws -> [String: Any]? {
         try Task.checkCancellation()
+        if await client.circuitBreaker.isDegraded(host: amllHost) {
+            throw AmllFault(.timeout)
+        }
         let now = monotonicMillis()
         if let blockedUntilMs, now < blockedUntilMs { throw AmllFault(.throttled) }
         if let nextRequestMs, now < nextRequestMs {
@@ -247,7 +250,7 @@ public actor AmllOnlineLyrics {
         let response = try await client.get(
             url: url,
             headers: ["Accept": "application/json"],
-            timeout: .lyrics,
+            timeout: .overseasLyrics,
             maxBytes: 512 * 1024,
             maxRetries: 0
         )

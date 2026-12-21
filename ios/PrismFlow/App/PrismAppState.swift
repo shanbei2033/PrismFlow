@@ -146,10 +146,14 @@ public final class PrismAppState: ObservableObject {
     // MARK: Local Library & Collections
 
     @Published public var snapshot: CatalogSnapshot = CatalogSnapshot() {
-        didSet { rebuildDerivedGroups() }
+        didSet {
+            rebuildDerivedGroups()
+            rebuildCachedCollections()
+        }
     }
     @Published public private(set) var artistGroups: [ArtistGroup] = []
     @Published public private(set) var albumGroups: [AlbumGroup] = []
+    @Published public private(set) var favoriteTracks: [CatalogTrack] = []
     @Published public var sources: [CatalogSource] = []
     @Published public var playlists: [SavedPlaylist] = []
     @Published public var favoriteIdsVersion: Int = 0
@@ -168,14 +172,22 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: Home Discovery & Online Search
 
-    @Published public var homeFeed: PublicHomeFeed?
-    @Published public var dailyAlbum: DailyAlbumEdition?
+    @Published public var homeFeed: PublicHomeFeed? {
+        didSet { rebuildCachedCollections() }
+    }
+    @Published public private(set) var homeChannels: [PublicHomeSection] = []
+    @Published public private(set) var homeExplore: [PublicHomeSection] = []
+    @Published public var dailyAlbum: DailyAlbumEdition? {
+        didSet { rebuildCachedCollections() }
+    }
     @Published public var recommendations: [CatalogTrack] = []
     @Published public var recommendationsFromLibrary: Bool = false
     @Published public var homeLoading: Bool = false
     @Published public var homeMessage: String?
 
-    @Published public var onlineSearchResults: [CatalogTrack] = []
+    @Published public var onlineSearchResults: [CatalogTrack] = [] {
+        didSet { rebuildCachedCollections() }
+    }
     @Published public var isSearchingOnline: Bool = false
     @Published public var resolvingTrackId: String?
 
@@ -213,6 +225,12 @@ public final class PrismAppState: ObservableObject {
     private var coverFallbackInFlight = Set<String>()
     private var lastLyricsTrackId: String?
     private var lastArtworkKey: String?
+    private var lastPrefetchKey: String = ""
+    private var cachedOnlineTracksPool: [CatalogTrack] = []
+    private var cachedPlaylistEntries: [String: [ResolvedPlaylistEntry]] = [:]
+    private var cachedPlaylistCollages: [String: [String?]] = [:]
+    private var recommendationBatch: Int = 0
+    private var previousRecommendationIds: Set<String> = []
     private var pendingTransitionDirection: TrackTransitionDirection?
     private var eqPersistTask: Task<Void, Never>?
     private var noticeDismissTask: Task<Void, Never>?
@@ -280,8 +298,66 @@ public final class PrismAppState: ObservableObject {
         self.availableOutputs = playbackEngine.availableOutputs
         self.cacheUsageText = ""
 
+        rebuildCachedCollections()
+        bindOnlineStreamResolver()
         bindPublishers()
         bindEnrichmentQueue()
+    }
+
+    /// Wires on-demand virtual `online://` stream resolution directly into `PlaybackEngine` so
+    /// every track in "为你推荐", Trends, Daily Album, Channels, Genres, Playlists, and Search
+    /// stays in the full Up Next queue and resolves cleanly on tap, Next, Previous, Shuffle, or auto-advance.
+    private func bindOnlineStreamResolver() {
+        self.playbackEngine.onlineStreamResolver = { [weak self] playbackTrack in
+            let snapshotContext: (
+                enabled: Bool,
+                quality: OnlineQualityPreference,
+                resolver: OnlinePlaybackResolverProtocol,
+                localMatch: CatalogTrack?
+            )? = await MainActor.run { [weak self] in
+                guard let self else { return nil }
+                return (
+                    self.settings.onlineMaterialsEnabled,
+                    self.settings.onlineQuality,
+                    self.playbackResolver,
+                    self.findMatchingLocalTrack(for: playbackTrack.toCatalogTrack())
+                )
+            }
+            guard let snapshotContext else { return nil }
+
+            if !snapshotContext.enabled {
+                if let local = snapshotContext.localMatch,
+                   let localUri = local.playbackUri,
+                   Self.isDirectlyPlayableURI(localUri) {
+                    return OnlinePlaybackResolution(
+                        playbackUrl: localUri,
+                        provider: "local",
+                        headers: [:],
+                        coverUrl: local.artworkUri,
+                        durationMs: local.durationMs > 0 ? local.durationMs : nil
+                    )
+                }
+                return nil
+            }
+
+            let catalogTrack = playbackTrack.toCatalogTrack()
+            if let resolution = await snapshotContext.resolver.resolve(track: catalogTrack, quality: snapshotContext.quality) {
+                return resolution
+            }
+
+            if let local = snapshotContext.localMatch,
+               let localUri = local.playbackUri,
+               Self.isDirectlyPlayableURI(localUri) {
+                return OnlinePlaybackResolution(
+                    playbackUrl: localUri,
+                    provider: "local",
+                    headers: [:],
+                    coverUrl: local.artworkUri,
+                    durationMs: local.durationMs > 0 ? local.durationMs : nil
+                )
+            }
+            return nil
+        }
     }
 
     private func bindEnrichmentQueue() {
@@ -375,9 +451,20 @@ public final class PrismAppState: ObservableObject {
                 let previousArtUri = self.playbackState.currentTrack?.artworkUri
                 let previousIndex = self.playbackState.currentIndex
                 self.playbackState = updated
-                self.availableOutputs = self.playbackEngine.availableOutputs
 
                 let current = updated.currentTrack
+                let nextResolvingId: String? = (updated.isBuffering && current?.isVirtualOnlineURI == true) ? current?.id : nil
+                if self.resolvingTrackId != nextResolvingId {
+                    self.resolvingTrackId = nextResolvingId
+                }
+
+                if current?.id != previousTrackId || self.availableOutputs.isEmpty {
+                    let outputs = self.playbackEngine.availableOutputs
+                    if self.availableOutputs != outputs {
+                        self.availableOutputs = outputs
+                    }
+                }
+
                 if current?.id != previousTrackId {
                     if let explicit = self.pendingTransitionDirection {
                         self.lastTrackTransitionDirection = explicit
@@ -388,10 +475,14 @@ public final class PrismAppState: ObservableObject {
                         self.lastTrackTransitionDirection = .neutral
                     }
                     self.trackTransitionSerial &+= 1
+                } else if self.pendingTransitionDirection != nil {
+                    self.pendingTransitionDirection = nil
                 }
+
                 if current?.id != previousTrackId || current?.artworkUri != previousArtUri {
                     self.refreshFullPlayArtwork(for: current)
                 }
+
                 if current?.id != previousTrackId {
                     if let current {
                         self.collectionsStore.recordRecent(current.toCatalogTrack())
@@ -399,40 +490,13 @@ public final class PrismAppState: ObservableObject {
                         self.enrichmentQueue.prioritize(currentId: current.id, visibleIds: self.visibleLibraryIds)
                     }
                     self.loadLyricsForCurrentTrack(forceOnline: false)
-                    let nextIndex = updated.currentIndex + 1
-                    let prevIndex = updated.currentIndex - 1
-                    var adjacentArtworkUris: [String] = []
-                    if nextIndex >= 0 && nextIndex < updated.queue.count {
-                        let nextItem = updated.queue[nextIndex]
-                        if let art = nextItem.artworkUri, !art.isEmpty {
-                            adjacentArtworkUris.append(art)
-                        }
-                        let nextTrack = nextItem.toCatalogTrack()
-                        if !nextTrack.isLocal {
-                            self.prefetchOnlineTracks([nextTrack])
-                        }
-                    }
-                    if prevIndex >= 0 && prevIndex < updated.queue.count {
-                        if let art = updated.queue[prevIndex].artworkUri, !art.isEmpty {
-                            adjacentArtworkUris.append(art)
-                        }
-                    }
-                    if !adjacentArtworkUris.isEmpty {
-                        let urisToPreload = adjacentArtworkUris
-                        let rev = self.artworkRevision
-                        let onlineAllowed = self.settings.onlineMaterialsEnabled
-                        Task.detached(priority: .utility) {
-                            for uri in urisToPreload {
-                                _ = await PrismArtworkLoader.shared.loadImage(
-                                    uri: uri,
-                                    targetPixelSize: 1024,
-                                    revision: rev,
-                                    onlineAllowed: onlineAllowed,
-                                    timeoutSeconds: 3.0
-                                )
-                            }
-                        }
-                    }
+                }
+
+                let nextUpcomingId = self.playbackEngine.upcomingTracks(limit: 1).first?.id ?? ""
+                let prefetchKey = "\(updated.currentIndex)|\(updated.queue.count)|\(updated.queue.first?.id ?? "")|\(nextUpcomingId)|\(updated.repeatMode.rawValue)|\(updated.shuffleEnabled)"
+                if current?.id != previousTrackId || prefetchKey != self.lastPrefetchKey {
+                    self.lastPrefetchKey = prefetchKey
+                    self.prefetchUpcomingOnlineTracks(in: updated)
                 }
                 if let current, updated.durationMs > 0 {
                     self.enrichmentQueue.notifyDurationDiscovered(trackId: current.id, durationMs: updated.durationMs)
@@ -493,14 +557,39 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: - Computed Collections (1:1 Parity with Android)
 
-    public var favoriteTracks: [CatalogTrack] {
-        _ = favoriteIdsVersion
-        return collectionsStore.resolvedFavoriteTracks(library: snapshot.tracks, online: onlineTracksPool)
-    }
-
     public func isFavorite(_ trackId: String) -> Bool {
         _ = favoriteIdsVersion
         return collectionsStore.isFavorite(trackId)
+    }
+
+    private func rebuildCachedCollections() {
+        var pool = onlineSearchResults
+        if let trending = homeFeed?.trending?.tracks { pool.append(contentsOf: trending) }
+        if let channels = homeFeed?.channels {
+            for s in channels { pool.append(contentsOf: s.tracks) }
+        }
+        if let explore = homeFeed?.explore {
+            for s in explore { pool.append(contentsOf: s.tracks) }
+        }
+        if let daily = dailyAlbum?.tracks { pool.append(contentsOf: daily) }
+        cachedOnlineTracksPool = pool
+
+        let localTracks = snapshot.tracks
+        let nextFavorites = collectionsStore.resolvedFavoriteTracks(library: localTracks, online: pool)
+        if favoriteTracks != nextFavorites {
+            favoriteTracks = nextFavorites
+        }
+
+        var entriesMap: [String: [ResolvedPlaylistEntry]] = [:]
+        var collagesMap: [String: [String?]] = [:]
+        entriesMap.reserveCapacity(playlists.count)
+        collagesMap.reserveCapacity(playlists.count)
+        for playlist in playlists {
+            entriesMap[playlist.id] = collectionsStore.resolveEntries(for: playlist, local: localTracks, online: pool)
+            collagesMap[playlist.id] = collectionsStore.resolveCollageArtwork(for: playlist, local: localTracks, online: pool)
+        }
+        cachedPlaylistEntries = entriesMap
+        cachedPlaylistCollages = collagesMap
     }
 
     private func rebuildDerivedGroups() {
@@ -712,7 +801,7 @@ public final class PrismAppState: ObservableObject {
         showNotice(PrismL10n.tr("已从曲库移除", "Removed from library"))
     }
 
-    // MARK: - Playback & Online Stream Resolution (NO "仅曲目信息" Dead Ends!)
+    // MARK: - Playback & Online Stream Resolution (Full Virtual online:// Up Next Queues!)
 
     private static func isDirectlyPlayableURI(_ uri: String?) -> Bool {
         guard let raw = uri?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
@@ -723,95 +812,145 @@ public final class PrismAppState: ObservableObject {
         return lower.hasPrefix("file://") || lower.hasPrefix("https://") || lower.hasPrefix("http://") || raw.hasPrefix("/")
     }
 
-    public func playTrack(_ track: CatalogTrack, inContext context: [CatalogTrack] = []) {
-        if Self.isDirectlyPlayableURI(track.playbackUri), let playable = PlaybackTrack(catalogTrack: track) {
-            let queueTracks: [PlaybackTrack]
-            let startIdx: Int
-            if !context.isEmpty {
-                let playableContext = context
-                    .filter { Self.isDirectlyPlayableURI($0.playbackUri) }
-                    .compactMap { PlaybackTrack(catalogTrack: $0) }
-                if let idx = playableContext.firstIndex(where: { $0.id == playable.id }) {
-                    queueTracks = playableContext
-                    startIdx = idx
-                } else {
-                    queueTracks = [playable]
-                    startIdx = 0
-                }
-            } else {
-                queueTracks = [playable]
-                startIdx = 0
+    /// Converts a `CatalogTrack` into a queue-ready `PlaybackTrack`, applying any warmed online cover
+    /// and synthesizing a virtual `online://` URI for unresolved online tracks so sibling queues stay 100% intact.
+    private func makeQueuePlaybackTrack(
+        for track: CatalogTrack,
+        allowOnlineVirtual: Bool = true
+    ) -> PlaybackTrack? {
+        var enriched = track
+        if let resolvedCover = resolvedOnlineCover(for: track), !resolvedCover.isEmpty {
+            enriched.artworkUri = resolvedCover
+        }
+        if !allowOnlineVirtual && !Self.isDirectlyPlayableURI(enriched.playbackUri) {
+            if let localMatch = findMatchingLocalTrack(for: enriched) {
+                return PlaybackTrack(catalogTrack: localMatch, allowVirtualOnline: false)
             }
+            return nil
+        }
+        return PlaybackTrack(catalogTrack: enriched, allowVirtualOnline: allowOnlineVirtual)
+    }
+
+    /// Prefetches the next 2 upcoming online tracks (honoring `shuffleOrder` & `.repeatAll` via
+    /// `playbackEngine.upcomingTracks(limit: 2)`) and preloads adjacent 1024px artwork so
+    /// Next/Previous/Shuffle/auto-advance start near-instantaneously.
+    private func prefetchUpcomingOnlineTracks(in state: PlaybackState) {
+        let count = state.queue.count
+        guard count > 0, state.currentIndex >= 0, state.currentIndex < count else { return }
+
+        var upcomingItems = playbackEngine.upcomingTracks(limit: 2)
+        if upcomingItems.isEmpty && count > 1 {
+            for offset in 1...min(2, count - 1) {
+                let candidate = state.currentIndex + offset
+                if candidate < count {
+                    upcomingItems.append(state.queue[candidate])
+                } else if state.repeatMode == .all {
+                    let wrapped = candidate % count
+                    if wrapped != state.currentIndex {
+                        upcomingItems.append(state.queue[wrapped])
+                    }
+                }
+            }
+        }
+
+        var onlineToPrefetch: [CatalogTrack] = []
+        var adjacentArtworkUris: [String] = []
+        for item in upcomingItems {
+            if let art = resolvedOnlineCovers[item.id] ?? item.artworkUri, !art.isEmpty {
+                adjacentArtworkUris.append(art)
+            }
+            if !item.isLocal {
+                onlineToPrefetch.append(item.toCatalogTrack())
+            }
+        }
+
+        let prevIndex = state.currentIndex - 1
+        if prevIndex >= 0 && prevIndex < count {
+            let prevItem = state.queue[prevIndex]
+            if let art = resolvedOnlineCovers[prevItem.id] ?? prevItem.artworkUri, !art.isEmpty {
+                adjacentArtworkUris.append(art)
+            }
+        }
+
+        if !onlineToPrefetch.isEmpty {
+            prefetchOnlineTracks(onlineToPrefetch)
+        }
+        if !adjacentArtworkUris.isEmpty {
+            let urisToPreload = adjacentArtworkUris
+            let rev = artworkRevision
+            let onlineAllowed = settings.onlineMaterialsEnabled
+            Task.detached(priority: .utility) {
+                for uri in urisToPreload {
+                    _ = await PrismArtworkLoader.shared.loadImage(
+                        uri: uri,
+                        targetPixelSize: 1024,
+                        revision: rev,
+                        onlineAllowed: onlineAllowed,
+                        timeoutSeconds: 3.0
+                    )
+                }
+            }
+        }
+    }
+
+    public func playTrack(_ track: CatalogTrack, inContext context: [CatalogTrack] = []) {
+        let onlineAllowed = settings.onlineMaterialsEnabled
+        let targetIsDirect = Self.isDirectlyPlayableURI(track.playbackUri)
+
+        // When online materials are off and the tapped track isn't directly playable,
+        // try substituting a matching local track while preserving all playable siblings in `context`.
+        if !onlineAllowed && !targetIsDirect {
+            guard let localMatch = findMatchingLocalTrack(for: track) else {
+                showNotice(PrismL10n.tr("请先在设置中开启在线资料", "Enable online materials in Settings first"))
+                return
+            }
+            let rawList = context.isEmpty ? [localMatch] : context.map { $0.id == track.id ? localMatch : $0 }
+            let playableQueue = rawList.compactMap { makeQueuePlaybackTrack(for: $0, allowOnlineVirtual: false) }
+            let startIdx = playableQueue.firstIndex(where: { $0.id == localMatch.id }) ?? 0
+            guard !playableQueue.isEmpty else { return }
             stopRadioIfActive()
-            playbackEngine.playQueue(queueTracks, startIndex: startIdx, autoPlay: true)
+            playbackEngine.playQueue(playableQueue, startIndex: startIdx, autoPlay: true)
             return
         }
 
-        // Resolve online track on-demand via OnlinePlaybackResolver (GDStudio / MusicSources / LX JS / Audius).
-        Task { await resolveAndPlayOnlineTrack(track, context: context) }
+        // Preserve EVERY track in `context` (local, pre-resolved online, AND unresolved online as virtual `online://`)
+        // and hand the full queue synchronously to `PlaybackEngine` so rapid taps never race and Up Next is populated immediately!
+        let allowVirtual = onlineAllowed
+        let sourceList = context.isEmpty ? [track] : context
+        var fullQueue: [PlaybackTrack] = []
+        fullQueue.reserveCapacity(sourceList.count)
+        var startIdx: Int?
+
+        for item in sourceList {
+            let candidate = (item.id == track.id) ? track : item
+            if let playable = makeQueuePlaybackTrack(for: candidate, allowOnlineVirtual: allowVirtual) {
+                if candidate.id == track.id && startIdx == nil {
+                    startIdx = fullQueue.count
+                }
+                fullQueue.append(playable)
+            }
+        }
+
+        if startIdx == nil {
+            if let single = makeQueuePlaybackTrack(for: track, allowOnlineVirtual: allowVirtual) {
+                fullQueue.insert(single, at: 0)
+                startIdx = 0
+            }
+        }
+
+        guard !fullQueue.isEmpty, let resolvedStart = startIdx else {
+            diagnosticsStore.record(.mediaUnavailable)
+            showNotice(PrismL10n.tr("暂时未能播放此曲目", "Couldn't play this track"))
+            return
+        }
+
+        stopRadioIfActive()
+        playbackEngine.playQueue(fullQueue, startIndex: resolvedStart, autoPlay: true)
     }
 
     public func playAll(_ tracks: [CatalogTrack]) {
         guard let first = tracks.first else { return }
-        let directPlayable = tracks
-            .filter { Self.isDirectlyPlayableURI($0.playbackUri) }
-            .compactMap { PlaybackTrack(catalogTrack: $0) }
-        if !directPlayable.isEmpty && Self.isDirectlyPlayableURI(first.playbackUri) {
-            stopRadioIfActive()
-            playbackEngine.playQueue(directPlayable, startIndex: 0, autoPlay: true)
-        } else {
-            playTrack(first, inContext: tracks)
-        }
-    }
-
-    private func resolveAndPlayOnlineTrack(_ track: CatalogTrack, context: [CatalogTrack]) async {
-        guard settings.onlineMaterialsEnabled else {
-            if let localMatch = findMatchingLocalTrack(for: track) {
-                playTrack(localMatch)
-            } else {
-                showNotice(PrismL10n.tr("请先在设置中开启在线资料", "Enable online materials in Settings first"))
-            }
-            return
-        }
-
-        resolvingTrackId = track.id
-        defer { if resolvingTrackId == track.id { resolvingTrackId = nil } }
-
-        // 1. Primary resolver: races GDStudio, built-in MusicSources, enabled LX scripts, Audius.
-        if let resolution = await playbackResolver.resolve(track: track, quality: settings.onlineQuality) {
-            var enriched = track
-            enriched.playbackUri = resolution.playbackUrl
-            if (enriched.artworkUri?.isEmpty ?? true), let cover = resolution.coverUrl {
-                enriched.artworkUri = cover
-            }
-            if enriched.durationMs <= 0, let dur = resolution.durationMs {
-                enriched.durationMs = dur
-            }
-            if var playable = PlaybackTrack(catalogTrack: enriched) {
-                playable.headers = resolution.headers
-                stopRadioIfActive()
-                let otherPlayable = context.compactMap { item -> PlaybackTrack? in
-                    if item.id == enriched.id { return playable }
-                    guard Self.isDirectlyPlayableURI(item.playbackUri) else { return nil }
-                    return PlaybackTrack(catalogTrack: item)
-                }
-                if let idx = otherPlayable.firstIndex(where: { $0.id == playable.id }) {
-                    playbackEngine.playQueue(otherPlayable, startIndex: idx, autoPlay: true)
-                } else {
-                    playbackEngine.play(track: playable)
-                }
-                return
-            }
-        }
-
-        // 2. Local library fallback if track already exists locally (avoid re-invoking OnlinePlaybackResolver twice).
-        if let localMatch = findMatchingLocalTrack(for: track) {
-            playTrack(localMatch)
-            return
-        }
-
-        diagnosticsStore.record(.mediaUnavailable)
-        showNotice(PrismL10n.tr("暂时未能解析音源，可在「音源管理」切换或导入音源", "Could not resolve audio stream. Try switching sources in Online Sources."))
+        playTrack(first, inContext: tracks)
     }
 
     private func findMatchingLocalTrack(for remote: CatalogTrack) -> CatalogTrack? {
@@ -834,7 +973,11 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func previousTrack() {
-        pendingTransitionDirection = .backward
+        if playbackEngine.progress.positionMs <= 3_000 && playbackState.canSkipPrevious {
+            pendingTransitionDirection = .backward
+        } else {
+            pendingTransitionDirection = nil
+        }
         playbackEngine.previous()
     }
 
@@ -858,46 +1001,35 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func playNext(_ track: CatalogTrack) {
-        if Self.isDirectlyPlayableURI(track.playbackUri), let playable = PlaybackTrack(catalogTrack: track) {
-            playbackEngine.playNext(playable)
-            showNotice(PrismL10n.tr("已设为下一首播放", "Set to play next"))
-        } else {
-            Task {
-                if let res = await playbackResolver.resolve(track: track, quality: settings.onlineQuality) {
-                    var resolved = track
-                    resolved.playbackUri = res.playbackUrl
-                    if var p = PlaybackTrack(catalogTrack: resolved) {
-                        p.headers = res.headers
-                        playbackEngine.playNext(p)
-                        showNotice(PrismL10n.tr("已设为下一首播放", "Set to play next"))
-                    }
-                }
-            }
+        guard let playable = makeQueuePlaybackTrack(for: track, allowOnlineVirtual: settings.onlineMaterialsEnabled) else {
+            showNotice(PrismL10n.tr("请先在设置中开启在线资料", "Enable online materials in Settings first"))
+            return
         }
+        playbackEngine.playNext(playable)
+        if !track.isLocal {
+            prefetchOnlineTracks([track])
+        }
+        showNotice(PrismL10n.tr("已设为下一首播放", "Set to play next"))
     }
 
     public func addToQueue(_ track: CatalogTrack) {
-        if Self.isDirectlyPlayableURI(track.playbackUri), let playable = PlaybackTrack(catalogTrack: track) {
-            playbackEngine.addToQueue(playable)
-            showNotice(PrismL10n.tr("已添加到播放队列", "Added to queue"))
-        } else {
-            Task {
-                if let res = await playbackResolver.resolve(track: track, quality: settings.onlineQuality) {
-                    var resolved = track
-                    resolved.playbackUri = res.playbackUrl
-                    if var p = PlaybackTrack(catalogTrack: resolved) {
-                        p.headers = res.headers
-                        playbackEngine.addToQueue(p)
-                        showNotice(PrismL10n.tr("已添加到播放队列", "Added to queue"))
-                    }
-                }
-            }
+        guard let playable = makeQueuePlaybackTrack(for: track, allowOnlineVirtual: settings.onlineMaterialsEnabled) else {
+            showNotice(PrismL10n.tr("请先在设置中开启在线资料", "Enable online materials in Settings first"))
+            return
         }
+        playbackEngine.addToQueue(playable)
+        if !track.isLocal {
+            prefetchOnlineTracks([track])
+        }
+        showNotice(PrismL10n.tr("已添加到播放队列", "Added to queue"))
     }
 
     public func retryCurrentPlayback() {
         guard let current = playbackState.currentTrack else { return }
-        playbackEngine.play(track: current)
+        if !current.isLocal {
+            (playbackResolver as? OnlinePlaybackResolver)?.invalidateCache(for: current.uri)
+        }
+        playbackEngine.retryCurrentTrack()
     }
 
     // MARK: - Favorites & Playlists
@@ -960,29 +1092,23 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func resolvedEntries(for playlist: SavedPlaylist) -> [ResolvedPlaylistEntry] {
-        collectionsStore.resolveEntries(for: playlist, local: snapshot.tracks, online: onlineTracksPool)
+        if let cached = cachedPlaylistEntries[playlist.id] {
+            return cached
+        }
+        return collectionsStore.resolveEntries(for: playlist, local: snapshot.tracks, online: cachedOnlineTracksPool)
     }
 
     public func collageArtwork(for playlist: SavedPlaylist) -> [String?] {
-        collectionsStore.resolveCollageArtwork(for: playlist, local: snapshot.tracks, online: onlineTracksPool)
-    }
-
-    private var onlineTracksPool: [CatalogTrack] {
-        var pool = onlineSearchResults
-        if let trending = homeFeed?.trending?.tracks { pool.append(contentsOf: trending) }
-        if let channels = homeFeed?.channels {
-            for s in channels { pool.append(contentsOf: s.tracks) }
+        if let cached = cachedPlaylistCollages[playlist.id] {
+            return cached
         }
-        if let explore = homeFeed?.explore {
-            for s in explore { pool.append(contentsOf: s.tracks) }
-        }
-        if let daily = dailyAlbum?.tracks { pool.append(contentsOf: daily) }
-        return pool
+        return collectionsStore.resolveCollageArtwork(for: playlist, local: snapshot.tracks, online: cachedOnlineTracksPool)
     }
 
     private func syncCollectionsState() {
         playlists = collectionsStore.playlists
         recentTracks = collectionsStore.recentTracks
+        rebuildCachedCollections()
     }
 
     // MARK: - Home Discovery & Online Search
@@ -1039,21 +1165,34 @@ public final class PrismAppState: ObservableObject {
     }
 
     private func rebuildRecommendations(from feed: PublicHomeFeed, shuffle: Bool = false, warmCovers: Bool = false) {
-        let seeds = recentTracks + favoriteTracks + Array(snapshot.tracks.prefix(40))
-        var picks = feed.recommendFrom(seeds: seeds, limit: 20)
-        if !picks.isEmpty {
-            recommendationsFromLibrary = true
+        if shuffle {
+            recommendationBatch &+= 1
+            previousRecommendationIds = Set(recommendations.map(\.id))
+        }
+        let mixed = mixHomeRecommendations(
+            feed: feed,
+            library: snapshot,
+            history: recentTracks,
+            online: settings.onlineMaterialsEnabled,
+            batch: recommendationBatch,
+            previous: shuffle ? previousRecommendationIds : [],
+            limit: 10
+        )
+        if !mixed.tracks.isEmpty {
+            recommendations = mixed.tracks
+            recommendationsFromLibrary = mixed.fromLibrary
         } else {
             recommendationsFromLibrary = false
+            var seen = Set<String>()
             var fallback: [CatalogTrack] = []
-            if let trending = feed.trending?.tracks { fallback.append(contentsOf: trending) }
-            for section in feed.channels + feed.explore {
-                fallback.append(contentsOf: section.tracks.prefix(4))
+            for track in (feed.trending?.tracks ?? []) + (feed.channels + feed.explore).flatMap({ $0.tracks.prefix(4) }) {
+                if seen.insert(track.id).inserted {
+                    fallback.append(track)
+                }
             }
-            picks = fallback
+            if shuffle { fallback.shuffle() }
+            recommendations = Array(fallback.prefix(10))
         }
-        if shuffle { picks.shuffle() }
-        recommendations = Array(picks.prefix(10))
         if warmCovers {
             warmRecommendationCovers()
         }
@@ -1061,14 +1200,16 @@ public final class PrismAppState: ObservableObject {
 
     private func applyHomeFeed(_ feed: PublicHomeFeed) {
         homeFeed = feed
+        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+        let rails = feed.distinctRails(language: lang)
+        homeChannels = rails.channels
+        homeExplore = rails.explore
         rebuildRecommendations(from: feed, shuffle: false, warmCovers: false)
         // Pre-warm persisted RemoteCovers for Trends & Rails immediately so Home renders with zero flash
         var cachedCoverUris: [String] = []
         if let lead = feed.trending?.tracks.prefix(4) {
             cachedCoverUris.append(contentsOf: lead.compactMap { resolvedOnlineCover(for: $0) })
         }
-        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
-        let rails = feed.distinctRails(language: lang)
         for s in rails.channels + rails.explore {
             if let art = s.tracks.first.flatMap({ resolvedOnlineCover(for: $0) }) {
                 cachedCoverUris.append(art)
@@ -1083,7 +1224,7 @@ public final class PrismAppState: ObservableObject {
         if !recommendations.isEmpty {
             prefetchOnlineTracks(Array(recommendations.prefix(3)))
         }
-        warmHomeCovers(for: feed, dailyAlbum: dailyAlbum)
+        warmHomeCovers(for: feed, channels: rails.channels, explore: rails.explore, dailyAlbum: dailyAlbum)
     }
 
     private func warmRecommendationCovers() {
@@ -1118,10 +1259,13 @@ public final class PrismAppState: ObservableObject {
 
     /// Proactively warms China-fast covers for Trends, Daily Album, ALL Channels, ALL Explore Genres,
     /// and Recommendations in bounded background concurrency so Home cards populate with zero swiping.
-    private func warmHomeCovers(for feed: PublicHomeFeed, dailyAlbum: DailyAlbumEdition?) {
+    private func warmHomeCovers(
+        for feed: PublicHomeFeed,
+        channels: [PublicHomeSection],
+        explore: [PublicHomeSection],
+        dailyAlbum: DailyAlbumEdition?
+    ) {
         guard settings.onlineMaterialsEnabled else { return }
-        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
-        let rails = feed.distinctRails(language: lang)
 
         var needsFallback: [(key: String, tracks: [CatalogTrack])] = []
         var seenFallbackKeys = Set<String>()
@@ -1150,10 +1294,10 @@ public final class PrismAppState: ObservableObject {
         if let dailyAlbum {
             inspectSection(dailyAlbum.tracks, explicitCover: dailyAlbum.album.coverUri)
         }
-        for section in rails.channels {
+        for section in channels {
             inspectSection(section.tracks)
         }
-        for section in rails.explore {
+        for section in explore {
             inspectSection(section.tracks)
         }
         for track in recommendations.prefix(10) where !track.isLocal {
@@ -1240,7 +1384,7 @@ public final class PrismAppState: ObservableObject {
                 for await match in group {
                     if Task.isCancelled { group.cancelAll(); return }
                     if let (trackId, resolved) = match {
-                        self?.resolvedOnlineCovers[trackId] = resolved
+                        self?.recordResolvedOnlineCover(resolved, for: trackId)
                     }
                     if idx < needsFallback.count {
                         let candidates = needsFallback[idx].tracks
@@ -1323,6 +1467,24 @@ public final class PrismAppState: ObservableObject {
         return track.artworkUri
     }
 
+    public func resolvedArtworkURI(for track: PlaybackTrack?) -> String? {
+        guard let track else { return nil }
+        if let fallback = resolvedOnlineCovers[track.id], !fallback.isEmpty {
+            return fallback
+        }
+        return track.artworkUri
+    }
+
+    private func recordResolvedOnlineCover(_ resolved: String, for trackId: String) {
+        guard !resolved.isEmpty else { return }
+        if resolvedOnlineCovers[trackId] != resolved {
+            resolvedOnlineCovers[trackId] = resolved
+        }
+        if playbackState.currentTrack?.id == trackId {
+            refreshFullPlayArtwork(for: playbackState.currentTrack)
+        }
+    }
+
     public func requestOnlineCoverFallback(for track: CatalogTrack) {
         guard settings.onlineMaterialsEnabled, !track.isLocal else { return }
         guard resolvedOnlineCovers[track.id] == nil else { return }
@@ -1339,7 +1501,7 @@ public final class PrismAppState: ObservableObject {
                     onlineAllowed: true,
                     timeoutSeconds: 2.2
                 )
-                self.resolvedOnlineCovers[track.id] = resolved
+                self.recordResolvedOnlineCover(resolved, for: track.id)
             }
         }
     }
@@ -1367,7 +1529,7 @@ public final class PrismAppState: ObservableObject {
                         onlineAllowed: true,
                         timeoutSeconds: 2.2
                     )
-                    self.resolvedOnlineCovers[track.id] = resolved
+                    self.recordResolvedOnlineCover(resolved, for: track.id)
                     return
                 }
             }
@@ -1571,14 +1733,24 @@ public final class PrismAppState: ObservableObject {
 
     public func saveManualArtistPortrait(photoData: Data, for artistName: String) {
         let key = Self.artistKey(artistName)
-        do {
-            let storedURI = try ArtistPortraitRepository.shared.replaceFromPhotoData(photoData, for: artistName)
-            artistPortraits[key] = storedURI
-            PrismArtworkLoader.shared.clearMemoryCache()
-            portraitRevision += 1
-            showNotice(PrismL10n.tr("已保存艺人头像", "Artist portrait saved"))
-        } catch {
-            showNotice(PrismL10n.tr("保存头像失败，请重试", "Couldn't save portrait. Please try again."))
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let savedURI: String?
+            do {
+                savedURI = try ArtistPortraitRepository.shared.replaceFromPhotoData(photoData, for: artistName)
+            } catch {
+                savedURI = nil
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if let storedURI = savedURI {
+                    self.artistPortraits[key] = storedURI
+                    PrismArtworkLoader.shared.clearMemoryCache()
+                    self.portraitRevision += 1
+                    self.showNotice(PrismL10n.tr("已保存艺人头像", "Artist portrait saved"))
+                } else {
+                    self.showNotice(PrismL10n.tr("保存头像失败，请重试", "Couldn't save portrait. Please try again."))
+                }
+            }
         }
     }
 
@@ -1603,16 +1775,18 @@ public final class PrismAppState: ObservableObject {
             lastArtworkKey = nil
             return
         }
-        let key = "\(track.id)|\(track.artworkUri ?? "")|\(artworkRevision)"
+        let effectiveArtUri = resolvedArtworkURI(for: track)
+        let key = "\(track.id)|\(effectiveArtUri ?? "")|\(artworkRevision)"
         guard key != lastArtworkKey else { return }
         lastArtworkKey = key
 
-        // Synchronously seed from O(1) NSCache (or clear stale previous-track image immediately!)
-        // so track skips NEVER stamp Song A's cover onto Song B's Live Activity or In-App Island Pill!
+        // Synchronously seed from O(1) NSCache (including 256px row/Dock buckets!) so FullPlay open
+        // and track skips NEVER flash a placeholder while 1024px high-res decodes asynchronously!
         let memHit = PrismArtworkLoader.shared.cachedImageInMemory(
-            uri: track.artworkUri,
+            uri: effectiveArtUri,
             targetPixelSize: 512,
-            revision: artworkRevision
+            revision: artworkRevision,
+            allowSmallerFallback: true
         )
         fullPlayArtworkImage = memHit
         fullPlayArtworkTrackId = memHit != nil ? track.id : nil
@@ -1622,7 +1796,7 @@ public final class PrismAppState: ObservableObject {
         fullPlayArtTask = Task { [weak self] in
             guard let self else { return }
             var loadedImage = await PrismArtworkLoader.shared.loadImage(
-                uri: track.artworkUri,
+                uri: effectiveArtUri,
                 targetPixelSize: 1024,
                 revision: self.artworkRevision,
                 onlineAllowed: self.settings.onlineMaterialsEnabled
@@ -1636,7 +1810,7 @@ public final class PrismAppState: ObservableObject {
             self.fullPlayArtworkTrackId = loadedImage != nil ? track.id : nil
             let mesh = await PrismArtworkLoader.shared.extractMesh(
                 for: loadedImage,
-                cacheIdentity: "\(fallbackSeed)|\(track.artworkUri ?? "")|\(self.artworkRevision)"
+                cacheIdentity: "\(fallbackSeed)|\(effectiveArtUri ?? "")|\(self.artworkRevision)"
             )
             guard !Task.isCancelled else { return }
             self.fullPlayMesh = mesh

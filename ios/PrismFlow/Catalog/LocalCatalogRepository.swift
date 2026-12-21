@@ -1051,6 +1051,8 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
 
     private func canResolveSource(_ source: StoredSource) -> Bool {
         if let resolved = Self.resolveBookmark(source.bookmarkData) {
+            let scoped = resolved.startAccessingSecurityScopedResource()
+            defer { if scoped { resolved.stopAccessingSecurityScopedResource() } }
             return FileManager.default.fileExists(atPath: resolved.path)
         }
         if let parsed = SandboxPathRebaser.parseFileURL(source.uri), parsed.isFileURL {

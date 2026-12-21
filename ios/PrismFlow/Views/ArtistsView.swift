@@ -92,7 +92,7 @@ private struct ArtistPortraitCardView: View {
     }
 
     var body: some View {
-        let resolvedPortraitUri = portraitUri ?? ArtistPortraitRepository.shared.cachedPortraitURIStringSync(for: group.name)
+        let resolvedPortraitUri = portraitUri ?? group.portraitUri
         VStack(spacing: 7) {
             ZStack {
                 PrismGeneratedCoverView(identity: "artist:\(group.id)", subdued: true)

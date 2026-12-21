@@ -1,7 +1,8 @@
 import CryptoKit
 import Foundation
 
-/// Online audio cache manager with SHA-256 keying, size budget LRU pruning, and active-lease protection.
+/// Online audio cache manager with SHA-256 keying, O(1) in-memory index (zero main-thread directory scans),
+/// size budget LRU pruning, and active-lease protection.
 /// Local audio files, covers, logs, and playlists never enter this cache.
 public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Sendable {
     public static let minimumLimitBytes: Int64 = 256 * 1024 * 1024
@@ -10,9 +11,12 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
 
     private let cacheDirectory: URL
     private let lock = NSLock()
+    private let maintenanceQueue = DispatchQueue(label: "io.prismflow.audiocache.maintenance", qos: .utility)
     private var _limitBytes: Int64
     private var activeLeases: [String: Int] = [:]
     private var deferredDeletions: Set<String> = []
+    private var keyIndex: [String: URL] = [:]
+    private var indexLoaded: Bool = false
 
     public var limitBytes: Int64 {
         get {
@@ -34,6 +38,7 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
         self.cacheDirectory = base
         self._limitBytes = min(max(limitBytes, Self.minimumLimitBytes), Self.maximumLimitBytes)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        rebuildIndexLocked()
     }
 
     public static func cacheKey(for url: URL) -> String {
@@ -98,6 +103,7 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
                 activeLeases.removeValue(forKey: key)
                 if deferredDeletions.remove(key) != nil {
                     shouldDelete = true
+                    keyIndex.removeValue(forKey: key)
                 }
             }
         }
@@ -107,16 +113,36 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
         }
     }
 
+    /// O(1) main-thread-safe cache lookup backed by in-memory index; touches mtime asynchronously off-main.
     public func cachedURL(for remoteURL: URL) -> URL? {
         guard Self.canCache(url: remoteURL) else { return nil }
         let key = Self.cacheKey(for: remoteURL)
         lock.lock()
-        let isMarkedForDeletion = deferredDeletions.contains(key)
+        if deferredDeletions.contains(key) {
+            lock.unlock()
+            return nil
+        }
+        if !indexLoaded {
+            rebuildIndexLocked()
+        }
+        let candidate = keyIndex[key]
         lock.unlock()
-        guard !isMarkedForDeletion else { return nil }
-        guard let match = findFileMatchingKey(key) else { return nil }
-        // Touch mtime for LRU tracking
-        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: match.path)
+
+        guard let match = candidate else { return nil }
+        guard FileManager.default.fileExists(atPath: match.path) else {
+            lock.lock()
+            if keyIndex[key] == match {
+                keyIndex.removeValue(forKey: key)
+            }
+            lock.unlock()
+            return nil
+        }
+
+        // Touch mtime asynchronously off-main for LRU tracking (zero 120Hz UI stutter)
+        let matchPath = match.path
+        maintenanceQueue.async {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: matchPath)
+        }
         return match
     }
 
@@ -135,13 +161,18 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
 
         lock.lock()
         deferredDeletions.remove(key)
-        // Remove any stale sibling files for the same key with a different extension
-        for existing in allCachedFiles() where existing.key == key && existing.url != target {
-            try? FileManager.default.removeItem(at: existing.url)
+        if let existing = keyIndex[key], existing != target {
+            try? FileManager.default.removeItem(at: existing)
         }
         lock.unlock()
 
         try data.write(to: target, options: .atomic)
+
+        lock.lock()
+        keyIndex[key] = target
+        indexLoaded = true
+        lock.unlock()
+
         pruneToBudget()
         return target
     }
@@ -172,6 +203,7 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
             if total <= cap { break }
             if (activeLeases[item.key] ?? 0) > 0 { continue }
             if (try? FileManager.default.removeItem(at: item.url)) != nil {
+                keyIndex.removeValue(forKey: item.key)
                 total -= item.size
             }
         }
@@ -186,6 +218,7 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
             } else {
                 try? FileManager.default.removeItem(at: item.url)
             }
+            keyIndex.removeValue(forKey: item.key)
         }
         lock.unlock()
     }
@@ -199,10 +232,24 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
         let modifiedAt: Date
     }
 
-    private func isLeased(key: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return (activeLeases[key] ?? 0) > 0
+    private func rebuildIndexLocked() {
+        var fresh: [String: URL] = [:]
+        if let urls = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for url in urls {
+                if (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                    let key = url.deletingPathExtension().lastPathComponent
+                    if !key.isEmpty {
+                        fresh[key] = url
+                    }
+                }
+            }
+        }
+        keyIndex = fresh
+        indexLoaded = true
     }
 
     private func allCachedFiles() -> [CachedEntry] {
@@ -223,17 +270,6 @@ public final class AudioCacheManager: AudioCacheManagerProtocol, @unchecked Send
             let key = url.deletingPathExtension().lastPathComponent
             return CachedEntry(url: url, key: key, size: size, modifiedAt: modified)
         }
-    }
-
-    private func findFileMatchingKey(_ key: String) -> URL? {
-        let fm = FileManager.default
-        for ext in ["mp3", "m4a", "flac", "aac", "ogg", "wav", "audio"] {
-            let candidate = cacheDirectory.appendingPathComponent("\(key).\(ext)", isDirectory: false)
-            if fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-        }
-        return allCachedFiles().first(where: { $0.key == key })?.url
     }
 
     private func removeFilesMatchingKey(_ key: String) {

@@ -331,4 +331,146 @@ final class PlaybackQueueTests: XCTestCase {
         XCTAssertEqual(rebasedCover, liveCover.absoluteString)
         XCTAssertEqual(rebasedAudio, liveAudio.absoluteString)
     }
+
+    // MARK: - Round 8: Virtual Online Tracks in Mixed "为你推荐" Queue & On-Demand Resolution
+
+    @MainActor
+    func testMixedForYouContextPreservesAllSevenTracksAndResolvesVirtualOnlineItemsOnSkip() async throws {
+        // Build a 7-track "为你推荐" context mixing 2 local files, 1 pre-resolved online track, and 4 unresolved online tracks
+        let local1URL = tempDir.appendingPathComponent("local1.mp3")
+        let local2URL = tempDir.appendingPathComponent("local2.mp3")
+        try Data("ID3".utf8).write(to: local1URL)
+        try Data("ID3".utf8).write(to: local2URL)
+
+        let context: [CatalogTrack] = [
+            CatalogTrack(id: "local-1", title: "Local 1", artist: "A1", playbackUri: local1URL.absoluteString, isLocal: true),
+            CatalogTrack(id: "ne-1", title: "十年", artist: "陈奕迅", playbackUri: nil, provider: "netease", providerTrackId: "65528", isLocal: false),
+            CatalogTrack(id: "qq-2", title: "晴天", artist: "周杰伦", playbackUri: "online://qq/0039MnYb0qxYhV", provider: "qq", providerTrackId: "0039MnYb0qxYhV", isLocal: false),
+            CatalogTrack(id: "local-2", title: "Local 2", artist: "A2", playbackUri: local2URL.absoluteString, isLocal: true),
+            CatalogTrack(id: "editorial-3", title: "夜曲", artist: "周杰伦", playbackUri: nil, provider: nil, providerTrackId: nil, isLocal: false),
+            CatalogTrack(id: "resolved-4", title: "稻香", artist: "周杰伦", playbackUri: "https://cdn.example.com/daoxiang.mp3", provider: "netease", providerTrackId: "185809", isLocal: false),
+            CatalogTrack(id: "kw-5", title: "红豆", artist: "王菲", playbackUri: "", provider: "kuwo", providerTrackId: "998877", isLocal: false)
+        ]
+
+        // Local track with nil playbackUri must still be rejected (returns nil)
+        let brokenLocal = CatalogTrack(id: "broken-local", title: "Broken", playbackUri: nil, isLocal: true)
+        XCTAssertNil(PlaybackTrack(catalogTrack: brokenLocal))
+
+        // Unresolved online tracks synthesize virtual online:// URIs cleanly
+        let playbackTracks = context.compactMap { PlaybackTrack(catalogTrack: $0) }
+        XCTAssertEqual(playbackTracks.count, 7)
+        XCTAssertEqual(playbackTracks[1].uri, "online://netease/65528")
+        XCTAssertTrue(playbackTracks[1].isVirtualOnlineURI)
+        XCTAssertEqual(playbackTracks[2].uri, "online://qq/0039MnYb0qxYhV")
+        XCTAssertTrue(playbackTracks[2].isVirtualOnlineURI)
+        XCTAssertEqual(playbackTracks[4].uri, "online://resolve/editorial-3")
+        XCTAssertTrue(playbackTracks[4].isVirtualOnlineURI)
+        XCTAssertFalse(playbackTracks[5].isVirtualOnlineURI)
+        XCTAssertEqual(playbackTracks[6].uri, "online://kuwo/998877")
+        XCTAssertTrue(playbackTracks[6].isVirtualOnlineURI)
+
+        // Local snapshot excludes virtual online:// tracks cleanly
+        let snap = PlaybackQueueManager.makeLocalSnapshot(
+            queue: playbackTracks,
+            currentIndex: 0,
+            positionMs: 5_000,
+            shuffle: false,
+            repeatMode: .off
+        )
+        XCTAssertEqual(snap.tracks.map(\.id), ["local-1", "local-2"])
+
+        // Wire PlaybackEngine with a 100% @Sendable async onlineStreamResolver
+        let resolvedBox = ResolvedTrackTracker()
+        let engine = PlaybackEngine(
+            queueManager: PlaybackQueueManager(storageDirectory: tempDir),
+            onlineStreamResolver: { track in
+                await resolvedBox.record(track.id)
+                if track.id == "ne-1" {
+                    return OnlinePlaybackResolution(
+                        playbackUrl: "https://cdn.example.com/shinian-320.mp3",
+                        provider: "netease",
+                        headers: ["Referer": "https://music.163.com/"],
+                        coverUrl: "https://p1.music.126.net/cover.jpg",
+                        durationMs: 205_000
+                    )
+                }
+                if track.id == "editorial-3" {
+                    return OnlinePlaybackResolution(
+                        playbackUrl: "https://cdn.example.com/yequ-320.mp3",
+                        provider: "netease",
+                        headers: ["User-Agent": "PrismFlowTest"],
+                        coverUrl: nil,
+                        durationMs: 226_000
+                    )
+                }
+                return nil
+            }
+        )
+
+        // Start at index 0 (local-1): full 7-track queue stays intact and canSkipNext == true
+        engine.playQueue(playbackTracks, startIndex: 0, autoPlay: false)
+        XCTAssertEqual(engine.state.queue.count, 7)
+        XCTAssertEqual(engine.state.currentIndex, 0)
+        XCTAssertTrue(engine.state.canSkipNext)
+
+        // Skip Next to index 1 (virtual online://netease/65528) -> resolves on-demand & updates queue slot
+        engine.next()
+        XCTAssertEqual(engine.state.currentIndex, 1)
+        XCTAssertEqual(engine.state.queue.count, 7)
+        XCTAssertTrue(engine.state.canSkipNext)
+        for _ in 0..<200 where engine.state.queue[1].isVirtualOnlineURI {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.state.queue[1].uri, "https://cdn.example.com/shinian-320.mp3")
+        XCTAssertEqual(engine.state.queue[1].headers["Referer"], "https://music.163.com/")
+        XCTAssertEqual(engine.state.queue[1].artworkUri, "https://p1.music.126.net/cover.jpg")
+        XCTAssertEqual(engine.state.queue[1].durationMs, 205_000)
+        XCTAssertFalse(engine.state.queue[1].isVirtualOnlineURI)
+
+        // Jump directly via playQueueIndex(4) to editorial-3 (online://resolve/editorial-3)
+        engine.playQueueIndex(4)
+        XCTAssertEqual(engine.state.currentIndex, 4)
+        for _ in 0..<200 where engine.state.queue[4].isVirtualOnlineURI {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.state.queue[4].uri, "https://cdn.example.com/yequ-320.mp3")
+        XCTAssertEqual(engine.state.queue[4].headers["User-Agent"], "PrismFlowTest")
+
+        // Jump to kw-5 which returns nil -> sets clean error without losing the 7-track queue
+        engine.playQueueIndex(6)
+        for _ in 0..<200 where engine.state.error == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.state.queue.count, 7)
+        XCTAssertEqual(engine.state.currentIndex, 6)
+        XCTAssertFalse(engine.state.isBuffering)
+        XCTAssertEqual(engine.state.error, "暂时未能解析音源")
+
+        let calledIds = await resolvedBox.ids
+        XCTAssertEqual(calledIds, ["ne-1", "editorial-3", "kw-5"])
+
+        // Verify upcomingTracks(limit:) honors sequential & repeatAll wrap-around
+        XCTAssertTrue(engine.upcomingTracks(limit: 2).isEmpty) // index 6 of 7 in sequential mode
+        engine.setPlaybackMode(.repeatAll)
+        XCTAssertEqual(engine.upcomingTracks(limit: 2).map(\.id), ["local-1", "ne-1"])
+
+        // Verify retryCurrentTrack() re-resolves an already-resolved online track in-place without losing queue
+        engine.playQueueIndex(1)
+        XCTAssertEqual(engine.state.queue[1].uri, "https://cdn.example.com/shinian-320.mp3")
+        engine.retryCurrentTrack()
+        for _ in 0..<200 where await resolvedBox.ids.count < 4 {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(engine.state.queue.count, 7)
+        XCTAssertEqual(engine.state.currentIndex, 1)
+        let afterRetryIds = await resolvedBox.ids
+        XCTAssertEqual(afterRetryIds.last, "ne-1")
+    }
+}
+
+private actor ResolvedTrackTracker {
+    private(set) var ids: [String] = []
+    func record(_ id: String) {
+        ids.append(id)
+    }
 }
