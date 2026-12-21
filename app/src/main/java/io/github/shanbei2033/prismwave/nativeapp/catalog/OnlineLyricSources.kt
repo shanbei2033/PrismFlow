@@ -29,6 +29,7 @@ internal class OnlineLyricSources(
     private val lineFallbacks: List<LyricLookup> = emptyList(),
     private val sourceTimeoutMs: Long = 8_000L,
     private val lineGraceMs: Long = 3_800L,
+    private val translationGraceMs: Long = 1_200L,
     private val providerNames: List<String> = sources.indices.map { "lyric-source-$it" },
     private val fallbackProviderNames: List<String> = lineFallbacks.indices.map { "lyric-fallback-$it" },
 ) {
@@ -74,6 +75,25 @@ internal class OnlineLyricSources(
         }
     }
 
+    private fun extractChineseTranslations(result: OnlineLyricResult?): List<TimedLyric> {
+        val found = result as? OnlineLyricResult.Found ?: return emptyList()
+        val trans = found.lines.mapNotNull { row ->
+            val t = row.translation?.trim()?.takeIf(String::isNotEmpty) ?: return@mapNotNull null
+            TimedLyric(row.startMs, t)
+        }
+        return if (trans.isNotEmpty() && containsHanCharacters(trans)) trans else emptyList()
+    }
+
+    private fun applyChineseBackfill(
+        winner: OnlineLyricResult.Found,
+        candidate: OnlineLyricResult?,
+    ): OnlineLyricResult.Found {
+        val trans = extractChineseTranslations(candidate)
+        if (trans.isEmpty()) return winner
+        val merged = attachTranslationsByTimestamp(winner.lines, trans)
+        return if (merged.any { !it.translation.isNullOrBlank() }) winner.copy(lines = merged) else winner
+    }
+
     suspend fun get(
         key: OnlineLyricKey,
         local: OnlineLyricResult.Found? = null,
@@ -100,11 +120,49 @@ internal class OnlineLyricSources(
             }
             try {
                 offer(local)
-                repeat(sources.size) {
+                val translatorIndices = sources.indices.filter { idx ->
+                    providerNames.getOrElse(idx) { "lyric-source-$idx" } != "lrclib"
+                }.toSet()
+                var remainingTranslators = translatorIndices.size
+                var received = 0
+                while (received < sources.size) {
                     val (i, value) = done.receive()
+                    received++
+                    if (i in translatorIndices) remainingTranslators--
                     outcomes[i] = value
                     if (value is OnlineLyricResult.Found && value.lines.hasWordTiming) {
-                        return@coroutineScope value
+                        var best: OnlineLyricResult.Found = value
+                        if (needsChineseTranslationBackfill(best.lines)) {
+                            for (prior in outcomes) {
+                                if (prior != null && prior !== value) {
+                                    best = applyChineseBackfill(best, prior)
+                                    if (!needsChineseTranslationBackfill(best.lines)) break
+                                }
+                            }
+                        }
+                        if (needsChineseTranslationBackfill(best.lines) &&
+                            remainingTranslators > 0 &&
+                            translationGraceMs > 0L
+                        ) {
+                            previewJob?.cancel()
+                            previewJob = null
+                            preview(best)
+                            val remaining = sources.size - received
+                            withTimeoutOrNull(translationGraceMs) {
+                                repeat(remaining) {
+                                    val (idx, extra) = done.receive()
+                                    if (idx in translatorIndices) remainingTranslators--
+                                    outcomes[idx] = extra
+                                    val enriched = applyChineseBackfill(best, extra)
+                                    if (enriched !== best) {
+                                        best = enriched
+                                        return@withTimeoutOrNull
+                                    }
+                                    if (remainingTranslators <= 0) return@withTimeoutOrNull
+                                }
+                            }
+                        }
+                        return@coroutineScope best
                     }
                     if (value is OnlineLyricResult.Found) offer(value)
                 }
@@ -150,22 +208,31 @@ internal class OnlineLyricSources(
     }
 
     companion object {
-        /** The caller must opt in each additional provider. No dummy QQ source or client-side key. */
+        /** The caller opts in each enabled provider. Strictly Tier-1 public sources (zero proprietary keys). */
         fun desktop(
             netEase: DesktopNetEaseLyrics? = null,
             providerTrackId: String? = null,
             qqTransport: QqLyricsTransport? = null,
             unison: UnisonOnlineLyrics? = null,
-            lrclib: LyricLookup = OfficialOnlineLyrics.shared::get,
+            lrclib: LyricLookup? = OfficialOnlineLyrics.shared::get,
             amll: AmllOnlineLyrics? = null,
             amllIds: AmllIds = AmllIds(),
             gdStudio: GdStudioApi? = null,
+            amllStatic: AmllStaticTtmlLyrics? = null,
+            lunaBeat: LunaBeatTtmlLyrics? = null,
+            zennmn: ZennmnTtmlLyrics? = null,
+            qqPublicLrc: PublicQqLrcLyrics? = null,
+            qqSongMid: String? = null,
+            kugouPublicLrc: PublicKugouLrcLyrics? = null,
         ): OnlineLyricSources {
             val primary = mutableListOf<LyricLookup>()
             val fallback = mutableListOf<LyricLookup>()
             val primaryNames = mutableListOf<String>()
             val fallbackNames = mutableListOf<String>()
             if (amll != null) { primary.add { key -> amll.get(key, amllIds) }; primaryNames.add("amll") }
+            if (amllStatic != null) { primary.add { key -> amllStatic.get(key) }; primaryNames.add("amll-static") }
+            if (lunaBeat != null) { primary.add { key -> lunaBeat.get(key) }; primaryNames.add("lunabeat") }
+            if (zennmn != null) { primary.add { key -> zennmn.get(key) }; primaryNames.add("zennmn") }
             if (netEase != null) { primary.add { key -> netEase.lookup(key, providerTrackId).result }; primaryNames.add("netease-lyrics") }
             if (qqTransport != null) {
                 val qq = DesktopQqLyrics(qqTransport)
@@ -173,8 +240,12 @@ internal class OnlineLyricSources(
                 fallback.add(qq::line)
                 fallbackNames.add("qq-lyrics")
             }
-            primary.add(lrclib)
-            primaryNames.add("lrclib")
+            if (lrclib != null) {
+                primary.add(lrclib)
+                primaryNames.add("lrclib")
+            }
+            if (qqPublicLrc != null) { fallback.add { key -> qqPublicLrc.get(key, qqSongMid) }; fallbackNames.add("qq-lrc") }
+            if (kugouPublicLrc != null) { fallback.add { key -> kugouPublicLrc.get(key) }; fallbackNames.add("kugou-lrc") }
             if (gdStudio != null) { fallback.add(gdStudio::lookupLyrics); fallbackNames.add("gdstudio-lyrics") }
             if (unison != null) { fallback.add(unison::get); fallbackNames.add("unison") }
             return OnlineLyricSources(primary, fallback, providerNames = primaryNames,

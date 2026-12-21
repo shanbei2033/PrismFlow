@@ -2,7 +2,12 @@ package io.github.shanbei2033.prismwave.nativeapp.catalog
 
 /** Absolute media positions. The display offset is applied once by the playback page. */
 data class TimedLyricWord(val startMs: Long, val endMs: Long, val text: String)
-data class TimedLyric(val startMs: Long, val text: String, val words: List<TimedLyricWord> = emptyList())
+data class TimedLyric(
+    val startMs: Long,
+    val text: String,
+    val words: List<TimedLyricWord> = emptyList(),
+    val translation: String? = null,
+)
 
 internal val TimedLyric.hasWordTiming: Boolean get() =
     words.isNotEmpty() && words.size <= 1024 && words.all {
@@ -116,4 +121,75 @@ internal fun decodeLocalLyricText(raw: ByteArray): LocalLyricText = try {
     parseLocalLyricText(content)
 } catch (_: java.nio.charset.CharacterCodingException) {
     LocalLyricText()
+}
+
+private val lyricHanRegex = Regex("""[\u4e00-\u9fff]""")
+
+/**
+ * Returns true when a lyric track is predominantly foreign (non-Chinese) and lacks translations,
+ * making it eligible for parallel Chinese translation backfill (`tlyric`/`trans`).
+ */
+internal fun needsChineseTranslationBackfill(lines: List<TimedLyric>): Boolean {
+    if (lines.isEmpty()) return false
+    if (lines.any { !it.translation.isNullOrBlank() }) return false
+    var hanCount = 0
+    var letterCount = 0
+    for (line in lines) {
+        for (ch in line.text) {
+            if (ch in '\u4e00'..'\u9fff') {
+                hanCount++
+                letterCount++
+            } else if (ch.isLetter()) {
+                letterCount++
+            }
+        }
+    }
+    if (letterCount < 24) return false
+    val hanRatio = hanCount.toDouble() / letterCount.toDouble()
+    return hanRatio < 0.25
+}
+
+internal fun containsHanCharacters(lines: List<TimedLyric>): Boolean =
+    lines.any { lyricHanRegex.containsMatchIn(it.text) || (!it.translation.isNullOrBlank() && lyricHanRegex.containsMatchIn(it.translation)) }
+
+/**
+ * O(L + T) monotonic two-pointer alignment attaching translation lines onto sorted main lyric lines
+ * within ±[toleranceMs] (default ±1350ms). Never overwrites existing translations.
+ */
+internal fun attachTranslationsByTimestamp(
+    lines: List<TimedLyric>,
+    translations: List<TimedLyric>,
+    toleranceMs: Long = 1_350L,
+): List<TimedLyric> {
+    if (lines.isEmpty() || translations.isEmpty()) return lines
+    val validTrans = translations
+        .mapNotNull { row ->
+            val cleaned = row.text.trim()
+            if (cleaned.isEmpty() || cleaned == "//") null else row.startMs to cleaned
+        }
+        .sortedBy { it.first }
+    if (validTrans.isEmpty()) return lines
+    var cursor = 0
+    val size = validTrans.size
+    return lines.map { line ->
+        if (!line.translation.isNullOrBlank()) return@map line
+        while (cursor + 1 < size && validTrans[cursor + 1].first <= line.startMs) {
+            cursor++
+        }
+        var bestIdx = -1
+        var bestDelta = Long.MAX_VALUE
+        for (candidate in cursor..(cursor + 1).coerceAtMost(size - 1)) {
+            val delta = kotlin.math.abs(validTrans[candidate].first - line.startMs)
+            if (delta <= toleranceMs && delta < bestDelta) {
+                bestDelta = delta
+                bestIdx = candidate
+            }
+        }
+        if (bestIdx >= 0) {
+            val transText = validTrans[bestIdx].second
+            if (!transText.equals(line.text.trim(), ignoreCase = true)) {
+                line.copy(translation = transText)
+            } else line
+        } else line
+    }
 }

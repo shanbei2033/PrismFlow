@@ -31,6 +31,50 @@ internal fun responseAllowsPrivateReplay(headers: Map<String, List<String>>): Bo
 }
 
 /**
+ * Online audio caching policy for China music CDNs (NetEase/Kuwo/QQ/Kugou/Migu):
+ * many signed CDN URLs carry `Cache-Control: no-cache` or `max-age=0` on immutable audio objects.
+ * Refuse caching only when the origin explicitly forbids storage (`no-store`) or returns a
+ * non-audio soft-error content type (HTML/JSON/XML/playlist).
+ */
+internal fun responseAllowsOnlineAudioCache(headers: Map<String, List<String>>): Boolean {
+    val controls = headers.entries.filter { it.key.equals("Cache-Control", ignoreCase = true) }
+        .flatMap { it.value }.flatMap { it.split(',') }
+    if (controls.any { it.trim().substringBefore('=').trim().equals("no-store", ignoreCase = true) }) {
+        return false
+    }
+    val contentTypes = headers.entries.filter { it.key.equals("Content-Type", ignoreCase = true) }
+        .flatMap { it.value }
+        .map { it.substringBefore(';').trim().lowercase() }
+        .filter { it.isNotEmpty() }
+    if (contentTypes.any { ct ->
+        ct.startsWith("text/") ||
+            ct.startsWith("image/") ||
+            ct == "application/json" ||
+            ct == "application/xml" ||
+            ct == "application/xhtml+xml" ||
+            ct == "application/vnd.apple.mpegurl" ||
+            ct == "application/x-mpegurl" ||
+            ct == "application/dash+xml"
+    }) {
+        return false
+    }
+    return true
+}
+
+internal fun isShortAudioTrialSize(bytesRead: Long, expectedDurationMs: Long): Boolean {
+    if (bytesRead <= 0L) return true
+    if (expectedDurationMs in 1L until 90_000L) {
+        return bytesRead < 64_000L
+    }
+    if (bytesRead < 520_000L) return true
+    if (expectedDurationMs >= 90_000L) {
+        val minExpectedBytes = ((expectedDurationMs / 1000L) * 8_500L).coerceAtLeast(520_000L)
+        if (bytesRead < minExpectedBytes) return true
+    }
+    return false
+}
+
+/**
  * Synchronously serializes a key's removal with opening its cache lease. cache evictor callbacks
  * can call [isLeased] without acquiring this guard, so they do not invert SimpleCache's lock order.
  */

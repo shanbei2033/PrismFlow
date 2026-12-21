@@ -174,7 +174,7 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                         else tr("暂未找到可播放的推荐，稍后可换一批。", "No playable picks yet. Try refreshing later."),
                         Modifier.padding(horizontal = 22.dp, vertical = 10.dp),
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
-                } else items(recommended.take(7), key = { "recommended:" + it.id }) {
+                } else items(recommended.take(7), key = { "recommended:" + it.id }, contentType = { "recommended_track" }) {
                     PrismTrackRow(it, state.current?.id == it.id, action, menu, order = recommendedOrder, resolving = state.resolvingTrackId == it.id)
                 }
             }
@@ -212,7 +212,7 @@ private fun FeatureRail(features: List<PrismFeature>, onFeature: (String) -> Uni
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val itemWidth = (maxWidth - 74.dp).coerceIn(200.dp, 310.dp)
         LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(features, key = { it.id }) {
+            items(features, key = { it.id }, contentType = { "feature_card" }) {
                 EditorialCard(it, Modifier.width(itemWidth).height(146.dp), variant = it.id.hashCode(),
                     onOpen = { onFeature(it.id) })
             }
@@ -257,18 +257,31 @@ internal fun List<PrismTrack>.playContextIds(): List<String> = filter { it.isPla
 private fun PrismTrackMenuRequest.playAction(): PrismAction =
     if (track.id in orderedTrackIds) PrismAction.PlayFromContext(track.id,orderedTrackIds) else PrismAction.Play(track)
 
+private val TrackRowShape = RoundedCornerShape(14.dp)
+
 @Composable
 internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit,
     order: List<String> = emptyList(), relatedCover: String? = null, showInformationBadge: Boolean = true, resolving: Boolean = false) {
-    val rowShape = RoundedCornerShape(14.dp)
     val accent = MaterialTheme.colorScheme.primary
     val safeTitle=track.title.ifBlank { tr("未知曲目","Unknown track") }
     val menuLabel=tr("曲目操作","Track actions")
     val playLabel=if(track.isPlayable)tr("播放","Play") else tr("曲目信息","Track information")
     val request=PrismTrackMenuRequest(track,order)
     val openMenu={menu(request)}
+    val detail = remember(track.title, track.artist, track.album) {
+        val cleanArtist = track.artist.trim().takeIf { it.isNotEmpty() && !it.equals("unknown", true) }
+        val cleanAlbum = track.album.trim().takeIf {
+            it.isNotEmpty() && it != track.title && !it.equals("unknown", true) && it != cleanArtist
+        }
+        when {
+            cleanArtist != null && cleanAlbum != null -> "$cleanArtist • $cleanAlbum"
+            cleanArtist != null -> cleanArtist
+            cleanAlbum != null -> cleanAlbum
+            else -> ""
+        }
+    }
     Row(
-        Modifier.fillMaxWidth().padding(horizontal=18.dp).heightIn(min=64.dp).clip(rowShape)
+        Modifier.fillMaxWidth().padding(horizontal=18.dp).heightIn(min=64.dp).clip(TrackRowShape)
             .background(if(selected)accent.copy(alpha=.11f)else Color.Transparent)
             .onPreviewKeyEvent { event ->
                 val open=event.type==KeyEventType.KeyUp && (event.key==Key.Menu || (event.key==Key.F10 && event.isShiftPressed))
@@ -291,8 +304,6 @@ internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismA
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)) {
             Text(safeTitle,fontSize=15.sp,lineHeight=18.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis,
                 color=if(selected)accent else MaterialTheme.colorScheme.onSurface)
-            val detail=listOf(track.artist, track.album.takeUnless{it==track.title}.orEmpty())
-                .map(String::trim).filter{it.isNotEmpty() && !it.equals("unknown",true)}.distinct().joinToString(" • ")
             if(detail.isNotBlank()) Text(detail,fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
             if(showInformationBadge && !track.isPlayable)Text(tr("仅曲目信息","Track information only"),style=MaterialTheme.typography.labelSmall,
                 color=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -366,7 +377,7 @@ internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction)
                 tr("打开设置", "Open Settings"), onManage)
             else InlineState(tr("没有找到匹配歌曲", "No matching songs"), tr("换个歌名、艺人或专辑试试。", "Try a different title, artist or album."), Glyph.Search)
         }
-        items(matches, key = { "music:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=order) }
+        items(matches, key = { "music:" + it.id }, contentType = { "library_track" }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=order) }
     }
     if (enrichThisViewport) PrismVisibleEnrichment(visibleIds, action)
 }
@@ -426,7 +437,7 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
                     }
                 }
             } else {
-                items(local, key = { "local:" + it.id }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=localOrder) }
+                items(local, key = { "local:" + it.id }, contentType = { "local_track" }) { PrismTrackRow(it, state.current?.id == it.id, action, menu, order=localOrder) }
             }
         }
         if (showingOnline) {
@@ -437,7 +448,7 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
                 }
             } else if (online.isEmpty()) item("search-empty-online") {
                 Text(tr("没有找到在线歌曲", "No online tracks found"), Modifier.padding(horizontal = 22.dp, vertical = 10.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else items(online, key = { "online:" + it.id }) {
+            } else items(online, key = { "online:" + it.id }, contentType = { "online_track" }) {
                 PrismTrackRow(it, state.current?.id == it.id, action, menu, order=onlineOrder, resolving = state.resolvingTrackId == it.id)
             }
         } else if (query.isNotBlank() && local.isEmpty()) item("search-empty-local") {
@@ -479,9 +490,9 @@ internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp,
     var delete by remember { mutableStateOf(false) }
     var editCollage by rememberSaveable { mutableStateOf(false) }
     var trackOptionsTarget by remember { mutableStateOf<Pair<Int, PrismTrack>?>(null) }
-    val playable = tracks.filter { it.isPlayable }
+    val playable = remember(tracks) { tracks.filter { it.isPlayable } }
     val order = remember(tracks) { tracks.playContextIds() }
-    val relatedCover = tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
+    val relatedCover = remember(tracks) { tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) } }
     val listState = rememberLazyListState()
     val byId = remember(tracks) { tracks.associateBy(PrismTrack::id) }
     val visibleLocalIds by remember(listState, byId) {
@@ -506,7 +517,7 @@ internal fun PrismTrackPage(title: String, tracks: List<PrismTrack>, bottom: Dp,
         if (tracks.isEmpty()) item("track-page-empty") {
             InlineState(tr("暂无曲目", "No tracks yet"), tr("这里还没有可显示的歌曲。", "There are no songs here yet."), Glyph.Music)
         }
-        itemsIndexed(tracks, key = { _, track -> "track:" + track.id }) { index, track ->
+        itemsIndexed(tracks, key = { _, track -> "track:" + track.id }, contentType = { _, _ -> "track_row" }) { index, track ->
             val selected = currentTrackId != null && track.id == currentTrackId
             val isResolving = resolvingTrackId != null && track.id == resolvingTrackId
             if (playlist == null || playlist.isSystem) PrismTrackRow(track, selected, action, menu, order, relatedCover, showInformationBadge, resolving = isResolving)
@@ -545,10 +556,12 @@ internal const val FavoritePlaylistId="prismwave-builtin:favorites"
 
 @Composable
 internal fun builtInFavorites(state: PrismUiState): PrismPlaylist {
-    val tracks=remember(state.library){state.library.filter { it.isFavorite }.distinctBy{it.id}}
-    val cover = tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
-    return PrismPlaylist(FavoritePlaylistId,tr("我最爱的","My Favorites"),tracks.size,cover,
-        tracks,isSystem=true)
+    val favTitle = tr("我最爱的", "My Favorites")
+    return remember(state.library, favTitle) {
+        val tracks = state.library.filter { it.isFavorite }.distinctBy { it.id }
+        val cover = tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
+        PrismPlaylist(FavoritePlaylistId, favTitle, tracks.size, cover, tracks, isSystem = true)
+    }
 }
 
 @Composable
@@ -572,7 +585,7 @@ internal fun PrismPlaylists(state: PrismUiState, favorite: PrismPlaylist, bottom
                 IconTap(Glyph.Add,tr("新建歌单","New playlist")){create=true}
             }
         }
-        gridItems(collections,key={it.id}){ playlist ->
+        gridItems(collections, key = { it.id }, contentType = { "playlist_card" }) { playlist ->
             PlaylistCard(playlist,onOpen={onSelect(playlist.id)},onLongClick={contextId=playlist.id})
         }
     }
@@ -646,30 +659,39 @@ private fun PlaylistCollageDialog(playlist: PrismPlaylist,dismiss:()->Unit,save:
 @Composable
 private fun PlaylistCard(playlist: PrismPlaylist,onOpen: ()->Unit,onLongClick: ()->Unit) {
     val haptics=LocalHapticFeedback.current
+    val animationsEnabled = rememberSystemAnimationsEnabled()
     val interactions=remember { MutableInteractionSource() }
     val pressed by interactions.collectIsPressedAsState()
-    val scale by animateFloatAsState(if(pressed)1.035f else 1f,spring(),label="playlist cover spring")
+    val scale by animateFloatAsState(if(pressed && animationsEnabled)1.035f else 1f,spring(),label="playlist cover spring")
     var finger by remember { mutableStateOf(Offset.Zero) }
-    val tiltX by animateFloatAsState(if(pressed)-finger.y*5f else 0f,spring(),label="playlist cover tilt x")
-    val tiltY by animateFloatAsState(if(pressed)finger.x*5f else 0f,spring(),label="playlist cover tilt y")
+    val tiltX by animateFloatAsState(if(pressed && animationsEnabled)-finger.y*5f else 0f,spring(),label="playlist cover tilt x")
+    val tiltY by animateFloatAsState(if(pressed && animationsEnabled)finger.x*5f else 0f,spring(),label="playlist cover tilt y")
     val holdLabel=tr("歌单选项","Playlist options")
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp))
         .combinedClickable(interactionSource=interactions,indication=ripple(),role=Role.Button,
             onLongClickLabel=holdLabel,hapticFeedbackEnabled=false,
             onLongClick={haptics.performHapticFeedback(HapticFeedbackType.LongPress);onLongClick()},onClick=onOpen)
         .padding(bottom=5.dp)) {
-        PlaylistArt(playlist,Modifier.fillMaxWidth().aspectRatio(1f).pointerInput(playlist.id) {
+        PlaylistArt(playlist,Modifier.fillMaxWidth().aspectRatio(1f).pointerInput(playlist.id, animationsEnabled) {
+            if (!animationsEnabled) return@pointerInput
+            val slop = viewConfiguration.touchSlop
             awaitEachGesture {
                 val contact=awaitFirstDown(requireUnconsumed=false,pass=PointerEventPass.Initial)
                 if(contact.type==PointerType.Touch) {
+                    val startPos = contact.position
                     try {
                         do {
                             val change=awaitPointerEvent(pass=PointerEventPass.Final).changes.firstOrNull{it.id==contact.id}?:break
-                            if(change.isConsumed||!change.pressed)break
-                            if(size.width>0 && size.height>0)finger=Offset(
-                                (change.position.x/size.width*2f-1).coerceIn(-1f,1f),(change.position.y/size.height*2f-1).coerceIn(-1f,1f))
+                            if(change.isConsumed||!change.pressed||(change.position - startPos).getDistance() > slop) break
+                            if(size.width>0 && size.height>0) {
+                                val nextFinger = Offset(
+                                    (change.position.x/size.width*2f-1).coerceIn(-1f,1f),
+                                    (change.position.y/size.height*2f-1).coerceIn(-1f,1f),
+                                )
+                                if (finger != nextFinger) finger = nextFinger
+                            }
                         }while(true)
-                    }finally{finger=Offset.Zero}
+                    }finally{ if (finger != Offset.Zero) finger = Offset.Zero }
                 }
             }
         }.graphicsLayer { scaleX=scale;scaleY=scale;rotationX=tiltX;rotationY=tiltY;cameraDistance=13f*density },18.dp)
@@ -682,9 +704,14 @@ private fun PlaylistCard(playlist: PrismPlaylist,onOpen: ()->Unit,onLongClick: (
 
 @Composable
 private fun PlaylistArt(playlist: PrismPlaylist,modifier: Modifier,radius: Dp) {
-    val source=playlist.tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
-    val choices=playlist.collageTrackIds.takeIf{it.size==4 && it.distinct().size==4}
-        ?.map{ id->playlist.tracks.firstOrNull{it.id==id} }?.takeIf{it.all{row->row!=null}}
+    val source = remember(playlist.tracks) {
+        playlist.tracks.firstNotNullOfOrNull { it.artworkUri?.takeIf(String::isNotBlank) }
+    }
+    val choices = remember(playlist.tracks, playlist.collageTrackIds) {
+        playlist.collageTrackIds.takeIf { it.size == 4 && it.distinct().size == 4 }
+            ?.map { id -> playlist.tracks.firstOrNull { it.id == id } }
+            ?.takeIf { it.all { row -> row != null } }
+    }
     if(choices==null) {
         Box(modifier.clip(RoundedCornerShape(radius)),contentAlignment=Alignment.Center) {
             PrismGeneratedCover(Modifier.matchParentSize(), playlist.id, source, subdued=playlist.isSystem && source==null)
@@ -745,7 +772,7 @@ internal fun PrismAlbums(state: PrismUiState, bottom: Dp, action: (PrismAction) 
             if (albums.isEmpty()) item("albums-empty",span={GridItemSpan(maxLineSpan)}) {
                 InlineState(tr("还没有专辑","No albums yet"),tr("导入带专辑信息的歌曲后会显示在这里。","Albums appear after importing songs with album information."),Glyph.Album)
             }
-            gridItems(albums,key={ "album:" + it.key }) { entry ->
+            gridItems(albums, key = { "album:" + it.key }, contentType = { "album_card" }) { entry ->
                 Column(Modifier.clip(RoundedCornerShape(16.dp)).clickable(role=Role.Button){selected=entry.key}) {
                     PrismArtwork(entry.artwork,Modifier.fillMaxWidth().aspectRatio(1f),radius=16.dp,variant=entry.key.hashCode())
                     Text(entry.title,Modifier.padding(start=3.dp,top=8.dp),fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
@@ -775,6 +802,7 @@ internal fun PrismSettings(
     back: () -> Unit,
     onOpenSources: () -> Unit,
     onOpenEqualizer: () -> Unit = {},
+    onOpenLyricsSettings: () -> Unit = {},
     glassRenderer: PrismGlassRenderer,
 ) {
     val formattedLimit = remember(state.cacheLimitGb) {
@@ -836,14 +864,15 @@ internal fun PrismSettings(
         item("settings-import") { OptionRow(Glyph.Download,tr("导入音乐文件","Import music files"),enabled=!state.isImporting) { action(PrismAction.ImportFiles) } }
         item("settings-rescan") { OptionRow(Glyph.Refresh,tr("重新扫描","Rescan"),enabled=!state.isImporting) { action(PrismAction.Rescan) } }
         if (state.isImporting) item("settings-import-progress"){LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal=22.dp))}
-        item("settings-output-title") { SectionTitle(tr("音频与均衡器", "Audio & Equalizer")) }
+        item("settings-eq-title") { SectionTitle(tr("EQ", "EQ")) }
         item("settings-equalizer-entry") {
             OptionRow(
                 Glyph.Equalizer,
-                tr("均衡器 (EQ)", "Equalizer (EQ)"),
+                tr("10段EQ", "10-Band EQ"),
                 subtitle = prismEqualizerSummarySubtitle(state.equalizer, isChinese),
             ) { onOpenEqualizer() }
         }
+        item("settings-audio-output-title") { SectionTitle(tr("音频输出", "Audio output")) }
         if (state.outputs.isEmpty()) item("settings-output-default") {OptionRow(Glyph.Device,tr("系统默认","System default"),enabled=false){}}
         else items(state.outputs,key={it.id}){ output ->
             OptionRow(Glyph.Device, output.label,
@@ -852,7 +881,15 @@ internal fun PrismSettings(
                 action(PrismAction.SetOutput(output.id))
             }
         }
-        item("settings-lyrics-size") { LyricSizeSetting() }
+        item("settings-lyrics-title") { SectionTitle(tr("歌词", "Lyrics")) }
+        item("settings-lyrics-entry") {
+            val lyricSizeSp = rememberLyricSizeSp()
+            OptionRow(
+                Glyph.Lyrics,
+                tr("歌词来源与显示", "Lyrics Sources & Display"),
+                subtitle = prismLyricsSettingsSummarySubtitle(state, lyricSizeSp, isChinese),
+            ) { onOpenLyricsSettings() }
+        }
         item("settings-online-sources-title") { SectionTitle(tr("在线播放与音源", "Online playback")) }
         item("settings-online-sources-entry") {
             val enabledCount = state.musicSources.count { it.enabled }

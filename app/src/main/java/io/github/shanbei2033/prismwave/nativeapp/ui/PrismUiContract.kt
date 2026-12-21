@@ -1,5 +1,6 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
+import androidx.compose.runtime.Immutable
 import org.json.JSONObject
 
 /** Presentation types only. These do not promise that a remote track is playable. */
@@ -9,8 +10,30 @@ enum class PrismLyricAvailability {
     Idle, CheckingLocal, Searching, Offline, Retryable, PermissionDenied, RateLimited,
     ParseFailure, Ambiguous, NotFound
 }
-enum class PrismPage { Home, Search, Library, Playlists, More, Settings, OnlineSources, Equalizer, Radio, Favorites, Albums, Artists }
+enum class PrismPage { Home, Search, Library, Playlists, More, Settings, OnlineSources, Equalizer, LyricsSettings, Radio, Favorites, Albums, Artists }
 
+object PrismLyricSourceIds {
+    const val AMLL = "amll"
+    const val LUNABEAT = "lunabeat"
+    const val ZENNMN = "zennmn"
+    const val NETEASE = "netease"
+    const val QQ = "qq"
+    const val KUGOU = "kugou"
+    const val LRCLIB = "lrclib"
+    const val GDSTUDIO = "gdstudio"
+    const val UNISON = "unison"
+}
+
+@Immutable
+data class PrismLyricSourceUi(
+    val id: String,
+    val name: String,
+    val subtitle: String,
+    val enabled: Boolean,
+    val available: Boolean = true,
+)
+
+@Immutable
 data class EqualizerPresetUi(
     val name: String,
     val gains: List<Int>,
@@ -101,6 +124,7 @@ object EqualizerDefaults {
     }
 }
 
+@Immutable
 data class EqualizerState(
     val enabled: Boolean = false,
     val gains: List<Int> = EqualizerDefaults.FLAT_GAINS,
@@ -118,6 +142,7 @@ enum class NetEaseAccountStatus {
     Error,
 }
 
+@Immutable
 data class NetEaseAccountUiState(
     val status: NetEaseAccountStatus = NetEaseAccountStatus.SignedOut,
     val nickname: String = "",
@@ -132,10 +157,14 @@ data class NetEaseAccountUiState(
     val isAuthenticated: Boolean get() = status == NetEaseAccountStatus.Authenticated
 }
 
+@Immutable
 data class PrismLyricCredit(val sourceUrl: String, val contributor: String, val contributorUrl: String, val sourceName: String = "Unison")
+@Immutable
 data class PrismLyricWord(val startMs: Long, val endMs: Long, val text: String)
+@Immutable
 data class PrismLyric(val atMs: Long, val text: String, val translation: String? = null,
     val words: List<PrismLyricWord> = emptyList())
+@Immutable
 data class PrismTrack(
     val id: String,
     val title: String,
@@ -150,6 +179,7 @@ data class PrismTrack(
     // Granted local document only. Never used as an artwork URL or for provider searches.
     val embeddedArtSource: String? = null
 )
+@Immutable
 data class PrismPlaylist(
     val id: String,
     val title: String,
@@ -159,6 +189,7 @@ data class PrismPlaylist(
     val isSystem: Boolean = false,
     val collageTrackIds: List<String> = emptyList()
 )
+@Immutable
 data class PrismFeature(
     val id: String,
     val title: String,
@@ -166,6 +197,7 @@ data class PrismFeature(
     val artworkUri: String? = null,
     val tracks: List<PrismTrack> = emptyList()
 )
+@Immutable
 data class PrismHomeContent(
     val today: PrismFeature? = null,
     val recommended: List<PrismTrack> = emptyList(),
@@ -176,7 +208,9 @@ data class PrismHomeContent(
     val loading: Boolean = false,
     val message: String? = null
 )
+@Immutable
 data class PrismOutput(val id: String, val label: String, val selected: Boolean = false)
+@Immutable
 data class PrismMusicSourceUi(
     val name: String,
     val providers: List<String>,
@@ -187,6 +221,7 @@ data class PrismMusicSourceUi(
     val testStatus: String? = null,
     val testing: Boolean = false,
 )
+@Immutable
 data class PrismUiState(
     val themeMode: PrismThemeMode = PrismThemeMode.Dark,
     val liquidGlass: Boolean = true,
@@ -237,6 +272,7 @@ data class PrismUiState(
     val resolvingTrackId: String? = null,
     val equalizer: EqualizerState = EqualizerState(),
     val netEaseAccount: NetEaseAccountUiState = NetEaseAccountUiState(),
+    val lyricSources: List<PrismLyricSourceUi> = emptyList(),
 )
 
 sealed interface PrismAction {
@@ -317,4 +353,7 @@ sealed interface PrismAction {
     data class LoginNetEaseCookie(val rawCookie: String) : PrismAction
     data object RefreshNetEaseAccount : PrismAction
     data object SignOutNetEase : PrismAction
+
+    // Online Lyrics Sources Settings
+    data class ToggleLyricSource(val id: String, val enabled: Boolean) : PrismAction
 }

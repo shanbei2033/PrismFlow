@@ -43,6 +43,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -88,6 +89,13 @@ internal object OnlineQueueCatalogRegistry {
     fun ensureBridge(appContext: Context) {
         val ctx = appContext.applicationContext
         val activeResolver = resolver(ctx)
+        LunaBeatTtmlLyrics.configureCacheDir(ctx)
+        ZennmnTtmlLyrics.configureCacheDir(ctx)
+        OnlineMediaResolverBridge.cacheKeySuffixProvider = {
+            val qualityCode = musicSources(ctx).quality.code
+            val vipTag = if (NetEaseSessionProvider.isVip()) "-vip" else ""
+            "$qualityCode$vipTag"
+        }
         OnlineMediaResolverBridge.resolver = { trackId, _ ->
             val target = get(trackId)
             if (target != null) {
@@ -347,12 +355,13 @@ class MainActivity : ComponentActivity() {
         }
         ui.update { it.copy(themeMode = theme, liquidGlass = prefs.getBoolean("liquid-glass-enabled", true),
             initialPage = savedPage, outputs = outputs(),
-            amllAvailable = BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
-            amllEnabled = BuildConfig.OWNER_WORD_LYRICS_DEFAULTS,
-            privateNetEaseAvailable = BuildConfig.PERSONAL_NETEASE_LYRICS,
-            privateNetEaseEnabled = BuildConfig.PERSONAL_NETEASE_LYRICS,
+            amllAvailable = true,
+            amllEnabled = isLyricSourceEnabled(PrismLyricSourceIds.AMLL),
+            privateNetEaseAvailable = true,
+            privateNetEaseEnabled = isLyricSourceEnabled(PrismLyricSourceIds.NETEASE),
             privateUnisonAvailable = BuildConfig.PERSONAL_UNISON_LYRICS,
-            privateUnisonEnabled = BuildConfig.PERSONAL_UNISON_LYRICS) }
+            privateUnisonEnabled = BuildConfig.PERSONAL_UNISON_LYRICS && isLyricSourceEnabled(PrismLyricSourceIds.UNISON),
+            lyricSources = buildLyricSourcesUi()) }
         updateSystemBars(theme)
         setContent {
             val state = ui.collectAsStateWithLifecycle().value
@@ -372,6 +381,15 @@ class MainActivity : ComponentActivity() {
             considerEnrichment()
         }
         launchSafe("无法读取在线缓存用量。") { refreshCacheState() }
+        lifecycleScope.launch {
+            NativeAudioCache.usageBytes.collectLatest { used ->
+                delay(250L)
+                val usageText = "已使用 ${formatBytes(used)}"
+                if (ui.value.cacheUsageText != usageText) {
+                    ui.update { it.copy(cacheUsageText = usageText) }
+                }
+            }
+        }
         lifecycleScope.launch {
             val initial = savedPage ?: if (connectivity.resolveInitialAvailability()) PrismPage.Home else PrismPage.Library
             val initialOnline = connectivity.available.value
@@ -1240,19 +1258,44 @@ class MainActivity : ComponentActivity() {
             val idx = currentIndex + offset
             if (idx in queue.indices) candidateIndices += idx
         }
-        val upcomingVirtual = candidateIndices.mapNotNull { idx ->
-            queue.getOrNull(idx)?.takeIf { it.isVirtualOnline }
+        val upcomingOnline = candidateIndices.mapNotNull { idx ->
+            queue.getOrNull(idx)?.takeIf {
+                it.isVirtualOnline || it.uri.startsWith("https://", ignoreCase = true)
+            }
         }.take(2)
-        if (upcomingVirtual.isEmpty()) return
+        if (upcomingOnline.isEmpty()) return
         onlineQueuePrefetchJob?.cancel()
         onlineQueuePrefetchJob = lifecycleScope.launch {
-            for (virtual in upcomingVirtual) {
-                if (!ui.value.onlineEnabled) break
-                val catalogTrack = lookup(virtual.id) ?: continue
-                val res = try { onlinePlaybackResolver.resolve(catalogTrack) }
-                catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { null } ?: continue
-                playback.updateQueuedTrack(resolveTrackForPlayback(catalogTrack, res))
+            // Let the active track settle before competing for China weak-network bandwidth.
+            delay(1_500L)
+            upcomingOnline.forEachIndexed { index, track ->
+                if (!ui.value.onlineEnabled) return@launch
+                val cacheKey = OnlineMediaResolverBridge.canonicalTrackCacheKey(track.id)
+                if (track.isVirtualOnline) {
+                    val catalogTrack = lookup(track.id) ?: return@forEachIndexed
+                    val res = try { onlinePlaybackResolver.resolve(catalogTrack) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { null } ?: return@forEachIndexed
+                    val resolvedTrack = resolveTrackForPlayback(catalogTrack, res)
+                    playback.updateQueuedTrack(resolvedTrack)
+                    if (index == 0 && res.playbackUrl.startsWith("https://", ignoreCase = true)) {
+                        NativeAudioCache.precache(
+                            context = applicationContext,
+                            url = res.playbackUrl,
+                            cacheKey = cacheKey,
+                            headers = res.headers,
+                            expectedDurationMs = resolvedTrack.durationMs,
+                        )
+                    }
+                } else if (index == 0 && track.uri.startsWith("https://", ignoreCase = true)) {
+                    NativeAudioCache.precache(
+                        context = applicationContext,
+                        url = track.uri,
+                        cacheKey = cacheKey,
+                        headers = OnlineMediaResolverBridge.headersFor(track.uri),
+                        expectedDurationMs = track.durationMs,
+                    )
+                }
             }
         }
     }
@@ -1719,6 +1762,19 @@ class MainActivity : ComponentActivity() {
                 onlinePlaybackResolver.clearCache()
                 publishNetEaseProfile(null)
                 notice("已退出网易云账号")
+            }
+            is PrismAction.ToggleLyricSource -> {
+                lyricsPrefs.edit().putBoolean("lyric-source:${action.id}", action.enabled).apply()
+                ui.update { state ->
+                    state.copy(
+                        lyricSources = buildLyricSourcesUi(),
+                        amllEnabled = isLyricSourceEnabled(PrismLyricSourceIds.AMLL),
+                        privateNetEaseEnabled = isLyricSourceEnabled(PrismLyricSourceIds.NETEASE),
+                        privateUnisonEnabled = BuildConfig.PERSONAL_UNISON_LYRICS &&
+                            isLyricSourceEnabled(PrismLyricSourceIds.UNISON),
+                    )
+                }
+                restartAfterSourceChange()
             }
             PrismAction.RadioOpen, PrismAction.RadioPreview, PrismAction.RadioRefresh, PrismAction.RadioStart, PrismAction.RadioStop,
             PrismAction.RadioRetry -> handleRadio(action)
@@ -2217,10 +2273,82 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isLyricSourceEnabled(id: String): Boolean =
+        lyricsPrefs.getBoolean("lyric-source:$id", true)
+
+    private fun buildLyricSourcesUi(): List<PrismLyricSourceUi> = buildList {
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.AMLL,
+            name = "AMLL 逐字歌词",
+            subtitle = "社区 TTML 逐字歌词库 (API + 静态镜像)",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.AMLL),
+            available = true,
+        ))
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.LUNABEAT,
+            name = "LunaBeat TTML",
+            subtitle = "开源社区 TTML 逐字歌词索引",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.LUNABEAT),
+            available = true,
+        ))
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.ZENNMN,
+            name = "Zennmn AM-Lyrics",
+            subtitle = "多节点镜像 TTML 逐字歌词库",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.ZENNMN),
+            available = true,
+        ))
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.NETEASE,
+            name = "网易云音乐",
+            subtitle = "YRC 逐字歌词与中文翻译",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.NETEASE),
+            available = true,
+        ))
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.QQ,
+            name = "QQ 音乐 LRC",
+            subtitle = "公开 LRC 歌词与中文翻译",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.QQ),
+            available = true,
+        ))
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.KUGOU,
+            name = "酷狗 LRC",
+            subtitle = "公开 LRC 歌词回退源",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.KUGOU),
+            available = true,
+        ))
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.LRCLIB,
+            name = "LRCLIB",
+            subtitle = "国际公开同步歌词库",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.LRCLIB),
+            available = true,
+        ))
+        add(PrismLyricSourceUi(
+            id = PrismLyricSourceIds.GDSTUDIO,
+            name = "GDStudio",
+            subtitle = "备用公开歌词接口（仅回退）",
+            enabled = isLyricSourceEnabled(PrismLyricSourceIds.GDSTUDIO),
+            available = true,
+        ))
+        if (BuildConfig.PERSONAL_UNISON_LYRICS) {
+            add(PrismLyricSourceUi(
+                id = PrismLyricSourceIds.UNISON,
+                name = "Unison",
+                subtitle = "个人同步歌词扩展源",
+                enabled = isLyricSourceEnabled(PrismLyricSourceIds.UNISON),
+                available = true,
+            ))
+        }
+    }
+
     private fun persistLyrics(id: String, lyric: LocalLyricText) {
         val json = JSONArray()
         lyric.lines.forEach { line ->
             val row = JSONObject().put("ms", line.startMs).put("text", line.text)
+            if (!line.translation.isNullOrBlank()) row.put("translation", line.translation)
             if (line.hasWordTiming) {
                 val words = JSONArray()
                 line.words.forEach { part ->
@@ -2236,8 +2364,12 @@ class MainActivity : ComponentActivity() {
             .putString("plain:$id", plain.toString()).apply()
     }
 
-    private fun TimedLyric.toUiLyric() = PrismLyric(startMs, text, words =
-        if (hasWordTiming) words.map { PrismLyricWord(it.startMs, it.endMs, it.text) } else emptyList())
+    private fun TimedLyric.toUiLyric() = PrismLyric(
+        atMs = startMs,
+        text = text,
+        translation = translation,
+        words = if (hasWordTiming) words.map { PrismLyricWord(it.startMs, it.endMs, it.text) } else emptyList(),
+    )
 
     private fun showLocalFallback(): Boolean {
         val local = localLyricFallback ?: return false
@@ -2274,7 +2406,8 @@ class MainActivity : ComponentActivity() {
                         val token = words.optJSONArray(index) ?: return@tokenLoop null
                         TimedLyricWord(token.optLong(0, -1L), token.optLong(1, -1L), token.optNonNullString(2))
                     }
-                if (text.isBlank()) null else TimedLyric(row.getLong("ms"), text, parts).toUiLyric()
+                val translation = row.optNonNullString("translation").takeIf(String::isNotBlank)
+                if (text.isBlank()) null else TimedLyric(row.getLong("ms"), text, parts, translation).toUiLyric()
             }
         }.getOrNull() }.orEmpty()
         val plain = id?.let { value -> runCatching {
@@ -2417,15 +2550,22 @@ class MainActivity : ComponentActivity() {
         autoOnlineAttempt = key
         ui.update { it.copy(onlineLyricsLoading = true, lyricAvailability = PrismLyricAvailability.Searching) }
         val currentTrack = lookup(id)
+        val amllEnabled = isLyricSourceEnabled(PrismLyricSourceIds.AMLL)
         val sources = OnlineLyricSources.desktop(
-            amll = if (BuildConfig.OWNER_WORD_LYRICS_DEFAULTS && ui.value.amllEnabled) AmllOnlineLyrics.shared else null,
+            amll = if (amllEnabled) AmllOnlineLyrics.shared else null,
+            amllStatic = if (amllEnabled) AmllStaticTtmlLyrics.shared else null,
             amllIds = AmllIds.from(currentTrack),
-            netEase = if (BuildConfig.PERSONAL_NETEASE_LYRICS && ui.value.privateNetEaseEnabled)
-                DesktopNetEaseLyrics.shared else null,
+            lunaBeat = if (isLyricSourceEnabled(PrismLyricSourceIds.LUNABEAT)) LunaBeatTtmlLyrics.shared else null,
+            zennmn = if (isLyricSourceEnabled(PrismLyricSourceIds.ZENNMN)) ZennmnTtmlLyrics.shared else null,
+            netEase = if (isLyricSourceEnabled(PrismLyricSourceIds.NETEASE)) DesktopNetEaseLyrics.shared else null,
             providerTrackId = netEaseTrackId(currentTrack),
-            unison = if (BuildConfig.PERSONAL_UNISON_LYRICS && ui.value.privateUnisonEnabled)
+            qqPublicLrc = if (isLyricSourceEnabled(PrismLyricSourceIds.QQ)) PublicQqLrcLyrics.shared else null,
+            qqSongMid = currentTrack?.takeIf { it.provider.equals("qq", true) }?.providerTrackId,
+            kugouPublicLrc = if (isLyricSourceEnabled(PrismLyricSourceIds.KUGOU)) PublicKugouLrcLyrics.shared else null,
+            lrclib = if (isLyricSourceEnabled(PrismLyricSourceIds.LRCLIB)) OfficialOnlineLyrics.shared::get else null,
+            gdStudio = if (isLyricSourceEnabled(PrismLyricSourceIds.GDSTUDIO)) GdStudioApi.shared else null,
+            unison = if (BuildConfig.PERSONAL_UNISON_LYRICS && isLyricSourceEnabled(PrismLyricSourceIds.UNISON))
                 UnisonOnlineLyrics.shared else null,
-            gdStudio = GdStudioApi.shared,
         )
         val local = localLyricFallback
         onlineLyricRequest = lifecycleScope.launch {

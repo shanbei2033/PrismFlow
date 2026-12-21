@@ -70,6 +70,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -101,6 +102,46 @@ private class TrackSwitchTracker {
     var direction: Int = 0
 }
 
+@Immutable
+internal data class PrismSeekDisplay(
+    val elapsedMs: Long,
+    val totalMs: Long,
+    val fraction: Float,
+    val showsProgress: Boolean,
+    val seekable: Boolean,
+)
+
+internal fun prismFullPlaySeekDisplay(
+    clock: PrismPlaybackClock,
+    fallbackDurationMs: Long,
+): PrismSeekDisplay {
+    val useRadioSchedulePair = clock.radioActive && clock.durationMs <= 0L && clock.radioDurationMs > 0L
+    val totalMs = when {
+        useRadioSchedulePair -> clock.radioDurationMs
+        clock.durationMs > 0L -> clock.durationMs
+        fallbackDurationMs > 0L -> fallbackDurationMs
+        else -> 0L
+    }
+    val rawElapsed = when {
+        useRadioSchedulePair -> clock.radioElapsedMs
+        clock.radioActive && clock.positionMs <= 0L && clock.radioElapsedMs > 0L -> clock.radioElapsedMs
+        else -> clock.positionMs
+    }
+    val elapsedMs = if (totalMs > 0L) rawElapsed.coerceIn(0L, totalMs) else rawElapsed.coerceAtLeast(0L)
+    val showsProgress = totalMs > 0L
+    val seekable = showsProgress && clock.canSeek && !clock.radioActive
+    val fraction = if (showsProgress) (elapsedMs.toDouble() / totalMs.toDouble()).toFloat().coerceIn(0f, 1f) else 0f
+    return PrismSeekDisplay(
+        elapsedMs = elapsedMs,
+        totalMs = totalMs,
+        fraction = fraction,
+        showsProgress = showsProgress,
+        seekable = seekable,
+    )
+}
+
+internal fun prismShowPlaybackModeControl(radioActive: Boolean): Boolean = !radioActive
+
 @Composable
 internal fun PrismFullPlay(
     state: PrismUiState,
@@ -109,9 +150,11 @@ internal fun PrismFullPlay(
     coverMotion: (Modifier) -> Modifier = { it },
     dockCoverBounds: Rect = Rect.Zero,
     onOpenEqualizer: () -> Unit = {},
+    clockState: State<PrismPlaybackClock>? = null,
     onClose: () -> Unit,
 ) {
     val track = state.current ?: return
+    val resolvedClockState = clockState ?: rememberUpdatedState(PrismPlaybackClock.from(state))
     val pager = rememberPagerState(initialPage = 1) { 3 }
     val scope = rememberCoroutineScope()
     var menu by rememberSaveable { mutableStateOf(false) }
@@ -175,7 +218,10 @@ internal fun PrismFullPlay(
     }
 
     BoxWithConstraints(
-        Modifier.fillMaxSize().clipToBounds().onGloballyPositioned { hostOrigin = it.positionInRoot() }
+        Modifier.fillMaxSize().clipToBounds().onGloballyPositioned {
+            val next = it.positionInRoot()
+            if (hostOrigin != next) hostOrigin = next
+        }
             .testTag("prism_full_play").pointerInput(Unit) {
                 // The top overlay wins sibling hit testing even where its scene has moved.
                 // Do not consume here: this ancestor is also in the player controls' hit path.
@@ -300,6 +346,9 @@ internal fun PrismFullPlay(
                 split || pager.currentPage == 2 || (pager.currentPage == 1 && pager.currentPageOffsetFraction > 0.05f)
             }
         }
+        val ambientMovingAllowed by remember(pager) {
+            derivedStateOf { motion == PlayerTransition.Idle && !pager.isScrollInProgress }
+        }
         Box(Modifier.fillMaxSize().graphicsLayer {
             val amount = progress.floatValue
             translationY = heightPx * amount
@@ -307,7 +356,7 @@ internal fun PrismFullPlay(
             anchors.scene = it
             refreshArtworkBounds()
         }) {
-            PrismOrganicAmbientField(Modifier.matchParentSize(), ambientMesh, movingAllowed = motion == PlayerTransition.Idle, landscape = isWide)
+            PrismOrganicAmbientField(Modifier.matchParentSize(), ambientMesh, movingAllowed = ambientMovingAllowed, landscape = isWide)
             // One continuous full-screen scrim driven by pager position eliminates any hard vertical
             // seam between the cover, queue and lyrics pages during horizontal swipes.
             Box(Modifier.matchParentSize().drawBehind {
@@ -330,36 +379,38 @@ internal fun PrismFullPlay(
                         contentAlignment = Alignment.Center) {
                         IconTap(Glyph.Back, tr("返回", "Back"), Modifier.align(Alignment.CenterStart), onClick = backAction)
                         if (!split) {
-                            val pagePosition by remember(pager) {
-                                derivedStateOf { (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 2f) }
-                            }
-                            if (pagePosition < .5f) {
+                            Box(contentAlignment = Alignment.Center) {
                                 Text(
                                     tr("播放队列", "Up Next"),
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.graphicsLayer {
-                                        alpha = (1f - pagePosition * 2f).coerceIn(0f, 1f)
-                                    },
+                                    modifier = Modifier
+                                        .then(if (pager.settledPage != 0) Modifier.clearAndSetSemantics {} else Modifier)
+                                        .graphicsLayer {
+                                            val pagePosition = (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 2f)
+                                            alpha = (1f - pagePosition * 2f).coerceIn(0f, 1f)
+                                        },
                                 )
-                            } else {
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.graphicsLayer {
-                                        alpha = ((pagePosition - .5f) * 2f).coerceIn(0f, 1f)
-                                    },
-                                ) {
-                                    for (dot in 0..2) {
-                                        val closeness = (1f - abs(pagePosition - dot)).coerceIn(0f, 1f)
-                                        Box(
-                                            Modifier
-                                                .height(4.dp)
-                                                .width((5f + 13f * closeness).dp)
-                                                .clip(RoundedCornerShape(50))
-                                                .background(Color.White.copy(alpha = .28f + .62f * closeness)),
-                                        )
-                                    }
+                                Canvas(Modifier.width(44.dp).height(6.dp)) {
+                                    val pagePosition = (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 2f)
+                                    val groupAlpha = ((pagePosition - .5f) * 2f).coerceIn(0f, 1f)
+                                    if (groupAlpha <= 0.005f) return@Canvas
+                                    val dotH = 4.dp.toPx()
+                                    val gap = 6.dp.toPx()
+                                    val radius = dotH / 2f
+                                    val y = (size.height - dotH) / 2f
+                                    val c0 = (1f - abs(pagePosition - 0f)).coerceIn(0f, 1f)
+                                    val c1 = (1f - abs(pagePosition - 1f)).coerceIn(0f, 1f)
+                                    val c2 = (1f - abs(pagePosition - 2f)).coerceIn(0f, 1f)
+                                    val w0 = (5f + 13f * c0).dp.toPx()
+                                    val w1 = (5f + 13f * c1).dp.toPx()
+                                    val w2 = (5f + 13f * c2).dp.toPx()
+                                    var x = (size.width - (w0 + w1 + w2 + gap * 2f)) / 2f
+                                    drawRoundRect(Color.White.copy(alpha = (.28f + .62f * c0) * groupAlpha), Offset(x, y), Size(w0, dotH), CornerRadius(radius))
+                                    x += w0 + gap
+                                    drawRoundRect(Color.White.copy(alpha = (.28f + .62f * c1) * groupAlpha), Offset(x, y), Size(w1, dotH), CornerRadius(radius))
+                                    x += w1 + gap
+                                    drawRoundRect(Color.White.copy(alpha = (.28f + .62f * c2) * groupAlpha), Offset(x, y), Size(w2, dotH), CornerRadius(radius))
                                 }
                             }
                         }
@@ -368,18 +419,18 @@ internal fun PrismFullPlay(
                     if (split) {
                         Row(Modifier.fillMaxWidth().weight(1f)) {
                             Box(Modifier.weight(.98f).fillMaxHeight()) {
-                                CoverPage(state, action, art, artHistory, artEdge, trackSwitchDirection, moves, compact = true, coverMotion = coverMotion, pull = pull,
+                                CoverPage(state, resolvedClockState, action, art, artHistory, artEdge, trackSwitchDirection, moves, compact = true, coverMotion = coverMotion, pull = pull,
                                     surface = restingSurface, hiddenArtwork = morphing, onSkipHint = onSkipHint, onCoverMeasured = marker)
                             }
                             Box(Modifier.weight(1.02f).fillMaxHeight()) {
-                                LyricsPage(state, action, moves, isVisible = lyricsVisible) { lyricTools = true }
+                                LyricsPage(state, resolvedClockState, action, moves, isVisible = lyricsVisible) { lyricTools = true }
                             }
                         }
                     } else {
                         HorizontalPager(
                             state = pager,
                             modifier = Modifier.fillMaxWidth().weight(1f),
-                            beyondViewportPageCount = 1,
+                            beyondViewportPageCount = if (motion == PlayerTransition.Opening) 0 else 1,
                             key = { it },
                         ) { index ->
                             Box(
@@ -397,8 +448,8 @@ internal fun PrismFullPlay(
                             ) {
                                 when (index) {
                                     0 -> QueuePage(state, action, onSkipHint)
-                                    2 -> LyricsPage(state, action, moves, isVisible = lyricsVisible) { lyricTools = true }
-                                    else -> CoverPage(state, action, art, artHistory, artEdge, trackSwitchDirection, moves, compact = false, coverMotion = coverMotion, pull = pull,
+                                    2 -> LyricsPage(state, resolvedClockState, action, moves, isVisible = lyricsVisible) { lyricTools = true }
+                                    else -> CoverPage(state, resolvedClockState, action, art, artHistory, artEdge, trackSwitchDirection, moves, compact = false, coverMotion = coverMotion, pull = pull,
                                         surface = restingSurface, hiddenArtwork = morphing, onSkipHint = onSkipHint, onCoverMeasured = marker)
                                 }
                             }
@@ -457,7 +508,7 @@ internal fun PrismFullPlay(
             }
             OptionRow(
                 Glyph.Equalizer,
-                tr("均衡器 (EQ)", "Equalizer (EQ)"),
+                tr("10段EQ", "10-Band EQ"),
                 prismEqualizerSummarySubtitle(state.equalizer, isChinese),
             ) {
                 menu = false
@@ -580,6 +631,7 @@ private fun Modifier.fullPlayPullDown(pull: FullPlayPull): Modifier {
 @Composable
 private fun CoverPage(
     state: PrismUiState,
+    clockState: State<PrismPlaybackClock>,
     action: (PrismAction) -> Unit,
     art: PrismPlayerArt,
     artHistory: Map<String, PrismPlayerArt>,
@@ -721,7 +773,7 @@ private fun CoverPage(
                 }
             }
             Spacer(Modifier.height(if (compact) 3.dp else 16.dp))
-            PlaybackSeek(state, action, Modifier.fillMaxWidth(), surface)
+            PlaybackSeek(track.id, track.durationMs, clockState, action, Modifier.fillMaxWidth(), surface)
             Spacer(Modifier.height(if (compact) 3.dp else 14.dp))
             Transport(state, action, compact, onSkipHint)
             if (!state.error.isNullOrBlank()) {
@@ -776,12 +828,21 @@ private fun ReactiveCover(track:PrismTrack, art:PrismPlayerArt, modifier:Modifie
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:Modifier, surface:Color) {
-    val total = state.durationMs.takeIf { it > 0 } ?: state.current?.durationMs ?: 0L
-    val showsProgress = total > 0L && !state.radio.active
-    val seekable = showsProgress && state.canSeek
-    var pending by remember(state.current?.id, seekable) { mutableStateOf<Float?>(null) }
-    var settlingTargetMs by remember(state.current?.id, seekable) { mutableStateOf<Long?>(null) }
+private fun PlaybackSeek(
+    trackId: String,
+    fallbackDurationMs: Long,
+    clockState: State<PrismPlaybackClock>,
+    action: (PrismAction) -> Unit,
+    modifier: Modifier,
+    surface: Color,
+) {
+    val clock = clockState.value
+    val display = prismFullPlaySeekDisplay(clock, fallbackDurationMs)
+    val total = display.totalMs
+    val showsProgress = display.showsProgress
+    val seekable = display.seekable
+    var pending by remember(trackId, seekable) { mutableStateOf<Float?>(null) }
+    var settlingTargetMs by remember(trackId, seekable) { mutableStateOf<Long?>(null) }
     LaunchedEffect(settlingTargetMs) {
         if (settlingTargetMs != null) {
             delay(650L)
@@ -789,18 +850,19 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
             settlingTargetMs = null
         }
     }
-    LaunchedEffect(settlingTargetMs, state.positionMs) {
+    LaunchedEffect(settlingTargetMs, clock.positionMs) {
         val targetMs = settlingTargetMs ?: return@LaunchedEffect
-        if (abs(state.positionMs - targetMs) <= 1_500L) {
+        if (abs(clock.positionMs - targetMs) <= 1_500L) {
             pending = null
             settlingTargetMs = null
         }
     }
-    val fraction = pending ?: if (showsProgress) (state.positionMs.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
+    val fraction = pending ?: display.fraction
+    val displayedElapsedMs = pending?.let { (it * total).roundToLong().coerceIn(0L, total) } ?: display.elapsedMs
     val label = tr("播放进度", "Playback position")
     val pale = surface.luminance() >= .39f
     val seekTrack = lerp(surface, if (pale) Color(0xFF9293A2) else Color.White,
-        if (pale) .36f else if (seekable) .31f else .21f)
+        if (pale) .36f else if (seekable) .31f else .24f)
     val interaction = remember { MutableInteractionSource() }
     val dragging by interaction.collectIsDraggedAsState()
     val pressed by interaction.collectIsPressedAsState()
@@ -847,10 +909,16 @@ private fun PlaybackSeek(state:PrismUiState,action:(PrismAction)->Unit,modifier:
             },
         )
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(if (showsProgress) duration((fraction * total).roundToLong()) else "—:—",
-                fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(if (state.radio.active) tr("直播","Live") else if (showsProgress) duration(total) else "—:—",
-                fontSize=12.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                if (showsProgress) duration(displayedElapsedMs) else "—:—",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                if (showsProgress) duration(total) else "—:—",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -872,10 +940,19 @@ private fun Transport(
         PrismPlaybackMode.REPEAT_ONE -> Glyph.RepeatOne to tr("单曲循环","Repeat one")
     }
     val track = state.current
+    val showModeControl = prismShowPlaybackModeControl(state.radio.active)
     Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically, horizontalArrangement=Arrangement.SpaceEvenly) {
-        IconTap(modeGlyph,modeLabel + tr("，切换播放模式",", change playback mode"),
-            tint=controlInk) {
-            action(PrismAction.CyclePlaybackMode)
+        if (showModeControl) {
+            IconTap(
+                modeGlyph,
+                modeLabel + tr("，切换播放模式", ", change playback mode"),
+                modifier = Modifier.testTag("prism_transport_mode_button"),
+                tint = controlInk,
+            ) {
+                action(PrismAction.CyclePlaybackMode)
+            }
+        } else {
+            Spacer(Modifier.size(48.dp))
         }
         IconTap(Glyph.Prev,tr("上一首","Previous"),enabled=state.canSkipPrevious){
             onSkipHint(-1)
@@ -899,6 +976,7 @@ private fun Transport(
 @Composable
 private fun LyricsPage(
     state: PrismUiState,
+    clockState: State<PrismPlaybackClock>,
     action: (PrismAction) -> Unit,
     animationsEnabled: Boolean,
     isVisible: Boolean = true,
@@ -912,7 +990,7 @@ private fun LyricsPage(
     val ll = key(state.current?.id) { rememberLazyListState() }
     val wordTimed = remember(lines) { lines.any { it.words.isNotEmpty() } }
     val timed = wordTimed || remember(lines) { lines.any { it.atMs > 0L } }
-    val clock = rememberLyricClock(state, wordTimed, active = isVisible)
+    val clock = rememberLyricClock(clockState, trackId = state.current?.id, wordTimed = wordTimed, active = isVisible)
     val active by remember(lines, clock) {
         derivedStateOf { activeLyricIndex(lines, clock.longValue) }
     }
@@ -980,7 +1058,7 @@ private fun LyricsPage(
                     bottom = maxHeight * .58f),
                 verticalArrangement = Arrangement.spacedBy(18.dp),
             ) {
-                itemsIndexed(lines, key = { i, line -> i.toString() + ":" + line.atMs }) { index, line ->
+                itemsIndexed(lines, key = { i, line -> i.toString() + ":" + line.atMs }, contentType = { _, _ -> "lyric_line" }) { index, line ->
                     // Fixed font metrics prevent neighboring lines from moving when highlight changes.
                     val emphasize = !timed || index == active || (active < 0 && index == 0)
                     val intensity by animateFloatAsState(
@@ -1011,7 +1089,7 @@ private fun LyricsPage(
                         Modifier.blur(blurDp.dp, BlurredEdgeTreatment.Unbounded) else Modifier
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).combinedClickable(
                         onLongClickLabel = tr("歌词工具", "Lyric tools"), onLongClick = tools,
-                        onClick = if (timed) { { action(PrismAction.Seek((line.atMs + state.lyricOffsetMs).coerceAtLeast(0))) } }
+                        onClick = if (timed && !state.radio.active) { { action(PrismAction.Seek((line.atMs + state.lyricOffsetMs).coerceAtLeast(0))) } }
                             else tools,
                     ).padding(vertical = 6.dp, horizontal = 3.dp).graphicsLayer {
                         val scale = .965f + .035f * intensity
@@ -1077,7 +1155,7 @@ private fun QueuePage(state: PrismUiState, action: (PrismAction) -> Unit, onSkip
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            itemsIndexed(state.queue, key = { index, track -> index.toString() + ":" + track.id }) { index, track ->
+            itemsIndexed(state.queue, key = { index, track -> index.toString() + ":" + track.id }, contentType = { _, _ -> "queue_item" }) { index, track ->
                 val active = currentIdx >= 0 && index == currentIdx
                 val resolving = state.resolvingTrackId != null && state.resolvingTrackId == track.id
                 Row(

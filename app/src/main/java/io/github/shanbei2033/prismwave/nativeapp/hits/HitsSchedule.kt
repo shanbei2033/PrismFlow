@@ -11,7 +11,8 @@ data class HitsWindow(val start: Instant, val end: Instant) {
 data class HitsProgram(
     val id: String, val title: String, val artist: String, val album: String,
     val provider: String, val audioUrl: String?, val coverUrl: String?,
-    val window: HitsWindow, val durationMs: Long
+    val window: HitsWindow, val durationMs: Long,
+    val providerTrackId: String? = null
 )
 
 enum class HitsStatus { LIVE, SOURCE_UNAVAILABLE, STANDBY, OFF_AIR, SCHEDULE_EXPIRED, PLAYBACK_FAILED }

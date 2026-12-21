@@ -98,7 +98,7 @@ class PrismPlaybackService : MediaSessionService() {
             .build()
         engine = player
         player.addListener(persistenceListener)
-        station = StationController(player, scope, ::saveSnapshot, ::saveSnapshot).also {
+        station = StationController(player, scope, ::saveSnapshot, ::saveSnapshot, applicationContext).also {
             player.addListener(it)
             NativeStation.controller = it
         }

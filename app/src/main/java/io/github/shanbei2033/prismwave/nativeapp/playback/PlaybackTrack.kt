@@ -102,6 +102,14 @@ internal object OnlineMediaResolverBridge {
     @Volatile
     var resolver: (suspend (trackId: String, virtualUri: String) -> ResolvedOnlineMedia?)? = null
 
+    @Volatile
+    var cacheKeySuffixProvider: (() -> String)? = null
+
+    fun canonicalTrackCacheKey(trackId: String): String {
+        val suffix = cacheKeySuffixProvider?.invoke()?.takeIf(String::isNotBlank) ?: "default"
+        return "track:$trackId:$suffix"
+    }
+
     fun rememberHeaders(url: String, headers: Map<String, String>) {
         if (url.isBlank() || headers.isEmpty()) return
         synchronized(streamHeaders) {
@@ -142,7 +150,16 @@ internal fun PlaybackTrack.toMediaItem(): MediaItem {
                 ?.let { setArtworkUri(it) }
         }
         .build()
-    return MediaItem.Builder().setMediaId(id).setUri(uri).setMediaMetadata(metadata).build()
+    return MediaItem.Builder()
+        .setMediaId(id)
+        .setUri(uri)
+        .apply {
+            if (!uri.startsWith("content://", ignoreCase = true) && id.isNotBlank()) {
+                setCustomCacheKey(OnlineMediaResolverBridge.canonicalTrackCacheKey(id))
+            }
+        }
+        .setMediaMetadata(metadata)
+        .build()
 }
 
 internal fun MediaItem.toPlaybackTrack(known: PlaybackTrack? = null): PlaybackTrack {

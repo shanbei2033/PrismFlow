@@ -6,6 +6,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.LongState
+import androidx.compose.runtime.MutableLongState
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,38 +39,97 @@ import java.util.Locale
 @Composable
 internal fun rememberLyricClock(state: PrismUiState, wordTimed: Boolean, active: Boolean = true): LongState {
     val trackId = state.current?.id
-    val position = state.positionMs
-    val offset = state.lyricOffsetMs
-    val running = active && wordTimed && state.playing && !state.buffering
-    val clock = remember(trackId) { mutableLongStateOf(position - offset) }
-    val latestPosition = remember { mutableLongStateOf(position) }
-    val latestOffset = remember { mutableLongStateOf(offset) }
-    val anchorTime = remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
+    val clock = remember(trackId) { mutableLongStateOf(state.positionMs - state.lyricOffsetMs) }
+    if (!active) return clock
+    return rememberLyricClockCore(
+        clock = clock,
+        trackId = trackId,
+        position = state.positionMs,
+        offset = state.lyricOffsetMs,
+        playing = state.playing,
+        buffering = state.buffering,
+        wordTimed = wordTimed,
+    )
+}
 
-    val target = position - offset
-    if (latestPosition.longValue != position || latestOffset.longValue != offset) {
-        val current = clock.longValue
-        // Avoid tiny backward jitter when a Media3 poll tick arrives slightly behind local extrapolation,
-        // while immediately snapping on explicit seeks, pauses, or offset edits.
-        val isMinorLag = running && latestOffset.longValue == offset && current > target && current - target <= 180L
-        latestPosition.longValue = position
-        latestOffset.longValue = offset
-        anchorTime.longValue = SystemClock.elapsedRealtime()
-        if (!isMinorLag) clock.longValue = target
-    } else if (!running) {
-        clock.longValue = target
+@Composable
+internal fun rememberLyricClock(
+    clockState: State<PrismPlaybackClock>,
+    trackId: String?,
+    wordTimed: Boolean,
+    active: Boolean = true,
+): LongState {
+    val clock = remember(trackId) { mutableLongStateOf(0L) }
+    if (!active) return clock
+    val sample = clockState.value
+    return rememberLyricClockCore(
+        clock = clock,
+        trackId = trackId,
+        position = sample.positionMs,
+        offset = sample.lyricOffsetMs,
+        playing = sample.playing,
+        buffering = sample.buffering,
+        wordTimed = wordTimed,
+    )
+}
+
+private class LyricClockAnchor(
+    var position: Long = Long.MIN_VALUE,
+    var offset: Long = Long.MIN_VALUE,
+    var anchorElapsedMs: Long = 0L,
+)
+
+@Composable
+private fun rememberLyricClockCore(
+    clock: MutableLongState,
+    trackId: String?,
+    position: Long,
+    offset: Long,
+    playing: Boolean,
+    buffering: Boolean,
+    wordTimed: Boolean,
+): LongState {
+    val running = wordTimed && playing && !buffering
+    val anchor = remember(trackId) { LyricClockAnchor() }
+
+    // Read/write clock & anchor strictly inside SideEffect (never during composition) so
+    // LyricsPage never subscribes to 120 Hz clock.longValue updates; only derivedStateOf
+    // activeLyricIndex and PrismWordLyric's drawWithContent observe clock.
+    SideEffect {
+        val target = position - offset
+        if (anchor.position != position || anchor.offset != offset) {
+            val hadPrior = anchor.position != Long.MIN_VALUE
+            val current = clock.longValue
+            // Avoid tiny backward jitter when a Media3 poll tick arrives slightly behind local extrapolation,
+            // while immediately snapping on initial activation, explicit seeks, pauses, or offset edits.
+            val isMinorLag = hadPrior && running && anchor.offset == offset &&
+                current > target && current - target <= 180L
+            anchor.position = position
+            anchor.offset = offset
+            anchor.anchorElapsedMs = SystemClock.elapsedRealtime()
+            if (!isMinorLag) clock.longValue = target
+        } else if (!running && clock.longValue != target) {
+            clock.longValue = target
+        }
     }
 
     LaunchedEffect(trackId, running) {
         if (!running) {
-            clock.longValue = latestPosition.longValue - latestOffset.longValue
+            val basePos = if (anchor.position != Long.MIN_VALUE) anchor.position else position
+            val baseOff = if (anchor.offset != Long.MIN_VALUE) anchor.offset else offset
+            clock.longValue = basePos - baseOff
             return@LaunchedEffect
         }
-        anchorTime.longValue = SystemClock.elapsedRealtime()
+        if (anchor.position == Long.MIN_VALUE) {
+            anchor.position = position
+            anchor.offset = offset
+        }
+        clock.longValue = anchor.position - anchor.offset
+        anchor.anchorElapsedMs = SystemClock.elapsedRealtime()
         while (true) {
             withFrameMillis { }
-            val elapsed = (SystemClock.elapsedRealtime() - anchorTime.longValue).coerceIn(0L, 500L)
-            val next = latestPosition.longValue + elapsed - latestOffset.longValue
+            val elapsed = (SystemClock.elapsedRealtime() - anchor.anchorElapsedMs).coerceIn(0L, 500L)
+            val next = anchor.position + elapsed - anchor.offset
             if (next >= clock.longValue || clock.longValue - next > 180L) {
                 clock.longValue = next
             }

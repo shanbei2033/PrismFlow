@@ -99,7 +99,7 @@ internal fun prismEqualizerBandIndexForX(x: Float, width: Float, bandCount: Int 
 }
 
 internal fun prismEqualizerSummarySubtitle(eq: EqualizerState, chinese: Boolean): String {
-    if (!eq.enabled) return if (chinese) "已关闭 · 10 段专业均衡器" else "Off · 10-band equalizer"
+    if (!eq.enabled) return if (chinese) "已关闭 · 10段EQ" else "Off · 10-band EQ"
     val matched = prismEqualizerMatchingPreset(eq.gains, eq.builtInPresets, eq.customPresets)
     val label = matched?.let { prismEqualizerPresetLabel(it.name, chinese) }
         ?: if (chinese) "自定义" else "Custom"
@@ -195,7 +195,7 @@ internal fun PrismEqualizerScreen(
     ) {
         item("eq-title") {
             PageTitle(
-                title = tr("均衡器 (EQ)", "Equalizer (EQ)"),
+                title = tr("10段EQ", "10-Band EQ"),
                 subtitle = matchedPreset?.let { prismEqualizerPresetLabel(it.name, isChinese) }
                     ?: tr("自定义曲线", "Custom curve"),
                 back = back,
@@ -229,7 +229,7 @@ internal fun PrismEqualizerScreen(
             ) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        tr("启用 10 段均衡器", "Enable 10-band EQ"),
+                        tr("启用 10段EQ", "Enable 10-band EQ"),
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,

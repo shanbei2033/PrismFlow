@@ -33,10 +33,30 @@ class PublicSearchRepository(private val transport: suspend (String) -> PublicSe
         val encoded = URLEncoder.encode(text, Charsets.UTF_8.name())
         val jobs = PublicSource.entries.associateWith { source ->
             async {
+                if (source == PublicSource.QQ) {
+                    val endpoints = listOf(
+                        "https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=15&format=json&new_json=1",
+                        "https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=15&format=json&new_json=1",
+                        "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=$encoded&format=json",
+                    )
+                    var lastResult = PublicSearchResult(emptyList(), mapOf(source to PublicSearchIssue.NETWORK_OR_PROTOCOL))
+                    for (endpoint in endpoints) {
+                        val attempt = try {
+                            parsePublicSearch(source, transport(endpoint))
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            PublicSearchResult(emptyList(), mapOf(source to PublicSearchIssue.NETWORK_OR_PROTOCOL))
+                        }
+                        if (attempt.items.isNotEmpty()) return@async attempt
+                        lastResult = attempt
+                    }
+                    return@async lastResult
+                }
                 val endpoint = when (source) {
                     PublicSource.AUDIUS -> "https://api.audius.co/v1/tracks/search?query=$encoded&limit=15&app_name=PrismWave"
                     PublicSource.NETEASE -> "https://music.163.com/api/cloudsearch/pc?s=$encoded&type=1&limit=15"
-                    PublicSource.QQ -> "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=$encoded&format=json"
+                    PublicSource.QQ -> ""
                     PublicSource.GDSTUDIO -> "${GdStudioApi.API_BASE}?types=search&source=netease&name=$encoded&count=12&pages=1"
                 }
                 try { parsePublicSearch(source, transport(endpoint)) }
@@ -72,7 +92,7 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
         return PublicSearchResult(gdItems, emptyMap())
     }
     val json = try {
-        JSONObject(response.body)
+        JSONObject(if (source == PublicSource.QQ) stripOptionalJsonp(response.body) else response.body)
     } catch (invalid: org.json.JSONException) {
         OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(source.name.lowercase(), response.status,
             parse = "invalid", failure = OnlineLookupFailure.PARSE))
@@ -85,16 +105,33 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
     val data = when (source) {
         PublicSource.AUDIUS -> json.optJSONArray("data")
         PublicSource.NETEASE -> json.optJSONObject("result")?.optJSONArray("songs")
-        PublicSource.QQ -> json.optJSONObject("data")?.optJSONObject("song")?.optJSONArray("itemlist")
+        PublicSource.QQ -> json.optJSONObject("data")?.optJSONObject("song")?.let { song ->
+            song.optJSONArray("list") ?: song.optJSONArray("itemlist")
+        }
         PublicSource.GDSTUDIO -> null
     } ?: return PublicSearchResult(emptyList(), emptyMap())
     val items = (0 until data.length().coerceAtMost(25)).mapNotNull { index ->
         val row = data.optJSONObject(index) ?: return@mapNotNull null
         if (source == PublicSource.QQ) {
-            val mid = row.optNonNullString("mid").takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) } ?: return@mapNotNull null
-            val name = row.optNonNullString("name").takeIf(String::isNotBlank) ?: return@mapNotNull null
-            val track = CatalogTrack("qq:$mid", name, row.optNonNullString("singer"), "", 0,
-                provider = "qq", providerTrackId = mid)
+            val mid = row.optNonNullString("mid").ifBlank { row.optNonNullString("songmid") }
+                .takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) } ?: return@mapNotNull null
+            val name = row.optNonNullString("name").ifBlank { row.optNonNullString("songname") }
+                .takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val singers = row.optJSONArray("singer")
+            val singer = if (singers != null) {
+                (0 until minOf(singers.length(), 10)).mapNotNull { s ->
+                    singers.optJSONObject(s)?.optNonNullString("name")?.takeIf(String::isNotBlank)
+                }.joinToString(", ")
+            } else row.optNonNullString("singer")
+            val albumObj = row.optJSONObject("album")
+            val albumName = albumObj?.optNonNullString("name")?.takeIf(String::isNotBlank)
+                ?: row.optNonNullString("albumname")
+            val albumMid = albumObj?.optNonNullString("mid")?.takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) }
+                ?: row.optNonNullString("albummid").takeIf { it.matches(Regex("[A-Za-z0-9]{1,32}")) }
+            val coverUrl = albumMid?.let { "https://y.gtimg.cn/music/photo_new/T002R300x300M000$it.jpg" }
+            val durationMs = row.optLong("interval", 0L).coerceAtLeast(0L) * 1000L
+            val track = CatalogTrack("qq:$mid", name, singer, albumName, durationMs,
+                artworkUri = coverUrl, provider = "qq", providerTrackId = mid)
             return@mapNotNull PublicSearchItem(track, source, PublicEntitlement.PUBLIC_STREAM_OFFERED)
         }
         val id = row.optIdString("id")
@@ -144,7 +181,7 @@ private suspend fun requestPublicSearch(endpoint: String, reportDiagnostics: Boo
         val requestUri = runCatching { URI(endpoint) }.getOrNull()
         val provider = when (requestUri?.host?.lowercase()) {
             "music.163.com" -> "netease"
-            "c.y.qq.com" -> "qq"
+            "c.y.qq.com", "shc6.y.qq.com", "shc.y.qq.com" -> "qq"
             "api.audius.co" -> "audius"
             "music-api.gdstudio.xyz" -> "gdstudio"
             "api.deezer.com" -> "deezer"
@@ -167,7 +204,10 @@ private suspend fun requestPublicSearch(endpoint: String, reportDiagnostics: Boo
                     conn.setRequestProperty("Referer", "https://music.163.com/")
                     NetEaseSessionProvider.cookieHeader()?.let { conn.setRequestProperty("Cookie", it) }
                 }
-                "c.y.qq.com" -> conn.setRequestProperty("Referer", "https://y.qq.com/")
+                "c.y.qq.com", "shc6.y.qq.com", "shc.y.qq.com" -> {
+                    conn.setRequestProperty("Referer", "https://y.qq.com/")
+                    conn.setRequestProperty("Origin", "https://y.qq.com")
+                }
                 "music-api.gdstudio.xyz" -> conn.setRequestProperty("Referer", GdStudioApi.REFERER)
             }
             val status = conn.responseCode

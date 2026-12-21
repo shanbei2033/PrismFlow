@@ -162,8 +162,21 @@ internal fun parseGdStudioLyric(body: String, maxDurationMs: Long = 3_602_000L):
 }
 
 internal class GdStudioApi(
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val transport: suspend (String) -> PublicSearchResponse = ::requestGdStudio,
 ) {
+    @Volatile
+    private var lyricsBlockedUntilMs: Long = 0L
+
+    private fun isLyricsThrottled(): Boolean = nowMs() < lyricsBlockedUntilMs
+
+    private fun recordLyricsThrottle(retryAfter: String?) {
+        val now = nowMs()
+        val wait = (parseRetryAfterMilliseconds(retryAfter, now) ?: 60_000L).coerceIn(60_000L, 15 * 60_000L)
+        val nextUntil = if (now > Long.MAX_VALUE - wait) Long.MAX_VALUE else now + wait
+        if (nextUntil > lyricsBlockedUntilMs) lyricsBlockedUntilMs = nextUntil
+    }
+
     suspend fun search(source: String, query: String, count: Int = 10): List<GdStudioTrack> {
         val cleanQuery = query.trim().take(100)
         if (cleanQuery.isEmpty()) return emptyList()
@@ -213,6 +226,7 @@ internal class GdStudioApi(
     }
 
     suspend fun fetchLyric(source: String, lyricId: String, maxDurationMs: Long = 3_602_000L): OnlineLyricResult {
+        if (isLyricsThrottled()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
         val cleanId = lyricId.trim()
         if (cleanId.isEmpty()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
         val encodedSource = URLEncoder.encode(source, "UTF-8")
@@ -222,22 +236,30 @@ internal class GdStudioApi(
         return when (reply.status) {
             404 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
             401, 403 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.ACCESS_DENIED)
-            429 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
+            429 -> {
+                recordLyricsThrottle(reply.retryAfter)
+                OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
+            }
             in 200..299 -> parseGdStudioLyric(reply.body, maxDurationMs)
             else -> OnlineLyricResult.Unavailable(OnlineLyricIssue.PROVIDER)
         }
     }
 
     suspend fun lookupLyrics(key: OnlineLyricKey): OnlineLyricResult {
+        if (isLyricsThrottled()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
         val query = listOfNotNull(key.title, key.artist).joinToString(" ").trim()
         if (query.isEmpty()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
-        val maxMs = key.durationSeconds?.let { ((it + 2.0) * 1000L).toLong() } ?: 3_602_000L
+        val maxMs = key.durationSeconds?.let { ((it + 15.0) * 1000L).toLong() } ?: 3_602_000L
         val sources = listOf("netease", "kuwo")
         var lastError: OnlineLyricIssue? = null
         for (source in sources) {
             currentCoroutineContext().ensureActive()
-            val hits = try {
-                search(source, query, count = 8)
+            if (isLyricsThrottled()) return OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
+            val encodedSource = URLEncoder.encode(source, "UTF-8")
+            val encodedQuery = URLEncoder.encode(query.take(100), "UTF-8")
+            val searchUrl = "$API_BASE?types=search&source=$encodedSource&name=$encodedQuery&count=8&pages=1"
+            val searchReply = try {
+                transport(searchUrl)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: SocketTimeoutException) {
@@ -247,6 +269,15 @@ internal class GdStudioApi(
                 lastError = lastError ?: OnlineLyricIssue.NETWORK
                 continue
             }
+            if (searchReply.status == 429) {
+                recordLyricsThrottle(searchReply.retryAfter)
+                return OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
+            }
+            if (searchReply.status !in 200..299) {
+                lastError = lastError ?: OnlineLyricIssue.PROVIDER
+                continue
+            }
+            val hits = parseGdStudioSearch(searchReply.body, source)
             val matched = hits.filter { row ->
                 val cleanTitle = stripTitleBracketsAndSuffixes(row.title)
                 val targetClean = stripTitleBracketsAndSuffixes(key.title)
@@ -283,6 +314,9 @@ internal class GdStudioApi(
                     continue
                 }
                 if (res is OnlineLyricResult.Found) return res
+                if ((res as? OnlineLyricResult.Unavailable)?.issue == OnlineLyricIssue.THROTTLED) {
+                    return res
+                }
             }
         }
         return OnlineLyricResult.Unavailable(lastError ?: OnlineLyricIssue.NOT_FOUND)

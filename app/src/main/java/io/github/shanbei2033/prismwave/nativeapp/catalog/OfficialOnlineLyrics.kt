@@ -433,7 +433,10 @@ internal suspend fun requestLyricsHttps(url: URL, allowedHost: String, ifNoneMat
                     val redirectHost = connection.getHeaderField("Location")?.let { location ->
                         runCatching { URL(url, location).host }.getOrNull()
                     }
-                    if (status != 200 || mime?.substringBefore(';')?.trim()?.equals("application/json", true) != true ||
+                    val mediaType = mime?.substringBefore(';')?.trim()
+                    val acceptableMime = mediaType.equals("application/json", true) ||
+                        (allowedHost == "music.163.com" && mediaType.equals("text/plain", true))
+                    if (status != 200 || !acceptableMime ||
                         connection.contentLength > MaxResponseBytes) {
                         LyricHttpResult(status, mime, retryAfter = retryAfter, etag = etag, redirectHost = redirectHost)
                     } else {

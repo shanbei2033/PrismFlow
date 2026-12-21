@@ -69,7 +69,13 @@ internal fun HomeRadioCard(state: PrismRadioState, action: (PrismAction) -> Unit
 
 /** This route requests schedule metadata on entry. Only its Start button starts the station. */
 @Composable
-internal fun PrismRadioPage(state: PrismRadioState, bottom: Dp, action: (PrismAction) -> Unit, back: () -> Unit) {
+internal fun PrismRadioPage(
+    state: PrismRadioState,
+    bottom: Dp,
+    action: (PrismAction) -> Unit,
+    back: () -> Unit,
+    clockState: State<PrismPlaybackClock>? = null,
+) {
     val dispatch by rememberUpdatedState(action)
     LaunchedEffect(Unit) { dispatch(PrismAction.RadioOpen) }
     val controls = remember(state) { radioControls(state) }
@@ -129,16 +135,7 @@ internal fun PrismRadioPage(state: PrismRadioState, bottom: Dp, action: (PrismAc
                     RadioPhase.Idle -> tr("节目更新后即可查看当前播出内容。","Current programming appears once the schedule loads.")
                 }
                 Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 21.sp)
-                controls.progress?.let { progress ->
-                    Spacer(Modifier.height(5.dp))
-                    val label=tr("节目进度", "Program progress")
-                    LinearProgressIndicator({ progress }, Modifier.fillMaxWidth().height(4.dp)
-                        .semantics { contentDescription = label }, drawStopIndicator = {})
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(duration(state.elapsedMs.coerceIn(0L,state.durationMs)), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(duration(state.durationMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
+                RadioProgramProgress(state, phase, clockState)
             }
         }
         item("radio-controls") {
@@ -187,6 +184,30 @@ internal fun PrismRadioPage(state: PrismRadioState, bottom: Dp, action: (PrismAc
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RadioProgramProgress(
+    state: PrismRadioState,
+    phase: RadioPhase,
+    clockState: State<PrismPlaybackClock>?,
+) {
+    val clock = clockState?.value
+    val totalMs = (clock?.radioDurationMs?.takeIf { it > 0L } ?: state.durationMs)
+    if (phase != RadioPhase.Live || totalMs <= 0L || state.title.isNullOrBlank()) return
+    val elapsedMs = (clock?.radioElapsedMs ?: state.elapsedMs).coerceIn(0L, totalMs)
+    val progress = (elapsedMs.toDouble() / totalMs.toDouble()).toFloat().coerceIn(0f, 1f)
+    Spacer(Modifier.height(5.dp))
+    val label = tr("节目进度", "Program progress")
+    LinearProgressIndicator(
+        progress = { progress },
+        modifier = Modifier.fillMaxWidth().height(4.dp).semantics { contentDescription = label },
+        drawStopIndicator = {},
+    )
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(duration(elapsedMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(duration(totalMs), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

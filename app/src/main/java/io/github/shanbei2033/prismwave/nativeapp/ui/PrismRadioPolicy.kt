@@ -1,6 +1,9 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
+import androidx.compose.runtime.Immutable
+
 /** Radio window metadata. An active station session is not itself proof of audible playback. */
+@Immutable
 data class PrismRadioState(
     val status: String = "idle",
     val title: String? = null,

@@ -1,11 +1,13 @@
 package io.github.shanbei2033.prismwave.nativeapp.hits
 
+import io.github.shanbei2033.prismwave.nativeapp.playback.virtualOnlineUri
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URI
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneOffset
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.HttpsURLConnection
@@ -160,13 +162,31 @@ internal fun parseHitsSchedule(raw: String): HitsSchedule {
         val window = item.window() ?: return@mapNotNull null
         val provider = item.string("audio_provider") ?: "HITS"
         val explicit = item.string("audio_url")?.takeIf(::validHttps)
+        val rawProviderTrackId = item.string("provider_track_id")
         // The published Audius public stream may issue a normal HTTPS redirect to its media host.
-        // Do not guess streams for other providers or substitute previews/private URLs.
-        val audius = item.string("provider_track_id")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) }
-        val url = explicit ?: if (provider.equals("audius", true) && audius != null)
-            "https://api.audius.co/v1/tracks/$audius/stream" else null
-        HitsProgram(id, title, artist, item.string("album").orEmpty(), provider, url,
-            item.string("cover_url")?.takeIf(::validHttps), window, item.optLong("duration_ms").coerceAtLeast(0))
+        // For known China online providers, emit a virtual online:// descriptor resolved on demand.
+        val audius = rawProviderTrackId?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{1,64}")) }
+        val normalizedProvider = provider.lowercase(Locale.ROOT)
+        val url = when {
+            explicit != null -> explicit
+            provider.equals("audius", true) && audius != null ->
+                "https://api.audius.co/v1/tracks/$audius/stream"
+            normalizedProvider in SupportedOnlineHitsProviders && rawProviderTrackId != null ->
+                virtualOnlineUri("hits:$id", normalizedProvider, rawProviderTrackId)
+            else -> null
+        }
+        HitsProgram(
+            id = id,
+            title = title,
+            artist = artist,
+            album = item.string("album").orEmpty(),
+            provider = provider,
+            audioUrl = url,
+            coverUrl = item.string("cover_url")?.let(::normalizeHttpsCover),
+            window = window,
+            durationMs = item.optLong("duration_ms").coerceAtLeast(0),
+            providerTrackId = rawProviderTrackId,
+        )
     }.sortedBy { it.window.start }
     return HitsSchedule(date, programs, json.optJSONArray("off_air_windows").objects().mapNotNull { it.window() })
 }
@@ -180,6 +200,15 @@ private fun JSONObject.window(): HitsWindow? = runCatching {
     val end = Instant.parse(getString("end_at"))
     if (end.isAfter(start)) HitsWindow(start, end) else null
 }.getOrNull()
+
+private val SupportedOnlineHitsProviders = setOf("netease", "qq", "kuwo", "kugou", "migu", "joox")
+
+private fun normalizeHttpsCover(raw: String): String? {
+    val candidate = if (raw.startsWith("http://", ignoreCase = true)) {
+        "https://" + raw.substring(7)
+    } else raw
+    return candidate.takeIf(::validHttps)
+}
 
 private fun validHttps(raw: String): Boolean = runCatching {
     val uri = URI(raw)

@@ -42,6 +42,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
@@ -79,9 +80,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+@Immutable
 private data class ArtistGroup(val key:String,val name:String,val tracks: List<PrismTrack>)
 private data class ArtistLift(val group: ArtistGroup, val photo: String?, val photoRevision: Int,
     val anchor: Offset, val diameter: Int, val finger: Offset)
+private class ArtistCoordsHolder {
+    var coords: LayoutCoordinates? = null
+    fun positionInRoot(): Offset = coords?.takeIf { it.isAttached }?.positionInRoot() ?: Offset.Zero
+}
 
 @Composable
 internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Unit,menu:(PrismTrackMenuRequest)->Unit) {
@@ -120,9 +126,12 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
         }
     }
     val resolvedPortraits = remember { mutableStateMapOf<String, Pair<String?, Int>>() }
+    fun putResolved(key: String, next: Pair<String?, Int>) {
+        if (resolvedPortraits[key] != next) resolvedPortraits[key] = next
+    }
     val inFlightResolutions = remember { mutableMapOf<String, Job>() }
     var lift by remember { mutableStateOf<ArtistLift?>(null) }
-    var rootAt by remember { mutableStateOf(Offset.Zero) }
+    val rootCoords = remember { ArtistCoordsHolder() }
     var options by remember { mutableStateOf<List<ArtistPortraitRepository.Option>?>(null) }
     var optionError by remember { mutableStateOf(false) }
     var requesting by remember { mutableStateOf(false) }
@@ -144,7 +153,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                 save()
                 val key = artistPortraitKey(artist)
                 val updated = portraitLookup.cachedLocalUri(artist)
-                resolvedPortraits[key] = updated to portraitLookup.imageVersion(updated)
+                putResolved(key, updated to portraitLookup.imageVersion(updated))
                 revision++
                 if (editing == artist) closeEditor()
             } catch (cancelled: CancellationException) {
@@ -224,7 +233,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
             }
         }
     }
-    Box(Modifier.fillMaxSize().onGloballyPositioned { rootAt = it.positionInRoot() }) {
+    Box(Modifier.fillMaxSize().onGloballyPositioned { rootCoords.coords = it }) {
         AnimatedContent(targetState=chosen,transitionSpec={ fadeIn() togetherWith fadeOut() },
             label="Artist detail") { id ->
             val detail = groups.firstOrNull { it.key == id }
@@ -243,7 +252,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                     if(groups.isEmpty())item(key="artist-empty",span={GridItemSpan(maxLineSpan)}) {
                         InlineState(tr("还没有艺人","No artists yet"),tr("从曲库已导入歌曲的艺人标签整理。","Artists appear from the tags in your library."),Glyph.Artist)
                     }
-                    gridItems(groups,key={it.key}){ group ->
+                    gridItems(groups, key = { it.key }, contentType = { "artist" }) { group ->
                         val shown by remember(group.key, artist) {
                             derivedStateOf { group.key in visibleKeys && artist == null }
                         }
@@ -253,24 +262,25 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                         val photoRevision = cachedEntry?.second ?: 0
                         LaunchedEffect(group.key, shown, state.onlineEnabled,
                             supplied, revision, refresh, foreground) {
-                            val manual = portraitLookup.manualUri(group.name)
-                            if (manual != null) {
-                                resolvedPortraits[group.key] = manual to portraitLookup.imageVersion(manual)
+                            val force = foreground && group.key in refreshScope && lastRefreshByKey[group.key] != refresh
+                            if (supplied != null) {
+                                putResolved(group.key, supplied to portraitLookup.imageVersion(supplied))
                                 return@LaunchedEffect
                             }
-                            if (supplied != null) {
-                                resolvedPortraits[group.key] = supplied to portraitLookup.imageVersion(supplied)
+                            if (!force && cachedEntry?.first != null) {
+                                return@LaunchedEffect
+                            }
+                            val manual = portraitLookup.manualUri(group.name)
+                            if (manual != null) {
+                                putResolved(group.key, manual to portraitLookup.imageVersion(manual))
                                 return@LaunchedEffect
                             }
                             if (cachedEntry?.first == null) {
                                 portraitLookup.cachedLocalUri(group.name)?.let { local ->
-                                    resolvedPortraits[group.key] = local to portraitLookup.imageVersion(local)
+                                    putResolved(group.key, local to portraitLookup.imageVersion(local))
                                 }
-                            } else if (group.key !in resolvedPortraits) {
-                                resolvedPortraits[group.key] = cachedEntry
                             }
                             if (!shown) return@LaunchedEffect
-                            val force = foreground && group.key in refreshScope && lastRefreshByKey[group.key] != refresh
                             val needsOnline = force || (resolvedPortraits[group.key]?.first == null && state.onlineEnabled && foreground)
                             if (!needsOnline) return@LaunchedEffect
                             if (force) {
@@ -286,7 +296,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
                                         online = state.onlineEnabled && foreground,
                                         refresh = force,
                                     )
-                                    resolvedPortraits[group.key] = fresh to portraitLookup.imageVersion(fresh)
+                                    putResolved(group.key, fresh to portraitLookup.imageVersion(fresh))
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (_: Exception) {
@@ -311,6 +321,7 @@ internal fun PrismArtists(state: PrismUiState,bottom:Dp,action:(PrismAction)->Un
         lift?.let { selected ->
             val density = LocalDensity.current
             val dia = with(density) { selected.diameter.toDp() }
+            val rootAt = rootCoords.positionInRoot()
             ArtistPortrait(selected.group, selected.photo, selected.photoRevision, portraitLookup, Modifier.zIndex(5f)
                 .offset { IntOffset((selected.anchor.x - rootAt.x).roundToInt(), (selected.anchor.y - rootAt.y).roundToInt()) }
                 .size(dia).graphicsLayer {
@@ -351,11 +362,11 @@ private fun ArtistPortraitCard(group: ArtistGroup, photo: String?, photoRevision
     val onOpen by rememberUpdatedState(open)
     val onEdit by rememberUpdatedState(edit)
     val showLift by rememberUpdatedState(onLift)
-    var anchor by remember { mutableStateOf(Offset.Zero) }
+    val anchorCoords = remember { ArtistCoordsHolder() }
     val openText=tr("打开艺人","Open artist")
     val editText=tr("更换艺人头像","Change artist portrait")
     Column(Modifier.fillMaxWidth(), horizontalAlignment=Alignment.CenterHorizontally) {
-        ArtistPortrait(group,photo,photoRevision,portraitLookup,Modifier.fillMaxWidth().aspectRatio(1f).onGloballyPositioned{anchor=it.positionInRoot()}
+        ArtistPortrait(group,photo,photoRevision,portraitLookup,Modifier.fillMaxWidth().aspectRatio(1f).onGloballyPositioned{anchorCoords.coords=it}
             .semantics {
                 contentDescription=group.name; role=Role.Button
                 onClick(openText) { onOpen(); true }
@@ -371,7 +382,7 @@ private fun ArtistPortraitCard(group: ArtistGroup, photo: String?, photoRevision
                         fun position()=Offset(
                             (finger.x / size.width.coerceAtLeast(1) * 2f - 1).coerceIn(-1f,1f),
                             (finger.y / size.height.coerceAtLeast(1) * 2f - 1).coerceIn(-1f,1f))
-                        fun display()=showLift(ArtistLift(currentGroup,currentPhoto,currentRevision,anchor,size.width,position()))
+                        fun display()=showLift(ArtistLift(currentGroup,currentPhoto,currentRevision,anchorCoords.positionInRoot(),size.width,position()))
                         val timer=launch {
                             delay(470)
                             held=true

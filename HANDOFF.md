@@ -1,38 +1,43 @@
-# PrismFlow 当前交接｜2026-12-21（`v0.2.0-beta.2`：双端 6 轨深审 + 切歌封面零闪 + 液态玻璃底栏与完整在线播放队列）
+# PrismFlow 当前交接｜2026-12-21（`v0.2.0-beta.3`：双端 120Hz ProMotion 丝滑重构 + 0 KB 音频缓存根治 + 大陆电台预热与 UI + GlowMusic 多源逐字歌词接入与分析报告）
 
-> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
+> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.2`、`v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
 
-## 当前状态（`v0.2.0-beta.2` Pre-Release 准备就绪）
+## 当前状态（`v0.2.0-beta.3` Pre-Release 准备就绪）
 
 - **活跃开发目录与分支**：`F:\Project\PrismFlow-ios`，分支 `feat/ios-and-android-fixes`（基于 `origin/main` v18 `c9966dd` 演进）。
-- **iOS 产物与云构建（Round 8 终版）**：
-  - 提交：`42a88cbaa55394c9f68668565214f9589c0b311b`（`ios/`）
-  - GitHub Actions：`macos-26` · Xcode 26.6 · Swift 6.3.3 · iOS 26.5 SDK · [Run #50729581076](https://github.com/shanbei2033/PrismFlow/actions/runs/50729581076)（**0 Swift 警告**）
-  - 单测基线：**94 / 94 XCTest 通过，0 失败**（覆盖 10 组测试套件：艺人头像、收藏与存储、内嵌标签、10 段 EQ DSP 与 `PW-EQ1:`、侧边歌词、歌词解析与协调、在线音源/LX JS/网易云 VIP、虚拟 `online://` 队列与音频引擎、Round 6 核心策略、元数据策略）。
-  - 单一纯净包：`PrismFlow-iOS.ipa`（`3,649,462` bytes，SHA-256：`d8aacb12e8ff27e1cbc2845d4457fe1340338e86f401aa53d80ba1004ef938e8`；不含灵动岛 Extension）。
-- **Android 产物、单测与真模拟器验收（Round 8 终版）**：
+- **iOS 产物与云构建（Round 9 终版，Release `-O` WMO 全模块优化）**：
+  - 提交：`71d7a5bab2c0e1d30a432773ffbdb884f29af219`（`ios/` + `docs/GLOWMUSIC-SOURCE-LYRICS-REPORT.md`）
+  - GitHub Actions：`macos-26` · Xcode 26.6 · Swift 6.3.3 · iOS 26.5 SDK · [Run #50742235869](https://github.com/shanbei2033/PrismFlow/actions/runs/50742235869)（**0 Swift 警告**，Debug 单测 + Release `-O` `-whole-module-optimization` / `ENABLE_TESTABILITY=NO`）
+  - 单测基线：**102 / 102 XCTest 通过，0 失败**（覆盖 11 组测试套件，新增 `Round9AudioCacheAndPerfTests` 与 GlowMusic/TTML/QQ/Kugou/Radio/NetEase 回归测试）。
+  - 单一纯净包：`PrismFlow-iOS.ipa`（`3,957,059` bytes，SHA-256：`ba236ba4d65f8ce0fd0b4fee7e47418b48ce74bc5d369585b1d04cf05c9c0d97`；不含灵动岛 Extension）。
+- **Android 产物、单测与真模拟器验收（Round 9 终版）**：
   - 最新构建产物：`F:\Project\PrismFlow-ios\app\build\outputs\apk\localtest\app-localtest.apk`
-  - 大小：`45,283,212` bytes｜SHA-256：`1357411373216e3a779b412e54a610ff6d5d0ac2e8af2d729bfe6dc21c078c2d`
-  - 宿主测试基线（Gradle 8.13 `--rerun-tasks` + 4 个 owner 属性）：**253 / 253 活跃测试通过（254 项总计，1 项缺外部大样本目录的可选跳过 `EmbeddedAudioTagsTest`），0 失败、0 错误、0 Kotlin 编译警告**。
+  - 大小：`45,594,508` bytes｜SHA-256：`5bc736b2ff45f416016f772baa95308dbdc03f057de8ac3c616e98220484a318`
+  - 宿主测试基线（Gradle 8.13 `--rerun-tasks` + 4 个 owner 属性）：**272 / 272 活跃测试通过（273 项总计，1 项缺外部大样本目录的可选跳过 `EmbeddedAudioTagsTest`），0 失败、0 错误、0 Kotlin 编译警告**。
   - **真模拟器验收（`Pixel_8_API_35`，Android 15 `zh-Hans-CN`，同签名 `adb install -r` 保留用户数据）**：
-    - 冷启动 `1497ms`，全程 `logcat` **0 闪退 / 0 ANR / 0 异常**。
-    - 实测通过：「为你推荐」7 首与纯在线「趋势」100 首虚拟 `online://` 完整「接下来播放」队列且可连切自动解析；FullPlay 鲜活高饱和流光背景与浅色模式白色状态栏图标；快速连切 `Next -> Next -> Prev -> Prev` 与本地曲目切歌封面零闪烁；网易云 `type=3` 实时扫码；10 段 EQ 贝塞尔曲线手势让渡与剪贴板隐私保护。
+    - 冷启动 `2920ms`，全程 `logcat` **0 闪退 / 0 ANR / 0 `PatternSyntaxException` / 0 异常**。
+    - 实测通过：设置页 `EQ` → `10段EQ` 与独立「歌词来源与显示」页（9/9 Tier-1 来源开关与实时字号预览）；在线音频缓存清除 `43.5 MB → 0 KB` 后播放趋势曲目**免重启实时升至 `4.0 MB`**、切入 HITS 电台预缓存后**实时升至 `17.5 MB`**；GlowMusic 多源双语逐字歌词与中文译文回填（`All I Want for Christmas Is You` 逐字扫光 + 中文译文）；大陆优先 HITS 电台实播（`Fly - Ljazz`、`0:40 / 2:22` 真实时间进度、自动隐藏随机/循环模式按钮、进度条锁定不抢翻页）；艺人/曲库/歌单顺滑滚动与网易云 `type=3` 实时扫码。
 
-## Round 8（`v0.2.0-beta.2`）核心修复与双端深审清单
+## Round 9（`v0.2.0-beta.3`）核心修复与交付清单（三阶段先大纲 → 专家评审 → 实现）
 
-1. **iOS 液态玻璃底栏、迷你 Dock 与底部贴合打磨**
-   - 恢复真 iOS 26 `.glassEffect(.clear.interactive(), in: Capsule())` 透明可拖拽玻璃折射滑块，同时保持 5 枚底栏图标位于前景最上层清晰锐利无模糊。
-   - 移除首页/曲库底部迷你播放 Dock 下方进度条（FullPlay 全屏进度条完整保留）。
-   - 底栏下移贴近底部小白条（Face ID 机型 `17pt` / 紧凑机型 `10pt`），底部增补渐变遮罩防止页面内容从底栏下方硬露。
-2. **双端 FullPlay 沉浸式背景提鲜**
-   - 在保持 WCAG AA/AAA 白色文字可读性前提下，提升流光色板与 Mesh 色彩鲜艳度，修复背景偏灰发闷的问题。
-3. **双端「为你推荐」& 纯在线歌单完整「接下来播放」队列**
-   - 引入虚拟 `online://` 队列占位项：点击「为你推荐」、趋势榜、频道/流派或在线搜索歌曲时，整组曲目立即完整进入「接下来播放」队列；切歌或自动连播到下一首时按需自动解析真实流地址，同时后台静默预热未来 2 首流地址与相邻 1024px 高清封面。
-4. **双端 FullPlay 切歌封面零闪烁根治**
-   - **iOS (`FullPlayView.swift` / `PrismAppState.swift`)**：解耦前景封面/歌名/艺人展示到独立本地 `@State presented*`，彻底消除 SwiftUI `body`-before-`onChange` 造成的「切歌先闪 1 帧新歌/占位 -> 再闪回旧歌 -> 再滑切」双闪 Bug；保持离场视图在整段弹簧期间常驻以实现完整反向滑出；修复 `refreshFullPlayArtwork` 同曲刷新误清 `nil` 并统一 `resolvedArtworkURI`、`repeatAll` 环形预热与离线本地预热。
-   - **Android (`PrismPlayerArt.kt` / `PrismFullPlay.kt` / `PrismNativeApp.kt`)**：修复 API 26+ `HARDWARE` 位图缓存误拒导致的 `AbstractCover` 闪屏；补齐本地曲目、离线磁盘封面及 `REPEAT_ALL` 环形预热；`key(track.id)` 杜绝同曲刷新闪烁；离场封面防串图、流光回退宽限提至 `650ms`、Dock 本地切歌首帧零闪。
-5. **双端 6 轨专家代码深审加固**
-   - 修复 Android Activity 泄漏（`OnlineQueueCatalogRegistry`）、Media3 `BaseAudioProcessor.isActive()` 与无缝立体声→单声道 `pendingBank`、320k 30s VIP 试听探测下限（`8_500 B/s`）与 ≥50MB Hi-Res FLAC 阈值、逗号拼接 `Set-Cookie` 解析、`LxSourceEngine` 双记录 DNS SSRF 防护与仅限 HTTPS 重定向，以及 iOS 并发安全与零警告清理。
+1. **双端 120Hz ProMotion 丝滑滚动与 FullPlay 进出零卡顿重构**
+   - **iOS**：`project.yml` 将 `ENABLE_TESTABILITY=YES` 收窄至 Debug，Release 正式启用 `-O` + `wholemodule`；引入 `@MainActor @Observable PrismUIState` + 非订阅 `@Environment(\.prismApp)`，彻底终结 5 个常驻标签共听 43 个 `@Published` 引发的跨页重绘风暴；`ArtistsView` 移除 `.onTapGesture` 改为 `Button(.plain)` 并解耦头像更新（250ms 批量就地更新，不再每格重建全库 `albumGroups`）；`LibraryView` 迁移至原生 `List` + `.borderless` 按钮并移除行内 8 项 `.contextMenu`；`MetadataOverridesStore` / `CollectionsStore` 改为后台串行聚合落盘，`LocalCatalogRepository` 补齐 `ArtworkCache`/`RemoteCovers` 零系统调用快路径，`PlaybackEngine.availableOutputs` 改为后台缓存；`FullPlayPullModel` 实现下拉零 `FullPlayView.body` 重绘，确定性 `FullPlayLayoutMetrics` 首帧 0ms 启动 GPU 缩放飞行（`0.00pt` 精确落位），`PrismGlassContainer(spacing: 0)` 合并 Dock+TabBar 为单次玻璃采样且零融合，`WordLyricView` 解除 60Hz 锁帧。
+   - **Android**：拆分 `@Immutable PrismPlaybackClock`（通过 `SideEffect` 更新，消除每 400ms/1s 全局页面重组）；`PrismArtistGrid` 移除每帧 `onGloballyPositioned` 写入 `MutableState`；`PrismFullPlay` 打开期间延迟挂载邻页 + 零重组顶栏 `Canvas` 指示点；列表全量补齐 `contentType`。
+2. **双端在线音频缓存 `0 KB` 根治 + 下一首/电台无缝预缓存**
+   - **iOS (`AudioCacheManager.swift` / `PlaybackEngine.swift`)**：引入不可变逻辑键 `(track.id, cacheQualityTag)`（含 VIP 后缀），在 `isVirtualOnlineURI` 之前先查本地缓存实现 0ms 秒播/离线回放；通过 Swift 6 `actor AudioPrecacheCoordinator` 流式写盘（严格 HTTP 200、`actualSize >= expectedContentLength`、音频魔数校验、`< 520 KB` / `< 8_500 B/s` 30s VIP 试听拦截、重定向 SSRF 守卫、`urlCache = nil`），O(1) `usageBytesPublisher` 实时刷新设置页占用；当前曲稳定 `1.5s` 后串行缓存本曲并后台静默预解析/预缓存下一首；为 NetEase FLAC 流启用 `AVURLAssetOverrideMIMETypeKey: "audio/flac"`；将本地 `.m4a` `AVAudioPlayer` 兜底及外部文件沙盒暂存全部移出主线程。
+   - **Android (`NativeAudioCache.kt` / `PlaybackTrack.kt` / `MainActivity.kt`)**：为 `MediaItem` 与 `precache` 绑定统一不可变 `customCacheKey`，在 `CacheEvictor.onSpanAdded/onSpanRemoved` 实时发射 `usageBytes`，放行大陆 CDN `no-cache`/`max-age=0`（仍拦截 `no-store` 及非音频载荷），实现下一首与电台下一档自动安全预缓存。
+3. **双端大陆优先 HITS 电台修复、下一档预热与 FullPlay UI 规范**
+   - 统一 iOS `StationController`（移除空闲 1s 全局 ticker，拆离进度回调，缓存优先 0ms 切换）与 Android `StationController`，绕开海外 `api.audius.co` 直链超时，优先经大陆 `OnlinePlaybackResolver` 解析并自动后台预热 `position.next`；电台 FullPlay 进度条显示真实已播时间与总时长（不再显示 `—:—` / `直播`），自动隐藏随机/循环/单曲循环按钮并锁定拖动与歌词点跳。
+4. **双端设置页规范调整**
+   - `音效与均衡器` → **`EQ`**，`10 段均衡器` → **`10段EQ`**（设置页、EQ 页与 FullPlay 菜单三处同步）；**`歌词来源与显示`** 抽离为独立子页面（iOS `LyricsSettingsView` 接入全部 3 条导航栈，Android `PrismLyricsSettingsScreen` 完整接入返回栈）。
+5. **GlowMusic 深度分析报告、Tier-1 公开歌词/音源接入与 README 贡献表**
+   - 发布 [docs/GLOWMUSIC-SOURCE-LYRICS-REPORT.md](docs/GLOWMUSIC-SOURCE-LYRICS-REPORT.md)（完整覆盖 GlowMusic Apple Music 联动真相、网易云/QQ/酷狗音源、8 大歌词源及桌面端 `PrismWave.Core` 精确差距与 `QqQrcDecoder.cs` 缺陷定位）。
+   - 双端严格按 Tier-1 公开免密钥策略接入 **LunaBeat TTML Hub**、**Zennmn `am-lyrics`**、**AMLL 静态 jsDelivr 镜像**、iTunes `hk→tw→us` `appleMusicId` 查询、双格式 TTML 翻译（`<itunes:translations>` + `x-translation`）、**QQ `shc6` 检索与公开 LRC**、**酷狗公开 LRC**、$O(L+T)$ 外语逐字中文译文回填（1.2s 宽限）、`180s` 节点熔断；同步修复 `1.txt` 中的 `netease-lyrics parse=invalid` 与 `gdstudio-lyrics rate_limit`（降级为兜底并拆分冷却）。
+   - 已在 `README.md` 贡献与鸣谢表中正式致谢 **GlowMusic** 并挂载报告链接。
+
+## Round 8（`v0.2.0-beta.2`）历史摘要（已全部继承）
+
+- iOS CI Run `#50729581076`（94/94 XCTests，0 警告），Android 253/253 测试；完成 iOS 26 液态玻璃底栏贴合、移除迷你 Dock 进度条、双端 FullPlay 背景提鲜、「为你推荐」虚拟 `online://` 完整播放队列、双端切歌封面零闪烁根治及 6 轨专家安全审计。
 
 ## `v0.2.0-beta.1` 双端基础能力基线（已完整保留）
 

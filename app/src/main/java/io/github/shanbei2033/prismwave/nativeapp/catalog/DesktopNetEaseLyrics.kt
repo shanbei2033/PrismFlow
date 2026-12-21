@@ -119,15 +119,12 @@ private fun candidate(row: JSONObject): Candidate? {
 }
 
 private fun selections(root: JSONObject, key: OnlineLyricKey): List<Candidate> {
-    val result = root.optJSONObject("result") ?: throw Invalid()
-    val rows = result.optJSONArray("songs")
-    if (rows == null) {
-        if (result.optInt("songCount", -1) == 0) return emptyList()
-        throw Invalid()
-    }
-    if (rows.length() > 30) throw Invalid()
-    val decoded = (0 until rows.length()).mapNotNull { i -> rows.optJSONObject(i)?.let(::candidate) }
-    if (decoded.isEmpty() && (rows.length() > 0 || result.optInt("songCount", 0) > 0)) throw Invalid()
+    val result = root.optJSONObject("result") ?: return emptyList()
+    val rows = result.optJSONArray("songs") ?: return emptyList()
+    val count = minOf(rows.length(), 30)
+    if (count == 0) return emptyList()
+    val decoded = (0 until count).mapNotNull { i -> rows.optJSONObject(i)?.let(::candidate) }
+    if (decoded.isEmpty()) return emptyList()
     val rawMatches = decoded.filter { it.accepts(key) }.distinctBy { it.id }
     if (rawMatches.isEmpty()) return emptyList()
     val filtered = if (!isCoverOrTributeNoise(key.title, key.album.orEmpty())) {
@@ -186,28 +183,69 @@ private fun parseDesktopYrc(text: String, maxMs: Long): List<TimedLyric> {
     }.take(MaxLines).sortedBy { it.startMs }.toList()
 }
 
+private fun stripNetEaseJsonCredits(raw: String): String = raw.lineSequence()
+    .filterNot { it.trimStart().startsWith("{") }
+    .joinToString("\n")
+
+private fun isNetEaseInstrumentalOnly(lines: List<String>): Boolean {
+    val nonEmpty = lines.map(String::trim).filter(String::isNotEmpty)
+    if (nonEmpty.isEmpty() || nonEmpty.size > 3) return false
+    return nonEmpty.all { line ->
+        line.contains("纯音乐") || line.contains("请欣赏") || line.equals("Instrumental", ignoreCase = true)
+    }
+}
+
+private fun parseNetEaseTranslations(root: JSONObject): List<TimedLyric> {
+    val raw = root.optJSONObject("ytlrc")?.text("lyric")?.takeIf(String::isNotBlank)
+        ?: root.optJSONObject("tlyric")?.text("lyric")?.takeIf(String::isNotBlank)
+        ?: return emptyList()
+    if (raw.length > MaxText) return emptyList()
+    val clean = stripNetEaseJsonCredits(raw)
+    return parseLrc(clean).filter { it.text.isNotBlank() && it.text.trim() != "//" }
+}
+
 private fun parseLyrics(root: JSONObject, seconds: Double?): DesktopNetEaseHit {
-    val limit = ((seconds ?: 3600.0) * 1000).toLong() + 2_000L
+    val limit = ((seconds ?: 3600.0) * 1000).toLong() + 15_000L
+    val translations = parseNetEaseTranslations(root)
     val yrc = root.optJSONObject("yrc")?.text("lyric").orEmpty()
-    val words = parseDesktopYrc(yrc, limit)
-    if (words.isNotEmpty()) return DesktopNetEaseHit(OnlineLyricResult.Found(words), wordSynced = true)
+    if (yrc.isNotBlank()) {
+        val cleanYrc = stripNetEaseJsonCredits(yrc)
+        val clamped = parseDesktopYrc(cleanYrc, limit)
+        val words = clamped.ifEmpty { parseDesktopYrc(cleanYrc, 3_602_000L) }
+        if (words.isNotEmpty()) {
+            val merged = attachTranslationsByTimestamp(words, translations)
+            return DesktopNetEaseHit(OnlineLyricResult.Found(merged), wordSynced = true)
+        }
+    }
     val lrc = root.optJSONObject("lrc")?.text("lyric").orEmpty()
     if (lrc.length > MaxText) throw Invalid()
     if (lrc.isNotBlank()) {
-        val clean = lrc.lineSequence()
-            .filterNot { it.trimStart().startsWith("{") }.joinToString("\n")
+        val clean = stripNetEaseJsonCredits(lrc)
+        if (clean.isBlank()) {
+            return when {
+                root.optBoolean("nolyric") -> unavailable(OnlineLyricIssue.INSTRUMENTAL)
+                else -> unavailable(OnlineLyricIssue.NOT_FOUND)
+            }
+        }
         val parsed = parseLocalLyricText(clean)
-        val timed = parsed.lines.filter { it.startMs <= limit }.take(MaxLines)
-        if (timed.isNotEmpty()) return DesktopNetEaseHit(OnlineLyricResult.Found(timed),
-            wordSynced = timed.any { it.words.isNotEmpty() })
-        if (parsed.plainLines.isNotEmpty()) return DesktopNetEaseHit(
-            OnlineLyricResult.Found(emptyList(), parsed.plainLines.take(MaxLines)))
-        throw Invalid()
+        if (parsed.lines.isNotEmpty() && isNetEaseInstrumentalOnly(parsed.lines.map { it.text })) {
+            return unavailable(OnlineLyricIssue.INSTRUMENTAL)
+        }
+        val clamped = parsed.lines.filter { it.startMs <= limit }.take(MaxLines)
+        val timed = clamped.ifEmpty { parsed.lines.take(MaxLines) }
+        if (timed.isNotEmpty()) {
+            val merged = attachTranslationsByTimestamp(timed, translations)
+            return DesktopNetEaseHit(OnlineLyricResult.Found(merged), wordSynced = merged.any { it.words.isNotEmpty() })
+        }
+        if (parsed.plainLines.isNotEmpty()) {
+            if (isNetEaseInstrumentalOnly(parsed.plainLines)) return unavailable(OnlineLyricIssue.INSTRUMENTAL)
+            return DesktopNetEaseHit(OnlineLyricResult.Found(emptyList(), parsed.plainLines.take(MaxLines)))
+        }
+        return unavailable(OnlineLyricIssue.NOT_FOUND)
     }
     return when {
         root.optBoolean("nolyric") -> unavailable(OnlineLyricIssue.INSTRUMENTAL)
-        root.optBoolean("uncollected") -> unavailable(OnlineLyricIssue.NOT_FOUND)
-        else -> throw Invalid()
+        else -> unavailable(OnlineLyricIssue.NOT_FOUND)
     }
 }
 
@@ -320,8 +358,23 @@ internal class DesktopNetEaseLyrics(
 
     private suspend fun fetch(id: String, seconds: Double?): DesktopNetEaseHit {
         require(validId.matches(id))
-        val data = read("/api/song/lyric/v1?id=$id&cp=false&tv=-1&lv=-1&rv=-1&kv=-1&yv=-1&ytv=-1&yrv=-1")
-        return parseLyrics(data, seconds)
+        val primary = parseLyrics(
+            read("/api/song/lyric/v1?id=$id&cp=false&tv=-1&lv=-1&rv=-1&kv=-1&yv=-1&ytv=-1&yrv=-1"),
+            seconds,
+        )
+        if (primary.result is OnlineLyricResult.Found) return primary
+        val issue = (primary.result as? OnlineLyricResult.Unavailable)?.issue
+        if (issue == OnlineLyricIssue.INSTRUMENTAL || issue == OnlineLyricIssue.THROTTLED ||
+            issue == OnlineLyricIssue.ACCESS_DENIED
+        ) return primary
+        val fallback = try {
+            parseLyrics(read("/api/song/lyric?os=pc&id=$id&lv=-1&kv=-1&tv=-1&yv=-1&rv=-1"), seconds)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        return if (fallback != null && fallback.result is OnlineLyricResult.Found) fallback else primary
     }
 
     private suspend fun read(path: String): JSONObject {
@@ -339,9 +392,9 @@ internal class DesktopNetEaseLyrics(
         if (response.status == 404) throw Invalid(OnlineLyricIssue.NOT_FOUND)
         if (response.status != 200) throw Invalid(OnlineLyricIssue.PROVIDER)
         val bytes = response.body ?: throw Invalid()
-        if (bytes.size > 512 * 1024 ||
-            !response.contentType.orEmpty().substringBefore(';').trim().equals("application/json", true))
-            throw Invalid()
+        val mediaType = response.contentType.orEmpty().substringBefore(';').trim()
+        val acceptableMime = mediaType.equals("application/json", true) || mediaType.equals("text/plain", true)
+        if (bytes.size > 512 * 1024 || !acceptableMime) throw Invalid()
         val root = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
         return when (root.optInt("code", -1)) {
             200 -> root

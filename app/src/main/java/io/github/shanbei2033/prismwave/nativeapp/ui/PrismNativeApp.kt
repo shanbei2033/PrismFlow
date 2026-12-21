@@ -100,12 +100,26 @@ private val ContentBelowChrome = 8.dp
 private data class PrismRouteFrame(val page: PrismPage, val detail: String? = null) {
     val key: String get() = if (detail == null) page.name else page.name + ":detail:" + detail
     val isDetail: Boolean get() = detail != null ||
-        page in setOf(PrismPage.Search, PrismPage.Settings, PrismPage.OnlineSources, PrismPage.Equalizer, PrismPage.Radio, PrismPage.Albums)
+        page in setOf(
+            PrismPage.Search,
+            PrismPage.Settings,
+            PrismPage.OnlineSources,
+            PrismPage.Equalizer,
+            PrismPage.LyricsSettings,
+            PrismPage.Radio,
+            PrismPage.Albums,
+        )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class)
 @Composable
 private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modifier: Modifier) {
+    val nextClock = PrismPlaybackClock.from(state)
+    val clockState = remember { mutableStateOf(nextClock) }
+    SideEffect {
+        if (clockState.value != nextClock) clockState.value = nextClock
+    }
+    val staticState = stripClockForStaticState(state)
     var pickedPage by rememberSaveable { mutableStateOf<PrismPage?>(null) }
     var fullscreen by rememberSaveable { mutableStateOf(false) }
     var dockCoverBounds by remember { mutableStateOf(Rect.Zero) }
@@ -117,18 +131,18 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     var eqReturnFullPlay by rememberSaveable { mutableStateOf(false) }
     var trackMenu by remember { mutableStateOf<PrismTrackMenuRequest?>(null) }
     val routeStateHolder = rememberSaveableStateHolder()
-    LaunchedEffect(state.initialPage, pickedPage) {
-        when (pickedPage ?: state.initialPage) {
+    LaunchedEffect(staticState.initialPage, pickedPage) {
+        when (pickedPage ?: staticState.initialPage) {
             PrismPage.Favorites -> { pickedPage = PrismPage.Playlists; playlistId = FavoritePlaylistId }
-            else -> if (pickedPage == null) pickedPage = state.initialPage
+            else -> if (pickedPage == null) pickedPage = staticState.initialPage
         }
     }
     val page = pickedPage
-    LaunchedEffect(state.current == null) {
-        if (state.current == null && fullscreen) fullscreen = false
+    LaunchedEffect(staticState.current == null) {
+        if (staticState.current == null && fullscreen) fullscreen = false
     }
-    val fullOpen = fullscreen && state.current != null
-    val favorite = builtInFavorites(state)
+    val fullOpen = fullscreen && staticState.current != null
+    val favorite = builtInFavorites(staticState)
     val dark = LocalPrismDark.current
     val hostView = LocalView.current
     DisposableEffect(hostView, dark, fullOpen) {
@@ -142,19 +156,24 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             }
         }
     }
-    val glassScene = rememberPrismGlassScene(state.liquidGlass)
+    val glassScene = rememberPrismGlassScene(staticState.liquidGlass)
     val glass = glassScene.backdrop
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
     val keyboard by remember(imeInsets, density) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
     val animateMotion = rememberSystemAnimationsEnabled()
-    LaunchedEffect(keyboard, state.current?.id) {
-        if (keyboard || state.current == null) dockCoverBounds = Rect.Zero
+    LaunchedEffect(keyboard, staticState.current?.id) {
+        if (keyboard || staticState.current == null) dockCoverBounds = Rect.Zero
     }
     val navInsets = WindowInsets.navigationBars
     val systemBottom = with(density) { navInsets.getBottom(this).toDp() }
     val navigate: (PrismPage) -> Unit = { target ->
-        if (target == PrismPage.Settings && page != PrismPage.Settings && page != PrismPage.OnlineSources && page != PrismPage.Equalizer) settingsReturn = when (page) {
+        if (target == PrismPage.Settings &&
+            page != PrismPage.Settings &&
+            page != PrismPage.OnlineSources &&
+            page != PrismPage.Equalizer &&
+            page != PrismPage.LyricsSettings
+        ) settingsReturn = when (page) {
             PrismPage.Home -> PrismPage.Home
             PrismPage.Library -> PrismPage.Library
             else -> PrismPage.More
@@ -170,7 +189,7 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             playlistId != null -> playlistId = null
             featuredId != null -> featuredId = null
             page == PrismPage.Equalizer -> {
-                if (eqReturnFullPlay && state.current != null) {
+                if (eqReturnFullPlay && staticState.current != null) {
                     eqReturnFullPlay = false
                     pickedPage = eqReturn
                     fullscreen = true
@@ -180,15 +199,16 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                 }
             }
             page == PrismPage.OnlineSources -> navigate(PrismPage.Settings)
+            page == PrismPage.LyricsSettings -> navigate(PrismPage.Settings)
             page == PrismPage.Search -> navigate(PrismPage.Home)
             page == PrismPage.Albums -> navigate(PrismPage.More)
             page == PrismPage.Settings -> navigate(settingsReturn)
             page == PrismPage.Radio -> navigate(radioReturn)
-            else -> navigate(if (state.onlineEnabled) PrismPage.Home else PrismPage.Library)
+            else -> navigate(if (staticState.onlineEnabled) PrismPage.Home else PrismPage.Library)
         }
     }
     BackHandler(enabled = !fullOpen && page != null &&
-        (playlistId != null || featuredId != null || page != (if (state.onlineEnabled) PrismPage.Home else PrismPage.Library)), onBack = goBack)
+        (playlistId != null || featuredId != null || page != (if (staticState.onlineEnabled) PrismPage.Home else PrismPage.Library)), onBack = goBack)
     Box(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).semantics { testTagsAsResourceId = true }) {
         // Full Play animates its own single artwork layer back to this real, measured Dock
         // while the exact origin route (including scroll and navigation) stays composed.
@@ -207,7 +227,10 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                 val bottom = if (keyboard) 12.dp else
                     DockHeight + NavigationHeight + ChromeGap + ChromeBottomMargin + ContentBelowChrome + systemBottom
                 val onMenu: (PrismTrackMenuRequest) -> Unit = { trackMenu = it }
-                val allFeatures = state.features + listOfNotNull(state.home.today, state.home.dailyAlbum) + state.home.channels + state.home.explore
+                val allFeatures = remember(staticState.features, staticState.home) {
+                    staticState.features + listOfNotNull(staticState.home.today, staticState.home.dailyAlbum) +
+                        staticState.home.channels + staticState.home.explore
+                }
                 Box(Modifier.fillMaxSize().capturePrismGlassBackdrop(glass)
                     .background(MaterialTheme.colorScheme.background)) {
                     val detail = when (page) {
@@ -240,19 +263,19 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                         routeStateHolder.SaveableStateProvider(destination.key) {
                             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)).imePadding()) {
                                 val feature = allFeatures.firstOrNull { it.id == destination.detail }
-                                val playlist = if (destination.detail == FavoritePlaylistId) favorite else state.playlists.firstOrNull { it.id == destination.detail }
+                                val playlist = if (destination.detail == FavoritePlaylistId) favorite else staticState.playlists.firstOrNull { it.id == destination.detail }
                                 if (route == PrismPage.Home && feature != null) {
-                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
+                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = staticState.current?.id, resolvingTrackId = staticState.resolvingTrackId, enrichThisViewport = ownsViewport)
                                 } else when (route) {
-                                    PrismPage.Home -> PrismHome(state, bottom, action, navigate, onMenu) { featuredId = it }
-                                    PrismPage.Search -> PrismSearch(state, bottom, action, onMenu, goBack)
-                                    PrismPage.Library -> PrismLibrary(state, bottom, action, onMenu, onManage={ navigate(PrismPage.Settings) }, enrichThisViewport = ownsViewport)
+                                    PrismPage.Home -> PrismHome(staticState, bottom, action, navigate, onMenu) { featuredId = it }
+                                    PrismPage.Search -> PrismSearch(staticState, bottom, action, onMenu, goBack)
+                                    PrismPage.Library -> PrismLibrary(staticState, bottom, action, onMenu, onManage={ navigate(PrismPage.Settings) }, enrichThisViewport = ownsViewport)
                                     PrismPage.Playlists -> if (playlist == null) {
-                                        PrismPlaylists(state, favorite, bottom, action) { playlistId = it }
-                                    } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
+                                        PrismPlaylists(staticState, favorite, bottom, action) { playlistId = it }
+                                    } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist, currentTrackId = staticState.current?.id, resolvingTrackId = staticState.resolvingTrackId, enrichThisViewport = ownsViewport)
                                     PrismPage.More -> PrismMore(bottom, navigate)
                                     PrismPage.Settings -> PrismSettings(
-                                        state = state,
+                                        state = staticState,
                                         bottom = bottom,
                                         action = action,
                                         back = goBack,
@@ -262,14 +285,16 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                                             eqReturnFullPlay = false
                                             navigate(PrismPage.Equalizer)
                                         },
+                                        onOpenLyricsSettings = { navigate(PrismPage.LyricsSettings) },
                                         glassRenderer = glassScene.renderer,
                                     )
-                                    PrismPage.OnlineSources -> PrismOnlineSources(state, bottom, action, goBack)
-                                    PrismPage.Equalizer -> PrismEqualizerScreen(state, bottom, action, goBack)
-                                    PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite, currentTrackId = state.current?.id, resolvingTrackId = state.resolvingTrackId, enrichThisViewport = ownsViewport)
-                                    PrismPage.Albums -> PrismAlbums(state, bottom, action, onMenu, goBack, enrichThisViewport = ownsViewport)
-                                    PrismPage.Artists -> PrismArtists(state, bottom, action, onMenu)
-                                    PrismPage.Radio -> PrismRadioPage(state.radio, bottom, action, goBack)
+                                    PrismPage.OnlineSources -> PrismOnlineSources(staticState, bottom, action, goBack)
+                                    PrismPage.Equalizer -> PrismEqualizerScreen(staticState, bottom, action, goBack)
+                                    PrismPage.LyricsSettings -> PrismLyricsSettingsScreen(staticState, bottom, action, goBack)
+                                    PrismPage.Favorites -> PrismTrackPage(favorite.title,favorite.tracks,bottom, action, onMenu, goBack, favorite, currentTrackId = staticState.current?.id, resolvingTrackId = staticState.resolvingTrackId, enrichThisViewport = ownsViewport)
+                                    PrismPage.Albums -> PrismAlbums(staticState, bottom, action, onMenu, goBack, enrichThisViewport = ownsViewport)
+                                    PrismPage.Artists -> PrismArtists(staticState, bottom, action, onMenu)
+                                    PrismPage.Radio -> PrismRadioPage(staticState.radio, bottom, action, goBack, clockState = clockState)
                                 }
                             }
                         }
@@ -283,23 +308,27 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                     verticalArrangement = Arrangement.spacedBy(ChromeGap)
                 ) {
                     PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(DockHeight).testTag("prism_playback_dock"), RoundedCornerShape(22.dp), PrismGlassKind.Player,
-                        preferenceEnabled = state.liquidGlass) {
-                        PrismDock(state, action, onArtworkPosition = { dockCoverBounds = it }) {
-                            if (state.current != null) {
+                        preferenceEnabled = staticState.liquidGlass) {
+                        PrismDock(
+                            state = staticState,
+                            action = action,
+                            onArtworkPosition = { next -> if (dockCoverBounds != next) dockCoverBounds = next },
+                        ) {
+                            if (staticState.current != null) {
                                 trackMenu = null
                                 fullscreen = true
                             } else navigate(PrismPage.Library)
                         }
                     }
                     PrismGlassSurface(glass, dark, Modifier.fillMaxWidth().height(NavigationHeight).testTag("prism_bottom_navigation"), RoundedCornerShape(24.dp), PrismGlassKind.Navigation,
-                        preferenceEnabled = state.liquidGlass) {
+                        preferenceEnabled = staticState.liquidGlass) {
                         PrismNavigation(page, navigate)
                     }
                 }
             }
         }
         if (fullOpen) PrismFullPlay(
-            state = state,
+            state = staticState,
             action = action,
             dockCoverBounds = dockCoverBounds,
             onOpenEqualizer = {
@@ -308,8 +337,9 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                 fullscreen = false
                 navigate(PrismPage.Equalizer)
             },
+            clockState = clockState,
         ) { fullscreen = false }
-        state.notice?.takeIf { it.isNotBlank() }?.let { notice ->
+        staticState.notice?.takeIf { it.isNotBlank() }?.let { notice ->
             Surface(
                 Modifier.align(Alignment.TopCenter).statusBarsPadding()
                     .padding(top = if (fullOpen) 62.dp else 12.dp, start = 18.dp, end = 18.dp),
@@ -322,7 +352,7 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             }
         }
     }
-    trackMenu?.let { PrismTrackMenu(it, state.playlists, action) { trackMenu = null } }
+    trackMenu?.let { PrismTrackMenu(it, staticState.playlists, action) { trackMenu = null } }
 }
 
 @Composable
