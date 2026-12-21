@@ -194,7 +194,7 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
         } else {
             when {
                 today != null -> item("today") {
-                    Box(Modifier.padding(horizontal = 20.dp)) {
+                    Box(Modifier.padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 2.dp)) {
                         TrendsHeroCard(
                             feature = today,
                             modifier = Modifier.fillMaxWidth().testTag("prism_trends_hero_card"),
@@ -204,8 +204,15 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                     }
                 }
                 state.home.loading -> item("hero-loading") {
-                    Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp).height(196.dp)
-                        .clip(RoundedCornerShape(18.dp)).background(MaterialTheme.colorScheme.surfaceVariant), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 2.dp)
+                            .height(PrismTrendsHeroMetrics.CardHeight)
+                            .clip(RoundedCornerShape(PrismTrendsHeroMetrics.CardCornerRadius))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         CircularProgressIndicator(Modifier.size(23.dp), strokeWidth = 2.dp)
                     }
                 }
@@ -324,10 +331,96 @@ internal fun prismTrendsHeroPreviewLines(feature: PrismFeature, maxCount: Int = 
         .toList()
 }
 
+internal data class PrismTrendsCoverSpec(
+    val trackIndex: Int,
+    val size: Dp,
+    val cornerRadius: Dp,
+    val rotationDeg: Float,
+    val offsetX: Dp,
+    val offsetY: Dp,
+    val alpha: Float,
+    val shadowElevation: Dp,
+    val borderWidth: Dp,
+    val borderAlpha: Float,
+)
+
+internal object PrismTrendsHeroMetrics {
+    val CardHeight: Dp = 204.dp
+    val CardCornerRadius: Dp = 22.dp
+    val CardBorderWidth: Dp = 0.75.dp
+    const val CardBorderAlpha: Float = 0.18f
+    val ShowcaseTopPadding: Dp = 18.dp
+    val TitleStartPadding: Dp = 18.dp
+    val TitleBottomPadding: Dp = 16.dp
+    val PlayButtonSize: Dp = 46.dp
+    val PlayButtonEndPadding: Dp = 14.dp
+    val PlayButtonBottomPadding: Dp = 12.dp
+    val VignetteColor: Color = Color(0xFF0D101B)
+    val VignetteStops: List<Pair<Float, Float>> = listOf(
+        0.00f to 0.10f,
+        0.46f to 0.14f,
+        0.72f to 0.44f,
+        1.00f to 0.78f,
+    )
+
+    val LeftWing = PrismTrendsCoverSpec(
+        trackIndex = 1,
+        size = 84.dp,
+        cornerRadius = 12.dp,
+        rotationDeg = -8f,
+        offsetX = (-66).dp,
+        offsetY = 5.dp,
+        alpha = 0.95f,
+        shadowElevation = 7.dp,
+        borderWidth = 0.75.dp,
+        borderAlpha = 0.22f,
+    )
+
+    val RightWing = PrismTrendsCoverSpec(
+        trackIndex = 2,
+        size = 84.dp,
+        cornerRadius = 12.dp,
+        rotationDeg = 8f,
+        offsetX = 66.dp,
+        offsetY = 5.dp,
+        alpha = 0.95f,
+        shadowElevation = 7.dp,
+        borderWidth = 0.75.dp,
+        borderAlpha = 0.22f,
+    )
+
+    val CenterHero = PrismTrendsCoverSpec(
+        trackIndex = 0,
+        size = 104.dp,
+        cornerRadius = 14.dp,
+        rotationDeg = 0f,
+        offsetX = 0.dp,
+        offsetY = 0.dp,
+        alpha = 1.0f,
+        shadowElevation = 14.dp,
+        borderWidth = 1.1.dp,
+        borderAlpha = 0.45f,
+    )
+}
+
 /**
- * Plan A Trends Hero Card (Apple Music Editorial Tilted Album Fan):
- * Soft multi-cover glow backdrop, clean bottom-left "Top 100 趋势" title,
- * right 3D tilted overlapping album cover fan, and floating Play All button.
+ * Resolves the 3 symmetrical Plan A gallery cover slots `[centerHero (#1), leftWing (#2), rightWing (#3)]`.
+ * Preserves 3 distinct track covers when available and degrades symmetrically when fewer covers exist.
+ */
+internal fun prismTrendsHeroGalleryUrls(feature: PrismFeature): List<String?> {
+    val distinct = prismTrendsHeroFanUrls(feature, maxCount = 3)
+    return listOf(
+        distinct.getOrNull(0),
+        distinct.getOrNull(1) ?: distinct.firstOrNull(),
+        distinct.getOrNull(2) ?: distinct.getOrNull(1) ?: distinct.firstOrNull(),
+    )
+}
+
+/**
+ * Plan A Trends Hero Card (Symmetrical Centered 3-Cover Gallery):
+ * Strictly clipped blurred ambient cover backdrop with top-to-bottom editorial vignette,
+ * upper centered symmetrical 3D overlapping 3-album showcase, and clear lower editorial
+ * footer with bottom-left "Top 100 趋势" title and bottom-right frosted translucent Play orb.
  */
 @Composable
 private fun TrendsHeroCard(
@@ -336,32 +429,59 @@ private fun TrendsHeroCard(
     onOpen: () -> Unit,
     onPlay: (() -> Unit)? = null,
 ) {
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(PrismTrendsHeroMetrics.CardCornerRadius)
     val fanUrls = remember(feature.artworkUri, feature.tracks) { prismTrendsHeroFanUrls(feature, maxCount = 3) }
+    val galleryUrls = remember(feature.artworkUri, feature.tracks) { prismTrendsHeroGalleryUrls(feature) }
     val leadCover = fanUrls.firstOrNull() ?: feature.artworkUri
     val palette by rememberPrismPalette(leadCover, feature.id)
     val glowColors = remember(palette) {
-        val base = Color(0xFF141827)
+        val base = Color(0xFF1A1826)
         listOf(
-            lerp(base, palette.left.color(), .52f),
-            lerp(Color(0xFF101320), palette.right.color(), .48f),
-            lerp(Color(0xFF191B2E), palette.lower.color(), .44f),
+            lerp(base, palette.left.color(), 0.64f),
+            lerp(Color(0xFF151624), palette.right.color(), 0.58f),
+            lerp(Color(0xFF121422), palette.lower.color(), 0.48f),
         )
     }
     val density = LocalDensity.current
     val titleShadow = remember(density) {
-        Shadow(Color.Black.copy(alpha = .42f), Offset(0f, 2f), with(density) { 4.dp.toPx() })
+        Shadow(Color.Black.copy(alpha = 0.44f), Offset(0f, 2f), with(density) { 4.dp.toPx() })
+    }
+    val vignetteBrush = remember {
+        Brush.verticalGradient(
+            colorStops = PrismTrendsHeroMetrics.VignetteStops
+                .map { (pos, alpha) -> pos to PrismTrendsHeroMetrics.VignetteColor.copy(alpha = alpha) }
+                .toTypedArray(),
+        )
     }
     val canBlurBackdrop = Build.VERSION.SDK_INT >= 31
     Box(
         modifier
-            .heightIn(min = 196.dp)
+            .height(PrismTrendsHeroMetrics.CardHeight)
             .clip(shape)
             .background(Brush.linearGradient(glowColors))
-            .border(1.dp, Color.White.copy(alpha = 0.14f), shape)
             .clickable(role = Role.Button, onClick = onOpen),
     ) {
-        // Soft blurred cover wash behind the card (384px memory-only hit; zero main-thread disk/prefs I/O).
+        // Fallback luminous palette bloom (visible immediately while remote artwork decodes or on API < 31).
+        val accentGlow = palette.right.color()
+        val secondaryGlow = palette.left.color()
+        Canvas(Modifier.matchParentSize()) {
+            if (size.width <= 0f || size.height <= 0f) return@Canvas
+            drawRect(
+                Brush.radialGradient(
+                    colors = listOf(accentGlow.copy(alpha = 0.46f), Color.Transparent),
+                    center = Offset(size.width * 0.50f, size.height * 0.34f),
+                    radius = size.maxDimension * 0.72f,
+                ),
+            )
+            drawRect(
+                Brush.radialGradient(
+                    colors = listOf(secondaryGlow.copy(alpha = 0.30f), Color.Transparent),
+                    center = Offset(size.width * 0.18f, size.height * 0.24f),
+                    radius = size.maxDimension * 0.56f,
+                ),
+            )
+        }
+        // Blurred ambient cover glow strictly clipped inside the 22.dp rounded card bounds.
         val glowRemoteUrls = remember(fanUrls, leadCover) {
             (fanUrls.ifEmpty { listOfNotNull(leadCover) }).filter(::isRemoteArtworkUri)
         }
@@ -369,12 +489,19 @@ private fun TrendsHeroCard(
             Box(
                 Modifier
                     .matchParentSize()
+                    .clip(shape)
                     .graphicsLayer {
-                        alpha = if (canBlurBackdrop) 0.28f else 0.16f
-                        scaleX = 1.25f
-                        scaleY = 1.25f
+                        alpha = if (canBlurBackdrop) 0.90f else 0.22f
+                        scaleX = 1.38f
+                        scaleY = 1.38f
                     }
-                    .then(if (canBlurBackdrop) Modifier.blur(26.dp, BlurredEdgeTreatment.Unbounded) else Modifier),
+                    .then(
+                        if (canBlurBackdrop) {
+                            Modifier.blur(22.dp, BlurredEdgeTreatment.Rectangle)
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 RemoteArtwork(
                     urls = glowRemoteUrls,
@@ -384,175 +511,141 @@ private fun TrendsHeroCard(
                 )
             }
         }
-        // Proportional radial accent glow + editorial legibility scrim (density-independent).
-        val accentGlow = palette.right.color()
-        val secondaryGlow = palette.lower.color()
-        Canvas(Modifier.matchParentSize()) {
-            if (size.width <= 0f || size.height <= 0f) return@Canvas
-            val primaryCenter = Offset(size.width * 0.78f, size.height * 0.30f)
-            drawRect(
-                Brush.radialGradient(
-                    colors = listOf(accentGlow.copy(alpha = 0.38f), Color.Transparent),
-                    center = primaryCenter,
-                    radius = size.maxDimension * 0.72f,
-                ),
+        // Smooth vertical top-to-bottom editorial vignette (0.10 -> 0.14 -> 0.44 -> 0.78 deep #0D101B).
+        Box(Modifier.matchParentSize().background(vignetteBrush))
+
+        // Upper ~65%: Centered symmetrical 3D overlapping 3-album showcase (generous top breathing space).
+        Box(
+            Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(top = PrismTrendsHeroMetrics.ShowcaseTopPadding)
+                .height(PrismTrendsHeroMetrics.CenterHero.size),
+            contentAlignment = Alignment.Center,
+        ) {
+            TrendsShowcaseCoverTile(
+                url = galleryUrls[PrismTrendsHeroMetrics.LeftWing.trackIndex],
+                variant = 1,
+                spec = PrismTrendsHeroMetrics.LeftWing,
+                allowSyncDiskLookup = false,
             )
-            val secondaryCenter = Offset(size.width * 0.22f, size.height * 0.88f)
-            drawRect(
-                Brush.radialGradient(
-                    colors = listOf(secondaryGlow.copy(alpha = 0.26f), Color.Transparent),
-                    center = secondaryCenter,
-                    radius = size.maxDimension * 0.62f,
-                ),
+            TrendsShowcaseCoverTile(
+                url = galleryUrls[PrismTrendsHeroMetrics.RightWing.trackIndex],
+                variant = 2,
+                spec = PrismTrendsHeroMetrics.RightWing,
+                allowSyncDiskLookup = false,
             )
-            drawRect(
-                Brush.horizontalGradient(
-                    colorStops = arrayOf(
-                        0f to Color(0xCC0A0D18),
-                        0.56f to Color(0x940D1120),
-                        1f to Color(0x4D0A0D18),
-                    ),
-                ),
+            TrendsShowcaseCoverTile(
+                url = galleryUrls[PrismTrendsHeroMetrics.CenterHero.trackIndex],
+                variant = 0,
+                spec = PrismTrendsHeroMetrics.CenterHero,
+                allowSyncDiskLookup = true,
             )
         }
-        BoxWithConstraints(Modifier.fillMaxWidth().heightIn(min = 196.dp)) {
-            val isCompact = maxWidth < 332.dp
-            val frontEdge = when {
-                isCompact -> 82.dp
-                maxWidth >= 460.dp -> 112.dp
-                else -> 96.dp
-            }
-            val fanWidth = frontEdge + if (isCompact) 26.dp else 34.dp
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 196.dp)
-                    .padding(
-                        start = 18.dp,
-                        end = 14.dp,
-                        top = 16.dp,
-                        bottom = 18.dp,
-                    ),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    tr("Top 100 趋势", "Top 100 Trending"),
-                    color = Color.White,
-                    fontSize = if (isCompact) 23.sp else 26.sp,
-                    lineHeight = if (isCompact) 27.sp else 30.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    style = TextStyle(shadow = titleShadow),
-                    modifier = Modifier
-                        .weight(1f)
-                        .align(Alignment.Bottom),
-                )
-                Spacer(Modifier.width(12.dp))
-                Box(
-                    Modifier
-                        .width(fanWidth)
-                        .height(frontEdge + 26.dp)
-                        .padding(end = 2.dp, bottom = if (onPlay != null) 12.dp else 0.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (fanUrls.size >= 3) {
-                        TrendsFanCoverTile(
-                            url = fanUrls[2],
-                            variant = 2,
-                            size = frontEdge,
-                            rotationDeg = 12f,
-                            offsetX = 16.dp,
-                            offsetY = (-7).dp,
-                            scale = 0.82f,
-                            alpha = 0.80f,
-                            isFront = false,
-                            allowSyncDiskLookup = false,
-                        )
-                    }
-                    if (fanUrls.size >= 2) {
-                        TrendsFanCoverTile(
-                            url = fanUrls[1],
-                            variant = 1,
-                            size = frontEdge,
-                            rotationDeg = 5.5f,
-                            offsetX = 8.dp,
-                            offsetY = (-3).dp,
-                            scale = 0.91f,
-                            alpha = 0.92f,
-                            isFront = false,
-                            allowSyncDiskLookup = false,
-                        )
-                    }
-                    TrendsFanCoverTile(
-                        url = fanUrls.firstOrNull(),
-                        variant = 0,
-                        size = frontEdge,
-                        rotationDeg = -3.5f,
-                        offsetX = (-7).dp,
-                        offsetY = 3.dp,
-                        scale = 1.0f,
-                        alpha = 1.0f,
-                        isFront = true,
-                        allowSyncDiskLookup = true,
-                    )
-                }
-            }
-        }
+
+        // Lower ~35%: Clear bottom-left editorial title (zero overlap with upper 3-cover gallery).
+        Text(
+            text = tr("Top 100 趋势", "Top 100 Trending"),
+            color = Color.White,
+            fontSize = 24.sp,
+            lineHeight = 28.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            style = TextStyle(shadow = titleShadow),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(
+                    start = PrismTrendsHeroMetrics.TitleStartPadding,
+                    bottom = PrismTrendsHeroMetrics.TitleBottomPadding,
+                    end = if (onPlay != null) 74.dp else PrismTrendsHeroMetrics.TitleStartPadding,
+                ),
+        )
+
+        // Subtle outer perimeter specular rim drawn over backdrop so all four 22.dp corners gleam crisply.
+        Box(
+            Modifier
+                .matchParentSize()
+                .border(
+                    width = PrismTrendsHeroMetrics.CardBorderWidth,
+                    color = Color.White.copy(alpha = PrismTrendsHeroMetrics.CardBorderAlpha),
+                    shape = shape,
+                ),
+        )
+
+        // Lower ~35%: Frosted circular translucent Play button anchored cleanly at bottom-right.
         if (onPlay != null) {
+            val playLabel = tr("播放全部", "Play all")
             Box(
                 Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 8.dp, bottom = 6.dp)
-                    .size(48.dp),
+                    .padding(
+                        end = PrismTrendsHeroMetrics.PlayButtonEndPadding,
+                        bottom = PrismTrendsHeroMetrics.PlayButtonBottomPadding,
+                    )
+                    .size(PrismTrendsHeroMetrics.PlayButtonSize)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.18f))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.24f),
+                                Color.White.copy(alpha = 0.10f),
+                            ),
+                        ),
+                    )
+                    .border(
+                        width = 0.9.dp,
+                        brush = Brush.verticalGradient(
+                            listOf(
+                                Color.White.copy(alpha = 0.56f),
+                                Color.White.copy(alpha = 0.22f),
+                            ),
+                        ),
+                        shape = CircleShape,
+                    )
+                    .clickable(
+                        role = Role.Button,
+                        onClickLabel = playLabel,
+                        onClick = onPlay,
+                    )
+                    .semantics { contentDescription = playLabel },
                 contentAlignment = Alignment.Center,
             ) {
-                Surface(
-                    shape = CircleShape,
-                    color = Color(0xF0FAF8FF),
-                    shadowElevation = 6.dp,
-                    modifier = Modifier.size(40.dp).border(0.8.dp, Color.White, CircleShape),
-                ) {}
-                IconTap(Glyph.Play, tr("播放全部", "Play all"), tint = Color(0xFF171422), onClick = onPlay)
+                PrismGlyph(
+                    glyph = Glyph.Play,
+                    modifier = Modifier.size(20.dp),
+                    color = Color.White,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun TrendsFanCoverTile(
+private fun TrendsShowcaseCoverTile(
     url: String?,
     variant: Int,
-    size: Dp,
-    rotationDeg: Float,
-    offsetX: Dp,
-    offsetY: Dp,
-    scale: Float,
-    alpha: Float,
-    isFront: Boolean,
+    spec: PrismTrendsCoverSpec,
     allowSyncDiskLookup: Boolean,
 ) {
-    val tileShape = RoundedCornerShape(14.dp)
+    val tileShape = RoundedCornerShape(spec.cornerRadius)
     val density = LocalDensity.current
-    val elevationPx = with(density) { (if (isFront) 10.dp else 5.dp).toPx() }
+    val elevationPx = with(density) { spec.shadowElevation.toPx() }
     Box(
         Modifier
-            .offset(x = offsetX, y = offsetY)
-            .size(size)
+            .offset(x = spec.offsetX, y = spec.offsetY)
+            .size(spec.size)
             .graphicsLayer {
-                rotationZ = rotationDeg
-                scaleX = scale
-                scaleY = scale
-                this.alpha = alpha
+                rotationZ = spec.rotationDeg
+                alpha = spec.alpha
                 shadowElevation = elevationPx
+                ambientShadowColor = Color.Black.copy(alpha = 0.72f)
+                spotShadowColor = Color.Black.copy(alpha = 0.88f)
                 shape = tileShape
                 clip = true
             }
-            .border(
-                width = if (isFront) 1.dp else 0.75.dp,
-                color = Color.White.copy(alpha = if (isFront) 0.28f else 0.16f),
-                shape = tileShape,
-            ),
+            .background(Color(0xFF161824)),
     ) {
         when {
             url == null -> AbstractCover(Modifier.matchParentSize(), variant)
@@ -564,8 +657,17 @@ private fun TrendsFanCoverTile(
             ) {
                 AbstractCover(Modifier.matchParentSize(), variant)
             }
-            else -> PrismArtwork(url, Modifier.matchParentSize(), radius = 14.dp, variant = variant)
+            else -> PrismArtwork(url, Modifier.matchParentSize(), radius = spec.cornerRadius, variant = variant)
         }
+        Box(
+            Modifier
+                .matchParentSize()
+                .border(
+                    width = spec.borderWidth,
+                    color = Color.White.copy(alpha = spec.borderAlpha),
+                    shape = tileShape,
+                ),
+        )
     }
 }
 

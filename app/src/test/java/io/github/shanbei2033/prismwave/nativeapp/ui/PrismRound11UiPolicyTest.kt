@@ -1,8 +1,11 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
 import java.time.Instant
 import java.time.ZoneOffset
+import kotlin.math.cos
+import kotlin.math.sin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -66,6 +69,104 @@ class PrismRound11UiPolicyTest {
             ),
             prismTrendsHeroPreviewLines(feature, maxCount = 3),
         )
+    }
+
+    @Test fun trendsHeroPlanASymmetryVignetteAndFooterClearanceHold() {
+        val m = PrismTrendsHeroMetrics
+        assertEquals(204.dp, m.CardHeight)
+        assertEquals(22.dp, m.CardCornerRadius)
+        assertEquals(0.75.dp, m.CardBorderWidth)
+        assertEquals(0.18f, m.CardBorderAlpha, 1e-4f)
+        assertEquals(18.dp, m.ShowcaseTopPadding)
+        assertEquals(46.dp, m.PlayButtonSize)
+        assertEquals(14.dp, m.PlayButtonEndPadding)
+        assertEquals(12.dp, m.PlayButtonBottomPadding)
+        assertEquals(18.dp, m.TitleStartPadding)
+        assertEquals(16.dp, m.TitleBottomPadding)
+
+        // Vertical editorial vignette: luminous top -> crisp bottom contrast over deep #0D101B.
+        assertEquals(Color(0xFF0D101B), m.VignetteColor)
+        assertEquals(listOf(0.10f, 0.14f, 0.44f, 0.78f), m.VignetteStops.map { it.second })
+
+        // Center Hero (#1) + symmetrical Left Wing (#2) & Right Wing (#3).
+        assertEquals(0, m.CenterHero.trackIndex)
+        assertEquals(104.dp, m.CenterHero.size)
+        assertEquals(14.dp, m.CenterHero.cornerRadius)
+        assertEquals(0f, m.CenterHero.rotationDeg, 1e-4f)
+        assertEquals(0.dp, m.CenterHero.offsetX)
+        assertEquals(0.dp, m.CenterHero.offsetY)
+        assertEquals(14.dp, m.CenterHero.shadowElevation)
+        assertEquals(1.1.dp, m.CenterHero.borderWidth)
+        assertEquals(0.45f, m.CenterHero.borderAlpha, 1e-4f)
+
+        assertEquals(1, m.LeftWing.trackIndex)
+        assertEquals(2, m.RightWing.trackIndex)
+        assertEquals(84.dp, m.LeftWing.size)
+        assertEquals(m.LeftWing.size, m.RightWing.size)
+        assertEquals(12.dp, m.LeftWing.cornerRadius)
+        assertEquals(m.LeftWing.cornerRadius, m.RightWing.cornerRadius)
+        assertEquals(-8f, m.LeftWing.rotationDeg, 1e-4f)
+        assertEquals(-m.LeftWing.rotationDeg, m.RightWing.rotationDeg, 1e-4f)
+        assertEquals((-66).dp, m.LeftWing.offsetX)
+        assertEquals(-m.LeftWing.offsetX, m.RightWing.offsetX)
+        assertEquals(5.dp, m.LeftWing.offsetY)
+        assertEquals(m.LeftWing.offsetY, m.RightWing.offsetY)
+        assertEquals(0.95f, m.LeftWing.alpha, 1e-4f)
+        assertEquals(m.LeftWing.alpha, m.RightWing.alpha, 1e-4f)
+
+        // Rotated bounding-box geometry: zero top clipping & generous clearance above bottom Play button + title.
+        val showcaseCenterY = m.ShowcaseTopPadding.value + m.CenterHero.size.value / 2f
+        val wingRad = Math.toRadians(kotlin.math.abs(m.LeftWing.rotationDeg).toDouble())
+        val wingHalfRotatedHeight = (m.LeftWing.size.value / 2f) * (cos(wingRad) + sin(wingRad)).toFloat()
+        val wingCenterY = showcaseCenterY + m.LeftWing.offsetY.value
+        val minCoverTop = minOf(m.ShowcaseTopPadding.value, wingCenterY - wingHalfRotatedHeight)
+        val maxCoverBottom = maxOf(m.ShowcaseTopPadding.value + m.CenterHero.size.value, wingCenterY + wingHalfRotatedHeight)
+        val playButtonTop = m.CardHeight.value - m.PlayButtonBottomPadding.value - m.PlayButtonSize.value
+        val titleTopSingleLine = m.CardHeight.value - m.TitleBottomPadding.value - 28f
+
+        assertTrue("All 3 covers must clear top edge cleanly, minCoverTop=$minCoverTop", minCoverTop >= 16f)
+        assertTrue("Covers must never overlap Play button: coverBottom=$maxCoverBottom, playTop=$playButtonTop", maxCoverBottom + 20f <= playButtonTop)
+        assertTrue("Covers must never overlap bottom-left title: coverBottom=$maxCoverBottom, titleTop=$titleTopSingleLine", maxCoverBottom + 30f <= titleTopSingleLine)
+    }
+
+    @Test fun trendsHeroGalleryUrlsMapsDistinctCoversAndDegradesSymmetrically() {
+        val threeCovers = PrismFeature(
+            id = "daily-top-100",
+            title = "Top 100 趋势",
+            tracks = listOf(
+                PrismTrack("t1", "One", "A", artworkUri = "https://cdn.example.com/1.jpg"),
+                PrismTrack("t2", "Two", "B", artworkUri = "https://cdn.example.com/2.jpg"),
+                PrismTrack("t3", "Three", "C", artworkUri = "https://cdn.example.com/3.jpg"),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/1.jpg",
+                "https://cdn.example.com/2.jpg",
+                "https://cdn.example.com/3.jpg",
+            ),
+            prismTrendsHeroGalleryUrls(threeCovers),
+        )
+
+        val twoCovers = PrismFeature(
+            id = "daily-top-100",
+            title = "Top 100 趋势",
+            tracks = listOf(
+                PrismTrack("t1", "One", "A", artworkUri = "https://cdn.example.com/1.jpg"),
+                PrismTrack("t2", "Two", "B", artworkUri = "https://cdn.example.com/2.jpg"),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "https://cdn.example.com/1.jpg",
+                "https://cdn.example.com/2.jpg",
+                "https://cdn.example.com/2.jpg",
+            ),
+            prismTrendsHeroGalleryUrls(twoCovers),
+        )
+
+        val emptyCovers = PrismFeature(id = "daily-top-100", title = "Top 100 趋势")
+        assertEquals(listOf(null, null, null), prismTrendsHeroGalleryUrls(emptyCovers))
     }
 
     @Test fun radioUpcomingProgramFormatsBroadcastTimeAndRespects24Cap() {

@@ -219,6 +219,85 @@ final class FullPlayAndBackdropTests: XCTestCase {
         XCTAssertEqual(FullPlayPagerMetrics.effectiveRecede(recedeProgress: 0.5, pullOffsetY: 0, screenHeight: 852), 0.5, accuracy: 0.001)
     }
 
+    func testFullPlayStatusBarCoverageThresholdAcrossOpenPullDownAndDismiss() {
+        // Dynamic Island iPhone (topInset = 59): threshold = max(20, 59 * 0.55) = 32.45pt
+        XCTAssertEqual(FullPlayPagerMetrics.statusBarCoverageThreshold(topInset: 59), 32.45, accuracy: 0.01)
+        // Compact / non-notch iPhone (topInset = 20): minimum floor 20pt
+        XCTAssertEqual(FullPlayPagerMetrics.statusBarCoverageThreshold(topInset: 20), 20, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.statusBarCoverageThreshold(topInset: 0), 20, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.statusBarCoverageThreshold(topInset: .nan), 20, accuracy: 0.01)
+
+        // Open at rest (offset 0) covers status bar -> true (white status bar icons over FullPlay)
+        XCTAssertTrue(
+            FullPlayPagerMetrics.coversStatusBar(
+                isOpen: true,
+                hasTriggeredDismiss: false,
+                containerOffsetY: 0,
+                pullOffsetY: 0,
+                topInset: 59
+            )
+        )
+        // Subtle pull still above threshold (< 32.45pt) -> still covers status bar
+        XCTAssertTrue(
+            FullPlayPagerMetrics.coversStatusBar(
+                isOpen: true,
+                hasTriggeredDismiss: false,
+                containerOffsetY: 0,
+                pullOffsetY: 20,
+                topInset: 59
+            )
+        )
+        // Pulled past threshold (>= 32.45pt) -> false (exposes Light Mode white top edge -> crisp black status bar!)
+        XCTAssertFalse(
+            FullPlayPagerMetrics.coversStatusBar(
+                isOpen: true,
+                hasTriggeredDismiss: false,
+                containerOffsetY: 0,
+                pullOffsetY: 33,
+                topInset: 59
+            )
+        )
+        // Sliding up from bottom Dock (containerOffsetY = 764) -> false until sheet reaches status bar
+        XCTAssertFalse(
+            FullPlayPagerMetrics.coversStatusBar(
+                isOpen: true,
+                hasTriggeredDismiss: false,
+                containerOffsetY: 764,
+                pullOffsetY: 0,
+                topInset: 59
+            )
+        )
+        // Dismiss triggered (e.g. tapping chevron.down at offset 0) -> immediately false
+        XCTAssertFalse(
+            FullPlayPagerMetrics.coversStatusBar(
+                isOpen: true,
+                hasTriggeredDismiss: true,
+                containerOffsetY: 0,
+                pullOffsetY: 0,
+                topInset: 59
+            )
+        )
+        // Closed -> false; non-finite offsets -> false
+        XCTAssertFalse(
+            FullPlayPagerMetrics.coversStatusBar(
+                isOpen: false,
+                hasTriggeredDismiss: false,
+                containerOffsetY: 0,
+                pullOffsetY: 0,
+                topInset: 59
+            )
+        )
+        XCTAssertFalse(
+            FullPlayPagerMetrics.coversStatusBar(
+                isOpen: true,
+                hasTriggeredDismiss: false,
+                containerOffsetY: .nan,
+                pullOffsetY: 0,
+                topInset: 59
+            )
+        )
+    }
+
     @MainActor
     func testFullPlayPresentationModelDefaultsAndPullRecedeIsolation() {
         let model = FullPlayPresentationModel()
@@ -227,8 +306,34 @@ final class FullPlayAndBackdropTests: XCTestCase {
         XCTAssertEqual(model.cornerRadius, 0, accuracy: 0.01)
         XCTAssertEqual(model.coverScale, 1.0, accuracy: 0.001)
         XCTAssertEqual(model.recedeProgress, 0.0, accuracy: 0.001)
+        XCTAssertEqual(model.activeTopInset, 0, accuracy: 0.01)
+        XCTAssertFalse(model.isOpen)
+        XCTAssertFalse(model.coversStatusBar)
         XCTAssertFalse(model.isPulling)
         XCTAssertFalse(model.isSettledOpen)
         XCTAssertFalse(model.hasTriggeredDismiss)
+
+        // Deterministic status bar coverage flips cleanly when crossing threshold & resetting
+        model.activeTopInset = 59
+        model.isOpen = true
+        model.containerOffsetY = 764
+        model.syncStatusBarCoverage()
+        XCTAssertFalse(model.coversStatusBar)
+
+        model.containerOffsetY = 0
+        model.syncStatusBarCoverage()
+        XCTAssertTrue(model.coversStatusBar)
+
+        model.pullOffsetY = 48
+        model.syncStatusBarCoverage()
+        XCTAssertFalse(model.coversStatusBar)
+
+        model.pullOffsetY = 0
+        model.syncStatusBarCoverage()
+        XCTAssertTrue(model.coversStatusBar)
+
+        model.hasTriggeredDismiss = true
+        model.syncStatusBarCoverage()
+        XCTAssertFalse(model.coversStatusBar)
     }
 }

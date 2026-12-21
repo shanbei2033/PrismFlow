@@ -184,9 +184,11 @@ private struct PrismThemeHostView: View {
     @State private var baseSystemScheme: ColorScheme = .dark
     @State private var didCaptureBaseScheme = false
 
-    /// Synced immediately on FullPlay open/dismiss (NEVER delayed 360ms post-settle!) so Light-Mode
-    /// status bar icons glide cleanly to white as FullPlay expands, with ZERO Dark-Mode trait cascades.
+    /// Tracks whether FullPlay is currently open and whether it physically covers the iOS status bar
+    /// so Light Mode status bar icons stay crisp BLACK whenever the white top edge is exposed during
+    /// open/pull-down and flip to crisp WHITE only while FullPlay covers the status bar.
     @State private var isFullPlayOpen = false
+    @State private var fullPlayCoversStatusBar = false
 
     private var preferredScheme: ColorScheme? {
         switch uiState.settings.themeMode {
@@ -212,13 +214,14 @@ private struct PrismThemeHostView: View {
     var body: some View {
         let palette = PrismPaletteColors.forScheme(effectiveAppScheme)
         let activeLanguage = appLanguage
-        let statusBarScheme: ColorScheme? = (effectiveAppScheme == .light && isFullPlayOpen)
+        let statusBarScheme: ColorScheme? = (effectiveAppScheme == .light && fullPlayCoversStatusBar)
             ? .dark
             : preferredScheme
 
         PrismRootShellView(
             effectiveAppScheme: effectiveAppScheme,
-            isFullPlayOpen: $isFullPlayOpen
+            isFullPlayOpen: $isFullPlayOpen,
+            fullPlayCoversStatusBar: $fullPlayCoversStatusBar
         )
         .environment(\.colorScheme, effectiveAppScheme)
         .preferredColorScheme(statusBarScheme)
@@ -229,7 +232,7 @@ private struct PrismThemeHostView: View {
         .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
         .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
         .onAppear {
-            if !isFullPlayOpen {
+            if !isFullPlayOpen && !fullPlayCoversStatusBar {
                 baseSystemScheme = systemColorScheme
                 didCaptureBaseScheme = true
             }
@@ -239,13 +242,13 @@ private struct PrismThemeHostView: View {
             appActions?.setAppForeground(nextPhase == .active)
         }
         .onChange(of: systemColorScheme) { _, newScheme in
-            if !isFullPlayOpen {
+            if !isFullPlayOpen && !fullPlayCoversStatusBar {
                 baseSystemScheme = newScheme
                 didCaptureBaseScheme = true
             }
         }
         .onChange(of: effectiveAppScheme) { oldScheme, newScheme in
-            guard oldScheme != newScheme, animateThemeSwitch, !isFullPlayOpen else { return }
+            guard oldScheme != newScheme, animateThemeSwitch, !isFullPlayOpen, !fullPlayCoversStatusBar else { return }
             #if canImport(UIKit)
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
@@ -273,6 +276,7 @@ public struct PrismRootShellView: View {
 
     private let effectiveAppScheme: ColorScheme
     @Binding private var isFullPlayOpen: Bool
+    @Binding private var fullPlayCoversStatusBar: Bool
 
     // Independent NavigationStack paths for all 5 tabs (lazy-mounted on first visit, then kept alive!)
     @State private var mountedTabs: Set<Int> = [0]
@@ -286,13 +290,16 @@ public struct PrismRootShellView: View {
     @State private var isFullPlayMounted: Bool = false
     @State private var fullPlayPresentation = FullPlayPresentationModel()
     @State private var presentationToken: Int = 0
+    @State private var statusBarSyncTask: Task<Void, Never>?
 
     public init(
         effectiveAppScheme: ColorScheme = .dark,
-        isFullPlayOpen: Binding<Bool> = .constant(false)
+        isFullPlayOpen: Binding<Bool> = .constant(false),
+        fullPlayCoversStatusBar: Binding<Bool> = .constant(false)
     ) {
         self.effectiveAppScheme = effectiveAppScheme
         self._isFullPlayOpen = isFullPlayOpen
+        self._fullPlayCoversStatusBar = fullPlayCoversStatusBar
     }
 
     private var animate: Bool {
@@ -379,29 +386,6 @@ public struct PrismRootShellView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // Non-blocking status-bar backdrop gradient strictly above scrolled content:
-                    // `Spacer(minLength: 0)` + `.frame(maxHeight: .infinity, alignment: .top)` before
-                    // `.ignoresSafeArea(edges: .top)` ensures opaque fill covers strictly `0..<topInset`
-                    // and the 10pt fade stays inside PrismPageHeader's top padding (ZERO overlap on Search!).
-                    .overlay(alignment: .top) {
-                        let topInset = rootProxy.safeAreaInsets.top
-                        if topInset > 0 {
-                            VStack(spacing: 0) {
-                                colors.background
-                                    .frame(height: topInset)
-                                LinearGradient(
-                                    colors: [colors.background, colors.background.opacity(0.0)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: 10)
-                                Spacer(minLength: 0)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                            .ignoresSafeArea(edges: .top)
-                            .allowsHitTesting(false)
-                        }
-                    }
 
                     // Floating Functional Layer: 1-Pass Shared GPU Glass behind crisp Dock & 5-Tab Bar.
                     VStack(spacing: 0) {
@@ -446,6 +430,22 @@ public struct PrismRootShellView: View {
                 .allowsHitTesting(!isFullPlayOpen)
                 .accessibilityHidden(isFullPlayOpen)
                 .modifier(PrismBackgroundRecedeModifier(model: fullPlayPresentation))
+                .zIndex(0)
+
+                // Unscaled, unclipped top status-bar protection backdrop placed strictly OUTSIDE
+                // `PrismBackgroundRecedeModifier` (zIndex 5: above tabs zIndex 0, below FullPlay zIndex 10)
+                // so `.ignoresSafeArea(edges: .top)` stays pinned at physical `0..<topInset` + 6pt soft fade
+                // and NEVER drops down to occlude `首页` / `曲库` headers while tabs scale down!
+                if rootProxy.safeAreaInsets.top > 0 {
+                    PrismStatusBarBackdrop(
+                        color: colors.background,
+                        topInset: rootProxy.safeAreaInsets.top,
+                        presentationModel: fullPlayPresentation
+                    )
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+                    .zIndex(5)
+                }
 
                 // Single Atomic GPU FullPlay Overlay:
                 // Mounted at opacity 1.0 from Frame 0 with real artwork, real AmbientFluidBackdrop,
@@ -461,6 +461,20 @@ public struct PrismRootShellView: View {
                 }
             }
             .coordinateSpace(name: "PrismRootSpace")
+            .background {
+                FullPlayStatusBarSyncView(
+                    model: fullPlayPresentation,
+                    coversStatusBar: $fullPlayCoversStatusBar
+                )
+            }
+            .onAppear {
+                fullPlayPresentation.activeTopInset = rootProxy.safeAreaInsets.top
+                fullPlayPresentation.syncStatusBarCoverage()
+            }
+            .onChange(of: rootProxy.safeAreaInsets.top) { _, nextTop in
+                fullPlayPresentation.activeTopInset = nextTop
+                fullPlayPresentation.syncStatusBarCoverage()
+            }
             .overlay(alignment: .top) {
                 if let notice = uiState.notice, !notice.isEmpty {
                     HStack(spacing: 10) {
@@ -529,8 +543,11 @@ public struct PrismRootShellView: View {
         .onChange(of: uiState.currentTrackId == nil) { _, isNil in
             if isNil && (isFullPlayMounted || isFullPlayOpen) {
                 presentationToken &+= 1
+                statusBarSyncTask?.cancel()
+                statusBarSyncTask = nil
                 isFullPlayOpen = false
                 isFullPlayMounted = false
+                fullPlayPresentation.isOpen = false
                 fullPlayPresentation.containerOffsetY = 0
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
@@ -539,6 +556,7 @@ public struct PrismRootShellView: View {
                 fullPlayPresentation.isPulling = false
                 fullPlayPresentation.isSettledOpen = false
                 fullPlayPresentation.hasTriggeredDismiss = false
+                fullPlayPresentation.syncStatusBarCoverage()
                 appActions?.isFullPlayPresented = false
                 appActions?.setLyricsPageActive(false)
             }
@@ -784,10 +802,14 @@ public struct PrismRootShellView: View {
 
         presentationToken &+= 1
         let token = presentationToken
+        statusBarSyncTask?.cancel()
+        statusBarSyncTask = nil
         appActions?.activeSheet = nil
 
         let screenH = fullScreenHeight(in: rootProxy)
+        let topInset = rootProxy.safeAreaInsets.top
         fullPlayPresentation.activeScreenHeight = screenH
+        fullPlayPresentation.activeTopInset = topInset
 
         if !animate {
             fullPlayPresentation.containerOffsetY = 0
@@ -798,6 +820,8 @@ public struct PrismRootShellView: View {
             fullPlayPresentation.isPulling = false
             fullPlayPresentation.isSettledOpen = true
             fullPlayPresentation.hasTriggeredDismiss = false
+            fullPlayPresentation.isOpen = true
+            fullPlayPresentation.syncStatusBarCoverage()
             isFullPlayMounted = true
             isFullPlayOpen = true
             appActions?.isFullPlayPresented = true
@@ -806,8 +830,16 @@ public struct PrismRootShellView: View {
 
         if isFullPlayMounted {
             // Re-open smoothly from an interrupted dismiss mid-flight without resetting position.
+            let wasBelowStatusBar = !FullPlayPagerMetrics.coversStatusBar(
+                isOpen: true,
+                hasTriggeredDismiss: false,
+                containerOffsetY: fullPlayPresentation.containerOffsetY,
+                pullOffsetY: fullPlayPresentation.pullOffsetY,
+                topInset: topInset
+            )
             fullPlayPresentation.hasTriggeredDismiss = false
             fullPlayPresentation.isPulling = false
+            fullPlayPresentation.isOpen = true
             isFullPlayOpen = true
             appActions?.isFullPlayPresented = true
             withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
@@ -819,6 +851,16 @@ public struct PrismRootShellView: View {
             } completion: {
                 guard presentationToken == token, isFullPlayOpen else { return }
                 fullPlayPresentation.isSettledOpen = true
+                fullPlayPresentation.syncStatusBarCoverage()
+            }
+            if !wasBelowStatusBar {
+                fullPlayPresentation.syncStatusBarCoverage()
+            } else {
+                statusBarSyncTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    guard !Task.isCancelled, presentationToken == token, isFullPlayOpen else { return }
+                    fullPlayPresentation.syncStatusBarCoverage()
+                }
             }
             return
         }
@@ -836,6 +878,8 @@ public struct PrismRootShellView: View {
             fullPlayPresentation.isPulling = false
             fullPlayPresentation.isSettledOpen = false
             fullPlayPresentation.hasTriggeredDismiss = false
+            fullPlayPresentation.isOpen = true
+            fullPlayPresentation.syncStatusBarCoverage()
             isFullPlayMounted = true
             isFullPlayOpen = true
             appActions?.isFullPlayPresented = true
@@ -853,6 +897,13 @@ public struct PrismRootShellView: View {
             } completion: {
                 guard presentationToken == token, isFullPlayOpen else { return }
                 fullPlayPresentation.isSettledOpen = true
+                fullPlayPresentation.syncStatusBarCoverage()
+            }
+            // Flip Light Mode status bar to white right as the rising FullPlay sheet reaches the top edge.
+            statusBarSyncTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                guard !Task.isCancelled, presentationToken == token, isFullPlayOpen else { return }
+                fullPlayPresentation.syncStatusBarCoverage()
             }
         }
     }
@@ -864,22 +915,29 @@ public struct PrismRootShellView: View {
 
         presentationToken &+= 1
         let token = presentationToken
+        statusBarSyncTask?.cancel()
+        statusBarSyncTask = nil
         isFullPlayOpen = false
+        fullPlayPresentation.activeTopInset = rootProxy.safeAreaInsets.top
+        fullPlayPresentation.isOpen = false
         fullPlayPresentation.isSettledOpen = false
         fullPlayPresentation.isPulling = false
         fullPlayPresentation.hasTriggeredDismiss = true
+        fullPlayPresentation.syncStatusBarCoverage()
 
         if !animate {
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) {
                 isFullPlayMounted = false
+                fullPlayPresentation.isOpen = false
                 fullPlayPresentation.containerOffsetY = 0
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
                 fullPlayPresentation.coverScale = 1.0
                 fullPlayPresentation.recedeProgress = 0.0
                 fullPlayPresentation.hasTriggeredDismiss = false
+                fullPlayPresentation.syncStatusBarCoverage()
                 appActions?.isFullPlayPresented = false
                 appActions?.setLyricsPageActive(false)
             }
@@ -923,12 +981,14 @@ public struct PrismRootShellView: View {
             settleTx.disablesAnimations = true
             withTransaction(settleTx) {
                 isFullPlayMounted = false
+                fullPlayPresentation.isOpen = false
                 fullPlayPresentation.containerOffsetY = 0
                 fullPlayPresentation.pullOffsetY = 0
                 fullPlayPresentation.cornerRadius = 0
                 fullPlayPresentation.coverScale = 1.0
                 fullPlayPresentation.recedeProgress = 0.0
                 fullPlayPresentation.hasTriggeredDismiss = false
+                fullPlayPresentation.syncStatusBarCoverage()
                 appActions?.isFullPlayPresented = false
                 appActions?.setLyricsPageActive(false)
             }
@@ -1003,6 +1063,69 @@ private struct PrismFloatingChromeBar: View {
             }
             .allowsHitTesting(false)
         }
+    }
+}
+
+/// Unscaled, unclipped top status-bar protection backdrop pinned strictly to physical `0..<topInset`
+/// plus a 6pt soft fade (inside `PrismPageHeader`'s 10pt top padding). Mirrors `PrismBackgroundRecedeModifier`'s
+/// exact dim alpha so pulling down FullPlay shows zero horizontal color seam and NEVER occludes `首页`/`曲库`.
+private struct PrismStatusBarBackdrop: View {
+    let color: Color
+    let topInset: CGFloat
+    let presentationModel: FullPlayPresentationModel
+
+    var body: some View {
+        let effectiveRecede = FullPlayPagerMetrics.effectiveRecede(
+            recedeProgress: presentationModel.recedeProgress,
+            pullOffsetY: presentationModel.pullOffsetY,
+            screenHeight: presentationModel.activeScreenHeight
+        )
+        VStack(spacing: 0) {
+            ZStack {
+                color
+                Color.black.opacity(0.28 * Double(effectiveRecede))
+            }
+            .frame(height: topInset)
+
+            ZStack {
+                color
+                Color.black.opacity(0.28 * Double(effectiveRecede))
+            }
+            .frame(height: 6)
+            .mask(
+                LinearGradient(
+                    colors: [.black, .clear],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+}
+
+/// Isolated boolean observer syncing `FullPlayPresentationModel.coversStatusBar` into `PrismThemeHostView`
+/// ONLY when crossing the status-bar threshold (zero 120Hz body re-evaluations during pull-down drags).
+private struct FullPlayStatusBarSyncView: View {
+    let model: FullPlayPresentationModel
+    @Binding var coversStatusBar: Bool
+
+    var body: some View {
+        let covers = model.coversStatusBar
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                if coversStatusBar != covers {
+                    coversStatusBar = covers
+                }
+            }
+            .onChange(of: covers) { _, next in
+                if coversStatusBar != next {
+                    coversStatusBar = next
+                }
+            }
     }
 }
 

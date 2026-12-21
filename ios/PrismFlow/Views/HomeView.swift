@@ -2,9 +2,62 @@ import SwiftUI
 
 // MARK: - Home Presentation Tokens
 
+public struct PrismTrendsCoverSlot: Equatable, Sendable {
+    public let size: CGFloat
+    public let cornerRadius: CGFloat
+    public let rotationDegrees: Double
+    public let offsetX: CGFloat
+    public let offsetY: CGFloat
+    public let opacity: Double
+
+    public init(
+        size: CGFloat,
+        cornerRadius: CGFloat,
+        rotationDegrees: Double,
+        offsetX: CGFloat,
+        offsetY: CGFloat,
+        opacity: Double
+    ) {
+        self.size = size
+        self.cornerRadius = cornerRadius
+        self.rotationDegrees = rotationDegrees
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.opacity = opacity
+    }
+}
+
 public enum PrismHomeStyle: Sendable {
-    /// Sleek Trends hero card height (balanced for bottom-left title + right-side 3D album cover fan + Play orb).
-    public static let trendsHeroHeight: CGFloat = 188
+    /// Approved Plan A Trends hero card height (`204pt` for symmetrical 3-cover gallery + clear editorial footer).
+    public static let trendsHeroHeight: CGFloat = 204
+    public static let trendsHeroCornerRadius: CGFloat = 22
+    public static let trendsShowcaseTopPadding: CGFloat = 18
+
+    /// Plan A symmetrical 3-album showcase geometry (Center Hero #1 + Left Wing #2 + Right Wing #3).
+    public static let trendsCenterCover = PrismTrendsCoverSlot(
+        size: 104,
+        cornerRadius: 14,
+        rotationDegrees: 0,
+        offsetX: 0,
+        offsetY: 0,
+        opacity: 1.0
+    )
+    public static let trendsLeftWingCover = PrismTrendsCoverSlot(
+        size: 84,
+        cornerRadius: 12,
+        rotationDegrees: -8,
+        offsetX: -66,
+        offsetY: 5,
+        opacity: 0.95
+    )
+    public static let trendsRightWingCover = PrismTrendsCoverSlot(
+        size: 84,
+        cornerRadius: 12,
+        rotationDegrees: 8,
+        offsetX: 66,
+        offsetY: 5,
+        opacity: 0.95
+    )
 
     /// Localized Home page title (`首页` / `首頁` / `Home`).
     public static var pageTitle: String {
@@ -157,7 +210,7 @@ public struct HomeView: View {
                         )
                         .padding(.horizontal, PrismMetrics.horizontalPadding)
                     } else if uiState.homeLoading {
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        RoundedRectangle(cornerRadius: PrismHomeStyle.trendsHeroCornerRadius, style: .continuous)
                             .fill(colors.surfaceVariant)
                             .frame(height: PrismHomeStyle.trendsHeroHeight)
                             .overlay(ProgressView().tint(colors.primary))
@@ -301,9 +354,10 @@ public struct HomeView: View {
                         }
                     }
             }
-            .padding(.top, 4)
+            .padding(.top, 6)
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
+        .contentMargins(.top, 0, for: .scrollContent)
         .refreshable {
             await appActions?.refreshHome(explicitRetry: true)
         }
@@ -584,9 +638,11 @@ public struct FeatureDetailView: View {
     }
 }
 
-// MARK: - Plan A: Apple Music Editorial Tilted Album Fan Trends Hero Card
+// MARK: - Plan A: Symmetrical 3-Cover Editorial Gallery Trends Hero Card
 
 private struct TrendsFanHeroCardView: View {
+    @Environment(\.prismColors) private var colors
+
     let section: PublicHomeSection
     let resolvedCovers: [String?]
     let fallbackCandidates: [String]
@@ -611,7 +667,7 @@ private struct TrendsFanHeroCardView: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: PrismHomeStyle.trendsHeroCornerRadius, style: .continuous)
         let titleText = PrismHomeStyle.trendsHeroTitle
 
         ZStack(alignment: .bottomTrailing) {
@@ -628,9 +684,12 @@ private struct TrendsFanHeroCardView: View {
                 }()
 
                 ZStack {
-                    // Static blurred multi-cover ambient glow + editorial scrim flattened into one
-                    // Metal-cached texture via .drawingGroup(opaque: true) for 0ms/frame 120Hz scrolling!
+                    // Deeply blurred ambient cover glow + smooth vertical editorial vignette,
+                    // strictly bounded and clipped BEFORE `.drawingGroup(opaque: true)` so `.scaleEffect(1.38)`
+                    // and `.blur(radius: 22)` NEVER bloat layout bounds outside the 22pt rounded card!
                     ZStack {
+                        Color(prismHex: 0x0D101B)
+
                         EditorialArtworkView(
                             id: "\(section.id)-hero-bg",
                             candidates: backdropCandidates,
@@ -640,74 +699,74 @@ private struct TrendsFanHeroCardView: View {
                             onExhausted: onCoverExhausted
                         )
                         .scaleEffect(1.38)
-                        .blur(radius: 20)
+                        .blur(radius: 22)
 
                         LinearGradient(
                             stops: [
-                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.78), location: 0.0),
-                                .init(color: Color(prismHex: 0x101322, alpha: 0.62), location: 0.56),
-                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.44), location: 1.0),
+                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.10), location: 0.0),
+                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.14), location: 0.36),
+                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.44), location: 0.70),
+                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.78), location: 1.0),
                             ],
-                            startPoint: .leading,
-                            endPoint: .trailing
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                     .drawingGroup(opaque: true)
 
-                    HStack(alignment: .center, spacing: 12) {
-                        // Left: Clean bottom-left editorial title balanced against right-side 3D cover stack & Play orb
-                        VStack(alignment: .leading, spacing: 0) {
-                            Spacer(minLength: 0)
-                            Text(titleText)
-                                .font(.system(size: 25, weight: .bold))
-                                .foregroundStyle(.white)
-                                .shadow(color: Color.black.opacity(0.32), radius: 3, x: 0, y: 1)
-                                .lineLimit(2)
-                                .minimumScaleFactor(0.84)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-
-                        // Right: 3D Tilted Overlapping Album Cover Fan (#3 back -> #2 mid -> #1 front)
+                    // Upper ~65%: Centered symmetrical 3D overlapping 3-album showcase
+                    // (Left Wing #2 + Right Wing #3 tucked behind upright Center Hero #1).
+                    VStack(spacing: 0) {
                         ZStack {
-                            fanCoverTile(
-                                uri: coverURI(at: 2),
-                                seed: topTracks.dropFirst(2).first?.id ?? "\(section.id)-3",
-                                size: 80,
-                                rotation: 12,
-                                offsetX: 20,
-                                offsetY: -6,
-                                opacity: 0.82
-                            )
-                            fanCoverTile(
+                            galleryCoverTile(
                                 uri: coverURI(at: 1),
                                 seed: topTracks.dropFirst(1).first?.id ?? "\(section.id)-2",
-                                size: 88,
-                                rotation: 6,
-                                offsetX: 8,
-                                offsetY: 0,
-                                opacity: 0.92
+                                slot: PrismHomeStyle.trendsLeftWingCover,
+                                isHero: false
                             )
-                            fanCoverTile(
+                            galleryCoverTile(
+                                uri: coverURI(at: 2),
+                                seed: topTracks.dropFirst(2).first?.id ?? "\(section.id)-3",
+                                slot: PrismHomeStyle.trendsRightWingCover,
+                                isHero: false
+                            )
+                            galleryCoverTile(
                                 uri: coverURI(at: 0),
                                 seed: topTracks.first?.id ?? "\(section.id)-1",
-                                size: 102,
-                                rotation: -3,
-                                offsetX: -10,
-                                offsetY: 4,
-                                opacity: 1.0,
-                                emphasizeRim: true
+                                slot: PrismHomeStyle.trendsCenterCover,
+                                isHero: true
                             )
                         }
-                        .frame(width: 128, height: 126)
-                        .padding(.bottom, 16)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: PrismHomeStyle.trendsCenterCover.size)
+                        .padding(.top, PrismHomeStyle.trendsShowcaseTopPadding)
+
+                        Spacer(minLength: 0)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 16)
+
+                    // Lower ~35%: Unobstructed bottom-left editorial title (ZERO overlap with covers!)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Spacer(minLength: 0)
+                        Text(titleText)
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(.white)
+                            .shadow(color: Color.black.opacity(0.36), radius: 4, x: 0, y: 1.5)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.78)
+                            .padding(.leading, 18)
+                            .padding(.trailing, onPlay != nil ? 72 : 18)
+                            .padding(.bottom, 16)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 }
+                .frame(maxWidth: .infinity)
                 .frame(height: PrismHomeStyle.trendsHeroHeight)
                 .clipShape(shape)
+                .contentShape(shape)
                 .overlay(
-                    shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                    shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 0.75)
                 )
             }
             .buttonStyle(.plain)
@@ -725,26 +784,36 @@ private struct TrendsFanHeroCardView: View {
                     iconSize: 18,
                     action: onPlay
                 )
-                .padding(14)
+                .padding(.trailing, 14)
+                .padding(.bottom, 12)
+            }
+        }
+        .background {
+            if !colors.isDark {
+                shape
+                    .fill(Color(prismHex: 0x0D101B))
+                    .padding(0.5)
+                    .shadow(color: Color.black.opacity(0.12), radius: 12, x: 0, y: 6)
             }
         }
     }
 
-    private func fanCoverTile(
+    private func galleryCoverTile(
         uri: String?,
         seed: String,
-        size: CGFloat,
-        rotation: Double,
-        offsetX: CGFloat,
-        offsetY: CGFloat,
-        opacity: Double,
-        emphasizeRim: Bool = false
+        slot: PrismTrendsCoverSlot,
+        isHero: Bool
     ) -> some View {
-        let tileShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let tileShape = RoundedRectangle(cornerRadius: slot.cornerRadius, style: .continuous)
         return ZStack {
             tileShape
                 .fill(Color(white: 0.10))
-                .shadow(color: Color.black.opacity(emphasizeRim ? 0.42 : 0.28), radius: emphasizeRim ? 10 : 6, x: 0, y: emphasizeRim ? 5 : 3)
+                .shadow(
+                    color: Color.black.opacity(isHero ? 0.46 : 0.30),
+                    radius: isHero ? 14 : 8,
+                    x: 0,
+                    y: isHero ? 7 : 4
+                )
 
             ArtworkImageView(
                 uri: uri,
@@ -757,15 +826,15 @@ private struct TrendsFanHeroCardView: View {
             .clipShape(tileShape)
             .overlay(
                 tileShape.strokeBorder(
-                    Color.white.opacity(emphasizeRim ? 0.34 : 0.16),
-                    lineWidth: emphasizeRim ? 0.9 : 0.5
+                    Color.white.opacity(isHero ? 0.45 : 0.20),
+                    lineWidth: isHero ? 1.1 : 0.65
                 )
             )
         }
-        .frame(width: size, height: size)
-        .rotationEffect(.degrees(rotation))
-        .offset(x: offsetX, y: offsetY)
-        .opacity(opacity)
+        .frame(width: slot.size, height: slot.size)
+        .rotationEffect(.degrees(slot.rotationDegrees))
+        .offset(x: slot.offsetX, y: slot.offsetY)
+        .opacity(slot.opacity)
         .allowsHitTesting(false)
     }
 }

@@ -286,9 +286,40 @@ final class LiquidGlassAndHomeTests: XCTestCase {
         )
         XCTAssertFalse(scrollingCardButton.activateNativeGlass)
 
-        // Trends hero height sits cleanly inside the sleek 184...192pt band
-        XCTAssertGreaterThanOrEqual(PrismHomeStyle.trendsHeroHeight, 184)
-        XCTAssertLessThanOrEqual(PrismHomeStyle.trendsHeroHeight, 192)
+        // Approved Plan A Trends hero card height (204pt) and 22pt corner radius
+        XCTAssertEqual(PrismHomeStyle.trendsHeroHeight, 204, accuracy: 0.01)
+        XCTAssertEqual(PrismHomeStyle.trendsHeroCornerRadius, 22, accuracy: 0.01)
+        XCTAssertEqual(PrismHomeStyle.trendsShowcaseTopPadding, 18, accuracy: 0.01)
+
+        // Plan A symmetrical 3-cover gallery geometry: upright 104x104 hero + mirrored 84x84 wings at +/-8 deg, +/-66pt
+        let center = PrismHomeStyle.trendsCenterCover
+        let left = PrismHomeStyle.trendsLeftWingCover
+        let right = PrismHomeStyle.trendsRightWingCover
+        XCTAssertEqual(center.size, 104, accuracy: 0.01)
+        XCTAssertEqual(center.cornerRadius, 14, accuracy: 0.01)
+        XCTAssertEqual(center.rotationDegrees, 0, accuracy: 0.001)
+        XCTAssertEqual(center.offsetX, 0, accuracy: 0.01)
+        XCTAssertEqual(center.offsetY, 0, accuracy: 0.01)
+        XCTAssertEqual(center.opacity, 1.0, accuracy: 0.001)
+
+        XCTAssertEqual(left.size, 84, accuracy: 0.01)
+        XCTAssertEqual(right.size, 84, accuracy: 0.01)
+        XCTAssertEqual(left.cornerRadius, 12, accuracy: 0.01)
+        XCTAssertEqual(right.cornerRadius, 12, accuracy: 0.01)
+        XCTAssertEqual(left.rotationDegrees, -8, accuracy: 0.001)
+        XCTAssertEqual(right.rotationDegrees, 8, accuracy: 0.001)
+        XCTAssertEqual(left.offsetX, -right.offsetX, accuracy: 0.01)
+        XCTAssertEqual(right.offsetX, 66, accuracy: 0.01)
+        XCTAssertEqual(left.offsetY, 5, accuracy: 0.01)
+        XCTAssertEqual(right.offsetY, 5, accuracy: 0.01)
+        XCTAssertEqual(left.opacity, 0.95, accuracy: 0.001)
+        XCTAssertEqual(right.opacity, 0.95, accuracy: 0.001)
+
+        // Zero clipping at top & zero overlap with bottom-right 46pt Play orb (bottom padding 12 -> top at y = 146)
+        let showcaseBottomY = PrismHomeStyle.trendsShowcaseTopPadding + center.size
+        let playOrbTopY = PrismHomeStyle.trendsHeroHeight - 12 - 46
+        XCTAssertGreaterThan(PrismHomeStyle.trendsShowcaseTopPadding, 0)
+        XCTAssertLessThan(showcaseBottomY + 18, playOrbTopY)
 
         // Option B refresh icon color: pure white in Dark Mode, crisp onBackground ink in Light Mode
         XCTAssertEqual(PrismHomeStyle.refreshIconColor(for: .dark), Color.white)

@@ -122,6 +122,29 @@ public enum FullPlayPagerMetrics: Sendable {
         let pullFraction = min(max(pullOffsetY / travel, 0), 1)
         return max(0, min(1, recedeProgress * (1.0 - pullFraction)))
     }
+
+    /// Y-offset threshold below which FullPlay no longer covers the physical iOS status bar.
+    public static func statusBarCoverageThreshold(topInset: CGFloat) -> CGFloat {
+        let safeTop = topInset.isFinite ? max(0, topInset) : 0
+        return max(20, safeTop * 0.55)
+    }
+
+    /// Deterministic status-bar coverage predicate so Light Mode keeps status bar icons crisp BLACK
+    /// whenever the white top edge is exposed during open/pull-down and crisp WHITE only while FullPlay
+    /// actually covers the status bar.
+    public static func coversStatusBar(
+        isOpen: Bool,
+        hasTriggeredDismiss: Bool,
+        containerOffsetY: CGFloat,
+        pullOffsetY: CGFloat,
+        topInset: CGFloat
+    ) -> Bool {
+        guard isOpen, !hasTriggeredDismiss, containerOffsetY.isFinite, pullOffsetY.isFinite else {
+            return false
+        }
+        let totalOffsetY = max(0, containerOffsetY) + max(0, pullOffsetY)
+        return totalOffsetY < statusBarCoverageThreshold(topInset: topInset)
+    }
 }
 
 // MARK: - Unified Atomic GPU Presentation & 120Hz Pull-Down Model (0 Body Re-Evals!)
@@ -141,8 +164,26 @@ public final class FullPlayPresentationModel {
     public var isSettledOpen: Bool = false
     public var hasTriggeredDismiss: Bool = false
     public var activeScreenHeight: CGFloat = 844
+    public var activeTopInset: CGFloat = 0
+    public var isOpen: Bool = false
+    public var coversStatusBar: Bool = false
 
     public init() {}
+
+    /// Updates `coversStatusBar` ONLY when crossing the status-bar threshold (at most once per edge
+    /// crossing — never mutates at 120Hz during pull-down drags).
+    public func syncStatusBarCoverage() {
+        let next = FullPlayPagerMetrics.coversStatusBar(
+            isOpen: isOpen,
+            hasTriggeredDismiss: hasTriggeredDismiss,
+            containerOffsetY: containerOffsetY,
+            pullOffsetY: pullOffsetY,
+            topInset: activeTopInset
+        )
+        if coversStatusBar != next {
+            coversStatusBar = next
+        }
+    }
 }
 
 /// Applies subtle Apple Music-style recede (`scaleEffect 1.0 -> 0.96` + gentle dim) to background tabs
@@ -377,6 +418,7 @@ public struct FullPlayView: View {
             presentationModel.isPulling = true
         }
         presentationModel.pullOffsetY = max(0, translationY)
+        presentationModel.syncStatusBarCoverage()
     }
 
     private func handlePullEnded(translationY: CGFloat, velocityY: CGFloat, dismissThreshold: CGFloat) {
@@ -390,6 +432,7 @@ public struct FullPlayView: View {
             withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
                 presentationModel.pullOffsetY = 0
             }
+            presentationModel.syncStatusBarCoverage()
         }
     }
 
@@ -399,6 +442,7 @@ public struct FullPlayView: View {
         withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
             presentationModel.pullOffsetY = 0
         }
+        presentationModel.syncStatusBarCoverage()
     }
 
     private func scheduleStaggeredSecondaryMounts() {
@@ -814,6 +858,7 @@ public struct FullPlayView: View {
     private func triggerAtomicDismiss() {
         guard !presentationModel.hasTriggeredDismiss else { return }
         presentationModel.hasTriggeredDismiss = true
+        presentationModel.syncStatusBarCoverage()
         onDismiss(presentationModel.pullOffsetY, currentPage)
     }
 
