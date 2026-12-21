@@ -9,6 +9,7 @@ import UIKit
 
 public struct NetEaseLoginSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -32,6 +33,7 @@ public struct NetEaseLoginSheet: View {
     public init() {}
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {

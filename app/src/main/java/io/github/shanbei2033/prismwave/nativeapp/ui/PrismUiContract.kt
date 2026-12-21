@@ -2,9 +2,40 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import androidx.compose.runtime.Immutable
 import org.json.JSONObject
+import java.util.Locale
 
 /** Presentation types only. These do not promise that a remote track is playable. */
 enum class PrismThemeMode { System, Dark, Light }
+
+enum class PrismAppLanguage(val tag: String) {
+    System("system"),
+    ZhHans("zh-Hans"),
+    ZhHant("zh-Hant"),
+    En("en");
+
+    companion object {
+        fun fromTag(raw: String?): PrismAppLanguage {
+            val normalized = raw?.trim().orEmpty()
+            if (normalized.isEmpty()) return System
+            entries.firstOrNull { it.tag.equals(normalized, ignoreCase = true) }?.let { return it }
+            entries.firstOrNull { it.name.equals(normalized, ignoreCase = true) }?.let { return it }
+            val lower = normalized.lowercase(Locale.ROOT)
+            return when {
+                lower == "system" || lower == "auto" -> System
+                lower.startsWith("en") -> En
+                lower.startsWith("zh") && lower.contains("hans") -> ZhHans
+                lower.startsWith("zh") && (
+                    lower.contains("hant") ||
+                        lower.contains("tw") ||
+                        lower.contains("hk") ||
+                        lower.contains("mo")
+                    ) -> ZhHant
+                lower.startsWith("zh") -> ZhHans
+                else -> System
+            }
+        }
+    }
+}
 enum class PrismPlaybackMode { SEQUENTIAL, SHUFFLE, REPEAT_ALL, REPEAT_ONE }
 enum class PrismLyricAvailability {
     Idle, CheckingLocal, Searching, Offline, Retryable, PermissionDenied, RateLimited,
@@ -225,6 +256,7 @@ data class PrismMusicSourceUi(
 @Immutable
 data class PrismUiState(
     val themeMode: PrismThemeMode = PrismThemeMode.Dark,
+    val appLanguage: PrismAppLanguage = PrismAppLanguage.System,
     val liquidGlass: Boolean = true,
     val initialPage: PrismPage? = null,
     val home: PrismHomeContent = PrismHomeContent(),
@@ -297,6 +329,7 @@ sealed interface PrismAction {
     data class ShowTrackInfo(val track: PrismTrack) : PrismAction
     data class Search(val query: String) : PrismAction
     data class SetTheme(val mode: PrismThemeMode) : PrismAction
+    data class SetLanguage(val language: PrismAppLanguage) : PrismAction
     data class SetLiquidGlass(val enabled: Boolean) : PrismAction
     data class SetOnline(val enabled: Boolean) : PrismAction
     data class SetCacheLimit(val gb: Double) : PrismAction

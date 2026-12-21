@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct MoreView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(PrismUIState.self) private var uiState
 
     public let onSelectDestination: (PrismMoreDestination) -> Void
@@ -13,6 +14,7 @@ public struct MoreView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 PrismPageHeader(title: PrismL10n.tr("更多", "More"))

@@ -461,6 +461,7 @@ public final class PrismAppState: ObservableObject {
         self.playbackResolver = playbackResolver
         self.netEaseAccountService = netEaseAccountService
 
+        PrismL10n.setLanguage(PrismAppLanguage.parse(settingsStore.settings.preferredLanguage))
         self.settings = settingsStore.settings
         self.uiState.settings = settingsStore.settings
         self.equalizerState = equalizerStore.state
@@ -617,6 +618,9 @@ public final class PrismAppState: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] updated in
                 guard let self else { return }
+                let previousLanguage = PrismAppLanguage.parse(self.settings.preferredLanguage)
+                let updatedLanguage = PrismAppLanguage.parse(updated.preferredLanguage)
+                let languageChanged = previousLanguage != updatedLanguage || PrismL10n.language != updatedLanguage
                 let onlineChanged = self.settings.onlineMaterialsEnabled != updated.onlineMaterialsEnabled
                 let cacheLimitChanged = self.settings.audioCacheLimitGB != updated.audioCacheLimitGB
                 let qualityChanged = self.settings.onlineQuality != updated.onlineQuality
@@ -633,7 +637,15 @@ public final class PrismAppState: ObservableObject {
                     lyricPrefs: updatedLyricPrefs,
                     appleMusicFallbackEnabled: nextFallbackAllowed
                 )
-                self.settings = updated
+                if languageChanged {
+                    PrismL10n.setLanguage(updatedLanguage)
+                }
+                if self.settings != updated {
+                    self.settings = updated
+                }
+                if languageChanged {
+                    self.refreshLocalizedDerivedState()
+                }
                 if onlineChanged {
                     OnlineMaterialsPolicy.setEnabled(updated.onlineMaterialsEnabled)
                 }
@@ -860,7 +872,7 @@ public final class PrismAppState: ObservableObject {
 
         if settings.onlineMaterialsEnabled {
             selectedPage = .home
-            let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+            let lang = PrismL10n.resolvedLanguage.feedLanguageTag
             let cachedFeed = await Task.detached(priority: .userInitiated) {
                 PublicHomeRepository.shared.cachedHomeFeedSync(language: lang)
             }.value
@@ -1060,7 +1072,52 @@ public final class PrismAppState: ObservableObject {
     // MARK: - Settings Mutations
 
     public func updateSettings(_ transform: (inout AppSettings) -> Void) {
+        let previousLanguage = PrismAppLanguage.parse(settingsStore.settings.preferredLanguage)
         settingsStore.update(transform)
+        let next = settingsStore.settings
+        let nextLanguage = PrismAppLanguage.parse(next.preferredLanguage)
+        if nextLanguage != previousLanguage || PrismL10n.language != nextLanguage {
+            PrismL10n.setLanguage(nextLanguage)
+        }
+        if settings.preferredLanguage != next.preferredLanguage {
+            settings.preferredLanguage = next.preferredLanguage
+            refreshLocalizedDerivedState()
+        }
+    }
+
+    private func refreshLocalizedDerivedState() {
+        let targetResolved = PrismL10n.resolvedLanguage
+        let feedLang = targetResolved.feedLanguageTag
+
+        if let currentFeed = homeFeed {
+            let rails = currentFeed.distinctRails(language: feedLang)
+            homeChannels = rails.channels
+            homeExplore = rails.explore
+            if let concreteRepo = homeService as? PublicHomeRepository {
+                Task.detached(priority: .userInitiated) { [weak self] in
+                    guard let reparsed = concreteRepo.cachedHomeFeedSync(language: feedLang) else { return }
+                    await MainActor.run { [weak self] in
+                        guard let self, PrismL10n.resolvedLanguage == targetResolved else { return }
+                        self.applyHomeFeed(reparsed)
+                    }
+                }
+            }
+        }
+        if !settings.onlineMaterialsEnabled && homeMessage != nil {
+            homeMessage = PrismL10n.tr("在线资料已关闭，可前往设置开启。", "Online materials are turned off in Settings.")
+        }
+        if !cacheUsageText.isEmpty {
+            let cache = audioCache
+            Task.detached(priority: .utility) { [weak self] in
+                let usage = Self.formatCacheUsage(bytes: cache.currentUsageBytes())
+                await MainActor.run { [weak self] in
+                    guard let self, PrismL10n.resolvedLanguage == targetResolved else { return }
+                    if self.cacheUsageText != usage {
+                        self.cacheUsageText = usage
+                    }
+                }
+            }
+        }
     }
 
     public func setLyricFontSize(_ pt: Int) {
@@ -1554,7 +1611,7 @@ public final class PrismAppState: ObservableObject {
         }
         homeLoading = true
         homeMessage = nil
-        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+        let lang = PrismL10n.resolvedLanguage.feedLanguageTag
         let result = await homeService.loadHomeFeed(language: lang, explicitlyRetried: explicitRetry)
         homeLoading = false
 
@@ -1646,7 +1703,7 @@ public final class PrismAppState: ObservableObject {
 
     private func applyHomeFeed(_ feed: PublicHomeFeed) {
         homeFeed = feed
-        let lang = PrismL10n.isChinese ? "zh-Hans" : "en-US"
+        let lang = PrismL10n.resolvedLanguage.feedLanguageTag
         let rails = feed.distinctRails(language: lang)
         homeChannels = rails.channels
         homeExplore = rails.explore

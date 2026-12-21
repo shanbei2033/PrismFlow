@@ -6,6 +6,7 @@ public let prismFavoritesPlaylistId = "prismwave-builtin:favorites"
 
 public struct PlaylistsView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(PrismUIState.self) private var uiState
     @Environment(\.prismApp) private var appActions
 
@@ -31,6 +32,7 @@ public struct PlaylistsView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         playlistsGrid
             .background(colors.background)
         .alert(PrismL10n.tr("新建歌单", "New playlist"), isPresented: $showCreateAlert) {
@@ -206,6 +208,7 @@ public struct PlaylistsView: View {
 
 public struct FavoritesDetailView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let onBack: () -> Void
@@ -215,6 +218,7 @@ public struct FavoritesDetailView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let tracks = appState.favoriteTracks
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
@@ -265,6 +269,7 @@ public struct FavoritesDetailView: View {
 
 public struct PlaylistDetailView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let playlist: SavedPlaylist
@@ -280,6 +285,7 @@ public struct PlaylistDetailView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let current = appState.playlists.first(where: { $0.id == playlist.id }) ?? playlist
         let resolved = appState.resolvedEntries(for: current)
         let tracks = resolved.map(\.track)

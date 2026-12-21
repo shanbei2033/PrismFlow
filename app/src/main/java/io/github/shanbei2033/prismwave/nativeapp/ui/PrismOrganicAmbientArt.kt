@@ -53,21 +53,34 @@ internal class PrismOrganicFieldRaster(
         }
         val broadBlendZ = smooth(broadCoordinateZ - currentBroadCellZ)
 
-        // Pick two distinct vibrant cover accents once per frame (zero inner-loop allocation).
-        // Monochrome covers naturally produce neutral accents so monochrome neutrality is preserved.
+        // Pick two distinct vibrant cover accents & measure cover swatch brightness once per frame
+        // (zero inner-loop allocation). Monochrome covers keep neutral accents & exact gray balance.
         var accentAIndex = 0
         var bestAChroma = -1f
+        var swatchLumaSum = 0f
+        var peakSwatchLuma = 0f
         for (swatch in 0 until PrismFlowMesh.SAMPLES) {
             val base = swatch * 3
             val r = palette[base]
             val g = palette[base + 1]
             val b = palette[base + 2]
+            val rNorm = (r / 255f).coerceIn(0f, 1f)
+            val gNorm = (g / 255f).coerceIn(0f, 1f)
+            val bNorm = (b / 255f).coerceIn(0f, 1f)
+            val swatchLuma = sqrt(.2126f * rNorm * rNorm + .7152f * gNorm * gNorm + .0722f * bNorm * bNorm)
+            swatchLumaSum += swatchLuma
+            if (swatchLuma > peakSwatchLuma) peakSwatchLuma = swatchLuma
             val chroma = maxOf(r, g, b) - minOf(r, g, b)
             if (chroma > bestAChroma) {
                 bestAChroma = chroma
                 accentAIndex = swatch
             }
         }
+        val coverLuminance = ((swatchLumaSum / PrismFlowMesh.SAMPLES) * .55f + peakSwatchLuma * .45f).coerceIn(0f, 1f)
+        val brightFactor = prismCoverBrightFactor(coverLuminance)
+        val orbWeightScale = 1f - brightFactor * .42f
+        val orbLiftScale = 1f - brightFactor * .72f
+        val shimmerAmplitude = 255f * .006f * (1f - brightFactor * .65f)
         val aR = palette[accentAIndex * 3]
         val aG = palette[accentAIndex * 3 + 1]
         val aB = palette[accentAIndex * 3 + 2]
@@ -155,27 +168,28 @@ internal class PrismOrganicFieldRaster(
                     color[channel] = fieldColor + (textureColor - fieldColor) * .15f
                 }
 
-                // Focused jewel-toned accent orbs gliding along antipodal diagonal orbits.
+                // Focused jewel-toned accent orbs gliding along antipodal diagonal orbits,
+                // smoothly attenuated on pale/white covers so highlights never wash out white text.
                 val dAX = (normalizedX - orbAX) * aspectX
                 val dAY = (normalizedY - orbAY) * aspectY
                 val orbAFalloff = smooth((1f - sqrt(dAX * dAX + dAY * dAY) / orbARadius).coerceIn(0f, 1f))
-                val orbAWeight = orbAFalloff * orbAFalloff * .42f
+                val orbAWeight = orbAFalloff * orbAFalloff * (.42f * orbWeightScale)
                 val dBX = (normalizedX - orbBX) * aspectX
                 val dBY = (normalizedY - orbBY) * aspectY
                 val orbBFalloff = smooth((1f - sqrt(dBX * dBX + dBY * dBY) / orbBRadius).coerceIn(0f, 1f))
-                val orbBWeight = orbBFalloff * orbBFalloff * .36f
+                val orbBWeight = orbBFalloff * orbBFalloff * (.36f * orbWeightScale)
 
                 val orbNetA = (orbAWeight - orbBWeight * .75f).coerceAtLeast(0f)
                 val orbNetB = (orbBWeight - orbAWeight * .75f).coerceAtLeast(0f)
                 if (orbNetA > 0.001f) {
-                    color[0] = blendOrbChannel(color[0], aR, orbNetA)
-                    color[1] = blendOrbChannel(color[1], aG, orbNetA)
-                    color[2] = blendOrbChannel(color[2], aB, orbNetA)
+                    color[0] = blendOrbChannel(color[0], aR, orbNetA, orbLiftScale)
+                    color[1] = blendOrbChannel(color[1], aG, orbNetA, orbLiftScale)
+                    color[2] = blendOrbChannel(color[2], aB, orbNetA, orbLiftScale)
                 }
                 if (orbNetB > 0.001f) {
-                    color[0] = blendOrbChannel(color[0], bR, orbNetB)
-                    color[1] = blendOrbChannel(color[1], bG, orbNetB)
-                    color[2] = blendOrbChannel(color[2], bB, orbNetB)
+                    color[0] = blendOrbChannel(color[0], bR, orbNetB, orbLiftScale)
+                    color[1] = blendOrbChannel(color[1], bG, orbNetB, orbLiftScale)
+                    color[2] = blendOrbChannel(color[2], bB, orbNetB, orbLiftScale)
                 }
 
                 val mean = (color[0] + color[1] + color[2]) / 3f
@@ -183,10 +197,13 @@ internal class PrismOrganicFieldRaster(
                     color[channel] = (mean + (color[channel] - mean) * 1.28f).coerceIn(0f, 255f)
                 }
 
-                val luminance = (.213f * color[0] + .715f * color[1] + .072f * color[2]) / 255f
-                val highlightCompression = .88f / (1f + max(0f, luminance - .38f) * 2.05f)
-                val light = highlightCompression * (.985f + lower * .025f) * organicControlScale(normalizedY)
-                val shimmer = 255f * .006f * (.5f + .5f * lower)
+                val rNorm = color[0] / 255f
+                val gNorm = color[1] / 255f
+                val bNorm = color[2] / 255f
+                val effectiveLuminance = sqrt(.2126f * rNorm * rNorm + .7152f * gNorm * gNorm + .0722f * bNorm * bNorm)
+                val velvetCompression = prismOrganicVelvetScale(effectiveLuminance, brightFactor)
+                val light = velvetCompression * (.985f + lower * .025f) * organicControlScale(normalizedY)
+                val shimmer = shimmerAmplitude * (.5f + .5f * lower)
                 var packed = 0xff000000.toInt()
                 for (channel in 0..2) {
                     val value = color[channel] * light + shimmer + dither[index]
@@ -198,9 +215,9 @@ internal class PrismOrganicFieldRaster(
         return output
     }
 
-    private fun blendOrbChannel(base: Float, orb: Float, weight: Float): Float {
+    private fun blendOrbChannel(base: Float, orb: Float, weight: Float, liftScale: Float): Float {
         val mixed = base + (orb - base) * weight
-        val screenLift = (orb * (255f - base) / 255f) * (weight * .24f)
+        val screenLift = (orb * (255f - base) / 255f) * (weight * .24f * liftScale)
         return (mixed + screenLift).coerceIn(0f, 255f)
     }
 
@@ -274,6 +291,35 @@ internal class PrismOrganicFieldRaster(
     private fun ease(value: Float) = smooth(value.coerceIn(0f, 1f))
 }
 
+internal fun prismMeshCoverLuminance(mesh: PrismFlowMesh): Float {
+    val palette = mesh.rgb
+    var sum = 0f
+    var peak = 0f
+    for (swatch in 0 until PrismFlowMesh.SAMPLES) {
+        val base = swatch * 3
+        val r = (palette[base] / 255f).coerceIn(0f, 1f)
+        val g = (palette[base + 1] / 255f).coerceIn(0f, 1f)
+        val b = (palette[base + 2] / 255f).coerceIn(0f, 1f)
+        val luma = sqrt(.2126f * r * r + .7152f * g * g + .0722f * b * b)
+        sum += luma
+        if (luma > peak) peak = luma
+    }
+    return ((sum / PrismFlowMesh.SAMPLES) * .55f + peak * .45f).coerceIn(0f, 1f)
+}
+
+internal fun prismVelvetSurfaceColor(mesh: PrismFlowMesh): Color {
+    val raw = prismAmbientSurfaceColor(mesh)
+    val brightFactor = prismCoverBrightFactor(prismMeshCoverLuminance(mesh))
+    val effectiveLuma = sqrt(.2126f * raw.red * raw.red + .7152f * raw.green * raw.green + .0722f * raw.blue * raw.blue)
+    val scale = prismOrganicVelvetScale(effectiveLuma, brightFactor)
+    return Color(
+        red = (raw.red * scale).coerceIn(0f, 1f),
+        green = (raw.green * scale).coerceIn(0f, 1f),
+        blue = (raw.blue * scale).coerceIn(0f, 1f),
+        alpha = 1f,
+    )
+}
+
 internal fun organicControlScale(normalizedY: Float): Float {
     val top = .38f * (1f - (normalizedY / .22f).coerceIn(0f, 1f))
     val bottom = .42f * ((normalizedY - .60f) / .30f).coerceIn(0f, 1f)
@@ -306,12 +352,14 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
             frameBitmaps.forEach { if (!it.isRecycled) it.recycle() }
         }
     }
-    val scrimBrush = remember {
+    val brightFactor = remember(mesh) { prismCoverBrightFactor(prismMeshCoverLuminance(mesh)) }
+    val scrimBrush = remember(brightFactor) {
+        val middleVelvet = brightFactor * .05f
         Brush.verticalGradient(colorStops = arrayOf(
-            0f to Color.Black.copy(alpha = .24f),
-            .10f to Color.Black.copy(alpha = .10f),
-            .22f to Color.Transparent,
-            .66f to Color.Transparent,
+            0f to Color.Black.copy(alpha = .24f + brightFactor * .06f),
+            .10f to Color.Black.copy(alpha = .10f + brightFactor * .05f),
+            .22f to Color.Black.copy(alpha = middleVelvet),
+            .66f to Color.Black.copy(alpha = middleVelvet),
             .86f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA * .72f),
             1f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
         ))
@@ -365,7 +413,7 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
         if (size.width <= 0f || size.height <= 0f) return@Canvas
         frameRevision.longValue
         val image = frame.value
-        if (image == null || image.isRecycled) drawRect(prismAmbientSurfaceColor(mesh))
+        if (image == null || image.isRecycled) drawRect(prismVelvetSurfaceColor(mesh))
         else drawIntoCanvas {
             destination.set(0f, 0f, size.width, size.height)
             it.nativeCanvas.drawBitmap(image, null, destination, paint)

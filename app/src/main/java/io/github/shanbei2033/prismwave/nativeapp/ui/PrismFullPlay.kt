@@ -340,10 +340,11 @@ internal fun PrismFullPlay(
             }
         }
         val restingSurface by animateColorAsState(
-            targetValue = prismAmbientSurfaceColor(ambientMesh),
+            targetValue = prismVelvetSurfaceColor(ambientMesh),
             animationSpec = tween(if (moves) 520 else 0, easing = FastOutSlowInEasing),
             label = "fullplay_surface",
         )
+        val appLanguage = LocalPrismLanguage.current
         val isChinese = LocalPrismChinese.current
         val onSkipHint: (Int) -> Unit = { dir -> switchTracker.pendingHint = dir }
         val lyricsVisible by remember(pager, split) {
@@ -361,8 +362,8 @@ internal fun PrismFullPlay(
             anchors.scene = it
             refreshArtworkBounds()
         }) {
-            // Queue, Cover, Lyrics and split mode all share the exact same vivid ambient backdrop
-            // with zero dark/black page scrim; text legibility uses local drop shadows instead.
+            // Queue, Cover, Lyrics and split mode share the exact same adaptive velvet ambient backdrop
+            // with zero dark/black page scrim; white typography relies on adaptive velvet compression & pure-white lyric glow.
             PrismOrganicAmbientField(Modifier.matchParentSize(), ambientMesh, movingAllowed = ambientMovingAllowed, landscape = isWide)
             PlayerForeground {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
@@ -515,7 +516,7 @@ internal fun PrismFullPlay(
             OptionRow(
                 Glyph.Equalizer,
                 tr("10段EQ", "10-Band EQ"),
-                prismEqualizerSummarySubtitle(state.equalizer, isChinese),
+                PrismLocalization.localizeZh(prismEqualizerSummarySubtitle(state.equalizer, isChinese), appLanguage),
             ) {
                 menu = false
                 onOpenEqualizer()
@@ -793,7 +794,7 @@ private fun CoverPage(
             Transport(state, action, compact, onSkipHint)
             if (!state.error.isNullOrBlank()) {
                 Text(
-                    state.error,
+                    PrismLocalization.localizeZh(state.error, LocalPrismLanguage.current),
                     Modifier.padding(top = 13.dp),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
@@ -1057,9 +1058,7 @@ private fun LyricsPage(
                 PrismLyricsEmpty(state, action)
             }
         } else {
-            val inactiveInk = Color(0xFFBFC5D0)
             val canBlur = Build.VERSION.SDK_INT >= 31
-            val shadowRadius = with(LocalDensity.current) { 2.5.dp.toPx() }
             LazyColumn(
                 Modifier
                     .fillMaxSize()
@@ -1082,25 +1081,29 @@ private fun LyricsPage(
                         label = "lyric focus",
                     )
                     val distance = if (active >= 0) abs(index - active) else index
-                    val targetBlur = when {
-                        emphasize || browsing -> 0f
-                        distance <= 1 -> 2.1f
-                        else -> 3.0f
-                    }
+                    val targetBlur = prismLyricDofBlurDp(distance = distance, emphasize = emphasize, browsing = browsing)
                     val blurDp by animateFloatAsState(
                         targetBlur,
-                        tween(if (animationsEnabled) 280 else 0, easing = FastOutSlowInEasing),
+                        tween(if (!animationsEnabled || dragging) 0 else 280, easing = FastOutSlowInEasing),
                         label = "lyric blur",
                     )
-                    val baseMinAlpha = if (browsing && !emphasize) .68f else PRISM_FULL_PLAY_LYRIC_MIN_ALPHA
-                    val alpha = baseMinAlpha + (PRISM_FULL_PLAY_LYRIC_ACTIVE_ALPHA - baseMinAlpha) * intensity
-                    val lineColor = lerp(inactiveInk, Color.White, intensity).copy(alpha = alpha)
-                    val textShadow = when {
-                        emphasize -> Shadow(Color.Black.copy(alpha = .55f), Offset(0f, 2f), shadowRadius * 1.8f)
-                        !canBlur && !browsing -> Shadow(Color.Black.copy(alpha = .38f), Offset(0f, 1f), shadowRadius * 1.5f)
-                        else -> Shadow(Color.Black.copy(alpha = .36f), Offset(0f, 1f), shadowRadius * 1.3f)
+                    val targetAlpha = prismLyricLineAlpha(distance = distance, emphasize = emphasize, browsing = browsing)
+                    val alpha by animateFloatAsState(
+                        targetAlpha,
+                        tween(if (!animationsEnabled || dragging) 0 else 260, easing = FastOutSlowInEasing),
+                        label = "lyric alpha",
+                    )
+                    val lineColor = Color.White.copy(alpha = alpha)
+                    val activeGlow = if (intensity > .02f) {
+                        Shadow(
+                            color = Color.White.copy(alpha = .28f * intensity),
+                            offset = Offset.Zero,
+                            blurRadius = 14f,
+                        )
+                    } else {
+                        null
                     }
-                    val rowBlur = if (canBlur && blurDp > .08f)
+                    val rowBlur = if (canBlur && blurDp > .05f)
                         Modifier.blur(blurDp.dp, BlurredEdgeTreatment.Unbounded) else Modifier
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).combinedClickable(
                         onLongClickLabel = tr("歌词工具", "Lyric tools"), onLongClick = tools,
@@ -1113,18 +1116,18 @@ private fun LyricsPage(
                         transformOrigin = TransformOrigin(0f, .5f)
                     }.then(rowBlur)) {
                         if (emphasize && line.words.isNotEmpty()) {
-                            PrismWordLyric(line, clock, Modifier, Color.White, textShadow, size)
+                            PrismWordLyric(line, clock, Modifier, Color.White, activeGlow, size)
                         } else {
                             Text(line.text, fontSize = size.sp, lineHeight = (size + 8).sp,
                                 color = lineColor, fontWeight = FontWeight.Bold,
-                                style = TextStyle(shadow = textShadow))
+                                style = TextStyle(shadow = activeGlow))
                         }
                         if (!line.translation.isNullOrBlank()) {
                             Text(line.translation, fontSize = (size / 2).coerceAtLeast(13).sp,
                                 lineHeight = ((size / 2).coerceAtLeast(13) + 6).sp,
-                                color = lineColor.copy(alpha = alpha * PRISM_FULL_PLAY_TRANSLATION_ALPHA_FACTOR),
+                                color = Color.White.copy(alpha = prismLyricTranslationAlpha(alpha)),
                                 modifier = Modifier.padding(top = 5.dp),
-                                style = TextStyle(shadow = textShadow))
+                                style = TextStyle(shadow = activeGlow))
                         }
                     }
                 }
@@ -1136,8 +1139,7 @@ private fun LyricsPage(
                     modifier = Modifier.align(Alignment.TopCenter).padding(top = 6.dp)
                         .background(Color.White.copy(alpha = .16f), RoundedCornerShape(16.dp))
                         .padding(horizontal = 12.dp, vertical = 5.dp),
-                    fontSize = 12.sp, color = Color.White,
-                    style = TextStyle(shadow = Shadow(Color.Black.copy(alpha = .45f), Offset(0f, 1f), shadowRadius)))
+                    fontSize = 12.sp, color = Color.White)
             }
         }
     }
@@ -1188,7 +1190,7 @@ private fun QueuePage(
                     Modifier.padding(horizontal = 22.dp, vertical = 6.dp),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = Color.White.copy(alpha = .84f),
                     style = TextStyle(shadow = queueTextShadow),
                 )
             }
@@ -1223,7 +1225,7 @@ private fun QueuePage(
                                 track.title.ifBlank { tr("未知曲目", "Unknown track") },
                                 fontSize = 14.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                                color = if (active) MaterialTheme.colorScheme.primary else Color.White,
+                                color = Color.White,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 style = TextStyle(shadow = queueTextShadow),
@@ -1239,7 +1241,7 @@ private fun QueuePage(
                                 Text(
                                     sub,
                                     fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = Color.White.copy(alpha = .84f),
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     style = TextStyle(shadow = queueTextShadow),
@@ -1248,7 +1250,7 @@ private fun QueuePage(
                         }
                         if (resolving) {
                             Spacer(Modifier.width(8.dp))
-                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.primary)
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
                         }
                     }
                     IconTap(Glyph.More, tr("队列选项", "Queue options")) { onSelectQueueItem(index) }
@@ -1284,7 +1286,7 @@ private fun RadioScheduleQueue(
                 Modifier.padding(horizontal = 22.dp, vertical = 6.dp),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = Color.White.copy(alpha = .84f),
                 style = TextStyle(shadow = textShadow),
             )
         }
@@ -1306,7 +1308,7 @@ private fun RadioScheduleQueue(
                             liveTitle,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = Color.White,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                             style = TextStyle(shadow = textShadow),
@@ -1315,7 +1317,7 @@ private fun RadioScheduleQueue(
                             Text(
                                 liveArtist,
                                 fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = Color.White.copy(alpha = .84f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = TextStyle(shadow = textShadow),
@@ -1349,7 +1351,7 @@ private fun RadioScheduleQueue(
                     Modifier.padding(start = 22.dp, end = 22.dp, top = 10.dp, bottom = 4.dp),
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = Color.White.copy(alpha = .84f),
                     style = TextStyle(shadow = textShadow),
                 )
             }
@@ -1385,7 +1387,7 @@ private fun RadioScheduleQueue(
                             Text(
                                 program.artist,
                                 fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = Color.White.copy(alpha = .84f),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = TextStyle(shadow = textShadow),
@@ -1428,7 +1430,7 @@ private fun RadioScheduleQueue(
                         Text(
                             tr("接下来", "Next up"),
                             fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = Color.White.copy(alpha = .84f),
                             style = TextStyle(shadow = textShadow),
                         )
                         Text(
@@ -1449,7 +1451,7 @@ private fun RadioScheduleQueue(
                     tr("当前时段暂无更多排播节目。", "No more scheduled programs in this broadcast window."),
                     Modifier.padding(horizontal = 22.dp, vertical = 18.dp),
                     fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = Color.White.copy(alpha = .84f),
                     style = TextStyle(shadow = textShadow),
                 )
             }
@@ -1467,9 +1469,9 @@ private fun MiniPlayerFooter(state: PrismUiState, action: (PrismAction) -> Unit,
     Row(Modifier.fillMaxWidth().padding(start=20.dp,end=15.dp,bottom=8.dp,top=3.dp).heightIn(min=49.dp),verticalAlignment=Alignment.CenterVertically) {
         PrismArtwork(track.artworkUri,Modifier.size(39.dp),radius=8.dp)
         Column(Modifier.weight(1f).padding(start=10.dp)) {
-            Text(track.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis,
+            Text(track.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,color=Color.White,maxLines=1,overflow=TextOverflow.Ellipsis,
                 style = TextStyle(shadow = footerShadow))
-            Text(track.artist,fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis,
+            Text(track.artist,fontSize=11.sp,color=Color.White.copy(alpha = .84f),maxLines=1,overflow=TextOverflow.Ellipsis,
                 style = TextStyle(shadow = footerShadow))
         }
         IconTap(if(state.playing)Glyph.Pause else Glyph.Play,if(state.playing)tr("暂停","Pause")else tr("播放","Play")){action(PrismAction.TogglePlay)}

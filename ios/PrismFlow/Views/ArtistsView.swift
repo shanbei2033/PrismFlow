@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct ArtistsView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(PrismUIState.self) private var uiState
     @Environment(\.prismApp) private var appActions
 
@@ -18,6 +19,7 @@ public struct ArtistsView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         artistGrid(groups: uiState.artistGroups)
             .background(colors.background)
     }
@@ -79,6 +81,7 @@ public struct ArtistsView: View {
 
 private struct ArtistPortraitCardView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
 
     let group: ArtistGroup
     let portraitUri: String?
@@ -95,6 +98,7 @@ private struct ArtistPortraitCardView: View {
     }
 
     var body: some View {
+        let _ = appLanguage
         let resolvedPortraitUri = portraitUri ?? group.portraitUri
         let hasPortrait = !(resolvedPortraitUri?.isEmpty ?? true)
         Button(action: onOpen) {
@@ -152,6 +156,7 @@ private struct ArtistPortraitCardView: View {
 
 public struct ArtistDetailView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let artist: ArtistGroup
@@ -163,6 +168,7 @@ public struct ArtistDetailView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 PrismPageHeader(

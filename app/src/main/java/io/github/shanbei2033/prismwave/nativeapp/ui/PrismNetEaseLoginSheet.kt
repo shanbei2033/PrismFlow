@@ -239,6 +239,7 @@ internal fun PrismNetEaseLoginSheet(
     val latestAction by rememberUpdatedState(action)
     val latestDismiss by rememberUpdatedState(dismiss)
     val latestAuthenticated by rememberUpdatedState(account.isAuthenticated)
+    val currentLanguage = LocalPrismLanguage.current
     val isChinese = LocalPrismChinese.current
 
     // Auto-dismiss as soon as authentication succeeds.
@@ -451,7 +452,10 @@ internal fun PrismNetEaseLoginSheet(
                     ) {
                         Box(Modifier.size(8.dp).clip(CircleShape).background(statusColor))
                         Text(
-                            prismNetEaseStatusText(account, isChinese),
+                            PrismLocalization.localizeZh(
+                                prismNetEaseStatusText(account, isChinese),
+                                currentLanguage,
+                            ),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface,

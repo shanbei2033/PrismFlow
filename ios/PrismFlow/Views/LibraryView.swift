@@ -48,6 +48,7 @@ public struct DocumentPickerView: UIViewControllerRepresentable {
 
 public struct LibraryView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(PrismUIState.self) private var uiState
     @Environment(\.prismApp) private var appActions
 
@@ -105,6 +106,7 @@ public struct LibraryView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let tracks = displayedTracks
         let currentTrackId = uiState.currentTrackId
         let resolvingTrackId = uiState.resolvingTrackId
@@ -351,9 +353,11 @@ public struct LibraryView: View {
 /// Isolated observer for `uiState.enrichmentStatus` so enrichment progress ticks never invalidate Library rows.
 private struct LibraryEnrichmentPillView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(PrismUIState.self) private var uiState
 
     var body: some View {
+        let _ = appLanguage
         switch uiState.enrichmentStatus {
         case .idle:
             EmptyView()

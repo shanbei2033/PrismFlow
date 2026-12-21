@@ -354,18 +354,19 @@ class MainActivity : ComponentActivity() {
         history.addAll(readHistory())
         val theme = runCatching { PrismThemeMode.valueOf(prefs.getString("theme", "Dark")!!) }
             .getOrDefault(PrismThemeMode.Dark)
+        val appLanguage = PrismAppLanguage.fromTag(prefs.getString("app-language", PrismAppLanguage.System.tag))
         val savedPage = savedInstanceState?.getString("initial-page")?.let { value ->
             runCatching { PrismPage.valueOf(value) }.getOrNull()
         }
-        ui.update { it.copy(themeMode = theme, liquidGlass = prefs.getBoolean("liquid-glass-enabled", true),
-            initialPage = savedPage, outputs = outputs(),
+        ui.update { it.copy(themeMode = theme, appLanguage = appLanguage, liquidGlass = prefs.getBoolean("liquid-glass-enabled", true),
+            initialPage = savedPage, outputs = outputs(appLanguage),
             amllAvailable = true,
             amllEnabled = isLyricSourceEnabled(PrismLyricSourceIds.AMLL),
             privateNetEaseAvailable = true,
             privateNetEaseEnabled = isLyricSourceEnabled(PrismLyricSourceIds.NETEASE),
             privateUnisonAvailable = BuildConfig.PERSONAL_UNISON_LYRICS,
             privateUnisonEnabled = BuildConfig.PERSONAL_UNISON_LYRICS && isLyricSourceEnabled(PrismLyricSourceIds.UNISON),
-            lyricSources = buildLyricSourcesUi()) }
+            lyricSources = buildLyricSourcesUi(appLanguage)) }
         updateSystemBars(theme)
         setContent {
             val state = ui.collectAsStateWithLifecycle().value
@@ -1617,6 +1618,16 @@ class MainActivity : ComponentActivity() {
                 ui.update { it.copy(themeMode = action.mode) }
                 updateSystemBars(action.mode)
             }
+            is PrismAction.SetLanguage -> {
+                prefs.edit().putString("app-language", action.language.tag).apply()
+                ui.update {
+                    it.copy(
+                        appLanguage = action.language,
+                        outputs = outputs(action.language),
+                        lyricSources = buildLyricSourcesUi(action.language),
+                    )
+                }
+            }
             is PrismAction.CreatePlaylist -> { collections.create(action.name); publishCatalog(snapshot) }
             is PrismAction.RenamePlaylist -> { collections.rename(action.playlistId, action.name); publishCatalog(snapshot) }
             is PrismAction.DeletePlaylist -> { collections.delete(action.playlistId); publishCatalog(snapshot) }
@@ -2492,20 +2503,20 @@ class MainActivity : ComponentActivity() {
         return lookup.providerAvailable && (candidates.isEmpty() || shown.isNotEmpty())
     }
 
-    private fun outputs(): List<PrismOutput> {
-        val system = PrismOutput("system", "系统声音设置")
+    private fun outputs(language: PrismAppLanguage = ui.value.appLanguage): List<PrismOutput> {
+        val system = PrismOutput("system", lyricText("系统声音设置", "System sound settings", language))
         val devices = runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS) }
             .getOrDefault(emptyArray())
         return listOf(system) + devices.mapNotNull { device ->
             val label = when {
-                device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "手机扬声器"
+                device.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> lyricText("手机扬声器", "Phone speaker", language)
                 device.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || device.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ->
-                    "有线耳机"
+                    lyricText("有线耳机", "Wired headphones", language)
                 device.type == AudioDeviceInfo.TYPE_USB_DEVICE || device.type == AudioDeviceInfo.TYPE_USB_HEADSET ->
-                    "USB 音频"
+                    lyricText("USB 音频", "USB audio", language)
                 device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
                     (Build.VERSION.SDK_INT >= 31 && (device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                        device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) -> "蓝牙音频"
+                        device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) -> lyricText("蓝牙音频", "Bluetooth audio", language)
                 else -> null
             }
             label?.let { PrismOutput("device:${device.id}", it) }
@@ -2535,60 +2546,60 @@ class MainActivity : ComponentActivity() {
     private fun isLyricSourceEnabled(id: String): Boolean =
         lyricsPrefs.getBoolean("lyric-source:$id", true)
 
-    private fun buildLyricSourcesUi(): List<PrismLyricSourceUi> = buildList {
+    private fun buildLyricSourcesUi(language: PrismAppLanguage = ui.value.appLanguage): List<PrismLyricSourceUi> = buildList {
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.AMLL,
-            name = "AMLL 逐字歌词",
-            subtitle = "社区 TTML 逐字歌词库 (API + 静态镜像)",
+            name = lyricText("AMLL 逐字歌词", "AMLL Word-Synced", language),
+            subtitle = lyricText("社区 TTML 逐字歌词库 (API + 静态镜像)", "Community TTML word-synced hub (API + static mirror)", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.AMLL),
             available = true,
         ))
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.LUNABEAT,
             name = "LunaBeat TTML",
-            subtitle = "开源社区 TTML 逐字歌词索引",
+            subtitle = lyricText("开源社区 TTML 逐字歌词索引", "Open community TTML word-synced index", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.LUNABEAT),
             available = true,
         ))
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.ZENNMN,
             name = "Zennmn AM-Lyrics",
-            subtitle = "多节点镜像 TTML 逐字歌词库",
+            subtitle = lyricText("多节点镜像 TTML 逐字歌词库", "Multi-mirror TTML word-synced hub", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.ZENNMN),
             available = true,
         ))
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.NETEASE,
-            name = "网易云音乐",
-            subtitle = "YRC 逐字歌词与中文翻译",
+            name = lyricText("网易云音乐", "NetEase Cloud Music", language),
+            subtitle = lyricText("YRC 逐字歌词与中文翻译", "YRC word timing & Chinese translations", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.NETEASE),
             available = true,
         ))
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.QQ,
-            name = "QQ 音乐 LRC",
-            subtitle = "公开 LRC 歌词与中文翻译",
+            name = lyricText("QQ 音乐 LRC", "QQ Music LRC", language),
+            subtitle = lyricText("公开 LRC 歌词与中文翻译", "Public LRC lyrics & Chinese translations", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.QQ),
             available = true,
         ))
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.KUGOU,
-            name = "酷狗 LRC",
-            subtitle = "公开 LRC 歌词回退源",
+            name = lyricText("酷狗 LRC", "Kugou LRC", language),
+            subtitle = lyricText("公开 LRC 歌词回退源", "Public LRC fallback source", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.KUGOU),
             available = true,
         ))
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.LRCLIB,
             name = "LRCLIB",
-            subtitle = "国际公开同步歌词库",
+            subtitle = lyricText("国际公开同步歌词库", "International open synced lyrics database", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.LRCLIB),
             available = true,
         ))
         add(PrismLyricSourceUi(
             id = PrismLyricSourceIds.GDSTUDIO,
             name = "GDStudio",
-            subtitle = "备用公开歌词接口（仅回退）",
+            subtitle = lyricText("备用公开歌词接口（仅回退）", "Backup public lyrics API (fallback only)", language),
             enabled = isLyricSourceEnabled(PrismLyricSourceIds.GDSTUDIO),
             available = true,
         ))
@@ -2596,7 +2607,7 @@ class MainActivity : ComponentActivity() {
             add(PrismLyricSourceUi(
                 id = PrismLyricSourceIds.UNISON,
                 name = "Unison",
-                subtitle = "个人同步歌词扩展源",
+                subtitle = lyricText("个人同步歌词扩展源", "Personal synced lyrics extension", language),
                 enabled = isLyricSourceEnabled(PrismLyricSourceIds.UNISON),
                 available = true,
             ))
@@ -2727,8 +2738,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun lyricText(zh: String, en: String): String =
-        if (resources.configuration.locales[0]?.language == "zh") zh else en
+    private fun lyricText(
+        zh: String,
+        en: String,
+        language: PrismAppLanguage = ui.value.appLanguage,
+    ): String {
+        val systemLocale = resources.configuration.locales[0] ?: java.util.Locale.getDefault()
+        val resolved = PrismLocalization.resolveLanguage(language, systemLocale)
+        return PrismLocalization.translate(zh, en, resolved)
+    }
 
     private fun confirmOnlineLyricLookup() {
         val id = activeLyricTrack ?: return notice(lyricText("请先打开一首歌曲。", "Open a song first."))

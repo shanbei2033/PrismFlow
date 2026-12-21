@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 // MARK: - Root Sheet Router (Apple HIG: single active sheet, grabber visible, Cancel + Done/Save)
 
 public struct PrismSheetRouterView: View {
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
     public let sheet: PrismActiveSheet
 
@@ -13,6 +14,7 @@ public struct PrismSheetRouterView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         switch sheet {
         case .trackOptions(let track, let context):
             TrackOptionsSheet(track: track, contextTracks: context)
@@ -42,6 +44,7 @@ public struct PrismSheetRouterView: View {
 
 public struct TrackOptionsSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -51,6 +54,7 @@ public struct TrackOptionsSheet: View {
     @State private var showRemoveConfirm = false
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             ScrollView {
                 VStack(spacing: 4) {
@@ -175,6 +179,7 @@ public struct TrackOptionsSheet: View {
 
 public struct TrackMetadataEditorSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -194,6 +199,7 @@ public struct TrackMetadataEditorSheet: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             Form {
                 Section(PrismL10n.tr("手动编辑", "Manual tags")) {
@@ -291,6 +297,7 @@ public struct TrackMetadataEditorSheet: View {
 
 public struct OnlineCoverPickerSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -301,6 +308,7 @@ public struct OnlineCoverPickerSheet: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -444,6 +452,7 @@ public struct OnlineCoverPickerSheet: View {
 
 public struct ArtistPortraitPickerSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -454,6 +463,7 @@ public struct ArtistPortraitPickerSheet: View {
     @State private var selectedPhotoItem: PhotosPickerItem?
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
@@ -567,6 +577,7 @@ public struct ArtistPortraitPickerSheet: View {
 
 public struct LyricToolsSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -580,6 +591,7 @@ public struct LyricToolsSheet: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -721,6 +733,7 @@ public struct LyricToolsSheet: View {
 
 public struct LyricPickerSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -730,6 +743,7 @@ public struct LyricPickerSheet: View {
     @State private var isLoading = true
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
@@ -817,6 +831,7 @@ public struct LyricPickerSheet: View {
 
 public struct AddToPlaylistSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -824,6 +839,7 @@ public struct AddToPlaylistSheet: View {
     @State private var newName = ""
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             List {
                 Section(PrismL10n.tr("新建歌单并加入", "Create new playlist")) {
@@ -879,10 +895,12 @@ public struct AddToPlaylistSheet: View {
 // MARK: - 8. Track Info Sheet
 
 public struct TrackInfoSheet: View {
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     let track: CatalogTrack
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             List {
                 infoRow(PrismL10n.tr("歌曲", "Title"), value: track.title)
@@ -918,6 +936,7 @@ public struct TrackInfoSheet: View {
 // MARK: - 9. Manage Local Sources Sheet
 
 public struct ManageSourcesSheet: View {
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -926,6 +945,7 @@ public struct ManageSourcesSheet: View {
     @State private var pendingRemovalSource: CatalogSource?
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             List {
                 if appState.sources.isEmpty {
@@ -1013,6 +1033,7 @@ public struct ManageSourcesSheet: View {
 
 public struct PlaylistCollageSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -1025,6 +1046,7 @@ public struct PlaylistCollageSheet: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let resolved = appState.resolvedEntries(for: playlist)
         let candidates = resolved.filter { !($0.track.artworkUri?.isEmpty ?? true) }
         let selectedArts = selectedEntryIds.compactMap { id in
@@ -1123,6 +1145,7 @@ public struct PlaylistCollageSheet: View {
 
 public struct PlaybackOptionsSheet: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
 
@@ -1151,6 +1174,7 @@ public struct PlaybackOptionsSheet: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {

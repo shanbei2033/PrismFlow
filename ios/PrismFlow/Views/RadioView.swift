@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct HomeRadioCardView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(PrismUIState.self) private var uiState
     @Environment(\.prismApp) private var appActions
 
@@ -14,6 +15,7 @@ public struct HomeRadioCardView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let radio = uiState.radioState
         let description: String = {
             if radio.showSchedule, let t = radio.title, !t.isEmpty { return t }
@@ -100,6 +102,7 @@ public struct HomeRadioCardView: View {
 
 public struct RadioView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let onBack: (() -> Void)?
@@ -109,6 +112,7 @@ public struct RadioView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let radio = appState.radioState
 
         ScrollView {
@@ -367,6 +371,7 @@ private struct RadioLiveProgressBarView: View {
 
 private struct RadioStatusPillView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     let phase: RadioPhase
 
     private var spec: (String, Color) {
@@ -385,6 +390,7 @@ private struct RadioStatusPillView: View {
     }
 
     var body: some View {
+        let _ = appLanguage
         let (label, tint) = spec
         HStack(spacing: 6) {
             Circle().fill(tint).frame(width: 6, height: 6)

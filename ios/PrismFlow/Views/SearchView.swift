@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct SearchView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var appState: PrismAppState
 
@@ -45,6 +46,7 @@ public struct SearchView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let locals = localMatches
         let onlines = onlineMatches
 

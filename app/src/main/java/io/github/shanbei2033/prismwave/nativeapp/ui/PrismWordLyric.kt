@@ -167,14 +167,16 @@ internal fun PrismWordLyric(
     val reveal = remember(layout, timing) {
         if (timing == null) null else layout?.let { WordReveal(it, timing) }
     }
+    val unsungColor = Color.White.copy(alpha = color.alpha * PRISM_FULL_PLAY_LYRIC_UNSUNG_ALPHA)
+    val baseShadow = if (timing == null) shadow else null
     Text(
         line.text, fontSize = size.sp, lineHeight = (size + 8).sp, fontWeight = FontWeight.Bold,
-        style = TextStyle(shadow = shadow),
-        color = if (timing == null) color else Color(0xFFC4CAD4).copy(alpha = color.alpha * .44f),
+        style = TextStyle(shadow = baseShadow),
+        color = if (timing == null) color else unsungColor,
         onTextLayout = { layout = it },
         modifier = modifier.drawWithContent {
             drawContent()
-            reveal?.draw(this, clock.longValue, color)
+            reveal?.draw(this, clock.longValue, color, shadow)
         },
     )
 }
@@ -248,11 +250,11 @@ private class WordReveal(
     private var current: Path? = null
     private var rtl = false
 
-    fun draw(scope: ContentDrawScope, ms: Long, color: Color): Unit = with(scope) {
+    fun draw(scope: ContentDrawScope, ms: Long, color: Color, shadow: Shadow?): Unit = with(scope) {
         val progress = timing.revealedUnits(ms)
         if (progress <= 0f || glyphs.isEmpty()) return@with
         if (progress >= glyphs.last().after) {
-            drawText(layout, color = color)
+            drawText(layout, color = color, shadow = shadow)
             return@with
         }
         var low = 0
@@ -268,14 +270,14 @@ private class WordReveal(
             current = layout.getPathForRange(glyph.start, glyph.end)
             rtl = layout.getBidiRunDirection(glyph.start) == ResolvedTextDirection.Rtl
         }
-        prefix?.let { clipPath(it) { drawText(layout, color = color) } }
+        prefix?.let { clipPath(it) { drawText(layout, color = color, shadow = shadow) } }
         val partial = current ?: return@with
         val rect = partial.getBounds()
         val width = rect.width * ((progress - glyph.before) / (glyph.after - glyph.before)).coerceIn(0f, 1f)
         if (width > 0f) {
             val left = if (rtl) rect.right - width else rect.left
             clipRect(left, rect.top, left + width, rect.bottom) {
-                clipPath(partial) { drawText(layout, color = color) }
+                clipPath(partial) { drawText(layout, color = color, shadow = shadow) }
             }
         }
     }

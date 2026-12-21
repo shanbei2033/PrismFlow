@@ -647,6 +647,254 @@ public final class PrismOrganicFieldRaster {
     private func ease(_ v: Float) -> Float { smooth(min(max(v, 0), 1)) }
 }
 
+// MARK: - GlowMusic-Grade Adaptive Pale-Cover Velvet Luminance Compression
+
+public enum AmbientBackdropLuminanceGuard: Sendable {
+    public struct LayerProfile: Equatable, Sendable {
+        public let coverBrightness: Double
+        public let brightFactor: Double
+        public let compressionRamp: Double
+        public let silkBaseOpacity: Double
+        public let silkPlusLighterOpacity: Double
+        public let silkScreenOpacity: Double
+        public let primaryOrbOpacity: Double
+        public let secondaryOrbOpacity: Double
+        public let velvetGuard: Double
+        public let topGuard: Double
+        public let bottomTransportGuard: Double
+    }
+
+    /// C1 smoothstep in `[0, 1]` matching GlowMusic `MetalLyricShaders.metal`.
+    public static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        guard edge1 > edge0 else { return x >= edge1 ? 1.0 : 0.0 }
+        let t = min(max((x - edge0) / (edge1 - edge0), 0.0), 1.0)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    public static func srgbToLinear(_ channel: Double) -> Double {
+        let c = min(max(channel, 0.0), 1.0)
+        if c <= 0.04045 { return c / 12.92 }
+        return pow((c + 0.055) / 1.055, 2.4)
+    }
+
+    /// Combines extracted cover mesh swatches and once-sampled silk artwork luminance into `[0, 1]`.
+    public static func coverBrightness(mesh: PrismFlowMesh, silkLuminance: Double?) -> Double {
+        let meshBrightness = max(mesh.surfaceLuminance, mesh.maxSwatchLuminance * 0.92)
+        if let silkLuminance {
+            return min(max(max(silkLuminance, meshBrightness), 0.0), 1.0)
+        }
+        return min(max(meshBrightness, 0.0), 1.0)
+    }
+
+    /// Computes adaptive layer opacities and continuous full-height velvet darkening so dark covers
+    /// stay jewel-toned and vivid while bright/pale/B&W covers hold >= 5.5:1 WCAG white-ink contrast.
+    public static func profile(for rawCoverBrightness: Double) -> LayerProfile {
+        let cb = min(max(rawCoverBrightness, 0.0), 1.0)
+        let brightFactor = smoothstep(0.28, 0.78, cb)
+        let midToneRamp = smoothstep(0.20, 0.56, cb) * 0.80
+        let ramp = max(brightFactor, midToneRamp)
+
+        let silkBase = 0.92 - ramp * 0.34
+        let silkPlusLighter = 0.34 - ramp * 0.26
+        let silkScreen = 0.30 - ramp * 0.24
+        let primaryOrb = 0.56 - ramp * 0.32
+        let secondaryOrb = 0.48 - ramp * 0.28
+        let velvet = 0.12 + ramp * 0.36
+
+        return LayerProfile(
+            coverBrightness: cb,
+            brightFactor: brightFactor,
+            compressionRamp: ramp,
+            silkBaseOpacity: silkBase,
+            silkPlusLighterOpacity: silkPlusLighter,
+            silkScreenOpacity: silkScreen,
+            primaryOrbOpacity: primaryOrb,
+            secondaryOrbOpacity: secondaryOrb,
+            velvetGuard: velvet,
+            topGuard: min(velvet + 0.04, 0.56),
+            bottomTransportGuard: min(velvet + 0.08, 0.58)
+        )
+    }
+
+    public static let deepBaseMaxLuminance: Double = 0.18
+    public static let accentOrbMaxLuminance: Double = 0.46
+
+    /// Shared jewel-tone HSL -> sRGB mapping with an explicit perceptual luminance cap so
+    /// `deepBase` stays <= `0.18` sRGB even on pure-white/B&W covers while accent orbs stay <= `0.46`.
+    public static func jewelSwatchRGB(
+        r: Double,
+        g: Double,
+        b: Double,
+        lightTarget: Double,
+        maxLuminance: Double = accentOrbMaxLuminance
+    ) -> (r: Double, g: Double, b: Double) {
+        let hi = max(r, max(g, b))
+        let lo = min(r, min(g, b))
+        let delta = hi - lo
+        let l = (hi + lo) * 0.5
+        let s: Double
+        var h: Double
+        if delta < 0.0001 {
+            s = 0
+            h = 0
+        } else {
+            s = delta / max(1.0 - abs(2.0 * l - 1.0), 0.0001)
+            if hi == r {
+                h = ((g - b) / delta).truncatingRemainder(dividingBy: 6.0) * 60.0
+            } else if hi == g {
+                h = ((b - r) / delta + 2.0) * 60.0
+            } else {
+                h = ((r - g) / delta + 4.0) * 60.0
+            }
+            if h < 0 { h += 360.0 }
+        }
+
+        let boostedS: Double = s >= 0.09 ? min(0.92, s + 0.22 * (1.0 - s * 0.35)) : s * 0.85
+        let blendedL = l * 0.58 + lightTarget * 0.42
+        let clampedL = min(max(blendedL, 0.16), 0.54)
+
+        let c = (1.0 - abs(2.0 * clampedL - 1.0)) * boostedS
+        let hp = h / 60.0
+        let x = c * (1.0 - abs(hp.truncatingRemainder(dividingBy: 2.0) - 1.0))
+        let (r1, g1, b1): (Double, Double, Double)
+        switch Int(hp) {
+        case 0: (r1, g1, b1) = (c, x, 0)
+        case 1: (r1, g1, b1) = (x, c, 0)
+        case 2: (r1, g1, b1) = (0, c, x)
+        case 3: (r1, g1, b1) = (0, x, c)
+        case 4: (r1, g1, b1) = (x, 0, c)
+        default: (r1, g1, b1) = (c, 0, x)
+        }
+        let m = clampedL - c * 0.5
+        var rr = min(max(r1 + m, 0), 1)
+        var gg = min(max(g1 + m, 0), 1)
+        var bb = min(max(b1 + m, 0), 1)
+        let cap = min(max(maxLuminance, 0.05), 1.0)
+        let lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb
+        if lum > cap {
+            let scale = cap / lum
+            rr *= scale
+            gg *= scale
+            bb *= scale
+        }
+        return (rr, gg, bb)
+    }
+
+    /// Conservative worst-case output sRGB channel over the middle reading band (`0.24..0.48`)
+    /// after `deepBase` (`<= 0.18`), silk base, `.plusLighter`, `.screen`, optional accent orb peak,
+    /// and uniform velvet guard.
+    public static func worstCaseOutputSrgb(coverBrightness: Double, includeAccentOrb: Bool = true) -> Double {
+        let p = profile(for: coverBrightness)
+        let cb = p.coverBrightness
+        let deepBase = min(cb * 0.35, deepBaseMaxLuminance)
+        let c1 = cb * p.silkBaseOpacity + deepBase * (1.0 - p.silkBaseOpacity)
+        let c2 = min(c1 + cb * p.silkPlusLighterOpacity, 1.0)
+        let c3 = 1.0 - (1.0 - c2) * (1.0 - cb * p.silkScreenOpacity)
+        let preVelvet: Double
+        if includeAccentOrb {
+            // Accent orbs are capped at perceptual luminance <= 0.46 by `jewelSwatchRGB`;
+            // include worst-case center peak (`0.46 * primaryOrbOpacity * 0.5` radial reading-band peak).
+            preVelvet = 1.0 - (1.0 - c3) * (1.0 - accentOrbMaxLuminance * p.primaryOrbOpacity * 0.5)
+        } else {
+            preVelvet = c3
+        }
+        return min(max(preVelvet * (1.0 - p.velvetGuard), 0.0), 1.0)
+    }
+
+    /// Exact WCAG 2.1 contrast ratio for pure white (`#FFFFFF`) text over the worst-case output
+    /// background luminance at `coverBrightness`.
+    public static func worstCaseWhiteInkContrastRatio(coverBrightness: Double, includeAccentOrb: Bool = true) -> Double {
+        let outSrgb = worstCaseOutputSrgb(coverBrightness: coverBrightness, includeAccentOrb: includeAccentOrb)
+        let linearBg = srgbToLinear(outSrgb)
+        return (1.0 + 0.05) / (linearBg + 0.05)
+    }
+
+    #if canImport(UIKit)
+    /// Samples average + 75th-percentile perceptual luminance of a silk `UIImage`, cached once per
+    /// `UIImage` identity via a weak-keyed table (zero per-frame CPU cost, zero memory leaks).
+    public static func cachedSilkLuminance(for image: UIImage?) -> Double? {
+        guard let image else { return nil }
+        return SilkLuminanceCache.shared.luminance(for: image)
+    }
+
+    public static func sampleLuminance(from cgImage: CGImage) -> Double {
+        let side = 18
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        let drew = pixels.withUnsafeMutableBytes { buf -> Bool in
+            guard let ptr = buf.baseAddress,
+                  let ctx = CGContext(
+                    data: ptr,
+                    width: side,
+                    height: side,
+                    bitsPerComponent: 8,
+                    bytesPerRow: side * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+            return true
+        }
+        guard drew else { return 0.25 }
+
+        var samples: [Double] = []
+        samples.reserveCapacity(side * side)
+        var sum = 0.0
+        for i in 0..<(side * side) {
+            let base = i * 4
+            let a = Double(pixels[base + 3]) / 255.0
+            guard a >= 0.1 else { continue }
+            let invA = 1.0 / max(a, 0.001)
+            let r = min(Double(pixels[base]) / 255.0 * invA, 1.0)
+            let g = min(Double(pixels[base + 1]) / 255.0 * invA, 1.0)
+            let b = min(Double(pixels[base + 2]) / 255.0 * invA, 1.0)
+            let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            samples.append(lum)
+            sum += lum
+        }
+        guard !samples.isEmpty else { return 0.25 }
+        samples.sort()
+        let mean = sum / Double(samples.count)
+        let q75Index = min(Int(Double(samples.count - 1) * 0.75), samples.count - 1)
+        let q75 = samples[q75Index]
+        return min(max(mean * 0.55 + q75 * 0.45, 0.0), 1.0)
+    }
+    #endif
+}
+
+#if canImport(UIKit)
+private final class SilkLuminanceCache: @unchecked Sendable {
+    static let shared = SilkLuminanceCache()
+
+    private let lock = NSLock()
+    private let table = NSMapTable<UIImage, NSNumber>(
+        keyOptions: [.weakMemory, .objectPointerPersonality],
+        valueOptions: [.strongMemory]
+    )
+
+    private init() {}
+
+    func luminance(for image: UIImage) -> Double? {
+        lock.lock()
+        if let cached = table.object(forKey: image) {
+            lock.unlock()
+            return cached.doubleValue
+        }
+        lock.unlock()
+
+        guard let cgImage = image.cgImage else { return nil }
+        let computed = AmbientBackdropLuminanceGuard.sampleLuminance(from: cgImage)
+
+        lock.lock()
+        table.setObject(NSNumber(value: computed), forKey: image)
+        lock.unlock()
+        return computed
+    }
+}
+#endif
+
 // MARK: - Apple Music-Style Organic Flowing Silk Artwork + Vibrant Accent Orbs Backdrop
 
 public struct AmbientFluidBackdrop: View {
@@ -690,15 +938,18 @@ public struct AmbientFluidBackdrop: View {
 
     public var body: some View {
         let baseSwatches = accentColors(for: mesh)
+        let currentSilkLum = AmbientBackdropLuminanceGuard.cachedSilkLuminance(for: silkImage)
+        let previousSilkLum = AmbientBackdropLuminanceGuard.cachedSilkLuminance(for: previousSilkImage)
 
         ZStack {
             // Deep luminous resting canvas derived from dominant cover swatch
             baseSwatches.deepBase
 
             // 30fps GPU-composited Apple Music organic fluid engine (near-0% CPU, 0 vertical stripes!):
-            // 3 counter-rotating scaled-up (2.0x-2.5x) 72x72 silk-blurred artwork layers orbiting
+            // 3 counter-rotating scaled-up (2.0x-2.3x) 72x72 silk-blurred artwork layers orbiting
             // on non-periodic cycles (18s, 26s, 34s) + 2 vibrant Accent Color radial light orbs
-            // drifting along gentle Lissajous orbits (15s, 23s) with soft .screen luminosity!
+            // drifting along gentle Lissajous orbits (15s, 23s), followed by GlowMusic's continuous
+            // adaptive velvet darkening pass so ALL covers (dark jewel-tone to bright B&W) stay legible!
             TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isMoving)) { timeline in
                 let elapsed: Double = {
                     guard isMoving, let resume = resumeDate else { return accumulatedElapsed }
@@ -708,52 +959,62 @@ public struct AmbientFluidBackdrop: View {
                 let eased = isMoving ? (blendProgress * blendProgress * (3 - 2 * blendProgress)) : 1.0
                 let activeMesh = (eased < 0.999) ? previousMesh.blend(with: mesh, t: Float(eased)) : mesh
                 let swatches = (eased < 0.999) ? accentColors(for: activeMesh) : baseSwatches
+                let activeSilkLum: Double? = {
+                    if eased < 0.999, let prev = previousSilkLum, let cur = currentSilkLum {
+                        return prev + (cur - prev) * eased
+                    }
+                    return currentSilkLum
+                }()
+                let activeBrightness = AmbientBackdropLuminanceGuard.coverBrightness(
+                    mesh: activeMesh,
+                    silkLuminance: activeSilkLum
+                )
+                let profile = AmbientBackdropLuminanceGuard.profile(for: activeBrightness)
+                let baseVelvet = min(max(profile.velvetGuard, scrimAlpha), 0.88)
+                let topVelvet = min(max(profile.topGuard, scrimAlpha), 0.88)
+                let bottomMidVelvet = min(max(profile.velvetGuard + 0.04, scrimAlpha), 0.88)
+                let bottomEdgeVelvet = min(max(profile.bottomTransportGuard, scrimAlpha), 0.88)
 
                 GeometryReader { geo in
                     let span = max(geo.size.width, geo.size.height)
                     ZStack {
                         // Outgoing silk artwork crossfade during 0.85s track transition
                         if eased < 0.999, let prevImg = previousSilkImage, prevImg !== silkImage {
-                            silkArtworkLayers(image: prevImg, span: span, seconds: elapsed)
+                            silkArtworkLayers(image: prevImg, span: span, seconds: elapsed, profile: profile)
                                 .opacity(1.0 - eased)
                         }
 
                         if let curImg = silkImage {
-                            silkArtworkLayers(image: curImg, span: span, seconds: elapsed)
+                            silkArtworkLayers(image: curImg, span: span, seconds: elapsed, profile: profile)
                                 .opacity(previousSilkImage !== silkImage && eased < 0.999 ? eased : 1.0)
                         } else {
                             // Clean rich multi-orb ambient fallback when track has no cover image
                             noCoverOrganicGradient(swatches: swatches, span: span, seconds: elapsed)
                         }
 
-                        // 2 Vibrant Accent Color Radial Light Orbs (Lissajous orbits, soft .screen glow)
-                        accentLightOrbs(swatches: swatches, size: geo.size, seconds: elapsed)
+                        // 2 Vibrant Accent Color Radial Light Orbs (Lissajous orbits, adaptively attenuated on bright covers)
+                        accentLightOrbs(swatches: swatches, size: geo.size, seconds: elapsed, profile: profile)
+
+                        // Continuous full-height adaptive velvet darkening pass across ALL vertical stops
+                        // (including the middle 0.24..0.48 Queue & Lyrics band — zero bright washout hole,
+                        // >= 5.5:1 WCAG contrast on pale/white covers while dark covers stay vivid!).
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color.black.opacity(topVelvet), location: 0.0),
+                                .init(color: Color.black.opacity(baseVelvet), location: 0.14),
+                                .init(color: Color.black.opacity(baseVelvet), location: 0.48),
+                                .init(color: Color.black.opacity(baseVelvet), location: 0.72),
+                                .init(color: Color.black.opacity(bottomMidVelvet), location: 0.88),
+                                .init(color: Color.black.opacity(bottomEdgeVelvet), location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                     .clipped()
                 }
             }
-
-            // Gentle shared adaptive contrast guard across Queue, Cover & Lyrics (100% identical vivid
-            // jewel-tone ambient color on all 3 pages — zero black scrim on Lyrics or Queue!).
-            let brightFactor = min(max((mesh.maxSwatchLuminance - 0.30) / 0.42, 0.0), 1.0)
-            let topScrim = 0.14 + brightFactor * 0.12
-            let titleScrim = 0.16 + brightFactor * 0.14
-            let bottomMidScrim = 0.24 + brightFactor * 0.16
-            let bottomEdgeScrim = 0.32 + brightFactor * 0.18
-            LinearGradient(
-                stops: [
-                    .init(color: Color.black.opacity(topScrim), location: 0.0),
-                    .init(color: Color.black.opacity(topScrim * 0.40), location: 0.11),
-                    .init(color: .clear, location: 0.24),
-                    .init(color: .clear, location: 0.48),
-                    .init(color: Color.black.opacity(titleScrim), location: 0.62),
-                    .init(color: Color.black.opacity(bottomMidScrim), location: 0.78),
-                    .init(color: Color.black.opacity(bottomEdgeScrim), location: 1.0),
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
         }
         .ignoresSafeArea()
         .onChange(of: isMoving) { _, moving in
@@ -790,8 +1051,14 @@ public struct AmbientFluidBackdrop: View {
         }
     }
 
-    /// 3 counter-rotating scaled-up silk artwork layers on non-periodic 18s / 26s / 34s cycles.
-    private func silkArtworkLayers(image: UIImage, span: CGFloat, seconds t: Double) -> some View {
+    /// 3 counter-rotating scaled-up silk artwork layers on non-periodic 18s / 26s / 34s cycles,
+    /// with additive `.plusLighter` & `.screen` passes smoothly dialed back on bright/pale covers.
+    private func silkArtworkLayers(
+        image: UIImage,
+        span: CGFloat,
+        seconds t: Double,
+        profile: AmbientBackdropLuminanceGuard.LayerProfile
+    ) -> some View {
         let twoPi = Double.pi * 2.0
         let angle1 = (t / 18.0) * twoPi
         let angle2 = -(t / 26.0) * twoPi + 1.4
@@ -812,7 +1079,7 @@ public struct AmbientFluidBackdrop: View {
                 .frame(width: span * 2.00, height: span * 2.00)
                 .rotationEffect(.radians(angle1))
                 .offset(x: drift1X, y: drift1Y)
-                .opacity(0.95)
+                .opacity(profile.silkBaseOpacity)
 
             Image(uiImage: image)
                 .resizable()
@@ -822,7 +1089,7 @@ public struct AmbientFluidBackdrop: View {
                 .rotationEffect(.radians(angle2))
                 .offset(x: drift2X, y: drift2Y)
                 .blendMode(.plusLighter)
-                .opacity(0.36)
+                .opacity(profile.silkPlusLighterOpacity)
 
             Image(uiImage: image)
                 .resizable()
@@ -832,7 +1099,7 @@ public struct AmbientFluidBackdrop: View {
                 .rotationEffect(.radians(angle3))
                 .offset(x: drift3X, y: drift3Y)
                 .blendMode(.screen)
-                .opacity(0.32)
+                .opacity(profile.silkScreenOpacity)
         }
     }
 
@@ -864,11 +1131,13 @@ public struct AmbientFluidBackdrop: View {
         }
     }
 
-    /// 2 vibrant Accent Color radial light orbs drifting along gentle 15s & 23s Lissajous orbits.
+    /// 2 vibrant Accent Color radial light orbs drifting along gentle 15s & 23s Lissajous orbits,
+    /// smoothly attenuated on pale covers so they never fog out Queue or Lyrics typography.
     private func accentLightOrbs(
         swatches: (deepBase: Color, primaryAccent: Color, secondaryAccent: Color, tertiary: Color),
         size: CGSize,
-        seconds t: Double
+        seconds t: Double,
+        profile: AmbientBackdropLuminanceGuard.LayerProfile
     ) -> some View {
         let twoPi = Double.pi * 2.0
         let span = max(size.width, size.height)
@@ -886,8 +1155,8 @@ public struct AmbientFluidBackdrop: View {
         return ZStack {
             RadialGradient(
                 colors: [
-                    swatches.primaryAccent.opacity(0.56),
-                    swatches.primaryAccent.opacity(0.18),
+                    swatches.primaryAccent.opacity(profile.primaryOrbOpacity),
+                    swatches.primaryAccent.opacity(profile.primaryOrbOpacity * 0.32),
                     .clear,
                 ],
                 center: .center,
@@ -900,8 +1169,8 @@ public struct AmbientFluidBackdrop: View {
 
             RadialGradient(
                 colors: [
-                    swatches.secondaryAccent.opacity(0.48),
-                    swatches.secondaryAccent.opacity(0.14),
+                    swatches.secondaryAccent.opacity(profile.secondaryOrbOpacity),
+                    swatches.secondaryAccent.opacity(profile.secondaryOrbOpacity * 0.30),
                     .clear,
                 ],
                 center: .center,
@@ -937,25 +1206,47 @@ public struct AmbientFluidBackdrop: View {
         })?.index ?? (scored.dropFirst().first?.index ?? 1)
         let tIdx = scored.last?.index ?? 4
 
-        let deepBase = meshSwatchColor(mesh, index: tIdx, lightTarget: 0.22)
+        let deepBase = meshSwatchColor(
+            mesh,
+            index: tIdx,
+            lightTarget: 0.22,
+            maxLuminance: AmbientBackdropLuminanceGuard.deepBaseMaxLuminance
+        )
         let primaryAccent = meshSwatchColor(mesh, index: pIdx, lightTarget: 0.50)
         let secondaryAccent = meshSwatchColor(mesh, index: sIdx, lightTarget: 0.46)
         let tertiary = meshSwatchColor(mesh, index: 3, lightTarget: 0.34)
         return (deepBase, primaryAccent, secondaryAccent, tertiary)
     }
 
-    private func meshSwatchColor(_ mesh: PrismFlowMesh, index: Int, lightTarget: Double) -> Color {
+    private func meshSwatchColor(
+        _ mesh: PrismFlowMesh,
+        index: Int,
+        lightTarget: Double,
+        maxLuminance: Double = AmbientBackdropLuminanceGuard.accentOrbMaxLuminance
+    ) -> Color {
         let base = index * 3
         guard mesh.rgb.count >= base + 3 else { return mesh.restingSurfaceColor }
         let r = Double(mesh.rgb[base]) / 255.0
         let g = Double(mesh.rgb[base + 1]) / 255.0
         let b = Double(mesh.rgb[base + 2]) / 255.0
-        return Self.vibrantJewelColor(r: r, g: g, b: b, lightTarget: lightTarget)
+        return Self.vibrantJewelColor(r: r, g: g, b: b, lightTarget: lightTarget, maxLuminance: maxLuminance)
     }
 
-    private static func vibrantJewelColor(r: Double, g: Double, b: Double, lightTarget: Double) -> Color {
-        let hsl = rgbToHSL(r: r, g: g, b: b)
-        return jewelColorFromHSL(h: hsl.h, s: hsl.s, l: hsl.l, lightTarget: lightTarget)
+    private static func vibrantJewelColor(
+        r: Double,
+        g: Double,
+        b: Double,
+        lightTarget: Double,
+        maxLuminance: Double = AmbientBackdropLuminanceGuard.accentOrbMaxLuminance
+    ) -> Color {
+        let rgb = AmbientBackdropLuminanceGuard.jewelSwatchRGB(
+            r: r,
+            g: g,
+            b: b,
+            lightTarget: lightTarget,
+            maxLuminance: maxLuminance
+        )
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
     private static func rgbToHSL(r: Double, g: Double, b: Double) -> (h: Double, s: Double, l: Double) {
@@ -975,41 +1266,6 @@ public struct AmbientFluidBackdrop: View {
         }
         if h < 0 { h += 360.0 }
         return (h, s, l)
-    }
-
-    private static func jewelColorFromHSL(h: Double, s: Double, l: Double, lightTarget: Double) -> Color {
-        // Lift chromatic swatches (s >= 0.09) by +0.16..+0.24 up to 0.92; keep true grayscale neutral.
-        let boostedS: Double = s >= 0.09 ? min(0.92, s + 0.22 * (1.0 - s * 0.35)) : s * 0.85
-        // Gently pull lightness toward rich luminous jewel-tone band (0.16..0.54) without flattening contrast.
-        let blendedL = l * 0.58 + lightTarget * 0.42
-        let clampedL = min(max(blendedL, 0.16), 0.54)
-
-        let c = (1.0 - abs(2.0 * clampedL - 1.0)) * boostedS
-        let hp = h / 60.0
-        let x = c * (1.0 - abs(hp.truncatingRemainder(dividingBy: 2.0) - 1.0))
-        let (r1, g1, b1): (Double, Double, Double)
-        switch Int(hp) {
-        case 0: (r1, g1, b1) = (c, x, 0)
-        case 1: (r1, g1, b1) = (x, c, 0)
-        case 2: (r1, g1, b1) = (0, c, x)
-        case 3: (r1, g1, b1) = (0, x, c)
-        case 4: (r1, g1, b1) = (x, 0, c)
-        default: (r1, g1, b1) = (c, 0, x)
-        }
-        let m = clampedL - c * 0.5
-        var rr = min(max(r1 + m, 0), 1)
-        var gg = min(max(g1 + m, 0), 1)
-        var bb = min(max(b1 + m, 0), 1)
-        // Cap perceptual luminance at 0.46 so bright yellow/lime/cyan/white hues preserve
-        // jewel-tone saturation without washing out white FullPlay typography.
-        let lum = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb
-        if lum > 0.46 {
-            let scale = 0.46 / lum
-            rr *= scale
-            gg *= scale
-            bb *= scale
-        }
-        return Color(red: rr, green: gg, blue: bb)
     }
 }
 

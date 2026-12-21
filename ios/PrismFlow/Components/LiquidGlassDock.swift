@@ -26,6 +26,7 @@ public struct PrismFullPlayCoverFrameKey: PreferenceKey {
 /// measures its 44x44 cover rect in `PrismRootSpace` for deterministic Dock -> FullPlay cover zoom flight.
 public struct LiquidGlassDock: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
 
@@ -196,6 +197,7 @@ public struct LiquidGlassDock: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
         let activeId = presentedTrackId ?? track?.id ?? "PrismFlow"
@@ -375,6 +377,12 @@ public struct LiquidGlassDock: View {
         }
         .onChange(of: track?.artist) { _, _ in
             if presentedTrackId == track?.id {
+                presentedArtist = displayArtist(for: track)
+            }
+        }
+        .onChange(of: appLanguage) { _, _ in
+            if presentedTrackId == track?.id {
+                presentedTitle = displayTitle(for: track)
                 presentedArtist = displayArtist(for: track)
             }
         }

@@ -50,6 +50,7 @@ public struct ShareSheetView: UIViewControllerRepresentable {
 
 public struct SettingsView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var prismLanguage
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @EnvironmentObject private var appState: PrismAppState
 
@@ -108,7 +109,12 @@ public struct SettingsView: View {
         )
     }
 
+    private var selectedLanguage: PrismAppLanguage {
+        PrismAppLanguage.parse(appState.settings.preferredLanguage)
+    }
+
     public var body: some View {
+        let _ = prismLanguage
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 PrismPageHeader(title: PrismL10n.tr("设置", "Settings"), onBack: onBack)
@@ -121,6 +127,39 @@ public struct SettingsView: View {
                         themeChip(.dark, title: PrismL10n.tr("深色", "Dark"))
                         themeChip(.light, title: PrismL10n.tr("浅色", "Light"))
                         themeChip(.system, title: PrismL10n.tr("跟随系统", "System"))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+
+                    Divider().overlay(colors.outlineVariant.opacity(0.45))
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(colors.primary)
+                            Text(PrismL10n.tr("语言", "語言", "Language"))
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(colors.onSurface)
+                            Spacer(minLength: 4)
+                            if selectedLanguage == .system {
+                                Text(PrismL10n.resolvedLanguage.nativeDisplayName)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        VStack(spacing: 8) {
+                            HStack(spacing: 8) {
+                                languageChip(.system, title: PrismL10n.tr("跟随系统", "跟隨系統", "System"))
+                                languageChip(.zhHans, title: "简体中文")
+                            }
+                            HStack(spacing: 8) {
+                                languageChip(.zhHant, title: "繁體中文")
+                                languageChip(.en, title: "English")
+                            }
+                        }
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
@@ -790,6 +829,28 @@ public struct SettingsView: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+
+    private func languageChip(_ lang: PrismAppLanguage, title: String) -> some View {
+        let selected = selectedLanguage == lang
+        return Button {
+            appState.updateSettings { $0.preferredLanguage = lang.rawValue }
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? colors.onPrimaryContainer : colors.onSurface)
+                .lineLimit(1)
+                .minimumScaleFactor(0.88)
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 38)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(selected ? colors.primaryContainer : colors.surface)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

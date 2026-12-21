@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct AlbumsView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let onBack: (() -> Void)?
@@ -19,6 +20,7 @@ public struct AlbumsView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         albumsGrid(albums: appState.albumGroups)
             .background(colors.background)
     }
@@ -84,6 +86,7 @@ public struct AlbumsView: View {
 
 public struct AlbumDetailView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let album: AlbumGroup
@@ -95,6 +98,7 @@ public struct AlbumDetailView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 PrismPageHeader(

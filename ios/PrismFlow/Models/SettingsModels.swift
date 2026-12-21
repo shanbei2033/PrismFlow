@@ -8,6 +8,95 @@ public enum PrismThemeMode: String, Codable, CaseIterable, Sendable {
     case light
 }
 
+public enum PrismAppLanguage: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system = "system"
+    case zhHans = "zh-Hans"
+    case zhHant = "zh-Hant"
+    case en = "en"
+
+    public var id: String { rawValue }
+
+    /// Parses canonical and legacy language identifiers (e.g. `"system"`, `"zh-Hans"`, `"zh-Hant"`,
+    /// `"zh-TW"`, `"zh-HK"`, `"zh-MO"`, `"zh-CN"`, `"en"`, `"en-US"`), safely defaulting to `.system`.
+    public static func parse(_ raw: String) -> PrismAppLanguage {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+        if normalized.isEmpty || normalized == "system" || normalized == "auto" {
+            return .system
+        }
+        if normalized == "en" || normalized.hasPrefix("en-") {
+            return .en
+        }
+        if normalized == "zh" || normalized.hasPrefix("zh-") {
+            let tokens = normalized.split(separator: "-")
+            if tokens.contains("hant") {
+                return .zhHant
+            }
+            if tokens.contains("hans") {
+                return .zhHans
+            }
+            if tokens.contains("tw") || tokens.contains("hk") || tokens.contains("mo") {
+                return .zhHant
+            }
+            return .zhHans
+        }
+        return .system
+    }
+
+    /// Resolves `.system` against an ordered list of BCP-47 preferred language tags.
+    public static func resolveSystem(preferredLanguages: [String] = Locale.preferredLanguages) -> PrismAppLanguage {
+        guard let first = preferredLanguages.first else { return .en }
+        let normalized = first
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "_", with: "-")
+        guard normalized == "zh" || normalized.hasPrefix("zh-") else {
+            return .en
+        }
+        let tokens = normalized.split(separator: "-")
+        if tokens.contains("hant") {
+            return .zhHant
+        }
+        if tokens.contains("hans") {
+            return .zhHans
+        }
+        if tokens.contains("tw") || tokens.contains("hk") || tokens.contains("mo") {
+            return .zhHant
+        }
+        return .zhHans
+    }
+
+    /// Concrete display language (never `.system`).
+    public var resolved: PrismAppLanguage {
+        self == .system ? Self.resolveSystem() : self
+    }
+
+    public var isChinese: Bool {
+        let concrete = resolved
+        return concrete == .zhHans || concrete == .zhHant
+    }
+
+    /// Language tag expected by `PublicHomeRepository` and `PublicHomeFeed.distinctRails(language:)`.
+    public var feedLanguageTag: String {
+        switch resolved {
+        case .zhHans: return "zh-Hans"
+        case .zhHant: return "zh-Hant"
+        case .en, .system: return "en-US"
+        }
+    }
+
+    /// Endonym shown for concrete languages (or resolved endonym when `.system`).
+    public var nativeDisplayName: String {
+        switch resolved {
+        case .zhHans: return "简体中文"
+        case .zhHant: return "繁體中文"
+        case .en, .system: return "English"
+        }
+    }
+}
+
 public enum PrismPage: String, Codable, CaseIterable, Identifiable, Sendable {
     case home
     case search
@@ -67,7 +156,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         lyricFontSizePt: Int = LyricSizeConstraints.defaultPt,
         lyricOffsetMs: Int64 = 0,
         audioCacheLimitGB: Double = 2.0,
-        preferredLanguage: String = "zh-Hans",
+        preferredLanguage: String = PrismAppLanguage.system.rawValue,
         onlineQuality: OnlineQualityPreference = .high320,
         appleMusicSourceEnabled: Bool = false,
         appleMusicCompanionSyncEnabled: Bool = false
@@ -113,10 +202,14 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.lyricFontSizePt = LyricSizeConstraints.clamp(try c.decodeIfPresent(Int.self, forKey: .lyricFontSizePt) ?? LyricSizeConstraints.defaultPt)
         self.lyricOffsetMs = min(max(try c.decodeIfPresent(Int64.self, forKey: .lyricOffsetMs) ?? 0, -15_000), 15_000)
         self.audioCacheLimitGB = min(max(try c.decodeIfPresent(Double.self, forKey: .audioCacheLimitGB) ?? 2.0, 0.25), 16.0)
-        self.preferredLanguage = try c.decodeIfPresent(String.self, forKey: .preferredLanguage) ?? "zh-Hans"
+        self.preferredLanguage = try c.decodeIfPresent(String.self, forKey: .preferredLanguage) ?? PrismAppLanguage.system.rawValue
         self.onlineQuality = try c.decodeIfPresent(OnlineQualityPreference.self, forKey: .onlineQuality) ?? .high320
         self.appleMusicSourceEnabled = try c.decodeIfPresent(Bool.self, forKey: .appleMusicSourceEnabled) ?? false
         self.appleMusicCompanionSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .appleMusicCompanionSyncEnabled) ?? false
+    }
+
+    public var appLanguage: PrismAppLanguage {
+        PrismAppLanguage.parse(preferredLanguage)
     }
 }
 

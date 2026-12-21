@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct LyricsSettingsView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let onBack: (() -> Void)?
@@ -22,6 +23,7 @@ public struct LyricsSettingsView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
                 PrismPageHeader(

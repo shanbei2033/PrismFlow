@@ -7,6 +7,7 @@ import UIKit
 
 public struct EqualizerView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: PrismAppState
@@ -42,6 +43,7 @@ public struct EqualizerView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headerView

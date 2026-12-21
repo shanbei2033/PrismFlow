@@ -1,0 +1,234 @@
+import CoreGraphics
+import Foundation
+import XCTest
+#if canImport(UIKit)
+import UIKit
+#endif
+@testable import PrismFlow
+
+final class FullPlayAndBackdropTests: XCTestCase {
+
+    // MARK: - Adaptive Pale-Cover Velvet Luminance Compression (WCAG >= 5.5:1)
+
+    func testAdaptiveVelvetGuardGuaranteesWCAGContrastAcrossFullLuminanceRange() {
+        // Every luminance point from pure black (0.00) to pure white (1.00) must hold >= 5.5:1
+        // contrast for pure-white text even under an accent-orb peak in the middle Queue/Lyrics band!
+        for step in 0...100 {
+            let coverBrightness = Double(step) / 100.0
+            let contrastWithOrb = AmbientBackdropLuminanceGuard.worstCaseWhiteInkContrastRatio(
+                coverBrightness: coverBrightness,
+                includeAccentOrb: true
+            )
+            let contrastWithoutOrb = AmbientBackdropLuminanceGuard.worstCaseWhiteInkContrastRatio(
+                coverBrightness: coverBrightness,
+                includeAccentOrb: false
+            )
+            XCTAssertGreaterThanOrEqual(
+                contrastWithOrb,
+                5.5,
+                "Expected >= 5.5:1 contrast with accent orb at coverBrightness=\(coverBrightness), got \(contrastWithOrb)"
+            )
+            XCTAssertGreaterThanOrEqual(
+                contrastWithoutOrb,
+                5.5,
+                "Expected >= 5.5:1 contrast without accent orb at coverBrightness=\(coverBrightness), got \(contrastWithoutOrb)"
+            )
+        }
+    }
+
+    func testAdaptiveVelvetGuardKeepsDarkCoversVividAndCompressesPaleCovers() {
+        // Dark/saturated cover (e.g. coverLuminance = 0.18): minimal velvet touch (0.12), full glow!
+        let dark = AmbientBackdropLuminanceGuard.profile(for: 0.18)
+        XCTAssertEqual(dark.brightFactor, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(dark.velvetGuard, 0.12, accuracy: 0.0001)
+        XCTAssertEqual(dark.silkPlusLighterOpacity, 0.34, accuracy: 0.0001)
+        XCTAssertEqual(dark.silkScreenOpacity, 0.30, accuracy: 0.0001)
+        XCTAssertEqual(dark.primaryOrbOpacity, 0.56, accuracy: 0.0001)
+
+        // Bright/pale/B&W cover (e.g. Last Christmas at coverLuminance = 0.95):
+        // additive layers dialed back and uniform full-height velvet darkening smoothly capped at 0.48!
+        let pale = AmbientBackdropLuminanceGuard.profile(for: 0.95)
+        XCTAssertEqual(pale.brightFactor, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(pale.velvetGuard, 0.48, accuracy: 0.0001)
+        XCTAssertEqual(pale.silkPlusLighterOpacity, 0.08, accuracy: 0.0001)
+        XCTAssertEqual(pale.silkScreenOpacity, 0.06, accuracy: 0.0001)
+        XCTAssertEqual(pale.primaryOrbOpacity, 0.24, accuracy: 0.0001)
+        XCTAssertGreaterThanOrEqual(
+            AmbientBackdropLuminanceGuard.worstCaseWhiteInkContrastRatio(coverBrightness: 0.95),
+            5.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            AmbientBackdropLuminanceGuard.worstCaseWhiteInkContrastRatio(coverBrightness: 1.00),
+            5.5
+        )
+
+        // Verify actual `deepBase` jewel swatch luminance cap (<= 0.18 sRGB even on pure white!)
+        // and actual worst-case rendered contrast (including full 0.46 accent orb peak) >= 5.5:1!
+        let whiteDeepBase = AmbientBackdropLuminanceGuard.jewelSwatchRGB(
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            lightTarget: 0.22,
+            maxLuminance: AmbientBackdropLuminanceGuard.deepBaseMaxLuminance
+        )
+        let whiteDeepBaseLum = 0.2126 * whiteDeepBase.r + 0.7152 * whiteDeepBase.g + 0.0722 * whiteDeepBase.b
+        XCTAssertLessThanOrEqual(whiteDeepBaseLum, 0.1801)
+        let fullOrbPreVelvet = 1.0 - (1.0 - (1.0 - (1.0 - min(1.0 * pale.silkBaseOpacity + whiteDeepBaseLum * (1.0 - pale.silkBaseOpacity) + 1.0 * pale.silkPlusLighterOpacity, 1.0)) * (1.0 - pale.silkScreenOpacity))) * (1.0 - AmbientBackdropLuminanceGuard.accentOrbMaxLuminance * pale.primaryOrbOpacity)
+        let fullOrbOut = fullOrbPreVelvet * (1.0 - pale.velvetGuard)
+        let fullOrbContrast = (1.0 + 0.05) / (AmbientBackdropLuminanceGuard.srgbToLinear(fullOrbOut) + 0.05)
+        XCTAssertGreaterThanOrEqual(fullOrbContrast, 5.5)
+
+        // Monotonicity: velvet darkening never decreases as cover brightness increases.
+        let mid = AmbientBackdropLuminanceGuard.profile(for: 0.52)
+        XCTAssertGreaterThan(mid.velvetGuard, dark.velvetGuard)
+        XCTAssertLessThan(mid.velvetGuard, pale.velvetGuard)
+        XCTAssertLessThan(mid.silkPlusLighterOpacity, dark.silkPlusLighterOpacity)
+        XCTAssertGreaterThan(mid.silkPlusLighterOpacity, pale.silkPlusLighterOpacity)
+    }
+
+    #if canImport(UIKit)
+    func testSilkLuminanceSamplingAndWeakCachingForWhiteAndDarkCovers() throws {
+        func makeSolidImage(r: UInt8, g: UInt8, b: UInt8) throws -> UIImage {
+            let side = 32
+            var bytes = [UInt8](repeating: 0, count: side * side * 4)
+            for i in 0..<(side * side) {
+                bytes[i * 4 + 0] = r
+                bytes[i * 4 + 1] = g
+                bytes[i * 4 + 2] = b
+                bytes[i * 4 + 3] = 255
+            }
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            let cgImage: CGImage? = bytes.withUnsafeMutableBytes { buf in
+                guard let ptr = buf.baseAddress,
+                      let ctx = CGContext(
+                        data: ptr,
+                        width: side,
+                        height: side,
+                        bitsPerComponent: 8,
+                        bytesPerRow: side * 4,
+                        space: colorSpace,
+                        bitmapInfo: bitmapInfo
+                      ) else { return nil }
+                return ctx.makeImage()
+            }
+            return UIImage(cgImage: try XCTUnwrap(cgImage))
+        }
+
+        let whiteImage = try makeSolidImage(r: 250, g: 250, b: 250)
+        let darkImage = try makeSolidImage(r: 24, g: 28, b: 42)
+
+        let whiteLum = try XCTUnwrap(AmbientBackdropLuminanceGuard.cachedSilkLuminance(for: whiteImage))
+        let whiteLumCached = try XCTUnwrap(AmbientBackdropLuminanceGuard.cachedSilkLuminance(for: whiteImage))
+        let darkLum = try XCTUnwrap(AmbientBackdropLuminanceGuard.cachedSilkLuminance(for: darkImage))
+
+        XCTAssertEqual(whiteLum, whiteLumCached, accuracy: 0.00001)
+        XCTAssertGreaterThan(whiteLum, 0.90)
+        XCTAssertLessThan(darkLum, 0.18)
+
+        // Even when mesh clamps swatches to 0.65, combining with white silkImage surfaces true > 0.90 brightness!
+        let fallbackMesh = PrismFlowMesh.fallback(seed: "white-cover-test")
+        let combined = AmbientBackdropLuminanceGuard.coverBrightness(mesh: fallbackMesh, silkLuminance: whiteLum)
+        XCTAssertGreaterThan(combined, 0.90)
+        XCTAssertEqual(AmbientBackdropLuminanceGuard.profile(for: combined).velvetGuard, 0.48, accuracy: 0.001)
+    }
+    #endif
+
+    // MARK: - GlowMusic Pure-White Optical DOF Lyric Immersion Metrics
+
+    func testGlowLyricPureWhiteAlphaAndOpticalDOFProgression() {
+        // Active line: pure white (1.0), 0pt blur
+        XCTAssertEqual(GlowLyricImmersionMetrics.lineAlpha(distance: 0, isEmphasized: true, isBrowsing: false), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(GlowLyricImmersionMetrics.blurRadius(distance: 0, isEmphasized: true, isBrowsing: false, reduceMotion: false), 0.0, accuracy: 0.0001)
+
+        // Distance-graded pure-white inactive translucency: 0.44 -> 0.35 -> 0.27
+        let a1 = GlowLyricImmersionMetrics.lineAlpha(distance: 1, isEmphasized: false, isBrowsing: false)
+        let a2 = GlowLyricImmersionMetrics.lineAlpha(distance: 2, isEmphasized: false, isBrowsing: false)
+        let a3 = GlowLyricImmersionMetrics.lineAlpha(distance: 3, isEmphasized: false, isBrowsing: false)
+        let a6 = GlowLyricImmersionMetrics.lineAlpha(distance: 6, isEmphasized: false, isBrowsing: false)
+        XCTAssertEqual(a1, 0.44, accuracy: 0.0001)
+        XCTAssertEqual(a2, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(a3, 0.27, accuracy: 0.0001)
+        XCTAssertEqual(a6, 0.27, accuracy: 0.0001)
+
+        // Progressive optical Gaussian blur: 1.8pt -> 2.7pt -> 3.5pt
+        let b1 = GlowLyricImmersionMetrics.blurRadius(distance: 1, isEmphasized: false, isBrowsing: false, reduceMotion: false)
+        let b2 = GlowLyricImmersionMetrics.blurRadius(distance: 2, isEmphasized: false, isBrowsing: false, reduceMotion: false)
+        let b3 = GlowLyricImmersionMetrics.blurRadius(distance: 3, isEmphasized: false, isBrowsing: false, reduceMotion: false)
+        XCTAssertEqual(b1, 1.8, accuracy: 0.0001)
+        XCTAssertEqual(b2, 2.7, accuracy: 0.0001)
+        XCTAssertEqual(b3, 3.5, accuracy: 0.0001)
+
+        // Instant browse unblur: 0pt blur + 0.68 pure-white lift
+        XCTAssertEqual(GlowLyricImmersionMetrics.lineAlpha(distance: 3, isEmphasized: false, isBrowsing: true), 0.68, accuracy: 0.0001)
+        XCTAssertEqual(GlowLyricImmersionMetrics.blurRadius(distance: 3, isEmphasized: false, isBrowsing: true, reduceMotion: false), 0.0, accuracy: 0.0001)
+
+        // Reduce Motion and iOS 17 (no scroll-phase unblur) disable blur cleanly while preserving pure-white hierarchy
+        XCTAssertEqual(GlowLyricImmersionMetrics.blurRadius(distance: 3, isEmphasized: false, isBrowsing: false, reduceMotion: true), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(GlowLyricImmersionMetrics.blurRadius(distance: 3, isEmphasized: false, isBrowsing: false, reduceMotion: false, supportsScrollUnblur: false), 0.0, accuracy: 0.0001)
+
+        // Karaoke unsung pure-white sweep (0.42 -> 1.0) & translation alpha (lineAlpha * 0.80)
+        XCTAssertEqual(GlowLyricImmersionMetrics.karaokeCharacterAlpha(partialFraction: 0.0), 0.42, accuracy: 0.0001)
+        XCTAssertEqual(GlowLyricImmersionMetrics.karaokeCharacterAlpha(partialFraction: 0.5), 0.71, accuracy: 0.0001)
+        XCTAssertEqual(GlowLyricImmersionMetrics.karaokeCharacterAlpha(partialFraction: 1.0), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(GlowLyricImmersionMetrics.translationAlpha(forLineAlpha: 1.0), 0.80, accuracy: 0.0001)
+        XCTAssertEqual(GlowLyricImmersionMetrics.translationAlpha(forLineAlpha: 0.44), 0.352, accuracy: 0.0001)
+    }
+
+    // MARK: - FullPlay Cover Layout & Unified 3-Page Horizontal Pager Metrics
+
+    func testFullPlayCoverLayoutAndPagerAxisLockMetrics() {
+        // Cover layout fits cleanly across SE, Pro, and Pro Max portrait viewports
+        let se = FullPlayLayoutMetrics.coverLayout(in: CGSize(width: 375, height: 667), compact: false)
+        let pro = FullPlayLayoutMetrics.coverLayout(in: CGSize(width: 393, height: 852), compact: false)
+        let maxPhone = FullPlayLayoutMetrics.coverLayout(in: CGSize(width: 430, height: 932), compact: false)
+
+        XCTAssertGreaterThanOrEqual(se.coverSize, 160)
+        XCTAssertLessThanOrEqual(maxPhone.coverSize, 368)
+        XCTAssertEqual(pro.coverRect.width, pro.coverSize, accuracy: 0.01)
+        XCTAssertEqual(pro.coverRect.midX, 393 * 0.5, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(pro.topPadding, 8)
+        XCTAssertLessThanOrEqual(pro.topPadding, 36)
+
+        // Axis lock: horizontal swipe locks, vertical scroll in Queue/Lyrics NEVER locks horizontally
+        XCTAssertTrue(FullPlayPagerMetrics.horizontalAxisLocked(velocityX: -320, velocityY: 40, translationX: -14, translationY: 2))
+        XCTAssertFalse(FullPlayPagerMetrics.horizontalAxisLocked(velocityX: 25, velocityY: -450, translationX: 3, translationY: -18))
+        XCTAssertFalse(FullPlayPagerMetrics.horizontalAxisLocked(velocityX: 80, velocityY: 80, translationX: 10, translationY: 10))
+
+        // Page resolution: distance (> 28%) and flick velocity (> 420 pt/s) advance/retreat within [0...2]
+        XCTAssertEqual(FullPlayPagerMetrics.resolvedTargetPage(currentPage: 1, translationX: -140, velocityX: -100, pageWidth: 393), 2)
+        XCTAssertEqual(FullPlayPagerMetrics.resolvedTargetPage(currentPage: 1, translationX: 140, velocityX: 100, pageWidth: 393), 0)
+        XCTAssertEqual(FullPlayPagerMetrics.resolvedTargetPage(currentPage: 1, translationX: -24, velocityX: -650, pageWidth: 393), 2)
+        XCTAssertEqual(FullPlayPagerMetrics.resolvedTargetPage(currentPage: 1, translationX: -40, velocityX: -100, pageWidth: 393), 1)
+        XCTAssertEqual(FullPlayPagerMetrics.resolvedTargetPage(currentPage: 0, translationX: 200, velocityX: 800, pageWidth: 393), 0)
+        XCTAssertEqual(FullPlayPagerMetrics.resolvedTargetPage(currentPage: 2, translationX: -200, velocityX: -800, pageWidth: 393), 2)
+
+        // Edge rubber-banding & container presentation offsets
+        XCTAssertEqual(FullPlayPagerMetrics.rubberBandedDragOffset(rawTranslationX: 100, currentPage: 0, pageWidth: 393), 24, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.rubberBandedDragOffset(rawTranslationX: -100, currentPage: 2, pageWidth: 393), -24, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.rubberBandedDragOffset(rawTranslationX: -100, currentPage: 1, pageWidth: 393), -100, accuracy: 0.01)
+
+        XCTAssertEqual(FullPlayPagerMetrics.collapsedContainerOffsetY(screenHeight: 852, dockHeight: 64), 764, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.effectiveCornerRadius(baseRadius: 0, totalOffsetY: 0), 0, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.effectiveCornerRadius(baseRadius: 0, totalOffsetY: 120), 36, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.effectiveCornerRadius(baseRadius: 36, totalOffsetY: 764), 36, accuracy: 0.01)
+
+        // Monotonic pull-down recede (zero reverse bounce on deep pull >= 55% screen height)
+        XCTAssertEqual(FullPlayPagerMetrics.effectiveRecede(recedeProgress: 1.0, pullOffsetY: 0, screenHeight: 852), 1.0, accuracy: 0.001)
+        XCTAssertEqual(FullPlayPagerMetrics.effectiveRecede(recedeProgress: 1.0, pullOffsetY: 600, screenHeight: 852), 0.0, accuracy: 0.001)
+        XCTAssertEqual(FullPlayPagerMetrics.effectiveRecede(recedeProgress: 0.5, pullOffsetY: 0, screenHeight: 852), 0.5, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testFullPlayPresentationModelDefaultsAndPullRecedeIsolation() {
+        let model = FullPlayPresentationModel()
+        XCTAssertEqual(model.containerOffsetY, 0, accuracy: 0.01)
+        XCTAssertEqual(model.pullOffsetY, 0, accuracy: 0.01)
+        XCTAssertEqual(model.cornerRadius, 0, accuracy: 0.01)
+        XCTAssertEqual(model.coverScale, 1.0, accuracy: 0.001)
+        XCTAssertEqual(model.recedeProgress, 0.0, accuracy: 0.001)
+        XCTAssertFalse(model.isPulling)
+        XCTAssertFalse(model.isSettledOpen)
+        XCTAssertFalse(model.hasTriggeredDismiss)
+    }
+}

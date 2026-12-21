@@ -30,15 +30,49 @@ public enum PrismGlassRendererStatus: Sendable, Equatable {
         }
     }
 
+    public static var isNativeLiquidGlassAvailable: Bool {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
+
     public static func resolve(enabled: Bool, reduceTransparency: Bool) -> PrismGlassRendererStatus {
         guard enabled else { return .off }
         if reduceTransparency { return .reducedTransparency }
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            return .nativeLiquidGlass
+        return isNativeLiquidGlassAvailable ? .nativeLiquidGlass : .translucentFallback
+    }
+}
+
+/// Deterministic, Sendable styling metrics shared across native iOS 26 Liquid Glass and iOS 17/18 fallbacks.
+public enum PrismLiquidGlassStyle: Sendable {
+    public struct RimSpec: Sendable, Equatable {
+        public let topOpacity: Double
+        public let bottomOpacity: Double
+        public let lineWidth: CGFloat
+
+        public init(topOpacity: Double, bottomOpacity: Double, lineWidth: CGFloat) {
+            self.topOpacity = topOpacity
+            self.bottomOpacity = bottomOpacity
+            self.lineWidth = lineWidth
         }
-        #endif
-        return .translucentFallback
+    }
+
+    /// Bright directional Fresnel specular rim for `.mediaOverlay` controls so circular buttons stay
+    /// crisp and legible even over pale/white album covers (e.g., snow/B&W artwork) without darkening glass.
+    public static func mediaOverlayRim(highContrast: Bool) -> RimSpec {
+        RimSpec(
+            topOpacity: highContrast ? 0.85 : 0.42,
+            bottomOpacity: highContrast ? 0.35 : 0.14,
+            lineWidth: highContrast ? 1.15 : 0.75
+        )
+    }
+
+    /// Returns whether `.interactive()` glass touch physics should be enabled under accessibility settings.
+    public static func usesInteractiveGlass(interactive: Bool, reduceMotion: Bool) -> Bool {
+        interactive && !reduceMotion
     }
 }
 
@@ -93,7 +127,7 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
             } else {
                 #if compiler(>=6.2)
                 if #available(iOS 26.0, *) {
-                    nativeLiquidGlassBody(content: content)
+                    nativeLiquidGlassBody(content: content, highContrast: highContrast)
                 } else {
                     mediaOverlayOpticalFallback(content: content, shape: shape, highContrast: highContrast)
                 }
@@ -134,7 +168,7 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
         } else {
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
-                nativeLiquidGlassBody(content: content)
+                nativeLiquidGlassBody(content: content, highContrast: highContrast)
             } else {
                 fallbackGlassBody(content: content, dark: dark, highContrast: highContrast)
             }
@@ -147,25 +181,47 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
     #if compiler(>=6.2)
     @available(iOS 26.0, *)
     @ViewBuilder
-    private func nativeLiquidGlassBody(content: Content) -> some View {
+    private func nativeLiquidGlassBody(content: Content, highContrast: Bool) -> some View {
         let baseGlass: Glass = (kind == .mediaOverlay) ? .clear : .regular
         let tintedGlass: Glass = if let tint {
             baseGlass.tint(tint)
         } else {
             baseGlass
         }
-        let configuredGlass: Glass = (interactive && !reduceMotion)
+        let configuredGlass: Glass = PrismLiquidGlassStyle.usesInteractiveGlass(
+            interactive: interactive,
+            reduceMotion: reduceMotion
+        )
             ? tintedGlass.interactive()
             : tintedGlass
 
-        content
-            .glassEffect(configuredGlass, in: shape)
+        if kind == .mediaOverlay {
+            let rim = PrismLiquidGlassStyle.mediaOverlayRim(highContrast: highContrast)
+            content
+                .glassEffect(configuredGlass, in: shape)
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(rim.topOpacity),
+                                Color.white.opacity(rim.bottomOpacity),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: rim.lineWidth
+                    )
+                )
+        } else {
+            content
+                .glassEffect(configuredGlass, in: shape)
+        }
     }
     #endif
 
     private func mediaOverlayOpticalFallback(content: Content, shape: S, highContrast: Bool) -> some View {
-        let fillColor = Color.white.opacity(highContrast ? 0.24 : 0.15)
-        let rimColor = Color.white.opacity(highContrast ? 0.55 : 0.26)
+        let fillColor = Color.white.opacity(highContrast ? 0.24 : 0.14)
+        let rim = PrismLiquidGlassStyle.mediaOverlayRim(highContrast: highContrast)
         return content
             .background {
                 ZStack {
@@ -173,7 +229,19 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
                     shape.fill(fillColor)
                 }
             }
-            .overlay(shape.strokeBorder(rimColor, lineWidth: highContrast ? 1.1 : 0.75))
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(rim.topOpacity),
+                            Color.white.opacity(rim.bottomOpacity),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: rim.lineWidth
+                )
+            )
     }
 
     private func fallbackGlassBody(content: Content, dark: Bool, highContrast: Bool) -> some View {
@@ -285,6 +353,32 @@ public extension View {
                 enabled: enabled
             )
         )
+    }
+
+    /// Applies pure native iOS 26 `.glassEffect(.clear, in: shape)` optical refraction without `.interactive()`,
+    /// designed for non-hit-tested moving refractive droplets (such as the Apple Music tab bar slider lens).
+    func prismRefractiveClearLens<S: InsettableShape>(in shape: S) -> some View {
+        modifier(PrismRefractiveClearLensModifier(in: shape))
+    }
+}
+
+public struct PrismRefractiveClearLensModifier<S: InsettableShape>: ViewModifier {
+    private let shape: S
+
+    public init(in shape: S) {
+        self.shape = shape
+    }
+
+    public func body(content: Content) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content.glassEffect(.clear, in: shape)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }
 

@@ -1,11 +1,36 @@
 import SwiftUI
 
+// MARK: - Home Presentation Tokens
+
+public enum PrismHomeStyle: Sendable {
+    /// Sleek Trends hero card height (balanced for bottom-left title + right-side 3D album cover fan + Play orb).
+    public static let trendsHeroHeight: CGFloat = 188
+
+    /// Localized Home page title (`首页` / `首頁` / `Home`).
+    public static var pageTitle: String {
+        PrismL10n.tr("首页", "Home")
+    }
+
+    /// Localized Trends hero card title (`Top 100 趋势` / `Top 100 趨勢` / `Top 100 Trending`).
+    public static var trendsHeroTitle: String {
+        PrismL10n.tr("Top 100 趋势", "Top 100 Trending")
+    }
+
+    /// Option B refresh icon color: pure white in Dark Mode, crisp dark ink (`onBackground`) in Light Mode.
+    public static func refreshIconColor(for colors: PrismPaletteColors) -> Color {
+        colors.isDark ? Color.white : colors.onBackground
+    }
+}
+
 // MARK: - Home View (1:1 Parity with Android PrismHome)
 
 public struct HomeView: View {
     @Environment(\.prismColors) private var colors
     @Environment(PrismUIState.self) private var uiState
     @Environment(\.prismApp) private var appActions
+    @Environment(\.prismLanguage) private var appLanguage
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.prismAnimationsEnabled) private var animationsEnabled
 
     public let onOpenSearch: () -> Void
     public let onOpenSettings: () -> Void
@@ -13,9 +38,11 @@ public struct HomeView: View {
     public let onOpenLibrary: () -> Void
     public let onOpenSection: (PublicHomeSection) -> Void
 
+    @State private var recRefreshSpinCount = 0
+
     public init(
         onOpenSearch: @escaping () -> Void,
-        onOpenSettings: @escaping () -> Void,
+        onOpenSettings: @escaping () -> Void = {},
         onOpenRadio: @escaping () -> Void,
         onOpenLibrary: @escaping () -> Void,
         onOpenSection: @escaping (PublicHomeSection) -> Void
@@ -45,28 +72,63 @@ public struct HomeView: View {
     }
 
     public var body: some View {
-        homeFeedScroll
-            .background(colors.background)
+        let _ = appLanguage
+        // Pinned Page Header OUTSIDE ScrollView (exact same rock-solid architecture as LibraryView so
+        // ScrollView + .refreshable + top safe area can NEVER swallow header Search taps!).
+        VStack(spacing: 0) {
+            homeHeader
+            homeFeedScroll
+        }
+        .background(colors.background)
+    }
+
+    private var homeHeader: some View {
+        PrismPageHeader(title: PrismHomeStyle.pageTitle, trailing: {
+            Button(action: onOpenSearch) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(colors.onSurface)
+                    .frame(width: PrismMetrics.minTapTarget, height: PrismMetrics.minTapTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(PrismPressScaleButtonStyle())
+            .accessibilityLabel(PrismL10n.tr("搜索", "Search"))
+        })
+    }
+
+    private var forYouSectionHeader: some View {
+        HStack(alignment: .center) {
+            Text(PrismL10n.tr("为你推荐", "For you"))
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(colors.onBackground)
+            Spacer()
+            Button {
+                if !reduceMotion && animationsEnabled {
+                    withAnimation(.spring(response: 0.46, dampingFraction: 0.72)) {
+                        recRefreshSpinCount += 1
+                    }
+                }
+                appActions?.refreshRecommendations()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(PrismHomeStyle.refreshIconColor(for: colors))
+                    .rotationEffect(.degrees(Double(recRefreshSpinCount) * 360))
+                    .frame(width: PrismMetrics.minTapTarget, height: PrismMetrics.minTapTarget)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(PrismPressScaleButtonStyle())
+            .accessibilityLabel(PrismL10n.tr("换一批", "Refresh"))
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 2)
     }
 
     private var homeFeedScroll: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
-                PrismPageHeader(title: "PrismFlow", trailing: {
-                    HStack(spacing: 2) {
-                        PrismGlassIconButton(
-                            systemName: "magnifyingglass",
-                            accessibilityLabel: PrismL10n.tr("搜索", "Search"),
-                            action: onOpenSearch
-                        )
-                        PrismGlassIconButton(
-                            systemName: "gearshape",
-                            accessibilityLabel: PrismL10n.tr("设置", "Settings"),
-                            action: onOpenSettings
-                        )
-                    }
-                })
-
                 let feed = uiState.homeFeed
                 let trending = feed?.trending
                 let channels = uiState.homeChannels
@@ -78,9 +140,6 @@ public struct HomeView: View {
                     && trending == nil && channels.isEmpty && explore.isEmpty && dailyAlbumSection == nil {
                     offlineBlock
                 } else {
-                    // Home / Trends Banner
-                    PrismSectionHeader(title: PrismL10n.tr("首页", "Home"))
-
                     if let trending {
                         let trendingCandidates = sectionCandidates[trending.id]
                             ?? trending.tracks.compactMap { resolvedCover(for: $0) }
@@ -98,9 +157,9 @@ public struct HomeView: View {
                         )
                         .padding(.horizontal, PrismMetrics.horizontalPadding)
                     } else if uiState.homeLoading {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        RoundedRectangle(cornerRadius: 22, style: .continuous)
                             .fill(colors.surfaceVariant)
-                            .frame(height: 196)
+                            .frame(height: PrismHomeStyle.trendsHeroHeight)
                             .overlay(ProgressView().tint(colors.primary))
                             .padding(.horizontal, PrismMetrics.horizontalPadding)
                     } else {
@@ -133,24 +192,9 @@ public struct HomeView: View {
 
                     // For You Recommendations
                     if onlineEnabled || !uiState.recommendations.isEmpty {
-                        PrismSectionHeader(
-                            title: PrismL10n.tr("为你推荐", "For you"),
-                            actionTitle: PrismL10n.tr("换一批", "Refresh")
-                        ) {
-                            appActions?.refreshRecommendations()
-                        }
+                        forYouSectionHeader
 
                         if !uiState.recommendations.isEmpty {
-                            Text(
-                                uiState.recommendationsFromLibrary
-                                    ? PrismL10n.tr("根据你的曲库", "Based on your library")
-                                    : PrismL10n.tr("发现好歌", "Discover music")
-                            )
-                            .font(.system(size: 12))
-                            .foregroundStyle(colors.onSurfaceVariant)
-                            .padding(.horizontal, PrismMetrics.horizontalPadding)
-                            .padding(.bottom, 4)
-
                             let picks = Array(uiState.recommendations.prefix(7))
                             let displayPicks: [CatalogTrack] = picks.map { track in
                                 var copy = track
@@ -257,6 +301,7 @@ public struct HomeView: View {
                         }
                     }
             }
+            .padding(.top, 4)
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
         .refreshable {
@@ -466,6 +511,7 @@ public struct EditorialCardView: View {
 
 public struct FeatureDetailView: View {
     @Environment(\.prismColors) private var colors
+    @Environment(\.prismLanguage) private var appLanguage
     @EnvironmentObject private var appState: PrismAppState
 
     public let section: PublicHomeSection
@@ -477,6 +523,7 @@ public struct FeatureDetailView: View {
     }
 
     public var body: some View {
+        let _ = appLanguage
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 PrismPageHeader(
@@ -565,7 +612,7 @@ private struct TrendsFanHeroCardView: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-        let titleText = section.title.isEmpty ? PrismL10n.tr("趋势", "Trending") : section.title
+        let titleText = PrismHomeStyle.trendsHeroTitle
 
         ZStack(alignment: .bottomTrailing) {
             Button(action: onOpen) {
@@ -608,48 +655,17 @@ private struct TrendsFanHeroCardView: View {
                     .drawingGroup(opaque: true)
 
                     HStack(alignment: .center, spacing: 12) {
-                        // Left: Editorial Badge + Bold Title + Compact Top 3 Live Song Preview
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(PrismL10n.tr("TOP 100 · 今日趋势", "TOP 100 · TODAY"))
-                                .font(.system(size: 11, weight: .bold))
-                                .tracking(0.6)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                                .foregroundStyle(.white.opacity(0.94))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 3.5)
-                                .background(Capsule().fill(Color.white.opacity(0.18)))
-
+                        // Left: Clean bottom-left editorial title balanced against right-side 3D cover stack & Play orb
+                        VStack(alignment: .leading, spacing: 0) {
+                            Spacer(minLength: 0)
                             Text(titleText)
                                 .font(.system(size: 25, weight: .bold))
                                 .foregroundStyle(.white)
                                 .shadow(color: Color.black.opacity(0.32), radius: 3, x: 0, y: 1)
-                                .lineLimit(1)
-
-                            if !topTracks.isEmpty {
-                                VStack(alignment: .leading, spacing: 3.5) {
-                                    ForEach(Array(topTracks.enumerated()), id: \.element.id) { idx, track in
-                                        HStack(spacing: 5) {
-                                            Text("\(idx + 1)")
-                                                .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                                                .foregroundStyle(Color.white.opacity(0.68))
-                                                .frame(width: 12, alignment: .leading)
-                                            Text(track.artist.isEmpty ? track.title : "\(track.title) · \(track.artist)")
-                                                .font(.system(size: 12.5, weight: .medium))
-                                                .foregroundStyle(Color.white.opacity(idx == 0 ? 0.96 : 0.80))
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                }
-                                .padding(.top, 2)
-                            } else if !section.subtitle.isEmpty {
-                                Text(section.subtitle)
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(Color.white.opacity(0.84))
-                                    .lineLimit(2)
-                            }
+                                .lineLimit(2)
+                                .minimumScaleFactor(0.84)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
 
                         // Right: 3D Tilted Overlapping Album Cover Fan (#3 back -> #2 mid -> #1 front)
                         ZStack {
@@ -688,7 +704,7 @@ private struct TrendsFanHeroCardView: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 16)
                 }
-                .frame(height: 208)
+                .frame(height: PrismHomeStyle.trendsHeroHeight)
                 .clipShape(shape)
                 .overlay(
                     shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)

@@ -1,8 +1,10 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import android.os.Build
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -91,18 +93,66 @@ internal fun PageTitle(title: String, subtitle: String? = null, back: (() -> Uni
     }
 }
 @Composable
-internal fun SectionTitle(title: String, actionText: String? = null, action: (() -> Unit)? = null) {
+internal fun SectionTitle(
+    title: String,
+    actionText: String? = null,
+    action: (() -> Unit)? = null,
+    trailing: (@Composable RowScope.() -> Unit)? = null,
+) {
     Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 17.dp, top = 9.dp, bottom = 5.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-        if (actionText != null && action != null) TextButton(onClick = action) { Text(actionText, maxLines = 1) }
+        if (trailing != null) {
+            trailing()
+        } else if (actionText != null && action != null) {
+            TextButton(onClick = action) { Text(actionText, maxLines = 1) }
+        }
+    }
+}
+
+@Composable
+private fun ForYouRefreshButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val dark = LocalPrismDark.current
+    val animationsEnabled = rememberSystemAnimationsEnabled()
+    var spinTurns by remember { mutableIntStateOf(0) }
+    val rotationDeg by animateFloatAsState(
+        targetValue = spinTurns * 360f,
+        animationSpec = if (animationsEnabled) {
+            tween(durationMillis = 520, easing = FastOutSlowInEasing)
+        } else {
+            tween(durationMillis = 0)
+        },
+        label = "for_you_refresh_spin",
+    )
+    val tint = if (dark) Color.White else MaterialTheme.colorScheme.onBackground
+    val label = tr("换一批", "Refresh")
+    IconButton(
+        onClick = {
+            spinTurns += 1
+            onClick()
+        },
+        modifier = modifier
+            .size(48.dp)
+            .testTag("prism_home_for_you_refresh_button")
+            .semantics { contentDescription = label },
+    ) {
+        PrismGlyph(
+            glyph = Glyph.Refresh,
+            modifier = Modifier
+                .size(20.dp)
+                .graphicsLayer { rotationZ = rotationDeg },
+            color = tint,
+        )
     }
 }
 
 @Composable
 internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit,
     navigate: (PrismPage) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, onFeature: (String) -> Unit) {
-    val trend = tr("趋势", "Trending")
+    val trend = tr("Top 100 趋势", "Top 100 Trending")
     val today = (state.home.today ?: state.features.firstOrNull {
         it.id in setOf("daily-top-100", "trending", "top-playlist", "global-top100")
     })?.let { if (it.title == trend) it else it.copy(title = trend) }
@@ -110,7 +160,7 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
     val daily = state.home.dailyAlbum
     val channels = state.home.channels
     val explore = state.home.explore
-    val title = "PrismFlow"
+    val title = tr("首页", "Home")
     val forYou = tr("为你推荐", "For you")
     val album = tr("每日专辑", "Album of the day")
     val channelTitle = tr("频道", "Channels")
@@ -119,8 +169,11 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(top = 1.dp, bottom = bottom), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         item("home-title") {
             PageTitle(title) {
-                IconTap(Glyph.Search, tr("搜索", "Search")) { navigate(PrismPage.Search) }
-                IconTap(Glyph.Settings, tr("设置", "Settings")) { navigate(PrismPage.Settings) }
+                IconTap(
+                    glyph = Glyph.Search,
+                    label = tr("搜索", "Search"),
+                    modifier = Modifier.testTag("prism_home_search_button"),
+                ) { navigate(PrismPage.Search) }
             }
         }
         if (!state.onlineEnabled && today == null && channels.isEmpty() && explore.isEmpty() && daily == null) {
@@ -139,7 +192,6 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
                 }
             }
         } else {
-            item("hero-label") { SectionTitle(tr("首页", "Home")) }
             when {
                 today != null -> item("today") {
                     Box(Modifier.padding(horizontal = 20.dp)) {
@@ -164,19 +216,24 @@ internal fun PrismHome(state: PrismUiState, bottom: Dp, action: (PrismAction) ->
             }
             if (today!=null && !state.home.message.isNullOrBlank()) item("today-status") {
                 Row(Modifier.fillMaxWidth().padding(start=22.dp,end=17.dp),verticalAlignment=Alignment.CenterVertically) {
-                    Text(state.home.message,Modifier.weight(1f),color=MaterialTheme.colorScheme.onSurfaceVariant,
-                        style=MaterialTheme.typography.labelMedium)
+                    Text(
+                        PrismLocalization.localizeZh(state.home.message, LocalPrismLanguage.current),
+                        Modifier.weight(1f),
+                        color=MaterialTheme.colorScheme.onSurfaceVariant,
+                        style=MaterialTheme.typography.labelMedium,
+                    )
                     TextButton(onClick={action(PrismAction.RefreshHome)},enabled=!state.home.loading) { Text(tr("刷新","Refresh")) }
                 }
             }
             if (state.onlineEnabled || recommended.isNotEmpty()) {
                 item("recommended-label") {
-                    SectionTitle(forYou, tr("换一批", "Refresh")) { action(PrismAction.RefreshRecommendations) }
-                    if (recommended.isNotEmpty()) Text(
-                        if (state.home.recommendationsFromLibrary) tr("根据你的曲库", "Based on your library")
-                        else tr("发现好歌", "Discover music"),
-                        Modifier.padding(horizontal = 22.dp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall
+                    SectionTitle(
+                        title = forYou,
+                        trailing = {
+                            ForYouRefreshButton(
+                                onClick = { action(PrismAction.RefreshRecommendations) },
+                            )
+                        },
                     )
                 }
                 if (recommended.isEmpty()) item("recommendation-empty") {
@@ -269,7 +326,7 @@ internal fun prismTrendsHeroPreviewLines(feature: PrismFeature, maxCount: Int = 
 
 /**
  * Plan A Trends Hero Card (Apple Music Editorial Tilted Album Fan):
- * Soft multi-cover glow backdrop, left TOP 100 badge + bold title + Top 3 live song preview,
+ * Soft multi-cover glow backdrop, clean bottom-left "Top 100 趋势" title,
  * right 3D tilted overlapping album cover fan, and floating Play All button.
  */
 @Composable
@@ -281,7 +338,6 @@ private fun TrendsHeroCard(
 ) {
     val shape = RoundedCornerShape(22.dp)
     val fanUrls = remember(feature.artworkUri, feature.tracks) { prismTrendsHeroFanUrls(feature, maxCount = 3) }
-    val previewLines = remember(feature.tracks) { prismTrendsHeroPreviewLines(feature, maxCount = 3) }
     val leadCover = fanUrls.firstOrNull() ?: feature.artworkUri
     val palette by rememberPrismPalette(leadCover, feature.id)
     val glowColors = remember(palette) {
@@ -359,7 +415,7 @@ private fun TrendsHeroCard(
                 ),
             )
         }
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
+        BoxWithConstraints(Modifier.fillMaxWidth().heightIn(min = 196.dp)) {
             val isCompact = maxWidth < 332.dp
             val frontEdge = when {
                 isCompact -> 82.dp
@@ -370,86 +426,34 @@ private fun TrendsHeroCard(
             Row(
                 Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 196.dp)
                     .padding(
                         start = 18.dp,
                         end = 14.dp,
                         top = 16.dp,
-                        bottom = if (onPlay != null) 20.dp else 16.dp,
+                        bottom = 18.dp,
                     ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(
-                    Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    Box(
-                        Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.White.copy(alpha = 0.16f))
-                            .border(0.75.dp, Color.White.copy(alpha = 0.24f), RoundedCornerShape(50))
-                            .padding(horizontal = 9.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            tr("TOP 100 · 今日趋势", "TOP 100 · TODAY'S TRENDS"),
-                            color = Color.White,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp,
-                            maxLines = 1,
-                        )
-                    }
-                    Text(
-                        feature.title.ifBlank { tr("趋势", "Trending") },
-                        color = Color.White,
-                        fontSize = if (isCompact) 23.sp else 26.sp,
-                        lineHeight = if (isCompact) 27.sp else 30.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = TextStyle(shadow = titleShadow),
-                    )
-                    if (previewLines.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            previewLines.forEach { (rank, line) ->
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                ) {
-                                    Text(
-                                        "$rank.",
-                                        color = Color.White.copy(alpha = 0.64f),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
-                                    )
-                                    Text(
-                                        line,
-                                        color = Color.White.copy(alpha = 0.90f),
-                                        fontSize = 12.sp,
-                                        lineHeight = 16.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                }
-                            }
-                        }
-                    } else if (feature.subtitle.isNotBlank()) {
-                        Text(
-                            feature.subtitle,
-                            color = Color(0xFFDBD8E8),
-                            fontSize = 12.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
+                Text(
+                    tr("Top 100 趋势", "Top 100 Trending"),
+                    color = Color.White,
+                    fontSize = if (isCompact) 23.sp else 26.sp,
+                    lineHeight = if (isCompact) 27.sp else 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    style = TextStyle(shadow = titleShadow),
+                    modifier = Modifier
+                        .weight(1f)
+                        .align(Alignment.Bottom),
+                )
                 Spacer(Modifier.width(12.dp))
                 Box(
                     Modifier
                         .width(fanWidth)
                         .height(frontEdge + 26.dp)
-                        .padding(end = 2.dp),
+                        .padding(end = 2.dp, bottom = if (onPlay != null) 12.dp else 0.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (fanUrls.size >= 3) {
@@ -580,12 +584,19 @@ private fun EditorialCard(feature: PrismFeature, modifier: Modifier, variant: In
         ))))
         Row(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 13.dp),
             verticalAlignment = Alignment.Bottom) {
+            val currentLanguage = LocalPrismLanguage.current
+            val displayTitle = remember(feature.title, currentLanguage) {
+                PrismLocalization.localizeZh(feature.title, currentLanguage)
+            }.ifBlank { tr("精选", "Featured") }
+            val displaySubtitle = remember(feature.subtitle, currentLanguage) {
+                PrismLocalization.localizeZh(feature.subtitle, currentLanguage)
+            }
             Column(Modifier.weight(1f)) {
-                if (!label.isNullOrBlank() && label != feature.title) Text(label,
+                if (!label.isNullOrBlank() && label != displayTitle) Text(label,
                     color = Color(0xFFE8E1F4), fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
-                Text(feature.title.ifBlank { tr("精选", "Featured") }, fontSize = 22.sp, lineHeight = 24.sp, color = Color.White,
+                Text(displayTitle, fontSize = 22.sp, lineHeight = 24.sp, color = Color.White,
                     fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (feature.subtitle.isNotBlank()) Text(feature.subtitle, fontSize = 12.sp, color = Color(0xFFDBD8E8), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (displaySubtitle.isNotBlank()) Text(displaySubtitle, fontSize = 12.sp, color = Color(0xFFDBD8E8), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             if (onPlay != null) {
                 Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
@@ -1282,6 +1293,7 @@ internal fun PrismSettings(
     var entry by rememberSaveable(formattedLimit) { mutableStateOf(formattedLimit) }
     var clear by remember { mutableStateOf(false) }
     var showNetEaseLogin by rememberSaveable { mutableStateOf(false) }
+    val currentLanguage = LocalPrismLanguage.current
     val isChinese = LocalPrismChinese.current
     val number = entry.trim().map { ch -> when(ch){in '０'..'９'->'0'+(ch-'０');'．',',','，'->'.';else->ch} }.joinToString("").toDoubleOrNull()
     val valid = number != null && number.isFinite() && number in 0.5..1024.0
@@ -1293,6 +1305,44 @@ internal fun PrismSettings(
                 PrismThemeMode.entries.forEach { mode ->
                     val label = when(mode) { PrismThemeMode.Dark->tr("深色","Dark");PrismThemeMode.Light->tr("浅色","Light");PrismThemeMode.System->tr("跟随系统","System") }
                     FilterChip(selected=state.themeMode==mode,onClick={action(PrismAction.SetTheme(mode))},label={Text(label)})
+                }
+            }
+        }
+        item("settings-language") {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    tr("语言", "Language"),
+                    modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("prism_language_selector"),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    PrismAppLanguage.entries.forEach { language ->
+                        val label = when (language) {
+                            PrismAppLanguage.System -> tr("跟随系统", "System")
+                            PrismAppLanguage.ZhHans -> "简体中文"
+                            PrismAppLanguage.ZhHant -> "繁體中文"
+                            PrismAppLanguage.En -> "English"
+                        }
+                        FilterChip(
+                            selected = state.appLanguage == language,
+                            onClick = { action(PrismAction.SetLanguage(language)) },
+                            label = { Text(label, maxLines = 1) },
+                            modifier = Modifier.testTag("prism_language_chip_${language.tag}"),
+                        )
+                    }
                 }
             }
         }
@@ -1338,13 +1388,29 @@ internal fun PrismSettings(
             OptionRow(
                 Glyph.Equalizer,
                 tr("10段EQ", "10-Band EQ"),
-                subtitle = prismEqualizerSummarySubtitle(state.equalizer, isChinese),
+                subtitle = PrismLocalization.localizeZh(
+                    prismEqualizerSummarySubtitle(state.equalizer, isChinese),
+                    currentLanguage,
+                ),
             ) { onOpenEqualizer() }
         }
         item("settings-audio-output-title") { SectionTitle(tr("音频输出", "Audio output")) }
         if (state.outputs.isEmpty()) item("settings-output-default") {OptionRow(Glyph.Device,tr("系统默认","System default"),enabled=false){}}
         else items(state.outputs,key={it.id}){ output ->
-            OptionRow(Glyph.Device, output.label,
+            val outputLabel = when {
+                output.id == "system" || output.label == "系统声音设置" || output.label == "系統聲音設定" || output.label == "System sound settings" ->
+                    tr("系统声音设置", "System sound settings")
+                output.label == "手机扬声器" || output.label == "手機揚聲器" || output.label == "Phone speaker" ->
+                    tr("手机扬声器", "Phone speaker")
+                output.label == "有线耳机" || output.label == "有線耳機" || output.label == "Wired headphones" ->
+                    tr("有线耳机", "Wired headphones")
+                output.label == "USB 音频" || output.label == "USB 音訊" || output.label == "USB audio" ->
+                    tr("USB 音频", "USB audio")
+                output.label == "蓝牙音频" || output.label == "藍牙音訊" || output.label == "Bluetooth audio" ->
+                    tr("蓝牙音频", "Bluetooth audio")
+                else -> PrismLocalization.localizeZh(output.label, currentLanguage)
+            }
+            OptionRow(Glyph.Device, outputLabel,
                 subtitle = if (output.id == "system") tr("由 Android 管理媒体输出", "Android manages media output")
                     else tr("已连接", "Connected"), enabled = output.id == "system") {
                 action(PrismAction.SetOutput(output.id))
@@ -1356,7 +1422,10 @@ internal fun PrismSettings(
             OptionRow(
                 Glyph.Lyrics,
                 tr("歌词来源与显示", "Lyrics Sources & Display"),
-                subtitle = prismLyricsSettingsSummarySubtitle(state, lyricSizeSp, isChinese),
+                subtitle = PrismLocalization.localizeZh(
+                    prismLyricsSettingsSummarySubtitle(state, lyricSizeSp, isChinese),
+                    currentLanguage,
+                ),
             ) { onOpenLyricsSettings() }
         }
         item("settings-online-sources-title") { SectionTitle(tr("在线播放与音源", "Online playback")) }
@@ -1381,7 +1450,14 @@ internal fun PrismSettings(
         item("settings-cache-path") {
             Text(tr("保存在应用的固定缓存目录", "Stored in the app’s fixed cache directory"),
                 Modifier.padding(horizontal=22.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            if(!state.cacheUsageText.isNullOrBlank()) Text(state.cacheUsageText,Modifier.padding(start=22.dp,top=3.dp),style=MaterialTheme.typography.labelMedium)
+            if (!state.cacheUsageText.isNullOrBlank()) {
+                val usageText = if (currentLanguage == PrismAppLanguage.En && state.cacheUsageText.startsWith("已使用 ")) {
+                    "Used " + state.cacheUsageText.removePrefix("已使用 ")
+                } else {
+                    PrismLocalization.localizeZh(state.cacheUsageText, currentLanguage)
+                }
+                Text(usageText, Modifier.padding(start = 22.dp, top = 3.dp), style = MaterialTheme.typography.labelMedium)
+            }
         }
         item("settings-cache-value") {
             Row(Modifier.fillMaxWidth().padding(horizontal=22.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)){
@@ -1510,7 +1586,13 @@ internal fun PrismOnlineSources(state: PrismUiState, bottom: Dp, action: (PrismA
                         Modifier.padding(top = 6.dp).clip(RoundedCornerShape(8.dp))
                             .background(badgeColor).padding(horizontal = 9.dp, vertical = 4.dp),
                     ) {
-                        Text(status, style = MaterialTheme.typography.labelSmall, color = badgeInk, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            PrismLocalization.localizeZh(status, LocalPrismLanguage.current),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = badgeInk,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
                 Row(

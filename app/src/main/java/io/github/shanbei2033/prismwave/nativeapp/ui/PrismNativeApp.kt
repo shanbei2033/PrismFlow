@@ -60,10 +60,18 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.imageLoader
 import coil.memory.MemoryCache
+import java.util.Locale
 
 internal val LocalPrismDark = staticCompositionLocalOf { true }
-internal val LocalPrismChinese = staticCompositionLocalOf { true }
-@Composable internal fun tr(zh: String, en: String) = if (LocalPrismChinese.current) zh else en
+internal val LocalPrismChinese = compositionLocalOf { true }
+
+@Composable
+internal fun tr(zh: String, en: String): String =
+    PrismLocalization.translate(zh, en, LocalPrismLanguage.current)
+
+@Composable
+internal fun tr(zhHans: String, zhHant: String, en: String): String =
+    PrismLocalization.translate(zhHans, zhHant, en, LocalPrismLanguage.current)
 
 @Composable
 fun PrismNativeApp(
@@ -78,12 +86,15 @@ fun PrismNativeApp(
         PrismThemeMode.Dark -> true
         PrismThemeMode.System -> (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
+    val systemLocale = cfg.locales[0] ?: Locale.getDefault()
+    val resolvedLanguage = PrismLocalization.resolveLanguage(state.appLanguage, systemLocale)
     val animateTheme = rememberSystemAnimationsEnabled()
     MaterialTheme(colorScheme = animatedPrismColorScheme(dark, animateTheme)) {
         CompositionLocalProvider(
             LocalPrismDark provides dark,
             LocalArtworkOnline provides state.onlineEnabled,
-            LocalPrismChinese provides (cfg.locales[0]?.language == "zh"),
+            LocalPrismLanguage provides resolvedLanguage,
+            LocalPrismChinese provides (resolvedLanguage != PrismAppLanguage.En),
             LocalContentColor provides MaterialTheme.colorScheme.onBackground
         ) {
             PrismShell(state, onAction, modifier)
@@ -266,7 +277,12 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                                 val feature = allFeatures.firstOrNull { it.id == destination.detail }
                                 val playlist = if (destination.detail == FavoritePlaylistId) favorite else staticState.playlists.firstOrNull { it.id == destination.detail }
                                 if (route == PrismPage.Home && feature != null) {
-                                    PrismTrackPage(feature.title, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = staticState.current?.id, resolvingTrackId = staticState.resolvingTrackId, enrichThisViewport = ownsViewport)
+                                    val featureTitle = if (feature.id in setOf("daily-top-100", "trending", "top-playlist", "global-top100")) {
+                                        tr("Top 100 趋势", "Top 100 Trending")
+                                    } else {
+                                        PrismLocalization.localizeZh(feature.title, LocalPrismLanguage.current)
+                                    }
+                                    PrismTrackPage(featureTitle, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = staticState.current?.id, resolvingTrackId = staticState.resolvingTrackId, enrichThisViewport = ownsViewport)
                                 } else when (route) {
                                     PrismPage.Home -> PrismHome(staticState, bottom, action, navigate, onMenu) { featuredId = it }
                                     PrismPage.Search -> PrismSearch(staticState, bottom, action, onMenu, goBack)
@@ -347,7 +363,11 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                 shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant, shadowElevation = 4.dp
             ) {
                 Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(notice, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    Text(
+                        PrismLocalization.localizeZh(notice, LocalPrismLanguage.current),
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                     IconTap(Glyph.Close, tr("关闭提示", "Dismiss")) { action(PrismAction.DismissNotice) }
                 }
             }

@@ -132,6 +132,7 @@ internal fun PrismEqualizerScreen(
     }
 
     val animationsEnabled = rememberSystemAnimationsEnabled()
+    val currentLanguage = LocalPrismLanguage.current
     val isChinese = LocalPrismChinese.current
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
@@ -196,8 +197,9 @@ internal fun PrismEqualizerScreen(
         item("eq-title") {
             PageTitle(
                 title = tr("10段EQ", "10-Band EQ"),
-                subtitle = matchedPreset?.let { prismEqualizerPresetLabel(it.name, isChinese) }
-                    ?: tr("自定义曲线", "Custom curve"),
+                subtitle = matchedPreset?.let {
+                    PrismLocalization.localizeZh(prismEqualizerPresetLabel(it.name, isChinese), currentLanguage)
+                } ?: tr("自定义曲线", "Custom curve"),
                 back = back,
             ) {
                 TextButton(
@@ -354,7 +356,10 @@ internal fun PrismEqualizerScreen(
                         onClick = { applyPreset(preset) },
                         label = {
                             Text(
-                                prismEqualizerPresetLabel(preset.name, isChinese),
+                                PrismLocalization.localizeZh(
+                                    prismEqualizerPresetLabel(preset.name, isChinese),
+                                    currentLanguage,
+                                ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -427,14 +432,23 @@ internal fun PrismEqualizerScreen(
                 ) {
                     FilledTonalButton(
                         onClick = {
-                            val exportName = matchedPreset?.name ?: if (isChinese) "自定义" else "Custom"
+                            val exportName = matchedPreset?.name
+                                ?: PrismLocalization.translate("自定义", "Custom", currentLanguage)
                             val shareCode = EqualizerDefaults.encodeShareCode(exportName, draftGains)
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             if (clipboard != null) {
                                 clipboard.setPrimaryClip(ClipData.newPlainText("PrismWave EQ", shareCode))
-                                statusMessage = if (isChinese) "分享码已复制到剪贴板。" else "EQ share code copied."
+                                statusMessage = PrismLocalization.translate(
+                                    "分享码已复制到剪贴板。",
+                                    "EQ share code copied.",
+                                    currentLanguage,
+                                )
                             } else {
-                                statusMessage = if (isChinese) "无法访问剪贴板。" else "Clipboard unavailable."
+                                statusMessage = PrismLocalization.translate(
+                                    "无法访问剪贴板。",
+                                    "Clipboard unavailable.",
+                                    currentLanguage,
+                                )
                             }
                         },
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("prism_eq_copy_code"),
@@ -452,7 +466,7 @@ internal fun PrismEqualizerScreen(
                 }
                 if (!statusMessage.isNullOrBlank()) {
                     Text(
-                        statusMessage!!,
+                        PrismLocalization.localizeZh(statusMessage!!, currentLanguage),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -468,7 +482,11 @@ internal fun PrismEqualizerScreen(
             dismiss = { showSaveDialog = false },
             onSave = { name ->
                 showSaveDialog = false
-                statusMessage = if (isChinese) "已保存预设「$name」。" else "Saved preset \"$name\"."
+                statusMessage = PrismLocalization.translate(
+                    "已保存预设「$name」。",
+                    "Saved preset \"$name\".",
+                    currentLanguage,
+                )
                 action(PrismAction.SaveEqualizerPreset(name, draftGains))
             },
         )
@@ -481,7 +499,11 @@ internal fun PrismEqualizerScreen(
             dismiss = { deleteTarget = null },
         ) {
             deleteTarget = null
-            statusMessage = if (isChinese) "已删除预设「$target」。" else "Deleted preset \"$target\"."
+            statusMessage = PrismLocalization.translate(
+                "已删除预设「$target」。",
+                "Deleted preset \"$target\".",
+                currentLanguage,
+            )
             action(PrismAction.DeleteEqualizerPreset(target))
         }
     }
@@ -492,7 +514,11 @@ internal fun PrismEqualizerScreen(
             onImport = { code, parsed ->
                 showImportSheet = false
                 draftGains = EqualizerDefaults.normalizedGains(parsed.gains)
-                statusMessage = if (isChinese) "已导入「${parsed.name}」。" else "Imported \"${parsed.name}\"."
+                statusMessage = PrismLocalization.translate(
+                    "已导入「${parsed.name}」。",
+                    "Imported \"${parsed.name}\".",
+                    currentLanguage,
+                )
                 action(PrismAction.ImportEqualizerPresetCode(code))
             },
         )
