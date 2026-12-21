@@ -56,12 +56,12 @@ public struct FullPlayView: View {
     @State private var queueActionIndex: Int?
     @State private var hasTriggeredDismiss: Bool = false
 
-    // Explicit outgoing snapshot stage so rapid Next -> Prev reversals ALWAYS glide in strictly opposite
-    // directions with outgoing track artwork intact (zero same-side collision, zero blank purple flash!)
-    @State private var lastShownTrackId: String?
-    @State private var lastShownImage: UIImage?
-    @State private var lastShownTitle: String = ""
-    @State private var lastShownArtist: String = ""
+    // Decoupled foreground presentation + explicit outgoing snapshot stage so SwiftUI's
+    // body-before-onChange frame NEVER flashes Cover B at center or snaps Cover A back on Next/Prev!
+    @State private var presentedTrackId: String?
+    @State private var presentedImage: UIImage?
+    @State private var presentedTitle: String = ""
+    @State private var presentedArtist: String = ""
     @State private var outgoingImage: UIImage?
     @State private var outgoingSeed: String?
     @State private var outgoingTitle: String = ""
@@ -224,6 +224,24 @@ public struct FullPlayView: View {
             }
         }
         .environment(\.colorScheme, .dark)
+        .onAppear {
+            seedPresentedTrackIfNeeded()
+        }
+        .onChange(of: appState.playbackState.currentTrack?.id) { _, newId in
+            handleTrackChange(to: newId)
+        }
+        .onChange(of: appState.fullPlayArtworkImage) { _, newImg in
+            syncPresentedArtworkIfMatching(newImg)
+        }
+        .onChange(of: appState.fullPlayArtworkTrackId) { _, _ in
+            syncPresentedArtworkIfMatching(appState.fullPlayArtworkImage)
+        }
+        .onChange(of: appState.playbackState.currentTrack?.title) { _, _ in
+            syncPresentedMetadataForCurrentTrack()
+        }
+        .onChange(of: appState.playbackState.currentTrack?.artist) { _, _ in
+            syncPresentedMetadataForCurrentTrack()
+        }
         .confirmationDialog(
             PrismL10n.tr("播放选项", "Playback options"),
             isPresented: $showMoreMenu,
@@ -301,6 +319,147 @@ public struct FullPlayView: View {
     private var currentCatalogTrack: CatalogTrack? {
         guard let cur = appState.playbackState.currentTrack else { return nil }
         return appState.snapshot.tracks.first(where: { $0.id == cur.id }) ?? cur.toCatalogTrack()
+    }
+
+    private static func displayTitle(for track: PlaybackTrack?) -> String {
+        if let title = track?.title, !title.isEmpty { return title }
+        return PrismL10n.tr("未知曲目", "Unknown track")
+    }
+
+    private func resolveImmediateImage(for track: PlaybackTrack?) -> UIImage? {
+        guard let track else { return nil }
+        if appState.fullPlayArtworkTrackId == track.id, let loaded = appState.fullPlayArtworkImage {
+            return loaded
+        }
+        return PrismArtworkLoader.shared.cachedImageInMemory(
+            uri: appState.resolvedArtworkURI(for: track),
+            targetPixelSize: 512,
+            revision: appState.artworkRevision,
+            allowSmallerFallback: true
+        )
+    }
+
+    private func seedPresentedTrackIfNeeded() {
+        guard presentedTrackId == nil else { return }
+        let track = appState.playbackState.currentTrack
+        presentedTrackId = track?.id
+        presentedImage = resolveImmediateImage(for: track)
+        presentedTitle = Self.displayTitle(for: track)
+        presentedArtist = track?.artist ?? ""
+    }
+
+    private func syncPresentedArtworkIfMatching(_ newImg: UIImage?) {
+        guard let activeId = presentedTrackId else { return }
+        if appState.fullPlayArtworkTrackId == activeId, let newImg {
+            if presentedImage !== newImg {
+                presentedImage = newImg
+            }
+        } else if appState.playbackState.currentTrack?.id == activeId,
+                  appState.fullPlayArtworkImage == nil,
+                  appState.fullPlayArtworkTrackId == nil {
+            let currentUri = appState.resolvedArtworkURI(for: appState.playbackState.currentTrack) ?? ""
+            if currentUri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && presentedImage != nil {
+                presentedImage = nil
+            }
+        }
+    }
+
+    private func syncPresentedMetadataForCurrentTrack() {
+        guard let track = appState.playbackState.currentTrack, track.id == presentedTrackId else { return }
+        let updatedTitle = Self.displayTitle(for: track)
+        let updatedArtist = track.artist
+        if presentedTitle != updatedTitle { presentedTitle = updatedTitle }
+        if presentedArtist != updatedArtist { presentedArtist = updatedArtist }
+    }
+
+    private func handleTrackChange(to newId: String?) {
+        let newTrack = appState.playbackState.currentTrack
+        let nextImage = resolveImmediateImage(for: newTrack)
+        let nextTitle = Self.displayTitle(for: newTrack)
+        let nextArtist = newTrack?.artist ?? ""
+
+        guard let newId else {
+            trackAnimToken &+= 1
+            presentedTrackId = nil
+            presentedImage = nil
+            presentedTitle = nextTitle
+            presentedArtist = nextArtist
+            outgoingSeed = nil
+            outgoingImage = nil
+            coverProgress = 1.0
+            titleProgress = 1.0
+            return
+        }
+
+        guard let prevId = presentedTrackId, prevId != newId else {
+            presentedTrackId = newId
+            presentedImage = nextImage
+            presentedTitle = nextTitle
+            presentedArtist = nextArtist
+            return
+        }
+
+        let sign: CGFloat = {
+            switch appState.lastTrackTransitionDirection {
+            case .forward: return 1.0
+            case .backward: return -1.0
+            case .neutral: return 0.0
+            }
+        }()
+        trackAnimToken &+= 1
+        let token = trackAnimToken
+
+        // Atomically move presented* -> outgoing* and stage incoming Track B at progress = 0.0
+        // so Frame 2 stays pixel-identical to Frame 0/1 (Cover A at offset 0, opacity 1; Cover B at opacity 0)
+        // before a single smooth spring glides A out and B in!
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            outgoingSeed = prevId
+            outgoingImage = presentedImage
+            outgoingTitle = presentedTitle
+            outgoingArtist = presentedArtist
+            presentedTrackId = newId
+            presentedImage = nextImage
+            presentedTitle = nextTitle
+            presentedArtist = nextArtist
+            activeSlideSign = sign
+            coverProgress = 0.0
+            titleProgress = 0.0
+        }
+
+        DispatchQueue.main.async {
+            guard trackAnimToken == token else { return }
+            if animate {
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
+                    coverProgress = 1.0
+                }
+                withAnimation(.spring(response: 0.40, dampingFraction: 0.86).delay(0.035)) {
+                    titleProgress = 1.0
+                } completion: {
+                    guard trackAnimToken == token else { return }
+                    var endTx = Transaction()
+                    endTx.disablesAnimations = true
+                    withTransaction(endTx) {
+                        outgoingSeed = nil
+                        outgoingImage = nil
+                    }
+                }
+            } else {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    coverProgress = 1.0
+                    titleProgress = 1.0
+                } completion: {
+                    guard trackAnimToken == token else { return }
+                    var endTx = Transaction()
+                    endTx.disablesAnimations = true
+                    withTransaction(endTx) {
+                        outgoingSeed = nil
+                        outgoingImage = nil
+                    }
+                }
+            }
+        }
     }
 
     private var queueActionTrackTitle: String {
@@ -457,13 +616,12 @@ public struct FullPlayView: View {
                     }
                 )
 
-                let trackIdentity = track?.id ?? "PrismFlow"
-                let currentImage: UIImage? = (appState.fullPlayArtworkTrackId == track?.id) ? appState.fullPlayArtworkImage : nil
-                let currentTitle = track?.title.isEmpty == false
-                    ? (track?.title ?? "")
-                    : PrismL10n.tr("未知曲目", "Unknown track")
-                let currentArtist = track?.artist ?? ""
-                let isSwitching = outgoingSeed != nil && (coverProgress < 0.999 || titleProgress < 0.999)
+                let hasPresented = (presentedTrackId != nil)
+                let trackIdentity = presentedTrackId ?? track?.id ?? "PrismFlow"
+                let currentImage: UIImage? = hasPresented ? presentedImage : resolveImmediateImage(for: track)
+                let currentTitle = hasPresented ? presentedTitle : Self.displayTitle(for: track)
+                let currentArtist = hasPresented ? presentedArtist : (track?.artist ?? "")
+                let isSwitching = (outgoingSeed != nil)
                 let coverOffsetIn: CGFloat = isSwitching ? (activeSlideSign * 44.0 * (1.0 - coverProgress)) : 0
                 let coverOffsetOut: CGFloat = -activeSlideSign * 44.0 * coverProgress
                 let coverScaleIn: CGFloat = isSwitching ? (0.90 + 0.10 * coverProgress) : 1.0
@@ -475,7 +633,7 @@ public struct FullPlayView: View {
                     // Stationary outer frame emits PrismFullPlayCoverFrameKey cleanly while outgoing & incoming
                     // layers glide strictly in opposite directions even on rapid Next -> Prev reversals!
                     ZStack {
-                        if let outSeed = outgoingSeed, coverProgress < 0.999 {
+                        if let outSeed = outgoingSeed {
                             FullPlayArtworkView(
                                 image: outgoingImage,
                                 seed: outSeed,
@@ -510,7 +668,7 @@ public struct FullPlayView: View {
                     .allowsHitTesting(false)
 
                     ZStack {
-                        if outgoingSeed != nil, titleProgress < 0.999 {
+                        if outgoingSeed != nil {
                             VStack(spacing: 4) {
                                 Text(outgoingTitle)
                                     .font(.system(size: compact ? 21 : 26, weight: .bold))
@@ -549,77 +707,6 @@ public struct FullPlayView: View {
                     .padding(.horizontal, 12)
                     .opacity(controlsOpacity)
                     .allowsHitTesting(false)
-                }
-                .onAppear {
-                    lastShownTrackId = track?.id
-                    lastShownImage = currentImage
-                    lastShownTitle = currentTitle
-                    lastShownArtist = currentArtist
-                }
-                .onChange(of: appState.fullPlayArtworkImage) { _, newImg in
-                    if appState.fullPlayArtworkTrackId == track?.id {
-                        lastShownImage = newImg
-                    }
-                }
-                .onChange(of: track?.id) { oldId, newId in
-                    guard let newId, newId != oldId, let prevId = lastShownTrackId, prevId != newId else {
-                        lastShownTrackId = newId
-                        lastShownImage = currentImage
-                        lastShownTitle = currentTitle
-                        lastShownArtist = currentArtist
-                        return
-                    }
-                    let sign: CGFloat = {
-                        switch appState.lastTrackTransitionDirection {
-                        case .forward: return 1.0
-                        case .backward: return -1.0
-                        case .neutral: return 0.0
-                        }
-                    }()
-                    trackAnimToken &+= 1
-                    let token = trackAnimToken
-
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        outgoingSeed = prevId
-                        outgoingImage = lastShownImage
-                        outgoingTitle = lastShownTitle
-                        outgoingArtist = lastShownArtist
-                        activeSlideSign = sign
-                        coverProgress = 0.0
-                        titleProgress = 0.0
-                    }
-
-                    lastShownTrackId = newId
-                    lastShownImage = currentImage
-                    lastShownTitle = currentTitle
-                    lastShownArtist = currentArtist
-
-                    DispatchQueue.main.async {
-                        guard trackAnimToken == token else { return }
-                        if animate {
-                            withAnimation(.spring(response: 0.38, dampingFraction: 0.82)) {
-                                coverProgress = 1.0
-                            }
-                            withAnimation(.spring(response: 0.40, dampingFraction: 0.86).delay(0.035)) {
-                                titleProgress = 1.0
-                            } completion: {
-                                guard trackAnimToken == token else { return }
-                                outgoingSeed = nil
-                                outgoingImage = nil
-                            }
-                        } else {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                coverProgress = 1.0
-                                titleProgress = 1.0
-                            } completion: {
-                                guard trackAnimToken == token else { return }
-                                outgoingSeed = nil
-                                outgoingImage = nil
-                            }
-                        }
-                    }
                 }
             }
 

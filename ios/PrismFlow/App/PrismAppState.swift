@@ -855,21 +855,29 @@ public final class PrismAppState: ObservableObject {
 
         var onlineToPrefetch: [CatalogTrack] = []
         var adjacentArtworkUris: [String] = []
-        for item in upcomingItems {
-            if let art = resolvedOnlineCovers[item.id] ?? item.artworkUri, !art.isEmpty {
+        var seenArtworkUris = Set<String>()
+        func appendAdjacentArt(for item: PlaybackTrack) {
+            if let art = resolvedArtworkURI(for: item)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !art.isEmpty,
+               seenArtworkUris.insert(art).inserted {
                 adjacentArtworkUris.append(art)
             }
+        }
+
+        for item in upcomingItems {
+            appendAdjacentArt(for: item)
             if !item.isLocal {
                 onlineToPrefetch.append(item.toCatalogTrack())
             }
         }
 
-        let prevIndex = state.currentIndex - 1
+        let prevIndex: Int = {
+            if state.currentIndex > 0 { return state.currentIndex - 1 }
+            if state.repeatMode == .all && count > 1 { return count - 1 }
+            return -1
+        }()
         if prevIndex >= 0 && prevIndex < count {
-            let prevItem = state.queue[prevIndex]
-            if let art = resolvedOnlineCovers[prevItem.id] ?? prevItem.artworkUri, !art.isEmpty {
-                adjacentArtworkUris.append(art)
-            }
+            appendAdjacentArt(for: state.queue[prevIndex])
         }
 
         if !onlineToPrefetch.isEmpty {
@@ -1776,9 +1784,12 @@ public final class PrismAppState: ObservableObject {
             return
         }
         let effectiveArtUri = resolvedArtworkURI(for: track)
+        let hasArtworkURI = !(effectiveArtUri?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let key = "\(track.id)|\(effectiveArtUri ?? "")|\(artworkRevision)"
         guard key != lastArtworkKey else { return }
         lastArtworkKey = key
+
+        let isSameTrack = (fullPlayArtworkTrackId == track.id)
 
         // Synchronously seed from O(1) NSCache (including 256px row/Dock buckets!) so FullPlay open
         // and track skips NEVER flash a placeholder while 1024px high-res decodes asynchronously!
@@ -1788,8 +1799,18 @@ public final class PrismAppState: ObservableObject {
             revision: artworkRevision,
             allowSmallerFallback: true
         )
-        fullPlayArtworkImage = memHit
-        fullPlayArtworkTrackId = memHit != nil ? track.id : nil
+        if let memHit {
+            if fullPlayArtworkImage !== memHit || fullPlayArtworkTrackId != track.id {
+                fullPlayArtworkImage = memHit
+                fullPlayArtworkTrackId = track.id
+            }
+        } else if isSameTrack && fullPlayArtworkImage != nil && hasArtworkURI {
+            // Same track refreshing artwork URI/revision: preserve currently visible cover until
+            // the new decode finishes so the cover never flashes blank mid-playback!
+        } else {
+            if fullPlayArtworkImage != nil { fullPlayArtworkImage = nil }
+            if fullPlayArtworkTrackId != nil { fullPlayArtworkTrackId = nil }
+        }
 
         fullPlayArtTask?.cancel()
         let fallbackSeed = track.id
@@ -1806,14 +1827,24 @@ public final class PrismAppState: ObservableObject {
                 loadedImage = UIImage(data: data)
             }
             guard !Task.isCancelled else { return }
-            self.fullPlayArtworkImage = loadedImage
-            self.fullPlayArtworkTrackId = loadedImage != nil ? track.id : nil
+            if loadedImage == nil && self.fullPlayArtworkTrackId == track.id && self.fullPlayArtworkImage != nil && hasArtworkURI {
+                // Keep existing artwork on transient decode/network miss rather than wiping to placeholder.
+            } else {
+                let nextTrackId = loadedImage != nil ? track.id : nil
+                if self.fullPlayArtworkImage !== loadedImage || self.fullPlayArtworkTrackId != nextTrackId {
+                    self.fullPlayArtworkImage = loadedImage
+                    self.fullPlayArtworkTrackId = nextTrackId
+                }
+            }
+            let meshSourceImage = loadedImage ?? (self.fullPlayArtworkTrackId == track.id ? self.fullPlayArtworkImage : nil)
             let mesh = await PrismArtworkLoader.shared.extractMesh(
-                for: loadedImage,
+                for: meshSourceImage,
                 cacheIdentity: "\(fallbackSeed)|\(effectiveArtUri ?? "")|\(self.artworkRevision)"
             )
             guard !Task.isCancelled else { return }
-            self.fullPlayMesh = mesh
+            if self.fullPlayMesh != mesh {
+                self.fullPlayMesh = mesh
+            }
         }
     }
 
