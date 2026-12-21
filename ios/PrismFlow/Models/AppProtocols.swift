@@ -58,6 +58,7 @@ public protocol PlaybackEngineProtocol: AnyObject {
     var progressPublisher: AnyPublisher<PlaybackProgressSnapshot, Never> { get }
     var availableOutputs: [AudioOutputRoute] { get }
     var onlineStreamResolver: (@Sendable (PlaybackTrack) async -> OnlinePlaybackResolution?)? { get set }
+    var cacheQualityTag: String { get set }
 
     func play(track: PlaybackTrack)
     func playQueue(_ tracks: [PlaybackTrack], startIndex: Int, autoPlay: Bool)
@@ -121,16 +122,71 @@ public extension PlaybackEngineProtocol {
         get { nil }
         set {}
     }
+
+    var cacheQualityTag: String {
+        get { "320k" }
+        set {}
+    }
 }
 
 public protocol AudioCacheManagerProtocol: AnyObject, Sendable {
     var limitBytes: Int64 { get set }
+    var usageBytesPublisher: AnyPublisher<Int64, Never> { get }
+    var isOnlineAllowed: (@Sendable () -> Bool)? { get set }
     func cachedURL(for remoteURL: URL) -> URL?
+    func cachedEntry(forKey key: String) -> (url: URL, key: String)?
+    func cachedEntry(for remoteURL: URL, trackKey: String?) -> (url: URL, key: String)?
     func store(data: Data, for remoteURL: URL, fileExtension: String?) throws -> URL
+    @discardableResult func precache(
+        url: URL,
+        headers: [String: String],
+        trackKey: String?,
+        expectedDurationMs: Int64,
+        fileExtension: String?
+    ) async -> URL?
+    func acquireLease(forKey key: String)
+    func releaseLease(forKey key: String)
+    func evict(key: String)
     func currentUsageBytes() -> Int64
     func formattedUsageText() -> String
     func pruneToBudget()
     func clearAll()
+}
+
+public extension AudioCacheManagerProtocol {
+    var usageBytesPublisher: AnyPublisher<Int64, Never> {
+        Empty().eraseToAnyPublisher()
+    }
+
+    var isOnlineAllowed: (@Sendable () -> Bool)? {
+        get { nil }
+        set {}
+    }
+
+    func cachedEntry(forKey key: String) -> (url: URL, key: String)? { nil }
+
+    func cachedEntry(for remoteURL: URL, trackKey: String?) -> (url: URL, key: String)? {
+        if let trackKey, let hit = cachedEntry(forKey: trackKey) {
+            return hit
+        }
+        guard let url = cachedURL(for: remoteURL) else { return nil }
+        return (url, AudioCacheManager.cacheKey(for: remoteURL))
+    }
+
+    @discardableResult
+    func precache(
+        url: URL,
+        headers: [String: String] = [:],
+        trackKey: String? = nil,
+        expectedDurationMs: Int64 = 0,
+        fileExtension: String? = nil
+    ) async -> URL? {
+        nil
+    }
+
+    func acquireLease(forKey key: String) {}
+    func releaseLease(forKey key: String) {}
+    func evict(key: String) {}
 }
 
 // MARK: - Storage & Settings Protocols

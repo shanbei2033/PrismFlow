@@ -3,7 +3,7 @@ import Foundation
 /// Preserves manual cover, artist/album/title metadata, lyric picks, and manual artist portraits
 /// across catalog rescans and automatic cache clears.
 public final class MetadataOverridesStore: MetadataOverridesStoreProtocol, @unchecked Sendable {
-    private struct PersistedState: Codable {
+    private struct PersistedState: Codable, Sendable {
         var version: Int = 1
         var trackOverrides: [String: TrackMetadataOverride] = [:]
         var manualArtistPortraits: [String: String] = [:]
@@ -236,13 +236,44 @@ public final class MetadataOverridesStore: MetadataOverridesStoreProtocol, @unch
         return appSupport.appendingPathComponent("PrismFlow", isDirectory: true)
     }
 
+    private final class CoalescedWriteBox: @unchecked Sendable {
+        let lock = NSLock()
+        var pending: [String: PersistedState] = [:]
+    }
+
+    private static let writeQueue = DispatchQueue(label: "io.prismflow.overrides.write", qos: .utility)
+    private static let coalescedWrites = CoalescedWriteBox()
+
     private static func loadFromDisk(url: URL) -> PersistedState? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        let data: Data? = Self.writeQueue.sync {
+            Self.flushPendingWrite(for: url)
+            return try? Data(contentsOf: url)
+        }
+        guard let data else { return nil }
         return try? JSONDecoder().decode(PersistedState.self, from: data)
     }
 
+    private static func flushPendingWrite(for targetURL: URL) {
+        let key = SandboxPathRebaser.canonicalFilePath(for: targetURL)
+        coalescedWrites.lock.lock()
+        let snapshot = coalescedWrites.pending.removeValue(forKey: key)
+        coalescedWrites.lock.unlock()
+        guard let snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: targetURL, options: .atomic)
+    }
+
     private func saveLocked() {
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+        let snapshot = state
+        let targetURL = fileURL
+        let key = SandboxPathRebaser.canonicalFilePath(for: targetURL)
+        Self.coalescedWrites.lock.lock()
+        let needsSchedule = (Self.coalescedWrites.pending[key] == nil)
+        Self.coalescedWrites.pending[key] = snapshot
+        Self.coalescedWrites.lock.unlock()
+        if needsSchedule {
+            Self.writeQueue.async {
+                Self.flushPendingWrite(for: targetURL)
+            }
+        }
     }
 }

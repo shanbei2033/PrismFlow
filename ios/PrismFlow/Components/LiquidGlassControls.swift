@@ -164,73 +164,39 @@ private struct PrismGlassSliderThumb: View {
                     )
                 )
         } else {
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *) {
-                // Single unified view type with iOS 26 `.clear` refractive glass lens (zero milky
-                // glass-on-glass union with the outer `.regular` bar!) + adaptive optical contrast tint
-                // so the pill is unmistakable at rest AND refracts cleanly at 120Hz while dragging.
-                Color.clear
-                    .glassEffect(reduceMotion ? .clear : .clear.interactive(), in: shape)
-                    .background(
-                        shape.fill(
-                            dark
-                                ? Color.white.opacity(isDragging ? 0.16 : 0.14)
-                                : Color.black.opacity(isDragging ? 0.05 : 0.075)
-                        )
-                    )
-                    .overlay(
-                        shape.fill(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(isDragging ? (dark ? 0.18 : 0.34) : (dark ? 0.10 : 0.24)),
-                                    Color.clear,
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                    )
-                    .overlay(
-                        shape.strokeBorder(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(highContrast ? 0.95 : (isDragging ? 0.88 : (dark ? 0.44 : 0.80))),
-                                    (dark ? Color.white : Color.black).opacity(highContrast ? 0.45 : (dark ? (isDragging ? 0.18 : 0.10) : (isDragging ? 0.16 : 0.12))),
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: highContrast ? 1.3 : (isDragging ? 1.15 : 0.80)
-                        )
-                    )
-                    .shadow(
-                        color: Color.black.opacity(dark ? (isDragging ? 0.30 : 0.18) : (isDragging ? 0.14 : 0.07)),
-                        radius: isDragging ? 10 : 4,
-                        x: 0,
-                        y: isDragging ? 4 : 1.5
-                    )
-            } else {
-                translucentFallbackThumb(shape: shape, dark: dark, highContrast: highContrast)
-            }
-            #else
-            translucentFallbackThumb(shape: shape, dark: dark, highContrast: highContrast)
-            #endif
+            // Pure optical specular lens pill (ZERO nested `.glassEffect` on top of the TabBar's
+            // `.prismLiquidGlass(.navigation)` per Apple HIG — prevents glass-on-glass stacking and
+            // keeps GPU locked at 120Hz ProMotion both at rest and during sliding drag!).
+            restingGlassLens(shape: shape, dark: dark, highContrast: highContrast)
         }
     }
 
-    private func translucentFallbackThumb(shape: Capsule, dark: Bool, highContrast: Bool) -> some View {
+    private func restingGlassLens(shape: Capsule, dark: Bool, highContrast: Bool) -> some View {
         shape
-            .fill(.ultraThinMaterial)
+            .fill(
+                LinearGradient(
+                    colors: dark
+                        ? [
+                            Color.white.opacity(isDragging ? 0.24 : 0.19),
+                            Color.white.opacity(isDragging ? 0.13 : 0.10),
+                        ]
+                        : [
+                            Color.white.opacity(isDragging ? 0.72 : 0.56),
+                            Color.black.opacity(isDragging ? 0.05 : 0.075),
+                        ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
             .overlay(
                 shape.fill(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(isDragging ? (dark ? 0.24 : 0.56) : (dark ? 0.13 : 0.36)),
+                            Color.white.opacity(dark ? (isDragging ? 0.22 : 0.14) : (isDragging ? 0.50 : 0.36)),
                             Color.clear,
-                            Color.black.opacity(dark ? 0.08 : 0.03),
                         ],
                         startPoint: .top,
-                        endPoint: .bottom
+                        endPoint: .center
                     )
                 )
             )
@@ -238,20 +204,14 @@ private struct PrismGlassSliderThumb: View {
                 shape.strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(highContrast ? 0.95 : (isDragging ? 0.92 : (dark ? 0.42 : 0.88))),
-                            (dark ? Color.white : Color.black).opacity(highContrast ? 0.45 : 0.10),
+                            Color.white.opacity(highContrast ? 0.95 : (isDragging ? 0.90 : (dark ? 0.52 : 0.85))),
+                            (dark ? Color.white : Color.black).opacity(highContrast ? 0.45 : (dark ? (isDragging ? 0.20 : 0.12) : (isDragging ? 0.16 : 0.11))),
                         ],
                         startPoint: .top,
                         endPoint: .bottom
                     ),
-                    lineWidth: highContrast ? 1.3 : (isDragging ? 1.15 : 0.8)
+                    lineWidth: highContrast ? 1.3 : (isDragging ? 1.15 : 0.85)
                 )
-            )
-            .shadow(
-                color: Color.black.opacity(dark ? (isDragging ? 0.28 : 0.18) : (isDragging ? 0.14 : 0.08)),
-                radius: isDragging ? 10 : 4,
-                x: 0,
-                y: isDragging ? 4 : 1.5
             )
     }
 }
@@ -501,7 +461,7 @@ public struct PrismSearchBar: View {
                         .foregroundStyle(colors.onSurfaceVariant)
                         .frame(width: 32, height: 32)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityLabel(PrismL10n.tr("清空", "Clear"))
             }
         }
@@ -764,7 +724,7 @@ public struct PrismTrackRowView: View {
         artworkRevision: Int = 0,
         onlineAllowed: Bool = true,
         showInformationBadge: Bool = false,
-        enableLongPressMenu: Bool = true,
+        enableLongPressMenu: Bool = false,
         onPlay: @escaping () -> Void,
         onMenu: @escaping () -> Void,
         onArtworkLoadFailed: (() -> Void)? = nil
@@ -855,16 +815,17 @@ public struct PrismTrackRowView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.borderless)
 
-            PrismGlassIconButton(
-                systemName: "ellipsis",
-                accessibilityLabel: PrismL10n.tr("曲目操作", "Track actions"),
-                tint: colors.onSurfaceVariant,
-                size: 44,
-                iconSize: 16,
-                action: onMenu
-            )
+            Button(action: onMenu) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(PrismL10n.tr("曲目操作", "Track actions"))
         }
         .padding(.leading, 8)
         .padding(.trailing, 4)

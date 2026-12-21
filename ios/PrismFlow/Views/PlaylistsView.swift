@@ -6,7 +6,8 @@ public let prismFavoritesPlaylistId = "prismwave-builtin:favorites"
 
 public struct PlaylistsView: View {
     @Environment(\.prismColors) private var colors
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
     public let onOpenFavorites: () -> Void
     public let onOpenPlaylist: (String) -> Void
@@ -37,7 +38,7 @@ public struct PlaylistsView: View {
             Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) { newPlaylistName = "" }
             Button(PrismL10n.tr("创建", "Create")) {
                 let trimmed = newPlaylistName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { appState.createPlaylist(name: trimmed) }
+                if !trimmed.isEmpty { appActions?.createPlaylist(name: trimmed) }
                 newPlaylistName = ""
             }
         }
@@ -53,7 +54,7 @@ public struct PlaylistsView: View {
             Button(PrismL10n.tr("保存", "Save")) {
                 if let target = renameTarget {
                     let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { appState.renamePlaylist(id: target.id, name: trimmed) }
+                    if !trimmed.isEmpty { appActions?.renamePlaylist(id: target.id, name: trimmed) }
                 }
                 renameTarget = nil
             }
@@ -68,7 +69,7 @@ public struct PlaylistsView: View {
             Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) { deleteTarget = nil }
             Button(PrismL10n.tr("删除", "Delete"), role: .destructive) {
                 if let target = deleteTarget {
-                    appState.deletePlaylist(id: target.id)
+                    appActions?.deletePlaylist(id: target.id)
                 }
                 deleteTarget = nil
             }
@@ -92,7 +93,7 @@ public struct PlaylistsView: View {
 
                 LazyVGrid(columns: columns, spacing: 16) {
                     // Built-in Favorites card
-                    let favorites = appState.favoriteTracks
+                    let favorites = uiState.favoriteTracks
                     playlistCard(
                         id: prismFavoritesPlaylistId,
                         title: PrismL10n.tr("我最爱的", "My Favorites"),
@@ -106,18 +107,17 @@ public struct PlaylistsView: View {
                     .contextMenu {
                         if !favorites.isEmpty {
                             Button {
-                                appState.playAll(favorites)
+                                appActions?.playAll(favorites)
                             } label: {
                                 Label(PrismL10n.tr("播放全部", "Play all"), systemImage: "play.fill")
                             }
                         }
                     }
 
-                    // User playlists
-                    ForEach(appState.playlists) { playlist in
-                        let collage = appState.collageArtwork(for: playlist)
-                        let resolved = appState.resolvedEntries(for: playlist)
-                        let fallback = resolved.first(where: { $0.track.artworkUri != nil })?.track.artworkUri
+                    // User playlists (O(1) precomputed collage & fallback reads — zero resolvedEntries scans on scroll!)
+                    ForEach(uiState.playlists) { playlist in
+                        let collage = appActions?.collageArtwork(for: playlist) ?? []
+                        let fallback = uiState.playlistFallbacks[playlist.id]
 
                         playlistCard(
                             id: playlist.id,
@@ -130,15 +130,17 @@ public struct PlaylistsView: View {
                             onOpen: { onOpenPlaylist(playlist.id) }
                         )
                         .contextMenu {
-                            if !resolved.isEmpty {
+                            if !playlist.entries.isEmpty {
                                 Button {
-                                    appState.playAll(resolved.map(\.track))
+                                    if let entries = appActions?.resolvedEntries(for: playlist), !entries.isEmpty {
+                                        appActions?.playAll(entries.map(\.track))
+                                    }
                                 } label: {
                                     Label(PrismL10n.tr("播放全部", "Play all"), systemImage: "play.fill")
                                 }
                             }
                             Button {
-                                appState.activeSheet = .playlistCollage(playlist: playlist)
+                                appActions?.activeSheet = .playlistCollage(playlist: playlist)
                             } label: {
                                 Label(PrismL10n.tr("设置四宫格封面", "Set four-cover collage"), systemImage: "square.grid.2x2")
                             }
@@ -181,8 +183,8 @@ public struct PlaylistsView: View {
                     fallbackArtworkUri: fallbackArt,
                     isFavorites: isFavorites,
                     cornerRadius: 18,
-                    revision: appState.artworkRevision,
-                    onlineAllowed: appState.settings.onlineMaterialsEnabled
+                    revision: uiState.artworkRevision,
+                    onlineAllowed: uiState.settings.onlineMaterialsEnabled
                 )
                 Text(title)
                     .font(.system(size: 16, weight: .semibold))
@@ -196,7 +198,7 @@ public struct PlaylistsView: View {
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(PrismPressScaleButtonStyle(pressedScale: 0.97))
+        .buttonStyle(.plain)
     }
 }
 

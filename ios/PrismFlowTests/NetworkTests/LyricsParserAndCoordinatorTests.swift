@@ -263,6 +263,268 @@ final class LyricsParserAndCoordinatorTests: XCTestCase {
         XCTAssertTrue(loadedTtml.lines.hasWordTiming)
         XCTAssertEqual(loadedTtml.lines[0].text, "Word Sync")
     }
+
+    func testRound9DualTtmlTranslationsNetEaseEmptyPayloadAndChinaPublicLrc() throws {
+        // 1. AMLL TTML inline x-translation (prioritizing zh-Hans without concatenating multi-lang spans)
+        // AND Apple <head><metadata><itunes:translations> capture strictly into TimedLyric.translation
+        // while keeping main vocal text & words pure.
+        let inlineTtml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+          <body><div>
+            <p begin="00:01.000" end="00:03.000">
+              <span begin="00:01.000" end="00:02.000">Hello </span><span begin="00:02.000" end="00:03.000">world</span>
+              <span ttm:role="x-translation" xml:lang="ja">こんにちは世界</span>
+              <span ttm:role="x-translation" xml:lang="zh-Hans">你好世界</span>
+            </p>
+          </div></body>
+        </tt>
+        """
+        let inlineParsed = try XCTUnwrap(parseAmllTtml(inlineTtml))
+        XCTAssertEqual(inlineParsed.lines.count, 1)
+        XCTAssertEqual(inlineParsed.lines[0].text, "Hello world")
+        XCTAssertEqual(inlineParsed.lines[0].words.count, 2)
+        XCTAssertEqual(inlineParsed.lines[0].translation, "你好世界")
+
+        let appleHeadTtml = """
+        <tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+          <head>
+            <metadata>
+              <itunes:translations>
+                <itunes:translation xml:lang="ja">
+                  <itunes:text for="L1">こんにちは世界</itunes:text>
+                </itunes:translation>
+                <itunes:translation xml:lang="zh-Hans">
+                  <itunes:text for="L1">你好，世界</itunes:text>
+                </itunes:translation>
+              </itunes:translations>
+            </metadata>
+          </head>
+          <body><div>
+            <p begin="00:01.000" end="00:03.000" itunes:key="L1">
+              <span begin="00:01.000" end="00:02.000">Hello </span><span begin="00:02.000" end="00:03.000">world</span>
+            </p>
+          </div></body>
+        </tt>
+        """
+        let appleParsed = try XCTUnwrap(parseAmllTtml(appleHeadTtml))
+        XCTAssertEqual(appleParsed.lines.count, 1)
+        XCTAssertEqual(appleParsed.lines[0].text, "Hello world")
+        XCTAssertEqual(appleParsed.lines[0].translation, "你好，世界")
+
+        // 2. DesktopNetEaseLyrics fixes for real-device 1.txt `parse=invalid` edge cases.
+        let emptyResultRoot: [String: Any] = ["code": 200, "result": [String: Any]()]
+        let emptyCandidates = try parseNetEaseSearchSelections(
+            root: emptyResultRoot,
+            key: OnlineLyricKey(title: "Test", artist: "Artist")
+        )
+        XCTAssertTrue(emptyCandidates.isEmpty)
+
+        let emptyLyricRoot: [String: Any] = ["code": 200, "lrc": ["lyric": ""], "yrc": ["lyric": ""]]
+        XCTAssertEqual(try parseNetEaseLyricsPayload(root: emptyLyricRoot, durationSeconds: 200).result, .unavailable(.notFound))
+
+        let creditOnlyRoot: [String: Any] = ["code": 200, "lrc": ["lyric": #"{"t":0,"c":[{"tx":"作词 : 林夕"}]}"#]]
+        XCTAssertEqual(try parseNetEaseLyricsPayload(root: creditOnlyRoot, durationSeconds: 200).result, .unavailable(.notFound))
+
+        let instrumentalRoot: [String: Any] = ["code": 200, "lrc": ["lyric": "[00:00.00]纯音乐，请欣赏"]]
+        XCTAssertEqual(try parseNetEaseLyricsPayload(root: instrumentalRoot, durationSeconds: 200).result, .unavailable(.instrumental))
+
+        let translatedNetEaseRoot: [String: Any] = [
+            "code": 200,
+            "lrc": ["lyric": "[00:01.00]Hello world\n[00:05.00]Second line"],
+            "tlyric": ["lyric": "[00:01.20]你好世界\n[00:05.10]第二行"]
+        ]
+        if case let .found(lines, _, _) = try parseNetEaseLyricsPayload(root: translatedNetEaseRoot, durationSeconds: 200).result {
+            XCTAssertEqual(lines.count, 2)
+            XCTAssertEqual(lines[0].translation, "你好世界")
+            XCTAssertEqual(lines[1].translation, "第二行")
+        } else {
+            XCTFail("Expected translated NetEase LRC hit")
+        }
+
+        // 3. QQ Public LRC (JSONP + HTML entities + copyright stripping + non-zero retcode -> .provider).
+        let qqJsonp = """
+        MusicJsonCallback({"retcode":0,"code":0,"lyric":"[00:01.00]Hello &apos;world&apos;&#10;[00:05.00]Next line","trans":"[00:00.00]QQ音乐享有本翻译作品的著作权&#10;[00:01.10]你好世界&#10;[00:05.00]//"})
+        """.data(using: .utf8)!
+        if case let .found(lines, _, _) = parseQQPublicLyricResponse(data: qqJsonp) {
+            XCTAssertEqual(lines.count, 2)
+            XCTAssertEqual(lines[0].text, "Hello 'world'")
+            XCTAssertEqual(lines[0].translation, "你好世界")
+            XCTAssertNil(lines[1].translation, "Placeholder '//' must be stripped")
+        } else {
+            XCTFail("Expected QQ public LRC hit")
+        }
+
+        let qqRefererBlocked = #"{"retcode":-1310,"code":-1310,"lyric":""}"#.data(using: .utf8)!
+        XCTAssertEqual(
+            parseQQPublicLyricResponse(data: qqRefererBlocked),
+            .unavailable(.provider),
+            "Non-zero retcode with empty lyric must report .provider, NEVER definitive .notFound"
+        )
+
+        // 4. Kugou Public LRC search candidates (song + singer extraction) & Base64 download parser.
+        let kugouSearch = #"{"candidates":[{"id":"111","accesskey":"KEY1","duration":205000,"song":"十年","singer":"陈奕迅"}]}"#.data(using: .utf8)!
+        let kugouCands = parseKugouLyricSearchCandidates(data: kugouSearch)
+        XCTAssertEqual(kugouCands.count, 1)
+        XCTAssertEqual(kugouCands[0].song, "十年")
+        XCTAssertEqual(kugouCands[0].singer, "陈奕迅")
+
+        let sampleLrcB64 = Data("[00:02.00]Kugou line one\n[00:06.00]Kugou line two".utf8).base64EncodedString()
+        let kugouData = #"{"status":200,"content":"\#(sampleLrcB64)"}"#.data(using: .utf8)!
+        if case let .found(lines, _, _) = parseKugouPublicLrcDownloadResponse(data: kugouData) {
+            XCTAssertEqual(lines.count, 2)
+            XCTAssertEqual(lines[0].text, "Kugou line one")
+        } else {
+            XCTFail("Expected Kugou public LRC hit")
+        }
+
+        // 5. Monotonic O(L+T) ±1.35s Chinese translation backfill.
+        let foreignLines = [
+            TimedLyric(
+                startMs: 1_000,
+                text: "I have been waiting here all night long",
+                words: [
+                    TimedLyricWord(startMs: 1_000, endMs: 2_000, text: "I have been waiting "),
+                    TimedLyricWord(startMs: 2_000, endMs: 4_000, text: "here all night long")
+                ]
+            ),
+            TimedLyric(
+                startMs: 10_000,
+                text: "Waiting for the morning sun to rise",
+                words: [
+                    TimedLyricWord(startMs: 10_000, endMs: 11_500, text: "Waiting for the "),
+                    TimedLyricWord(startMs: 11_500, endMs: 13_000, text: "morning sun to rise")
+                ]
+            )
+        ]
+        XCTAssertTrue(foreignLines.hasWordTiming)
+        XCTAssertTrue(needsChineseTranslationBackfill(foreignLines))
+        let transTrack = [
+            TimedLyric(startMs: 2_200, text: "我在这里等了一整夜"), // +1.2s <= 1.35s -> match!
+            TimedLyric(startMs: 13_000, text: "太远了不匹配") // +3.0s > 1.35s -> skip!
+        ]
+        let merged = attachChineseTranslations(to: foreignLines, from: transTrack)
+        XCTAssertEqual(merged[0].translation, "我在这里等了一整夜")
+        XCTAssertTrue(merged[0].hasWordTiming, "Word timing must remain untouched")
+        XCTAssertNil(merged[1].translation)
+
+        // 6. CommunityTtmlHubLyrics index parsers, trusted host allowlist & O(1) lookup.
+        XCTAssertTrue(CommunityTtmlHubLyrics.isTrustedTtmlURL("https://2755337087.github.io/ttml-hub/a.ttml"))
+        XCTAssertTrue(CommunityTtmlHubLyrics.isTrustedTtmlURL("https://fastly.jsdelivr.net/gh/Zennmn/am-lyrics@main/a.ttml"))
+        XCTAssertFalse(CommunityTtmlHubLyrics.isTrustedTtmlURL("https://evil.example.com/a.ttml"))
+
+        let manifest = #"{"songsIndex":"api/v1/custom-songs.json"}"#.data(using: .utf8)!
+        XCTAssertEqual(parseLunaBeatManifestIndexPath(data: manifest), "api/v1/custom-songs.json")
+
+        let songsData = """
+        {"songs":[{"path":"ttml/1440857781.ttml","title":"Blinding Lights","artist":"The Weeknd","appleMusicId":1440857781,"durationMs":200040}]}
+        """.data(using: .utf8)!
+        let index = try XCTUnwrap(parseLunaBeatSongsIndex(data: songsData))
+        let key = OnlineLyricKey(title: "Blinding Lights", artist: "The Weeknd", durationSeconds: 200)
+        XCTAssertEqual(index.findMatch(for: key, appleMusicIds: ["1440857781"])?.path, "ttml/1440857781.ttml")
+        XCTAssertEqual(index.findMatch(for: key, appleMusicIds: [])?.path, "ttml/1440857781.ttml")
+
+        let zennmnData = #"{"1440857781":"The Weeknd - Blinding Lights.ttml"}"#.data(using: .utf8)!
+        let zIndex = try XCTUnwrap(parseZennmnIndex(data: zennmnData))
+        XCTAssertEqual(zIndex.findMatch(for: key, appleMusicIds: ["1440857781"])?.path, "The Weeknd - Blinding Lights.ttml")
+
+        let itunesData = #"{"results":[{"trackId":1440857781,"trackName":"Blinding Lights","artistName":"The Weeknd","trackTimeMillis":200040}]}"#.data(using: .utf8)!
+        XCTAssertEqual(parseITunesAppleMusicIds(data: itunesData, key: key), ["1440857781"])
+    }
+
+    func testRound9LyricCoordinatorBackfillGraceAndSourcePreferences() async {
+        let foreignWordLines = [
+            TimedLyric(
+                startMs: 1_000,
+                text: "Never gonna give you up tonight",
+                words: [
+                    TimedLyricWord(startMs: 1_000, endMs: 2_000, text: "Never gonna "),
+                    TimedLyricWord(startMs: 2_000, endMs: 3_000, text: "give you up tonight")
+                ]
+            ),
+            TimedLyric(
+                startMs: 4_000,
+                text: "Never gonna let you down tonight",
+                words: [
+                    TimedLyricWord(startMs: 4_000, endMs: 5_000, text: "Never gonna "),
+                    TimedLyricWord(startMs: 5_000, endMs: 6_500, text: "let you down tonight")
+                ]
+            )
+        ]
+        XCTAssertTrue(foreignWordLines.hasWordTiming)
+        let translatedNetEaseLines = [
+            TimedLyric(startMs: 1_200, text: "Never gonna give you up tonight", translation: "今晚绝不放弃你"),
+            TimedLyric(startMs: 4_100, text: "Never gonna let you down tonight", translation: "今晚绝不让你失望")
+        ]
+
+        // 1. Foreign word-synced winner emits immediately via onProvisionalLines, then merges parallel NetEase translations within <= 1.2s grace.
+        let coordinator = LyricCoordinator(lineGraceMs: 200, sourceTimeoutMs: 2_000, translationBackfillGraceMs: 500)
+        let provisionalCalled = LockedFlag()
+        let key = OnlineLyricKey(title: "Never Gonna Give You Up", artist: "Rick Astley", durationSeconds: 213)
+        let outcome = await coordinator.raceSources(
+            sources: [
+                ("amll", { _ in
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                    return .found(lines: foreignWordLines)
+                }),
+                ("netease-lyrics", { _ in
+                    try? await Task.sleep(nanoseconds: 70_000_000)
+                    return .found(lines: translatedNetEaseLines)
+                })
+            ],
+            key: key,
+            onProvisionalLines: { lines, _, _ in
+                if lines.hasWordTiming { provisionalCalled.set() }
+            }
+        )
+        XCTAssertTrue(provisionalCalled.value)
+        if case let .found(lines, _, _) = outcome {
+            XCTAssertTrue(lines.hasWordTiming)
+            XCTAssertEqual(lines[0].translation, "今晚绝不放弃你")
+            XCTAssertEqual(lines[1].translation, "今晚绝不让你失望")
+        } else {
+            XCTFail("Expected word-synced hit with backfilled Chinese translations")
+        }
+
+        // 2. Early exit as soon as translator sources finish (NEVER waits for slow lrclib during backfill grace!).
+        let fastStart = monotonicMillis()
+        let fastOutcome = await coordinator.raceSources(
+            sources: [
+                ("amll", { _ in
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                    return .found(lines: foreignWordLines)
+                }),
+                ("netease-lyrics", { _ in
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                    return .unavailable(.notFound)
+                }),
+                ("lrclib", { _ in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    return .unavailable(.timeout)
+                })
+            ],
+            key: key
+        )
+        XCTAssertLessThan(monotonicMillis() - fastStart, 350, "Must exit immediately once translator sources finish without waiting for lrclib")
+        if case let .found(lines, _, _) = fastOutcome {
+            XCTAssertTrue(lines.hasWordTiming)
+        } else {
+            XCTFail("Expected word-synced hit")
+        }
+
+        // 3. LyricSourcePreferences mirrors AppSettings toggles accurately.
+        var settings = AppSettings()
+        settings.amllLyricsEnabled = false
+        settings.unisonLyricsEnabled = true
+        settings.netEaseLyricsEnabled = false
+        settings.qqLyricsEnabled = true
+        settings.lrcLibLyricsEnabled = false
+        let prefs = LyricSourcePreferences(settings: settings)
+        XCTAssertFalse(prefs.amll)
+        XCTAssertTrue(prefs.unisonTtmlHubs)
+        XCTAssertFalse(prefs.netEase)
+        XCTAssertTrue(prefs.qqPublicLrc)
+        XCTAssertFalse(prefs.lrclib)
+    }
 }
 
 private final class LockedFlag: @unchecked Sendable {

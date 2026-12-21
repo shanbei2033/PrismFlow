@@ -233,7 +233,7 @@ public struct EqualizerView: View {
         if isSheet {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(PrismL10n.tr("10 段均衡器", "10-Band Equalizer"))
+                    Text(PrismL10n.tr("10段EQ", "10-Band EQ"))
                         .font(.system(size: 22, weight: .bold))
                         .foregroundStyle(colors.onSurface)
                     Text(PrismL10n.tr("实时音频调音与预设管理", "Real-time audio tuning & presets"))
@@ -252,7 +252,7 @@ public struct EqualizerView: View {
             .padding(.bottom, 4)
         } else {
             PrismPageHeader(
-                title: PrismL10n.tr("10 段均衡器", "10-Band Equalizer"),
+                title: PrismL10n.tr("10段EQ", "10-Band EQ"),
                 subtitle: PrismL10n.tr("实时音频调音与桌面端 PW-EQ1 预设互通", "Real-time tuning & Desktop PW-EQ1 preset sync"),
                 onBack: onBack
             )

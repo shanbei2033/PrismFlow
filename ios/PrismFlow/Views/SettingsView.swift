@@ -53,6 +53,7 @@ public struct SettingsView: View {
     public let onBack: (() -> Void)?
     public let onOpenOnlineSources: () -> Void
     public let onOpenEqualizer: () -> Void
+    public let onOpenLyricsSettings: () -> Void
 
     @State private var cacheLimitText = ""
     @State private var showFolderPicker = false
@@ -65,11 +66,24 @@ public struct SettingsView: View {
     public init(
         onBack: (() -> Void)? = nil,
         onOpenOnlineSources: @escaping () -> Void = {},
-        onOpenEqualizer: @escaping () -> Void = {}
+        onOpenEqualizer: @escaping () -> Void = {},
+        onOpenLyricsSettings: @escaping () -> Void = {}
     ) {
         self.onBack = onBack
         self.onOpenOnlineSources = onOpenOnlineSources
         self.onOpenEqualizer = onOpenEqualizer
+        self.onOpenLyricsSettings = onOpenLyricsSettings
+    }
+
+    private var enabledLyricSourceCount: Int {
+        let s = appState.settings
+        return [
+            s.amllLyricsEnabled,
+            s.unisonLyricsEnabled,
+            s.netEaseLyricsEnabled,
+            s.qqLyricsEnabled,
+            s.lrcLibLyricsEnabled,
+        ].filter { $0 }.count
     }
 
     private var parsedCacheLimit: Double? {
@@ -149,8 +163,8 @@ public struct SettingsView: View {
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
                 .padding(.horizontal, PrismMetrics.horizontalPadding)
 
-                // MARK: Audio & Equalizer
-                PrismSectionHeader(title: PrismL10n.tr("音效与均衡器", "Audio & Equalizer"))
+                // MARK: EQ
+                PrismSectionHeader(title: PrismL10n.tr("EQ", "EQ"))
 
                 Button(action: onOpenEqualizer) {
                     HStack(spacing: 12) {
@@ -164,7 +178,7 @@ public struct SettingsView: View {
                         }
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 6) {
-                                Text(PrismL10n.tr("10 段均衡器", "10-Band Equalizer"))
+                                Text(PrismL10n.tr("10段EQ", "10-Band EQ"))
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(colors.onSurface)
                                 Text(
@@ -288,88 +302,39 @@ public struct SettingsView: View {
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
                 .padding(.horizontal, PrismMetrics.horizontalPadding)
 
-                // MARK: Lyrics Sources & Display
-                PrismSectionHeader(title: PrismL10n.tr("歌词来源与显示", "Lyrics Sources & Display"))
+                // MARK: Lyrics Sources & Display (Dedicated Sub-Screen)
+                PrismSectionHeader(title: PrismL10n.tr("歌词", "Lyrics"))
 
-                VStack(spacing: 0) {
-                    lyricSourceToggle(
-                        title: "AMLL 逐字歌词",
-                        subtitle: PrismL10n.tr("优先匹配 TTML 逐字时间轴", "Prefer word-by-word TTML timelines"),
-                        isOn: Binding(
-                            get: { appState.settings.amllLyricsEnabled },
-                            set: { v in appState.updateSettings { $0.amllLyricsEnabled = v } }
-                        )
-                    )
-                    Divider().overlay(colors.outlineVariant.opacity(0.45))
-                    lyricSourceToggle(
-                        title: PrismL10n.tr("网易云歌词 (YRC/LRC)", "NetEase Lyrics (YRC/LRC)"),
-                        subtitle: PrismL10n.tr("国内高速直连，支持逐字与翻译", "Fast China routing with word timing & translations"),
-                        isOn: Binding(
-                            get: { appState.settings.netEaseLyricsEnabled },
-                            set: { v in appState.updateSettings { $0.netEaseLyricsEnabled = v } }
-                        )
-                    )
-                    Divider().overlay(colors.outlineVariant.opacity(0.45))
-                    lyricSourceToggle(
-                        title: PrismL10n.tr("QQ 音乐歌词 (QRC)", "QQ Music Lyrics (QRC)"),
-                        subtitle: PrismL10n.tr("华语与流行曲库补充源", "C-pop & mainstream catalog source"),
-                        isOn: Binding(
-                            get: { appState.settings.qqLyricsEnabled },
-                            set: { v in appState.updateSettings { $0.qqLyricsEnabled = v } }
-                        )
-                    )
-                    Divider().overlay(colors.outlineVariant.opacity(0.45))
-                    lyricSourceToggle(
-                        title: "LRCLIB",
-                        subtitle: PrismL10n.tr("开源社区同步歌词库", "Open synced lyrics database"),
-                        isOn: Binding(
-                            get: { appState.settings.lrcLibLyricsEnabled },
-                            set: { v in appState.updateSettings { $0.lrcLibLyricsEnabled = v } }
-                        )
-                    )
-                    Divider().overlay(colors.outlineVariant.opacity(0.45))
-                    lyricSourceToggle(
-                        title: "Unison",
-                        subtitle: PrismL10n.tr("精选逐字歌词源", "Curated word-timed lyrics"),
-                        isOn: Binding(
-                            get: { appState.settings.unisonLyricsEnabled },
-                            set: { v in appState.updateSettings { $0.unisonLyricsEnabled = v } }
-                        )
-                    )
-                    Divider().overlay(colors.outlineVariant.opacity(0.45))
-
-                    // Lyric font size 20-44pt
-                    HStack {
-                        Text(PrismL10n.tr("歌词字号", "Lyric font size"))
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(colors.onSurface)
-                        Spacer()
-                        Button {
-                            appState.setLyricFontSize(appState.settings.lyricFontSizePt - LyricSizeConstraints.stepPt)
-                        } label: {
-                            Text("A−")
-                                .font(.system(size: 14, weight: .semibold))
-                                .frame(width: 44, height: 36)
-                        }
-                        .disabled(appState.settings.lyricFontSizePt <= LyricSizeConstraints.minPt)
-
-                        Text("\(appState.settings.lyricFontSizePt) pt")
-                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                Button(action: onOpenLyricsSettings) {
+                    HStack(spacing: 13) {
+                        Image(systemName: "quote.bubble")
+                            .font(.system(size: 19, weight: .medium))
                             .foregroundStyle(colors.primary)
-                            .frame(minWidth: 46)
-
-                        Button {
-                            appState.setLyricFontSize(appState.settings.lyricFontSizePt + LyricSizeConstraints.stepPt)
-                        } label: {
-                            Text("A+")
-                                .font(.system(size: 17, weight: .semibold))
-                                .frame(width: 44, height: 36)
+                            .frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(PrismL10n.tr("歌词来源与显示", "Lyrics Sources & Display"))
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(colors.onSurface)
+                            Text(
+                                PrismL10n.tr(
+                                    "已启用 \(enabledLyricSourceCount)/5 个来源 · \(appState.settings.lyricFontSizePt) pt",
+                                    "\(enabledLyricSourceCount)/5 sources enabled · \(appState.settings.lyricFontSizePt) pt"
+                                )
+                            )
+                            .font(.system(size: 12))
+                            .foregroundStyle(colors.onSurfaceVariant)
                         }
-                        .disabled(appState.settings.lyricFontSizePt >= LyricSizeConstraints.maxPt)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(colors.onSurfaceVariant.opacity(0.75))
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 10)
+                    .frame(minHeight: 54)
+                    .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                 }
+                .buttonStyle(.plain)
                 .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(colors.surfaceVariant.opacity(0.75)))
                 .padding(.horizontal, PrismMetrics.horizontalPadding)
 
@@ -683,23 +648,6 @@ public struct SettingsView: View {
                 )
         }
         .buttonStyle(.plain)
-    }
-
-    private func lyricSourceToggle(title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(colors.onSurface)
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(colors.onSurfaceVariant)
-            }
-        }
-        .tint(colors.primary)
-        .disabled(!appState.settings.onlineMaterialsEnabled)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 }
 

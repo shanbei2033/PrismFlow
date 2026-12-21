@@ -48,7 +48,8 @@ public struct DocumentPickerView: UIViewControllerRepresentable {
 
 public struct LibraryView: View {
     @Environment(\.prismColors) private var colors
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
     public let onOpenSettings: () -> Void
 
@@ -64,12 +65,16 @@ public struct LibraryView: View {
     }
 
     private func rebuildDisplayedTracks() {
+        guard let appActions else {
+            displayedTracks = []
+            return
+        }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let base: [CatalogTrack]
         if trimmed.isEmpty {
-            base = appState.snapshot.tracks
+            base = appActions.snapshot.tracks
         } else {
-            base = appState.snapshot.search(trimmed)
+            base = appActions.snapshot.search(trimmed)
         }
         switch sortOrder {
         case .titleAscending:
@@ -87,12 +92,18 @@ public struct LibraryView: View {
 
     public var body: some View {
         let tracks = displayedTracks
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                PrismPageHeader(
-                    title: PrismL10n.tr("曲库", "Library"),
-                    subtitle: PrismL10n.tr("\(appState.snapshot.tracks.count) 首歌曲", "\(appState.snapshot.tracks.count) tracks"),
-                    trailing: {
+        let currentTrackId = uiState.currentTrackId
+        let resolvingTrackId = uiState.resolvingTrackId
+        let artworkRevision = uiState.artworkRevision
+        let onlineEnabled = uiState.settings.onlineMaterialsEnabled
+
+        // Pinned Page Header & Search Bar OUTSIDE List (zero SwiftUI List multi-button row tap forwarding!)
+        // + Native UICollectionView-backed List below for true 120Hz cell recycling & finger-sticky scrolling!
+        VStack(spacing: 0) {
+            PrismPageHeader(
+                title: PrismL10n.tr("曲库", "Library"),
+                subtitle: PrismL10n.tr("\(uiState.libraryTrackCount) 首歌曲", "\(uiState.libraryTrackCount) tracks"),
+                trailing: {
                     HStack(spacing: 4) {
                         PrismGlassIconButton(
                             systemName: searchOpen ? "xmark" : "magnifyingglass",
@@ -100,7 +111,7 @@ public struct LibraryView: View {
                                 ? PrismL10n.tr("关闭曲库搜索", "Close library search")
                                 : PrismL10n.tr("搜索曲库", "Search library")
                         ) {
-                            withAnimation(.easeInOut(duration: 0.2)) {
+                            withAnimation(.snappy(duration: 0.22)) {
                                 if searchOpen { query = "" }
                                 searchOpen.toggle()
                             }
@@ -126,7 +137,7 @@ public struct LibraryView: View {
                                 Label(PrismL10n.tr("导入音频文件", "Import Audio Files"), systemImage: "doc.badge.plus")
                             }
                             Button {
-                                Task { await appState.rescanLibrary() }
+                                Task { await appActions?.rescanLibrary() }
                             } label: {
                                 Label(PrismL10n.tr("重新扫描", "Rescan"), systemImage: "arrow.clockwise")
                             }
@@ -146,139 +157,117 @@ public struct LibraryView: View {
                                 title: PrismL10n.tr("全部播放", "Play all"),
                                 systemName: "play.fill"
                             ) {
-                                appState.playAll(tracks)
+                                appActions?.playAll(tracks)
                             }
                         }
                     }
-                })
-
-                if searchOpen {
-                    PrismSearchBar(
-                        text: $query,
-                        placeholder: PrismL10n.tr("搜索曲库", "Search library")
-                    )
-                    .padding(.horizontal, PrismMetrics.horizontalPadding)
-                    .padding(.bottom, 8)
                 }
+            )
 
-                if appState.isImporting {
-                    HStack(spacing: 10) {
-                        ProgressView().tint(colors.primary)
-                        Text(PrismL10n.tr("正在扫描导入本地音乐…", "Importing local music…"))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(colors.onSurfaceVariant)
-                    }
-                    .padding(.horizontal, PrismMetrics.horizontalPadding)
-                    .padding(.vertical, 8)
+            if searchOpen {
+                PrismSearchBar(
+                    text: $query,
+                    placeholder: PrismL10n.tr("搜索曲库", "Search library")
+                )
+                .padding(.horizontal, PrismMetrics.horizontalPadding)
+                .padding(.bottom, 8)
+            }
+
+            if uiState.isImporting {
+                HStack(spacing: 10) {
+                    ProgressView().tint(colors.primary)
+                    Text(PrismL10n.tr("正在扫描导入本地音乐…", "Importing local music…"))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(colors.onSurfaceVariant)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, PrismMetrics.horizontalPadding)
+                .padding(.vertical, 8)
+            }
 
-                enrichmentPill
+            LibraryEnrichmentPillView()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                if tracks.isEmpty {
-                    if appState.snapshot.tracks.isEmpty {
-                        VStack(spacing: 10) {
-                            PrismEmptyStateView(
-                                title: PrismL10n.tr("曲库还是空的", "Your library is empty"),
-                                detail: PrismL10n.tr("从「文件」选择音乐文件夹或音频文件即可导入。", "Import folders or audio files from the iOS Files app."),
-                                systemName: "music.note.list",
-                                buttonTitle: PrismL10n.tr("添加音乐文件夹", "Add Music Folder")
-                            ) {
-                                showFolderPicker = true
-                            }
-                            HStack(spacing: 16) {
-                                Button(PrismL10n.tr("导入单个文件", "Import Files")) {
-                                    showFilesPicker = true
+            if tracks.isEmpty {
+                ScrollView(.vertical, showsIndicators: false) {
+                    Group {
+                        if uiState.libraryTrackCount == 0 {
+                            VStack(spacing: 10) {
+                                PrismEmptyStateView(
+                                    title: PrismL10n.tr("曲库还是空的", "Your library is empty"),
+                                    detail: PrismL10n.tr("从「文件」选择音乐文件夹或音频文件即可导入。", "Import folders or audio files from the iOS Files app."),
+                                    systemName: "music.note.list",
+                                    buttonTitle: PrismL10n.tr("添加音乐文件夹", "Add Music Folder")
+                                ) {
+                                    showFolderPicker = true
                                 }
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(colors.primary)
+                                HStack(spacing: 16) {
+                                    Button(PrismL10n.tr("导入单个文件", "Import Files")) {
+                                        showFilesPicker = true
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(colors.primary)
 
-                                Button(PrismL10n.tr("打开设置", "Open Settings"), action: onOpenSettings)
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    Button(PrismL10n.tr("打开设置", "Open Settings"), action: onOpenSettings)
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                }
                             }
+                        } else {
+                            PrismEmptyStateView(
+                                title: PrismL10n.tr("没有找到匹配歌曲", "No matching songs"),
+                                detail: PrismL10n.tr("换个歌名、艺人或专辑试试。", "Try a different title, artist, or album."),
+                                systemName: "magnifyingglass"
+                            )
                         }
-                    } else {
-                        PrismEmptyStateView(
-                            title: PrismL10n.tr("没有找到匹配歌曲", "No matching songs"),
-                            detail: PrismL10n.tr("换个歌名、艺人或专辑试试。", "Try a different title, artist, or album."),
-                            systemName: "magnifyingglass"
-                        )
                     }
-                } else {
+                    .padding(.bottom, PrismMetrics.bottomChromeClearance)
+                }
+            } else {
+                List {
                     ForEach(tracks) { track in
                         PrismTrackRowView(
                             track: track,
-                            isCurrent: appState.playbackState.currentTrack?.id == track.id,
-                            isResolving: appState.resolvingTrackId == track.id,
-                            artworkRevision: appState.artworkRevision,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                            isCurrent: currentTrackId == track.id,
+                            isResolving: resolvingTrackId == track.id,
+                            artworkRevision: artworkRevision,
+                            onlineAllowed: onlineEnabled,
                             enableLongPressMenu: false,
-                            onPlay: { appState.playTrack(track, inContext: tracks) },
-                            onMenu: { appState.activeSheet = .trackOptions(track: track, contextTracks: tracks) }
+                            onPlay: { appActions?.playTrack(track, inContext: tracks) },
+                            onMenu: { appActions?.activeSheet = .trackOptions(track: track, contextTracks: tracks) }
                         )
-                        .contextMenu {
-                            Button {
-                                appState.playTrack(track, inContext: tracks)
-                            } label: {
-                                Label(PrismL10n.tr("播放", "Play"), systemImage: "play.fill")
-                            }
-                            Button {
-                                appState.playNext(track)
-                            } label: {
-                                Label(PrismL10n.tr("下一首播放", "Play Next"), systemImage: "text.insert")
-                            }
-                            Button {
-                                appState.addToQueue(track)
-                            } label: {
-                                Label(PrismL10n.tr("添加到队列", "Add to Queue"), systemImage: "text.append")
-                            }
-                            Button {
-                                appState.toggleFavorite(track)
-                            } label: {
-                                Label(
-                                    appState.isFavorite(track.id)
-                                        ? PrismL10n.tr("取消收藏", "Remove Favorite")
-                                        : PrismL10n.tr("收藏", "Favorite"),
-                                    systemImage: appState.isFavorite(track.id) ? "heart.slash" : "heart"
-                                )
-                            }
-                            Button {
-                                appState.activeSheet = .addToPlaylist(track: track)
-                            } label: {
-                                Label(PrismL10n.tr("添加到歌单", "Add to Playlist"), systemImage: "rectangle.stack.badge.plus")
-                            }
-                            if track.isLocal {
-                                Divider()
-                                Button {
-                                    appState.activeSheet = .pickOnlineCover(track: track)
-                                } label: {
-                                    Label(PrismL10n.tr("更换封面", "Change Cover"), systemImage: "photo")
-                                }
-                                Button {
-                                    appState.activeSheet = .editTrackMetadata(track: track)
-                                } label: {
-                                    Label(PrismL10n.tr("编辑元数据", "Edit Metadata"), systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    Task { await appState.removeTrackFromLibrary(track) }
-                                } label: {
-                                    Label(PrismL10n.tr("从曲库移除", "Remove from Library"), systemImage: "trash")
-                                }
-                            }
-                        }
+                        .padding(.vertical, 1)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
                         .onAppear {
-                            appState.enrichVisibleTracks(ids: [track.id])
+                            if track.artworkUri?.isEmpty != false
+                                || track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                appActions?.enrichVisibleTracks(ids: [track.id])
+                            }
                         }
                     }
+
+                    // Explicit trailing clearance INSIDE List so rows scroll cleanly behind the glass Dock & TabBar!
+                    Color.clear
+                        .frame(height: PrismMetrics.bottomChromeClearance)
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets())
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .environment(\.defaultMinListRowHeight, 1)
             }
-            .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
         .background(colors.background)
         .onAppear {
             rebuildDisplayedTracks()
         }
-        .onChange(of: appState.snapshot.tracks) { _, _ in
+        .onChange(of: uiState.catalogVersion) { _, _ in
             rebuildDisplayedTracks()
         }
         .onChange(of: query) { _, _ in
@@ -289,19 +278,24 @@ public struct LibraryView: View {
         }
         .sheet(isPresented: $showFolderPicker) {
             DocumentPickerView(contentTypes: [.folder], allowsMultipleSelection: false) { urls in
-                Task { await appState.importURLs(urls) }
+                Task { await appActions?.importURLs(urls) }
             }
         }
         .sheet(isPresented: $showFilesPicker) {
             DocumentPickerView(contentTypes: [.audio], allowsMultipleSelection: true) { urls in
-                Task { await appState.importURLs(urls) }
+                Task { await appActions?.importURLs(urls) }
             }
         }
     }
+}
 
-    @ViewBuilder
-    private var enrichmentPill: some View {
-        switch appState.enrichmentStatus {
+/// Isolated observer for `uiState.enrichmentStatus` so enrichment progress ticks never invalidate Library rows.
+private struct LibraryEnrichmentPillView: View {
+    @Environment(\.prismColors) private var colors
+    @Environment(PrismUIState.self) private var uiState
+
+    var body: some View {
+        switch uiState.enrichmentStatus {
         case .idle:
             EmptyView()
         case .running(let completed, let total):

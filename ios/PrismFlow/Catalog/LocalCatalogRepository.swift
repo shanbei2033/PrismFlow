@@ -81,6 +81,8 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     }
 
     private let storageDirectory: URL
+    private let storageDirPrefix: String
+    private let cacheDirPrefix: String
     private let stateFileURL: URL
     private let legacyCoverCacheDir: URL
     private let persistentCoversDir: URL
@@ -102,6 +104,10 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         let caches = cacheDirectory ?? Self.defaultCacheDirectory()
         self.storageDirectory = appSupport
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        let normStorage = Self.cheapNormalizedPath(Self.canonicalPath(for: appSupport))
+        self.storageDirPrefix = normStorage.hasSuffix("/") ? normStorage : normStorage + "/"
+        let normCache = Self.cheapNormalizedPath(Self.canonicalPath(for: caches))
+        self.cacheDirPrefix = normCache.hasSuffix("/") ? normCache : normCache + "/"
         self.legacyCoverCacheDir = caches.appendingPathComponent("catalog-cover-v1", isDirectory: true)
         self.persistentCoversDir = appSupport.appendingPathComponent("Covers", isDirectory: true)
         try? FileManager.default.createDirectory(at: self.persistentCoversDir, withIntermediateDirectories: true)
@@ -791,17 +797,18 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
     public func resolveAccessibleURL(for url: URL) -> (url: URL, scopedRoots: [URL]) {
         guard url.isFileURL else { return (url, []) }
 
-        // Rebase rotated iOS container UUIDs for sandbox-managed ImportedAudio / Covers files
-        let rebased = SandboxPathRebaser.rebaseManagedFileURL(url, storageDirectory: storageDirectory)
-        let targetCanonical = Self.canonicalPath(for: rebased)
-        let importedDirCanonical = Self.canonicalPath(for: importedAudioDir)
-        let importedPrefix = importedDirCanonical.hasSuffix("/") ? importedDirCanonical : importedDirCanonical + "/"
-        if targetCanonical.hasPrefix(importedPrefix) && FileManager.default.fileExists(atPath: rebased.path) {
-            return (rebased, [])
+        // Zero-syscall fast path: standardized live sandbox paths inside our own storageDirectory or
+        // cacheDirectory need NO `fileExists`, NO symlink resolution, NO bookmark lookup, and NO iCloud queries.
+        let cheapInputPath = Self.cheapNormalizedPath(url.standardizedFileURL.path)
+        if cheapInputPath.hasPrefix(storageDirPrefix) || cheapInputPath.hasPrefix(cacheDirPrefix) {
+            return (url, [])
         }
-        let coversDirCanonical = Self.canonicalPath(for: persistentCoversDir)
-        let coversPrefix = coversDirCanonical.hasSuffix("/") ? coversDirCanonical : coversDirCanonical + "/"
-        if targetCanonical.hasPrefix(coversPrefix) && FileManager.default.fileExists(atPath: rebased.path) {
+
+        // Rebase rotated iOS container UUIDs for sandbox-managed PrismFlow files
+        // (`ImportedAudio/`, `Covers/`, `ArtworkCache/`, `RemoteCovers/`).
+        let rebased = SandboxPathRebaser.rebaseManagedFileURL(url, storageDirectory: storageDirectory)
+        let cheapRebasedPath = Self.cheapNormalizedPath(rebased.standardizedFileURL.path)
+        if cheapRebasedPath.hasPrefix(storageDirPrefix) || cheapRebasedPath.hasPrefix(cacheDirPrefix) {
             return (rebased, [])
         }
 
@@ -809,6 +816,13 @@ public final class LocalCatalogRepository: LocalCatalogRepositoryProtocol, @unch
         let sources = sourcesMirror
         sourcesLock.unlock()
         return Self.resolveScopedFileURL(rebased, sources: sources)
+    }
+
+    private static func cheapNormalizedPath(_ path: String) -> String {
+        if path.hasPrefix("/private/var/") {
+            return String(path.dropFirst("/private".count))
+        }
+        return path
     }
 
     public func acquireScopedAccess(for url: URL) -> [URL] {

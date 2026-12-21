@@ -4,7 +4,8 @@ import SwiftUI
 
 public struct HomeView: View {
     @Environment(\.prismColors) private var colors
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
     public let onOpenSearch: () -> Void
     public let onOpenSettings: () -> Void
@@ -27,13 +28,20 @@ public struct HomeView: View {
     }
 
     private var dailyAlbumSection: PublicHomeSection? {
-        guard let edition = appState.dailyAlbum else { return nil }
+        guard let edition = uiState.dailyAlbum else { return nil }
         return PublicHomeSection(
             id: "daily-album:\(edition.album.id)",
             title: edition.album.title,
             subtitle: edition.album.artist,
             tracks: edition.tracks
         )
+    }
+
+    private func resolvedCover(for track: CatalogTrack) -> String? {
+        if let fallback = uiState.resolvedOnlineCovers[track.id], !fallback.isEmpty {
+            return fallback
+        }
+        return track.artworkUri
     }
 
     public var body: some View {
@@ -59,12 +67,14 @@ public struct HomeView: View {
                     }
                 })
 
-                let feed = appState.homeFeed
+                let feed = uiState.homeFeed
                 let trending = feed?.trending
-                let channels = appState.homeChannels
-                let explore = appState.homeExplore
+                let channels = uiState.homeChannels
+                let explore = uiState.homeExplore
+                let onlineEnabled = uiState.settings.onlineMaterialsEnabled
+                let sectionCandidates = uiState.homeSectionCandidates
 
-                if !appState.settings.onlineMaterialsEnabled
+                if !onlineEnabled
                     && trending == nil && channels.isEmpty && explore.isEmpty && dailyAlbumSection == nil {
                     offlineBlock
                 } else {
@@ -72,7 +82,8 @@ public struct HomeView: View {
                     PrismSectionHeader(title: PrismL10n.tr("首页", "Home"))
 
                     if let trending {
-                        let trendingCandidates = trending.tracks.compactMap { appState.resolvedOnlineCover(for: $0) }
+                        let trendingCandidates = sectionCandidates[trending.id]
+                            ?? trending.tracks.compactMap { resolvedCover(for: $0) }
                         EditorialCardView(
                             id: trending.id,
                             title: trending.title.isEmpty ? PrismL10n.tr("趋势", "Trending") : trending.title,
@@ -80,18 +91,18 @@ public struct HomeView: View {
                             badgeLabel: nil,
                             primaryArt: trendingCandidates.first,
                             candidateArts: trendingCandidates,
+                            preorderedCandidates: sectionCandidates[trending.id],
                             variant: 1,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            allowSyncDiskLookup: true,
+                            onlineAllowed: onlineEnabled,
                             onOpen: { onOpenSection(trending) },
-                            onPlay: trending.tracks.isEmpty ? nil : { appState.playAll(trending.tracks) },
+                            onPlay: trending.tracks.isEmpty ? nil : { appActions?.playAll(trending.tracks) },
                             onCoverExhausted: {
-                                appState.requestSectionCoverFallback(for: trending.tracks)
+                                appActions?.requestSectionCoverFallback(for: trending.tracks)
                             }
                         )
                         .frame(height: 208)
                         .padding(.horizontal, PrismMetrics.horizontalPadding)
-                    } else if appState.homeLoading {
+                    } else if uiState.homeLoading {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
                             .fill(colors.surfaceVariant)
                             .frame(height: 196)
@@ -100,43 +111,43 @@ public struct HomeView: View {
                     } else {
                         PrismEmptyStateView(
                             title: PrismL10n.tr("暂时未能加载", "Couldn't load the feed"),
-                            detail: appState.homeMessage ?? PrismL10n.tr("稍后再试试。", "Give it another try in a moment."),
+                            detail: uiState.homeMessage ?? PrismL10n.tr("稍后再试试。", "Give it another try in a moment."),
                             systemName: "arrow.clockwise",
                             buttonTitle: PrismL10n.tr("重试", "Retry")
                         ) {
-                            Task { await appState.refreshHome(explicitRetry: true) }
+                            Task { await appActions?.refreshHome(explicitRetry: true) }
                         }
                     }
 
-                    if let msg = appState.homeMessage, !msg.isEmpty, trending != nil {
+                    if let msg = uiState.homeMessage, !msg.isEmpty, trending != nil {
                         HStack {
                             Text(msg)
                                 .font(.system(size: 12))
                                 .foregroundStyle(colors.onSurfaceVariant)
                             Spacer()
                             Button(PrismL10n.tr("刷新", "Refresh")) {
-                                Task { await appState.refreshHome(explicitRetry: true) }
+                                Task { await appActions?.refreshHome(explicitRetry: true) }
                             }
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundStyle(colors.primary)
-                            .disabled(appState.homeLoading)
+                            .disabled(uiState.homeLoading)
                         }
                         .padding(.horizontal, PrismMetrics.horizontalPadding)
                         .padding(.top, 4)
                     }
 
                     // For You Recommendations
-                    if appState.settings.onlineMaterialsEnabled || !appState.recommendations.isEmpty {
+                    if onlineEnabled || !uiState.recommendations.isEmpty {
                         PrismSectionHeader(
                             title: PrismL10n.tr("为你推荐", "For you"),
                             actionTitle: PrismL10n.tr("换一批", "Refresh")
                         ) {
-                            appState.refreshRecommendations()
+                            appActions?.refreshRecommendations()
                         }
 
-                        if !appState.recommendations.isEmpty {
+                        if !uiState.recommendations.isEmpty {
                             Text(
-                                appState.recommendationsFromLibrary
+                                uiState.recommendationsFromLibrary
                                     ? PrismL10n.tr("根据你的曲库", "Based on your library")
                                     : PrismL10n.tr("发现好歌", "Discover music")
                             )
@@ -145,32 +156,35 @@ public struct HomeView: View {
                             .padding(.horizontal, PrismMetrics.horizontalPadding)
                             .padding(.bottom, 4)
 
-                            let picks = Array(appState.recommendations.prefix(7))
+                            let picks = Array(uiState.recommendations.prefix(7))
                             let displayPicks: [CatalogTrack] = picks.map { track in
                                 var copy = track
-                                copy.artworkUri = appState.resolvedOnlineCover(for: track)
+                                copy.artworkUri = resolvedCover(for: track)
                                 return copy
                             }
+                            let currentId = uiState.currentTrackId
+                            let resolvingId = uiState.resolvingTrackId
+                            let artRev = uiState.artworkRevision
                             ForEach(displayPicks) { displayTrack in
                                 PrismTrackRowView(
                                     track: displayTrack,
-                                    isCurrent: appState.playbackState.currentTrack?.id == displayTrack.id,
-                                    isResolving: appState.resolvingTrackId == displayTrack.id,
-                                    artworkRevision: appState.artworkRevision,
-                                    onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                                    onPlay: { appState.playTrack(displayTrack, inContext: displayPicks) },
-                                    onMenu: { appState.activeSheet = .trackOptions(track: displayTrack, contextTracks: displayPicks) },
-                                    onArtworkLoadFailed: { appState.requestOnlineCoverFallback(for: displayTrack) }
+                                    isCurrent: currentId == displayTrack.id,
+                                    isResolving: resolvingId == displayTrack.id,
+                                    artworkRevision: artRev,
+                                    onlineAllowed: onlineEnabled,
+                                    onPlay: { appActions?.playTrack(displayTrack, inContext: displayPicks) },
+                                    onMenu: { appActions?.activeSheet = .trackOptions(track: displayTrack, contextTracks: displayPicks) },
+                                    onArtworkLoadFailed: { appActions?.requestOnlineCoverFallback(for: displayTrack) }
                                 )
                                 .onAppear {
                                     if displayTrack.artworkUri?.isEmpty ?? true {
-                                        appState.requestOnlineCoverFallback(for: displayTrack)
+                                        appActions?.requestOnlineCoverFallback(for: displayTrack)
                                     }
                                 }
                             }
                         } else {
                             Text(
-                                appState.homeLoading
+                                uiState.homeLoading
                                     ? PrismL10n.tr("正在寻找好歌…", "Finding music…")
                                     : PrismL10n.tr("暂未找到推荐，稍后可换一批。", "No picks yet. Try refreshing later.")
                             )
@@ -184,8 +198,10 @@ public struct HomeView: View {
                     // Daily Album
                     if let daily = dailyAlbumSection {
                         let albumTitle = PrismL10n.tr("每日专辑", "Album of the day")
-                        let dailyCandidates = ([appState.dailyAlbum?.album.coverUri].compactMap { $0 })
-                            + daily.tracks.compactMap { appState.resolvedOnlineCover(for: $0) }
+                        let dailyKey = uiState.dailyAlbum.map { "daily:\($0.album.id)" } ?? ""
+                        let dailyCandidates = sectionCandidates[dailyKey]
+                            ?? (([uiState.dailyAlbum?.album.coverUri].compactMap { $0 })
+                                + daily.tracks.compactMap { resolvedCover(for: $0) })
                         PrismSectionHeader(title: albumTitle)
                         EditorialCardView(
                             id: daily.id,
@@ -194,13 +210,13 @@ public struct HomeView: View {
                             badgeLabel: albumTitle,
                             primaryArt: dailyCandidates.first,
                             candidateArts: dailyCandidates,
+                            preorderedCandidates: sectionCandidates[dailyKey],
                             variant: 2,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            allowSyncDiskLookup: true,
+                            onlineAllowed: onlineEnabled,
                             onOpen: { onOpenSection(daily) },
-                            onPlay: daily.tracks.isEmpty ? nil : { appState.playAll(daily.tracks) },
+                            onPlay: daily.tracks.isEmpty ? nil : { appActions?.playAll(daily.tracks) },
                             onCoverExhausted: {
-                                appState.requestSectionCoverFallback(for: daily.tracks)
+                                appActions?.requestSectionCoverFallback(for: daily.tracks)
                             }
                         )
                         .frame(height: 172)
@@ -212,9 +228,10 @@ public struct HomeView: View {
                         PrismSectionHeader(title: PrismL10n.tr("频道", "Channels"))
                         HomeFeatureRail(
                             sections: channels,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            coverResolver: { appState.resolvedOnlineCover(for: $0) },
-                            onSectionCoverExhausted: { appState.requestSectionCoverFallback(for: $0.tracks) }
+                            onlineAllowed: onlineEnabled,
+                            sectionCandidates: sectionCandidates,
+                            coverResolver: { resolvedCover(for: $0) },
+                            onSectionCoverExhausted: { appActions?.requestSectionCoverFallback(for: $0.tracks) }
                         ) { section in
                             onOpenSection(section)
                         }
@@ -225,9 +242,10 @@ public struct HomeView: View {
                         PrismSectionHeader(title: PrismL10n.tr("流派探索", "Explore genres"))
                         HomeFeatureRail(
                             sections: explore,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            coverResolver: { appState.resolvedOnlineCover(for: $0) },
-                            onSectionCoverExhausted: { appState.requestSectionCoverFallback(for: $0.tracks) }
+                            onlineAllowed: onlineEnabled,
+                            sectionCandidates: sectionCandidates,
+                            coverResolver: { resolvedCover(for: $0) },
+                            onSectionCoverExhausted: { appActions?.requestSectionCoverFallback(for: $0.tracks) }
                         ) { section in
                             onOpenSection(section)
                         }
@@ -238,22 +256,22 @@ public struct HomeView: View {
                 PrismSectionHeader(title: PrismL10n.tr("电台", "Radio"))
                 HomeRadioCardView(onOpen: onOpenRadio)
                     .padding(.horizontal, PrismMetrics.horizontalPadding)
-                    .task(id: appState.settings.onlineMaterialsEnabled) {
-                        if appState.settings.onlineMaterialsEnabled && appState.radioState.phase == .idle {
-                            await appState.refreshRadioSchedule(forceRefresh: false)
+                    .task(id: onlineEnabled) {
+                        if onlineEnabled && uiState.radioState.phase == .idle {
+                            await appActions?.refreshRadioSchedule(forceRefresh: false)
                         }
                     }
             }
             .padding(.bottom, PrismMetrics.bottomChromeClearance)
         }
         .refreshable {
-            await appState.refreshHome(explicitRetry: true)
+            await appActions?.refreshHome(explicitRetry: true)
         }
     }
 
     @ViewBuilder
     private var offlineBlock: some View {
-        if appState.homeLoading {
+        if uiState.homeLoading {
             VStack(spacing: 12) {
                 ProgressView().tint(colors.primary)
                 Text(PrismL10n.tr("正在检查网络…", "Checking connection…"))
@@ -266,11 +284,11 @@ public struct HomeView: View {
             VStack(spacing: 6) {
                 PrismEmptyStateView(
                     title: PrismL10n.tr("离线模式", "Offline mode"),
-                    detail: appState.homeMessage ?? PrismL10n.tr("仍然可以播放曲库里的音乐。", "Your library is still available."),
+                    detail: uiState.homeMessage ?? PrismL10n.tr("仍然可以播放曲库里的音乐。", "Your library is still available."),
                     systemName: "wifi.slash",
                     buttonTitle: PrismL10n.tr("重试", "Retry")
                 ) {
-                    Task { await appState.refreshHome(explicitRetry: true) }
+                    Task { await appActions?.refreshHome(explicitRetry: true) }
                 }
                 Button(PrismL10n.tr("打开曲库", "Open library"), action: onOpenLibrary)
                     .font(.system(size: 14, weight: .semibold))
@@ -286,16 +304,17 @@ public struct HomeView: View {
 private struct HomeFeatureRail: View {
     let sections: [PublicHomeSection]
     let onlineAllowed: Bool
+    let sectionCandidates: [String: [String]]
     let coverResolver: (CatalogTrack) -> String?
     let onSectionCoverExhausted: (PublicHomeSection) -> Void
     let onSelect: (PublicHomeSection) -> Void
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            // Eager HStack so all Channel & Explore Genre cards mount and load covers immediately without waiting for swipe.
-            HStack(spacing: 12) {
+            LazyHStack(spacing: 12) {
                 ForEach(sections) { section in
-                    let candidates = section.tracks.compactMap { coverResolver($0) }
+                    let preordered = sectionCandidates[section.id]
+                    let candidates = preordered ?? section.tracks.compactMap { coverResolver($0) }
                     EditorialCardView(
                         id: section.id,
                         title: section.title,
@@ -303,6 +322,7 @@ private struct HomeFeatureRail: View {
                         badgeLabel: nil,
                         primaryArt: candidates.first,
                         candidateArts: candidates,
+                        preorderedCandidates: preordered,
                         variant: Int(prismStableHash(section.id) % 3),
                         onlineAllowed: onlineAllowed,
                         onOpen: { onSelect(section) },
@@ -328,6 +348,7 @@ public struct EditorialCardView: View {
     public let badgeLabel: String?
     public let primaryArt: String?
     public let candidateArts: [String]
+    public let preorderedCandidates: [String]?
     public let variant: Int
     public let onlineAllowed: Bool
     public let allowSyncDiskLookup: Bool
@@ -342,6 +363,7 @@ public struct EditorialCardView: View {
         badgeLabel: String?,
         primaryArt: String?,
         candidateArts: [String],
+        preorderedCandidates: [String]? = nil,
         variant: Int,
         onlineAllowed: Bool,
         allowSyncDiskLookup: Bool = false,
@@ -355,6 +377,7 @@ public struct EditorialCardView: View {
         self.badgeLabel = badgeLabel
         self.primaryArt = primaryArt
         self.candidateArts = candidateArts
+        self.preorderedCandidates = preorderedCandidates
         self.variant = variant
         self.onlineAllowed = onlineAllowed
         self.allowSyncDiskLookup = allowSyncDiskLookup
@@ -365,76 +388,82 @@ public struct EditorialCardView: View {
 
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        let orderedCandidates = prismVariedArtworkCandidates(primary: primaryArt, candidates: candidateArts)
+        let orderedCandidates = preorderedCandidates ?? prismVariedArtworkCandidates(primary: primaryArt, candidates: candidateArts)
 
-        Color.clear
-            .overlay {
-                ZStack(alignment: .bottomLeading) {
-                    EditorialArtworkView(
-                        id: id,
-                        candidates: orderedCandidates,
-                        variant: variant,
-                        onlineAllowed: onlineAllowed,
-                        allowSyncDiskLookup: allowSyncDiskLookup,
-                        onExhausted: onCoverExhausted
-                    )
+        // Native Button (instead of .onTapGesture!) cooperates cleanly with UIScrollView touch-to-scroll;
+        // optional Play button sits as a sibling in ZStack so there are zero nested buttons.
+        ZStack(alignment: .bottomTrailing) {
+            Button(action: onOpen) {
+                Color.clear
+                    .overlay {
+                        ZStack(alignment: .bottomLeading) {
+                            EditorialArtworkView(
+                                id: id,
+                                candidates: orderedCandidates,
+                                variant: variant,
+                                onlineAllowed: onlineAllowed,
+                                allowSyncDiskLookup: false,
+                                onExhausted: onCoverExhausted
+                            )
 
-                    LinearGradient(
-                        stops: [
-                            .init(color: .clear, location: 0.0),
-                            .init(color: .clear, location: 0.35),
-                            .init(color: Color(prismHex: 0x080B13, alpha: 0.74), location: 0.72),
-                            .init(color: Color(prismHex: 0x060810, alpha: 0.96), location: 1.0),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .clear, location: 0.35),
+                                    .init(color: Color(prismHex: 0x080B13, alpha: 0.74), location: 0.72),
+                                    .init(color: Color(prismHex: 0x060810, alpha: 0.96), location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
 
-                    HStack(alignment: .bottom, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            if let badgeLabel, !badgeLabel.isEmpty, badgeLabel != title {
-                                Text(badgeLabel)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(Color(prismHex: 0xE8E1F4))
-                                    .lineLimit(1)
-                            }
-                            Text(title.isEmpty ? PrismL10n.tr("精选", "Featured") : title)
-                                .font(.system(size: 22, weight: .bold))
-                                .foregroundStyle(.white)
-                                .lineLimit(2)
-                            if !subtitle.isEmpty {
-                                Text(subtitle)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Color(prismHex: 0xDBD8E8))
-                                    .lineLimit(1)
-                            }
-                        }
-                        Spacer(minLength: 4)
-                        if let onPlay {
-                            Button(action: onPlay) {
-                                ZStack {
-                                    Circle()
-                                        .fill(Color(prismHex: 0xF6F0FA, alpha: 0.88))
-                                        .frame(width: 42, height: 42)
-                                    Image(systemName: "play.fill")
-                                        .font(.system(size: 16, weight: .bold))
-                                        .foregroundStyle(Color(prismHex: 0x1C1626))
-                                        .offset(x: 1)
+                            VStack(alignment: .leading, spacing: 3) {
+                                if let badgeLabel, !badgeLabel.isEmpty, badgeLabel != title {
+                                    Text(badgeLabel)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(Color(prismHex: 0xE8E1F4))
+                                        .lineLimit(1)
                                 }
-                                .frame(width: 44, height: 44)
+                                Text(title.isEmpty ? PrismL10n.tr("精选", "Featured") : title)
+                                    .font(.system(size: 22, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(2)
+                                if !subtitle.isEmpty {
+                                    Text(subtitle)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(Color(prismHex: 0xDBD8E8))
+                                        .lineLimit(1)
+                                }
                             }
-                            .buttonStyle(PrismPressScaleButtonStyle())
-                            .accessibilityLabel(PrismL10n.tr("播放全部", "Play all"))
+                            .padding(.leading, 16)
+                            .padding(.trailing, onPlay != nil ? 68 : 16)
+                            .padding(.vertical, 14)
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 14)
-                }
+                    .clipShape(shape)
+                    .contentShape(shape)
             }
-            .clipped()
-            .clipShape(shape)
-            .contentShape(shape)
-            .onTapGesture(perform: onOpen)
+            .buttonStyle(.plain)
+
+            if let onPlay {
+                Button(action: onPlay) {
+                    ZStack {
+                        Circle()
+                            .fill(Color(prismHex: 0xF6F0FA, alpha: 0.88))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(Color(prismHex: 0x1C1626))
+                            .offset(x: 1)
+                    }
+                    .frame(width: 44, height: 44)
+                }
+                .buttonStyle(PrismPressScaleButtonStyle())
+                .accessibilityLabel(PrismL10n.tr("播放全部", "Play all"))
+                .padding(.trailing, 14)
+                .padding(.bottom, 14)
+            }
+        }
     }
 }
 

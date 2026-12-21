@@ -4,7 +4,7 @@ import SwiftUI
 
 public struct MoreView: View {
     @Environment(\.prismColors) private var colors
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
 
     public let onSelectDestination: (PrismMoreDestination) -> Void
 
@@ -41,7 +41,7 @@ public struct MoreView: View {
                     PrismOptionRow(
                         systemName: "square.stack",
                         title: PrismL10n.tr("专辑", "Albums"),
-                        subtitle: PrismL10n.tr("\(appState.albumGroups.count) 张专辑", "\(appState.albumGroups.count) albums")
+                        subtitle: PrismL10n.tr("\(uiState.albumGroups.count) 张专辑", "\(uiState.albumGroups.count) albums")
                     ) {
                         onSelectDestination(.albums)
                     }

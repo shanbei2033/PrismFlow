@@ -59,6 +59,40 @@ public func lyricAvailability(for issue: OnlineLyricIssue) -> LyricAvailability 
     }
 }
 
+// MARK: - Lyric Source Preferences (Wired from AppSettings / LyricsSettingsView)
+
+public struct LyricSourcePreferences: Equatable, Sendable {
+    public var amll: Bool
+    public var unisonTtmlHubs: Bool
+    public var netEase: Bool
+    public var qqPublicLrc: Bool
+    public var lrclib: Bool
+
+    public init(
+        amll: Bool = true,
+        unisonTtmlHubs: Bool = true,
+        netEase: Bool = true,
+        qqPublicLrc: Bool = true,
+        lrclib: Bool = true
+    ) {
+        self.amll = amll
+        self.unisonTtmlHubs = unisonTtmlHubs
+        self.netEase = netEase
+        self.qqPublicLrc = qqPublicLrc
+        self.lrclib = lrclib
+    }
+
+    public init(settings: AppSettings) {
+        self.amll = settings.amllLyricsEnabled
+        self.unisonTtmlHubs = settings.unisonLyricsEnabled
+        self.netEase = settings.netEaseLyricsEnabled
+        self.qqPublicLrc = settings.qqLyricsEnabled
+        self.lrclib = settings.lrcLibLyricsEnabled
+    }
+
+    public static let allEnabled = LyricSourcePreferences()
+}
+
 // MARK: - Concurrent Online Lyric Sources & Coordinator
 
 public typealias LyricSourceLookup = @Sendable (OnlineLyricKey) async -> OnlineLyricResult
@@ -67,31 +101,52 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
     public static let shared = LyricCoordinator()
 
     private let amll: AmllOnlineLyrics
+    private let ttmlHubs: CommunityTtmlHubLyrics
     private let netEase: DesktopNetEaseLyrics
+    private let chinaPublicLrc: ChinaPublicLrcLyrics
     private let lrclib: OfficialOnlineLyrics
     private let gdStudio: GDStudioClient
     private let sourceTimeoutMs: Int64
     private let lineGraceMs: Int64
+    private let translationBackfillGraceMs: Int64
+    private let prefsLock = NSLock()
+    private var _sourcePreferencesProvider: @Sendable () -> LyricSourcePreferences = { .allEnabled }
+
+    public var sourcePreferencesProvider: @Sendable () -> LyricSourcePreferences {
+        get { prefsLock.withLock { _sourcePreferencesProvider } }
+        set { prefsLock.withLock { _sourcePreferencesProvider = newValue } }
+    }
+
+    public func setSourcePreferencesProvider(_ provider: @escaping @Sendable () -> LyricSourcePreferences) {
+        sourcePreferencesProvider = provider
+    }
 
     public init(
         amll: AmllOnlineLyrics = .shared,
+        ttmlHubs: CommunityTtmlHubLyrics = .shared,
         netEase: DesktopNetEaseLyrics = .shared,
+        chinaPublicLrc: ChinaPublicLrcLyrics = .shared,
         lrclib: OfficialOnlineLyrics = .shared,
         gdStudio: GDStudioClient = .shared,
         sourceTimeoutMs: Int64 = 8_000,
-        lineGraceMs: Int64 = lyricLineGraceMs
+        lineGraceMs: Int64 = lyricLineGraceMs,
+        translationBackfillGraceMs: Int64 = 1_200
     ) {
         self.amll = amll
+        self.ttmlHubs = ttmlHubs
         self.netEase = netEase
+        self.chinaPublicLrc = chinaPublicLrc
         self.lrclib = lrclib
         self.gdStudio = gdStudio
         self.sourceTimeoutMs = sourceTimeoutMs
         self.lineGraceMs = lineGraceMs
+        self.translationBackfillGraceMs = translationBackfillGraceMs
     }
 
     /// Call immediately whenever automatic metadata enrichment or manual cover pick fills a track's artist/album.
     public func invalidateNegativeCaches() async {
         await netEase.clearNegativeCache()
+        await chinaPublicLrc.clearNegativeCache()
         await lrclib.clearNegativeCache()
     }
 
@@ -156,30 +211,73 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         }
 
         let providerTrackId = netEaseTrackId(from: track)
+        let qqSongMid = (track.provider?.caseInsensitiveCompare("qq") == .orderedSame) ? track.providerTrackId : nil
         let amllIds = AmllIds.from(track: track)
+        let prefs = sourcePreferencesProvider()
 
-        let sources: [(name: String, lookup: LyricSourceLookup)] = [
-            ("amll", { [amll] k in await amll.get(k, ids: amllIds) }),
-            ("netease-lyrics", { [netEase] k in await netEase.lookup(k, providerTrackId: providerTrackId).result }),
-            ("lrclib", { [lrclib] k in await lrclib.get(k) }),
-            ("gdstudio-lyrics", { [gdStudio] k in await gdStudio.fetchLyrics(for: k, preferredProvider: track.provider, trackId: track.providerTrackId) })
-        ]
+        var sources: [(name: String, lookup: LyricSourceLookup)] = []
+        if prefs.amll {
+            sources.append(("amll", { [amll] k in await amll.get(k, ids: amllIds) }))
+            sources.append(("amll-static", { [ttmlHubs] k in await ttmlHubs.lookupAmllStatic(for: k) }))
+        }
+        if prefs.unisonTtmlHubs {
+            sources.append(("community-ttml", { [ttmlHubs] k in await ttmlHubs.lookupCommunityTtmlHubs(for: k) }))
+        }
+        if prefs.netEase {
+            sources.append(("netease-lyrics", { [netEase] k in await netEase.lookup(k, providerTrackId: providerTrackId).result }))
+        }
+        if prefs.qqPublicLrc {
+            sources.append(("qq-kugou-lrc", { [chinaPublicLrc] k in await chinaPublicLrc.get(k, qqSongMid: qqSongMid) }))
+        }
+        if prefs.lrclib {
+            sources.append(("lrclib", { [lrclib] k in await lrclib.get(k) }))
+        }
+
+        if sources.isEmpty {
+            return localFound ?? .unavailable(.notFound)
+        }
 
         return await lookupLyricsWithRetry(automatic: automatic, isCurrent: isCurrent) { [self] in
-            await self.raceSources(
+            let primaryResult = await self.raceSources(
                 sources: sources,
                 key: key,
                 localFallback: localFound,
                 onProvisionalLines: onProvisionalLines
             )
+            // Return immediately when primary sources produced synced lyrics (or definitive instrumental).
+            if case let .found(lines, _, _) = primaryResult, !lines.isEmpty {
+                return primaryResult
+            }
+            if case .unavailable(.instrumental) = primaryResult {
+                return primaryResult
+            }
+            // Demote gdstudio-lyrics strictly to fallback-only (and skip silently when cooled down after HTTP 429).
+            if !Task.isCancelled, isCurrent(), !(await self.gdStudio.isBackgroundThrottled()) {
+                let gdOutcome = await self.runBoundedSource(
+                    name: "gdstudio-lyrics",
+                    lookup: { [gdStudio = self.gdStudio] k in
+                        await gdStudio.fetchLyrics(for: k, preferredProvider: track.provider, trackId: track.providerTrackId)
+                    },
+                    key: key
+                )
+                if case let .found(lines, plainLines, credit) = gdOutcome, !lines.isEmpty || !plainLines.isEmpty {
+                    return .found(lines: lines, plainLines: plainLines, credit: credit)
+                }
+            }
+            return primaryResult
         }
     }
 
     public func searchCandidates(for track: CatalogTrack, key: OnlineLyricKey) async -> [OnlineLyricCandidate] {
         guard OnlineMaterialsPolicy.isEnabled() else { return [] }
-        async let netEaseList = netEase.searchCandidates(for: key)
-        async let lrclibList = lrclib.searchCandidates(for: key)
+        let prefs = sourcePreferencesProvider()
+        let qqSongMid = (track.provider?.caseInsensitiveCompare("qq") == .orderedSame) ? track.providerTrackId : nil
+
+        async let netEaseList: [OnlineLyricCandidate] = prefs.netEase ? await netEase.searchCandidates(for: key) : []
+        async let lrclibList: [OnlineLyricCandidate] = prefs.lrclib ? await lrclib.searchCandidates(for: key) : []
+        async let qqKugouList: [OnlineLyricCandidate] = prefs.qqPublicLrc ? await chinaPublicLrc.searchCandidates(for: key, qqSongMid: qqSongMid) : []
         async let amllSingle: OnlineLyricCandidate? = {
+            guard prefs.amll else { return nil }
             let res = await amll.get(key, ids: AmllIds.from(track: track))
             if case let .found(lines, plainLines, credit) = res, !lines.isEmpty || !plainLines.isEmpty {
                 return OnlineLyricCandidate(
@@ -196,10 +294,30 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
             }
             return nil
         }()
+        async let communitySingle: OnlineLyricCandidate? = {
+            guard prefs.unisonTtmlHubs else { return nil }
+            let res = await ttmlHubs.lookupCommunityTtmlHubs(for: key)
+            if case let .found(lines, plainLines, credit) = res, !lines.isEmpty || !plainLines.isEmpty {
+                return OnlineLyricCandidate(
+                    id: "community-ttml:\(key.title):\(key.artist ?? "")",
+                    title: key.title,
+                    artist: key.artist ?? track.artist,
+                    album: key.album ?? track.album,
+                    durationMs: track.durationMs,
+                    sourceName: credit?.sourceName ?? "社区 TTML 逐字歌词",
+                    lines: lines,
+                    plainLines: plainLines,
+                    credit: credit
+                )
+            }
+            return nil
+        }()
 
         var combined: [OnlineLyricCandidate] = []
         if let amllHit = await amllSingle { combined.append(amllHit) }
+        if let hubHit = await communitySingle { combined.append(hubHit) }
         combined.append(contentsOf: await netEaseList)
+        combined.append(contentsOf: await qqKugouList)
         combined.append(contentsOf: await lrclibList)
 
         return combined.sorted { lhs, rhs in
@@ -221,20 +339,25 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
         }
 
         var outcomes: [OnlineLyricResult?] = Array(repeating: nil, count: sources.count)
-        var wordWinner: OnlineLyricResult?
+        var wordWinner: (lines: [TimedLyric], plainLines: [String], credit: OnlineLyricCredit?)?
+        var bestTranslationTrack: [TimedLyric] = []
 
-        await withTaskGroup(of: (Int, OnlineLyricResult)?.self) { group in
+        let translatorIndices = Set(sources.enumerated().compactMap { idx, entry -> Int? in
+            (entry.name == "netease-lyrics" || entry.name == "qq-kugou-lrc") ? idx : nil
+        })
+
+        await withTaskGroup(of: (Int, OnlineLyricResult?).self) { group in
             for (index, entry) in sources.enumerated() {
                 group.addTask { [self] in
-                    guard let res = await self.runBoundedSource(name: entry.name, lookup: entry.lookup, key: key) else {
-                        return nil
-                    }
+                    let res = await self.runBoundedSource(name: entry.name, lookup: entry.lookup, key: key)
                     return (index, res)
                 }
             }
 
             // Provisional line preview timer (3.8s): never aborts word-timing search.
             var previewTask: Task<Void, Never>?
+            var backfillTimerAdded = false
+            var remainingTranslators = translatorIndices.count
             func schedulePreviewIfNeeded(_ candidate: OnlineLyricResult?) {
                 guard previewTask == nil,
                       let onProvisionalLines,
@@ -253,23 +376,70 @@ public final class LyricCoordinator: OnlineLyricsServiceProtocol, @unchecked Sen
 
             schedulePreviewIfNeeded(localFallback)
 
-            for await item in group {
-                guard let (idx, value) = item else { continue }
-                outcomes[idx] = value
-                if case let .found(lines, _, _) = value, lines.hasWordTiming {
-                    wordWinner = value
-                    previewTask?.cancel()
+            for await (idx, maybeValue) in group {
+                if idx == -1 {
+                    // Backfill grace window elapsed; stop waiting and return wordWinner immediately.
                     group.cancelAll()
                     break
                 }
-                if case .found = value {
-                    schedulePreviewIfNeeded(value)
+                if translatorIndices.contains(idx) {
+                    remainingTranslators = max(0, remainingTranslators - 1)
+                }
+                if let value = maybeValue {
+                    outcomes[idx] = value
+
+                    if case let .found(lines, _, _) = value {
+                        let extracted = extractTranslationLines(from: lines)
+                        if extracted.count > bestTranslationTrack.count {
+                            bestTranslationTrack = extracted
+                        }
+                    }
+
+                    if wordWinner == nil, case let .found(lines, plainLines, credit) = value, lines.hasWordTiming {
+                        wordWinner = (lines, plainLines, credit)
+                        previewTask?.cancel()
+                        if !needsChineseTranslationBackfill(lines)
+                            || !bestTranslationTrack.isEmpty
+                            || remainingTranslators == 0 {
+                            group.cancelAll()
+                            break
+                        }
+                        // Foreign word-synced winner lacks Chinese translations: emit immediately via onProvisionalLines
+                        // and allow a bounded <= 1.2s grace for already-in-flight NetEase/QQ tasks to supply translations!
+                        onProvisionalLines?(lines, plainLines, credit)
+                        if !backfillTimerAdded {
+                            backfillTimerAdded = true
+                            let graceNs = UInt64(max(50, translationBackfillGraceMs)) * 1_000_000
+                            group.addTask {
+                                do {
+                                    try await Task.sleep(nanoseconds: graceNs)
+                                    return (-1, .unavailable(.timeout))
+                                } catch {
+                                    return (-1, nil)
+                                }
+                            }
+                        }
+                    } else if wordWinner == nil, case .found = value {
+                        schedulePreviewIfNeeded(value)
+                    }
+                }
+
+                // If a word-synced winner is already secured and either translations arrived or all translator
+                // sources (NetEase + QQ/Kugou) have finished, exit immediately without waiting for other sources!
+                if wordWinner != nil && (!bestTranslationTrack.isEmpty || remainingTranslators == 0) {
+                    group.cancelAll()
+                    break
                 }
             }
             previewTask?.cancel()
         }
 
-        if let wordWinner { return wordWinner }
+        if let winner = wordWinner {
+            let finalLines = (!bestTranslationTrack.isEmpty && needsChineseTranslationBackfill(winner.lines))
+                ? attachChineseTranslations(to: winner.lines, from: bestTranslationTrack)
+                : winner.lines
+            return .found(lines: finalLines, plainLines: winner.plainLines, credit: winner.credit)
+        }
 
         var plainFallback: OnlineLyricResult?
         var uncertain: OnlineLyricResult?

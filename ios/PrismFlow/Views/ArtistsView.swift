@@ -4,7 +4,8 @@ import SwiftUI
 
 public struct ArtistsView: View {
     @Environment(\.prismColors) private var colors
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
     public let onOpenArtist: (String) -> Void
 
@@ -17,7 +18,7 @@ public struct ArtistsView: View {
     }
 
     public var body: some View {
-        artistGrid(groups: appState.artistGroups)
+        artistGrid(groups: uiState.artistGroups)
             .background(colors.background)
     }
 
@@ -26,7 +27,7 @@ public struct ArtistsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 PrismPageHeader(title: PrismL10n.tr("艺人", "Artists"), trailing: {
                     if !groups.isEmpty {
-                        if appState.isRefreshingPortraits {
+                        if uiState.isRefreshingPortraits {
                             ProgressView()
                                 .tint(colors.primary)
                                 .frame(width: 44, height: 44)
@@ -36,7 +37,7 @@ public struct ArtistsView: View {
                                 accessibilityLabel: PrismL10n.tr("刷新艺人头像", "Refresh artist portraits")
                             ) {
                                 let visibleNames = groups.map(\.name)
-                                Task { await appState.refreshVisibleArtistPortraits(visibleNames) }
+                                Task { await appActions?.refreshVisibleArtistPortraits(visibleNames) }
                             }
                         }
                     }
@@ -54,15 +55,17 @@ public struct ArtistsView: View {
                             ArtistPortraitCardView(
                                 group: group,
                                 portraitUri: group.portraitUri,
-                                revision: appState.portraitRevision,
-                                onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                                revision: uiState.portraitRevision,
+                                onlineAllowed: uiState.settings.onlineMaterialsEnabled,
                                 onOpen: { onOpenArtist(group.id) },
                                 onEditPortrait: {
-                                    appState.activeSheet = .pickArtistPortrait(artistName: group.name)
+                                    appActions?.activeSheet = .pickArtistPortrait(artistName: group.name)
                                 }
                             )
                             .onAppear {
-                                appState.ensureArtistPortrait(artistName: group.name)
+                                if group.portraitUri == nil {
+                                    appActions?.ensureArtistPortrait(artistName: group.name)
+                                }
                             }
                         }
                     }
@@ -93,43 +96,47 @@ private struct ArtistPortraitCardView: View {
 
     var body: some View {
         let resolvedPortraitUri = portraitUri ?? group.portraitUri
-        VStack(spacing: 7) {
-            ZStack {
-                PrismGeneratedCoverView(identity: "artist:\(group.id)", subdued: true)
-                Text(initialCharacter)
-                    .font(.system(size: 36, weight: .semibold))
-                    .foregroundStyle(Color(prismHex: 0xF6F5FF))
-
-                if let resolvedPortraitUri, !resolvedPortraitUri.isEmpty {
-                    ArtworkImageView(
-                        uri: resolvedPortraitUri,
-                        cornerRadius: 0,
-                        variantSeed: "artist:\(group.id)",
-                        revision: revision,
-                        targetPixelSize: 280,
-                        onlineAllowed: onlineAllowed,
-                        useGeneratedPlaceholder: true,
-                        subduedPlaceholder: true
-                    )
+        let hasPortrait = !(resolvedPortraitUri?.isEmpty ?? true)
+        Button(action: onOpen) {
+            VStack(spacing: 7) {
+                Group {
+                    if hasPortrait, let resolvedPortraitUri {
+                        ArtworkImageView(
+                            uri: resolvedPortraitUri,
+                            cornerRadius: 0,
+                            variantSeed: "artist:\(group.id)",
+                            revision: revision,
+                            targetPixelSize: 280,
+                            onlineAllowed: onlineAllowed,
+                            useGeneratedPlaceholder: true,
+                            subduedPlaceholder: true
+                        )
+                    } else {
+                        ZStack {
+                            PrismGeneratedCoverView(identity: "artist:\(group.id)", subdued: true)
+                            Text(initialCharacter)
+                                .font(.system(size: 36, weight: .semibold))
+                                .foregroundStyle(Color(prismHex: 0xF6F5FF))
+                        }
+                    }
                 }
+                .aspectRatio(1, contentMode: .fit)
+                .clipShape(Circle())
+
+                Text(group.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(colors.onSurface)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(2)
+
+                Text(PrismL10n.tr("\(group.tracks.count) 首歌曲", "\(group.tracks.count) tracks"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(colors.onSurfaceVariant)
+                    .lineLimit(1)
             }
-            .aspectRatio(1, contentMode: .fit)
-            .clipShape(Circle())
-            .contentShape(Circle())
-
-            Text(group.name)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(colors.onSurface)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-
-            Text(PrismL10n.tr("\(group.tracks.count) 首歌曲", "\(group.tracks.count) tracks"))
-                .font(.system(size: 12))
-                .foregroundStyle(colors.onSurfaceVariant)
-                .lineLimit(1)
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onOpen)
+        .buttonStyle(.plain)
         .contextMenu {
             Button(action: onOpen) {
                 Label(PrismL10n.tr("查看歌曲", "Open Artist"), systemImage: "music.note.list")

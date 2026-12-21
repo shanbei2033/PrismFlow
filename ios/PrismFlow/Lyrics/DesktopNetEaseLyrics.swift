@@ -151,14 +151,13 @@ func decodeNetEaseCandidates(root: [String: Any], key: OnlineLyricKey) throws ->
     guard let result = root["result"] as? [String: Any] else {
         throw NetEaseLyricError(.invalidResponse)
     }
+    // NetEase /api/cloudsearch/pc returns `{"code":200,"result":{}}` (no `songs`, no `songCount`) on 0-hit overseas/Radio queries.
     guard let rows = result["songs"] as? [[String: Any]] else {
-        if jsonInt(result["songCount"], default: -1) == 0 { return [] }
-        throw NetEaseLyricError(.invalidResponse)
+        return []
     }
-    if rows.count > 30 { throw NetEaseLyricError(.invalidResponse) }
 
     var decoded: [NetEaseSongCandidate] = []
-    for row in rows {
+    for row in rows.prefix(30) {
         let id = jsonStringOrNumber(row["id"])
         guard NetEaseLyricPatterns.validId.firstMatch(in: id, range: NSRange(id.startIndex..<id.endIndex, in: id)) != nil else {
             continue
@@ -180,8 +179,8 @@ func decodeNetEaseCandidates(root: [String: Any], key: OnlineLyricKey) throws ->
         decoded.append(NetEaseSongCandidate(id: id, title: title, artist: artist, album: album, seconds: seconds))
     }
 
-    if decoded.isEmpty && (!rows.isEmpty || jsonInt(result["songCount"]) > 0) {
-        throw NetEaseLyricError(.invalidResponse)
+    if decoded.isEmpty {
+        return []
     }
 
     var seenIds: Set<String> = []
@@ -223,37 +222,81 @@ func decodeNetEaseCandidates(root: [String: Any], key: OnlineLyricKey) throws ->
     }.prefix(3))
 }
 
+private func stripNetEaseJsonCreditLines(_ raw: String) -> String {
+    raw.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }
+        .joined(separator: "\n")
+}
+
+private func isNetEaseInstrumentalOnly(_ lines: [TimedLyric], plainLines: [String]) -> Bool {
+    let texts: [String] = !lines.isEmpty ? lines.map(\.text) : plainLines
+    let nonEmpty = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    guard !nonEmpty.isEmpty && nonEmpty.count <= 3 else { return false }
+    let joined = nonEmpty.joined(separator: " ")
+    return joined.contains("纯音乐") || joined.contains("请欣赏") || joined.lowercased().contains("pure music")
+}
+
+private func parseNetEaseTranslationLines(from root: [String: Any]) -> [TimedLyric] {
+    let ytlrc = stripNetEaseJsonCreditLines(jsonString((root["ytlrc"] as? [String: Any])?["lyric"]))
+    let tlyric = stripNetEaseJsonCreditLines(jsonString((root["tlyric"] as? [String: Any])?["lyric"]))
+    let raw = !ytlrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? ytlrc : tlyric
+    guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+    return parseLrc(raw).filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+}
+
 public func parseNetEaseLyricsPayload(root: [String: Any], durationSeconds: Double?) throws -> DesktopNetEaseHit {
-    let limit = Int64((durationSeconds ?? 3600.0) * 1000.0) + 2_000
-    let yrc = jsonString((root["yrc"] as? [String: Any])?["lyric"])
-    let words = parsePlainYrc(yrc, maxMs: limit)
+    let limit = Int64((durationSeconds ?? 3600.0) * 1000.0) + 15_000
+    let transLines = parseNetEaseTranslationLines(from: root)
+
+    let rawYrc = jsonString((root["yrc"] as? [String: Any])?["lyric"])
+    let cleanYrc = stripNetEaseJsonCreditLines(rawYrc)
+    var words = parsePlainYrc(cleanYrc, maxMs: limit)
+    if words.isEmpty && !cleanYrc.isEmpty && durationSeconds != nil {
+        words = parsePlainYrc(cleanYrc, maxMs: 3_600_000)
+    }
     if !words.isEmpty {
-        return DesktopNetEaseHit(result: .found(lines: words), wordSynced: true)
+        if isNetEaseInstrumentalOnly(words, plainLines: []) {
+            return DesktopNetEaseHit(result: .unavailable(.instrumental))
+        }
+        let merged = transLines.isEmpty ? words : attachChineseTranslations(to: words, from: transLines)
+        return DesktopNetEaseHit(result: .found(lines: merged), wordSynced: true)
     }
 
-    let lrc = jsonString((root["lrc"] as? [String: Any])?["lyric"])
-    if lrc.count > 96 * 1024 { throw NetEaseLyricError(.invalidResponse) }
-    if !lrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        let clean = lrc.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("{") }
-            .joined(separator: "\n")
+    let rawLrc = jsonString((root["lrc"] as? [String: Any])?["lyric"])
+    if rawLrc.count > 96 * 1024 { throw NetEaseLyricError(.invalidResponse) }
+    if !rawLrc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let clean = stripNetEaseJsonCreditLines(rawLrc)
+        if clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return DesktopNetEaseHit(result: .unavailable(.notFound))
+        }
         let parsed = parseLocalLyricText(clean)
-        let timed = Array(parsed.lines.filter { $0.startMs <= limit }.prefix(2_000))
+        var timed = Array(parsed.lines.filter { $0.startMs <= limit }.prefix(2_000))
+        if timed.isEmpty && !parsed.lines.isEmpty {
+            timed = Array(parsed.lines.prefix(2_000))
+        }
         if !timed.isEmpty {
+            if isNetEaseInstrumentalOnly(timed, plainLines: []) {
+                return DesktopNetEaseHit(result: .unavailable(.instrumental))
+            }
+            let merged = transLines.isEmpty ? timed : attachChineseTranslations(to: timed, from: transLines)
             return DesktopNetEaseHit(
-                result: .found(lines: timed),
-                wordSynced: timed.hasWordTiming
+                result: .found(lines: merged),
+                wordSynced: merged.hasWordTiming
             )
         }
         if !parsed.plainLines.isEmpty {
+            if isNetEaseInstrumentalOnly([], plainLines: parsed.plainLines) {
+                return DesktopNetEaseHit(result: .unavailable(.instrumental))
+            }
             return DesktopNetEaseHit(result: .found(lines: [], plainLines: Array(parsed.plainLines.prefix(2_000))))
         }
-        throw NetEaseLyricError(.invalidResponse)
+        return DesktopNetEaseHit(result: .unavailable(.notFound))
     }
 
     if jsonBool(root["nolyric"]) { return DesktopNetEaseHit(result: .unavailable(.instrumental)) }
     if jsonBool(root["uncollected"]) { return DesktopNetEaseHit(result: .unavailable(.notFound)) }
-    throw NetEaseLyricError(.invalidResponse)
+    // Valid code=200 payload with empty lrc/yrc is simply "no lyrics available", never a parse error!
+    return DesktopNetEaseHit(result: .unavailable(.notFound))
 }
 
 private struct NetEaseLyricError: Error {
@@ -437,8 +480,22 @@ public actor DesktopNetEaseLyrics {
     }
 
     private func fetch(id: String, durationSeconds: Double?, timeout: NetworkTimeoutBudget = .lyrics) async throws -> DesktopNetEaseHit {
-        let root = try await readJSON(path: "/api/song/lyric/v1?id=\(id)&cp=false&tv=-1&lv=-1&rv=-1&kv=-1&yv=-1&ytv=-1&yrv=-1", timeout: timeout)
-        return try parseNetEaseLyricsPayload(root: root, durationSeconds: durationSeconds)
+        let v1Root = try await readJSON(path: "/api/song/lyric/v1?id=\(id)&cp=false&tv=-1&lv=-1&rv=-1&kv=-1&yv=-1&ytv=-1&yrv=-1", timeout: timeout)
+        let v1Hit = try parseNetEaseLyricsPayload(root: v1Root, durationSeconds: durationSeconds)
+        if case .found = v1Hit.result {
+            return v1Hit
+        }
+        if case .unavailable(.instrumental) = v1Hit.result {
+            return v1Hit
+        }
+        // Fallback to classic /api/song/lyric?os=pc endpoint when /v1 returns empty.
+        if !Task.isCancelled,
+           let legacyRoot = try? await readJSON(path: "/api/song/lyric?os=pc&id=\(id)&lv=-1&kv=-1&tv=-1&yv=-1&rv=-1", timeout: NetworkTimeoutBudget(connectMillis: 1_200, readMillis: 1_800, totalMillis: 2_500)),
+           let legacyHit = try? parseNetEaseLyricsPayload(root: legacyRoot, durationSeconds: durationSeconds),
+           case .found = legacyHit.result {
+            return legacyHit
+        }
+        return v1Hit
     }
 
     private func readJSON(path: String, timeout: NetworkTimeoutBudget = .lyrics) async throws -> [String: Any] {

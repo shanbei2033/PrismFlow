@@ -4,7 +4,8 @@ import SwiftUI
 
 public struct HomeRadioCardView: View {
     @Environment(\.prismColors) private var colors
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
     public let onOpen: () -> Void
 
@@ -13,7 +14,7 @@ public struct HomeRadioCardView: View {
     }
 
     public var body: some View {
-        let radio = appState.radioState
+        let radio = uiState.radioState
         let description: String = {
             if radio.showSchedule, let t = radio.title, !t.isEmpty { return t }
             switch radio.phase {
@@ -34,7 +35,7 @@ public struct HomeRadioCardView: View {
                             cornerRadius: 11,
                             variantSeed: "hits-radio",
                             targetPixelSize: 160,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled
+                            onlineAllowed: uiState.settings.onlineMaterialsEnabled
                         )
                         .frame(width: 48, height: 48)
                     } else {
@@ -67,14 +68,14 @@ public struct HomeRadioCardView: View {
                 PrismGlassIconButton(
                     systemName: "xmark",
                     accessibilityLabel: PrismL10n.tr("退出电台", "Leave station"),
-                    action: { appState.stopRadio() }
+                    action: { appActions?.stopRadio() }
                 )
             } else if radio.canStart {
                 PrismGlassIconButton(
                     systemName: "play.fill",
                     accessibilityLabel: PrismL10n.tr("收听直播", "Listen live"),
                     tint: colors.primary,
-                    action: { appState.startRadio() }
+                    action: { appActions?.startRadio() }
                 )
             } else {
                 PrismGlassIconButton(

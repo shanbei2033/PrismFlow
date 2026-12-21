@@ -32,10 +32,17 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         }
     }
 
+    private final class CoalescedWriteBox: @unchecked Sendable {
+        let lock = NSLock()
+        var pending: [String: PersistedState] = [:]
+    }
+
+    private static let writeQueue = DispatchQueue(label: "io.prismflow.collections.write", qos: .utility)
+    private static let coalescedWrites = CoalescedWriteBox()
+
     private let storageDirectory: URL
     private let fileURL: URL
     private let lock = NSLock()
-    private let writeQueue = DispatchQueue(label: "io.prismflow.collections.write", qos: .utility)
     private var state: PersistedState
 
     public var favoriteIds: Set<String> {
@@ -406,8 +413,7 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         if state.recents.count > Self.maxRecentTracks {
             state.recents = Array(state.recents.prefix(Self.maxRecentTracks))
         }
-        // Enqueue onto serial writeQueue BEFORE unlocking so FIFO order vs saveLocked() is strictly preserved.
-        writeSnapshotAsync(state)
+        saveLocked()
         lock.unlock()
     }
 
@@ -529,24 +535,35 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
     }
 
     private static func loadFromDisk(url: URL) -> PersistedState? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        let data: Data? = Self.writeQueue.sync {
+            Self.flushPendingWrite(for: url)
+            return try? Data(contentsOf: url)
+        }
+        guard let data else { return nil }
         return try? JSONDecoder().decode(PersistedState.self, from: data)
+    }
+
+    private static func flushPendingWrite(for targetURL: URL) {
+        let key = SandboxPathRebaser.canonicalFilePath(for: targetURL)
+        coalescedWrites.lock.lock()
+        let snapshot = coalescedWrites.pending.removeValue(forKey: key)
+        coalescedWrites.lock.unlock()
+        guard let snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: targetURL, options: .atomic)
     }
 
     private func saveLocked() {
         let snapshot = state
         let targetURL = fileURL
-        writeQueue.sync {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? data.write(to: targetURL, options: .atomic)
-        }
-    }
-
-    private func writeSnapshotAsync(_ snapshot: PersistedState) {
-        let targetURL = fileURL
-        writeQueue.async {
-            guard let data = try? JSONEncoder().encode(snapshot) else { return }
-            try? data.write(to: targetURL, options: .atomic)
+        let key = SandboxPathRebaser.canonicalFilePath(for: targetURL)
+        Self.coalescedWrites.lock.lock()
+        let needsSchedule = (Self.coalescedWrites.pending[key] == nil)
+        Self.coalescedWrites.pending[key] = snapshot
+        Self.coalescedWrites.lock.unlock()
+        if needsSchedule {
+            Self.writeQueue.async {
+                Self.flushPendingWrite(for: targetURL)
+            }
         }
     }
 }

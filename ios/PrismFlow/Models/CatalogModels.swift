@@ -69,8 +69,8 @@ public enum SandboxPathRebaser {
             }
         }
 
-        // 2. Direct subfolder markers for custom/test storage directories (`Covers/`, `ImportedAudio/`, `ArtworkCache/`)
-        for folder in ["Covers/", "ImportedAudio/", "ArtworkCache/"] {
+        // 2. Direct subfolder markers for custom/test storage directories (`Covers/`, `ImportedAudio/`, `ArtworkCache/`, `RemoteCovers/`)
+        for folder in ["Covers/", "ImportedAudio/", "ArtworkCache/", "RemoteCovers/"] {
             if let range = path.range(of: "/" + folder) {
                 let relative = String(path[range.lowerBound...].dropFirst())
                 if !relative.isEmpty {

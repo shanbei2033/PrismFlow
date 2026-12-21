@@ -12,6 +12,8 @@ public struct PrismFlowApp: App {
     public var body: some Scene {
         WindowGroup {
             PrismThemeHostView()
+                .environment(appState.uiState)
+                .environment(\.prismApp, appState)
                 .environmentObject(appState)
                 .environmentObject(appState.progressState)
                 .environmentObject(appState.radioProgressState)
@@ -117,11 +119,15 @@ private enum PrismHomeRoute: Hashable {
     case settings
     case onlineSources
     case equalizer
+    case lyricsSettings
 
     static func == (lhs: PrismHomeRoute, rhs: PrismHomeRoute) -> Bool {
         switch (lhs, rhs) {
         case (.section(let a), .section(let b)): return a.id == b.id
-        case (.search, .search), (.radio, .radio), (.settings, .settings), (.onlineSources, .onlineSources), (.equalizer, .equalizer): return true
+        case (.search, .search), (.radio, .radio), (.settings, .settings),
+             (.onlineSources, .onlineSources), (.equalizer, .equalizer),
+             (.lyricsSettings, .lyricsSettings):
+            return true
         default: return false
         }
     }
@@ -136,6 +142,7 @@ private enum PrismHomeRoute: Hashable {
         case .settings: hasher.combine(3)
         case .onlineSources: hasher.combine(4)
         case .equalizer: hasher.combine(5)
+        case .lyricsSettings: hasher.combine(6)
         }
     }
 }
@@ -144,6 +151,7 @@ private enum PrismLibraryRoute: Hashable {
     case settings
     case onlineSources
     case equalizer
+    case lyricsSettings
 }
 
 private enum PrismPlaylistRoute: Hashable {
@@ -159,6 +167,7 @@ private enum PrismMoreRoute: Hashable {
     case settings
     case onlineSources
     case equalizer
+    case lyricsSettings
 }
 
 private enum FullPlayFlightPhase: Equatable {
@@ -173,15 +182,20 @@ private enum FullPlayFlightPhase: Equatable {
 private struct PrismThemeHostView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
 
     /// Captures the true system color scheme when FullPlay is NOT overriding `.preferredColorScheme(.dark)`
     /// so the 5 background tabs & Dock stay in Light Mode even while pulling down FullPlay!
     @State private var baseSystemScheme: ColorScheme = .dark
     @State private var didCaptureBaseScheme = false
 
+    /// Option A (120Hz Zero-Hitch Status Bar): flips `.preferredColorScheme(.dark)` ONLY when
+    /// `effectiveAppScheme == .light` AND FullPlay has finished settling `.open` (never mid-flight,
+    /// and ZERO traitCollectionDidChange cascade ever in Dark Mode!).
+    @State private var fullPlaySettledOpen = false
+
     private var preferredScheme: ColorScheme? {
-        switch appState.settings.themeMode {
+        switch uiState.settings.themeMode {
         case .system: return nil
         case .dark: return .dark
         case .light: return .light
@@ -194,32 +208,36 @@ private struct PrismThemeHostView: View {
     }
 
     private var animateThemeSwitch: Bool {
-        !reduceMotion && !appState.settings.reduceAnimations
+        !reduceMotion && !uiState.settings.reduceAnimations
     }
 
     var body: some View {
         let palette = PrismPaletteColors.forScheme(effectiveAppScheme)
-        PrismRootShellView()
+        let statusBarScheme: ColorScheme? = (effectiveAppScheme == .light && fullPlaySettledOpen)
+            ? .dark
+            : preferredScheme
+
+        PrismRootShellView(fullPlaySettledOpen: $fullPlaySettledOpen)
             .environment(\.colorScheme, effectiveAppScheme)
-            .preferredColorScheme(appState.isFullPlayPresented ? .dark : preferredScheme)
+            .preferredColorScheme(statusBarScheme)
             .tint(palette.primary)
             .environment(\.prismColors, palette)
-            .environment(\.prismLiquidGlassEnabled, appState.settings.liquidGlassEnabled)
-            .environment(\.prismAnimationsEnabled, !appState.settings.reduceAnimations)
+            .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
+            .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
             .onAppear {
-                if !appState.isFullPlayPresented {
+                if !fullPlaySettledOpen {
                     baseSystemScheme = systemColorScheme
                     didCaptureBaseScheme = true
                 }
             }
             .onChange(of: systemColorScheme) { _, newScheme in
-                if !appState.isFullPlayPresented {
+                if !fullPlaySettledOpen {
                     baseSystemScheme = newScheme
                     didCaptureBaseScheme = true
                 }
             }
             .onChange(of: effectiveAppScheme) { oldScheme, newScheme in
-                guard oldScheme != newScheme, animateThemeSwitch, !appState.isFullPlayPresented else { return }
+                guard oldScheme != newScheme, animateThemeSwitch, !fullPlaySettledOpen else { return }
                 #if canImport(UIKit)
                 let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
                 let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
@@ -241,34 +259,43 @@ public struct PrismRootShellView: View {
     @Environment(\.prismColors) private var colors
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
-    // Independent NavigationStack paths for all 5 permanently-mounted tabs
+    @Binding private var fullPlaySettledOpen: Bool
+
+    // Independent NavigationStack paths for all 5 tabs (lazy-mounted on first visit, then kept alive!)
+    @State private var mountedTabs: Set<Int> = [0]
     @State private var homePath: [PrismHomeRoute] = []
     @State private var artistsPath: [String] = []
     @State private var libraryPath: [PrismLibraryRoute] = []
     @State private var playlistsPath: [PrismPlaylistRoute] = []
     @State private var morePath: [PrismMoreRoute] = []
 
-    // Deterministic measured-frame Dock Cover <-> FullPlay Cover zoom flight state
+    // Deterministic pure-GPU Hero Cover Flight state (fixed target layout size + GPU .scaleEffect/.position)
     @State private var dockCoverFrame: CGRect = .zero
     @State private var fullPlayCoverFrame: CGRect = .zero
     @State private var flightPhase: FullPlayFlightPhase = .closed
-    @State private var heroCoverRect: CGRect = .zero
-    @State private var heroCornerRadius: CGFloat = 10
+    @State private var heroTargetSize: CGFloat = 320
+    @State private var heroScale: CGFloat = 1.0
+    @State private var heroCenter: CGPoint = .zero
+    @State private var heroClipRadius: CGFloat = 18
+    @State private var heroShadowOpacity: Double = 0.34
     @State private var fullPlayChromeOpacity: Double = 0
     @State private var fullPlayControlsOpacity: Double = 0
     @State private var hasStartedHeroFlight: Bool = false
     @State private var flightToken: Int = 0
 
-    public init() {}
+    public init(fullPlaySettledOpen: Binding<Bool> = .constant(false)) {
+        self._fullPlaySettledOpen = fullPlaySettledOpen
+    }
 
     private var animate: Bool {
         animationsEnabled && !reduceMotion
     }
 
     private var activeTab: PrismPage {
-        switch appState.selectedPage {
+        switch uiState.selectedPage {
         case .home, .search: return .home
         case .artists: return .artists
         case .library: return .library
@@ -288,40 +315,66 @@ public struct PrismRootShellView: View {
     }
 
     private var isFullPlayMounted: Bool {
-        flightPhase != .closed && appState.playbackState.currentTrack != nil
+        flightPhase != .closed && uiState.playbackState.currentTrack != nil
     }
 
     private var isHeroCoverFlying: Bool {
-        (flightPhase == .opening || flightPhase == .closing) && heroCoverRect.width > 1 && heroCoverRect.height > 1
+        (flightPhase == .opening || flightPhase == .closing) && heroTargetSize > 10 && heroCenter.x > 0 && heroCenter.y > 0
+    }
+
+    private var activeSheetBinding: Binding<PrismActiveSheet?> {
+        Binding(
+            get: { uiState.activeSheet },
+            set: { appActions?.activeSheet = $0 }
+        )
+    }
+
+    private func resolvedDockArtworkURI(for track: PlaybackTrack?) -> String? {
+        guard let track else { return nil }
+        if let fallback = uiState.resolvedOnlineCovers[track.id], !fallback.isEmpty {
+            return fallback
+        }
+        return track.artworkUri
     }
 
     public var body: some View {
         GeometryReader { rootProxy in
+            let currentTrack = uiState.playbackState.currentTrack
+            let resolvedDockArt = resolvedDockArtworkURI(for: currentTrack)
+
             ZStack(alignment: .bottom) {
                 colors.background.ignoresSafeArea()
 
-                // ALL 5 top-level tabs stay PERMANENTLY MOUNTED (ZERO .id() view destruction,
-                // ZERO Home cover reload on tab switch, 100% preserved scroll position!).
+                // Tab 0 (Home) mounts immediately; Tabs 1-4 mount lazily on first visit and stay alive
+                // afterward so scroll positions & NavigationStacks are 100% preserved with minimal cold-start cost!
                 ZStack {
                     homeTabStack
                         .tabVisibility(isSelected: activeTabIndex == 0, index: 0, activeIndex: activeTabIndex, animate: animate)
 
-                    artistsTabStack
-                        .tabVisibility(isSelected: activeTabIndex == 1, index: 1, activeIndex: activeTabIndex, animate: animate)
+                    if mountedTabs.contains(1) {
+                        artistsTabStack
+                            .tabVisibility(isSelected: activeTabIndex == 1, index: 1, activeIndex: activeTabIndex, animate: animate)
+                    }
 
-                    libraryTabStack
-                        .tabVisibility(isSelected: activeTabIndex == 2, index: 2, activeIndex: activeTabIndex, animate: animate)
+                    if mountedTabs.contains(2) {
+                        libraryTabStack
+                            .tabVisibility(isSelected: activeTabIndex == 2, index: 2, activeIndex: activeTabIndex, animate: animate)
+                    }
 
-                    playlistsTabStack
-                        .tabVisibility(isSelected: activeTabIndex == 3, index: 3, activeIndex: activeTabIndex, animate: animate)
+                    if mountedTabs.contains(3) {
+                        playlistsTabStack
+                            .tabVisibility(isSelected: activeTabIndex == 3, index: 3, activeIndex: activeTabIndex, animate: animate)
+                    }
 
-                    moreTabStack
-                        .tabVisibility(isSelected: activeTabIndex == 4, index: 4, activeIndex: activeTabIndex, animate: animate)
+                    if mountedTabs.contains(4) {
+                        moreTabStack
+                            .tabVisibility(isSelected: activeTabIndex == 4, index: 4, activeIndex: activeTabIndex, animate: animate)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                // Always-mounted status-bar safe-area protection gradient (never unmounted so the 5
-                // background ScrollViews never shift by 2pt on FullPlay open/close; holds opaque coverage
-                // through the full status bar height and fades cleanly over 10pt below!).
+                // Always-mounted status-bar safe-area protection gradient (never unmounted so background
+                // ScrollViews never shift by 2pt on FullPlay open/close; holds opaque coverage through
+                // the full status bar height and fades cleanly over 10pt below!).
                 .safeAreaInset(edge: .top, spacing: 0) {
                     Color.clear
                         .frame(height: 2)
@@ -343,36 +396,34 @@ public struct PrismRootShellView: View {
                 }
 
                 // Floating Functional Layer: Liquid Glass Dock + Draggable Sliding 5-Tab Bar
-                // Sits closely above the Home Indicator (~17pt on Face ID iPhones, 10pt on non-Face ID)
-                // with a subtle bottom fade so scrolled content never pokes awkwardly beneath the Tab Bar!
+                // Wrapped in PrismGlassContainer(spacing: 0) so iOS 26 shares ONE GPU backdrop pass
+                // across both floating bars with ZERO metaball merging across the 8pt gap!
                 let chromeBottomPadding: CGFloat = rootProxy.safeAreaInsets.bottom >= 20
                     ? PrismMetrics.chromeBottomMarginFaceID
                     : PrismMetrics.chromeBottomMarginCompact
 
-                // Vertically-greedy wrapper with `.ignoresSafeArea(.container, edges: .bottom)` so the
-                // container genuinely expands into the 34pt bottom safe area (anchoring the Tab Bar at
-                // 17pt from physical screen bottom — 4pt above the Home Indicator — while Spacer passes
-                // all upper touches cleanly through to the 5 tabs!).
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
 
-                    VStack(spacing: PrismMetrics.chromeGap) {
-                        LiquidGlassDock(
-                            track: appState.playbackState.currentTrack,
-                            resolvedArtworkUri: appState.resolvedArtworkURI(for: appState.playbackState.currentTrack),
-                            isPlaying: appState.playbackState.isPlaying,
-                            isLiveRadio: appState.radioState.active,
-                            canSkipNext: appState.playbackState.canSkipNext,
-                            artworkRevision: appState.artworkRevision,
-                            onlineAllowed: appState.settings.onlineMaterialsEnabled,
-                            hideArtwork: flightPhase != .closed,
-                            onOpenFullPlay: { openFullPlay(in: rootProxy) },
-                            onTogglePlay: { appState.togglePlayPause() },
-                            onNext: { appState.nextTrack() }
-                        )
+                    PrismGlassContainer(spacing: 0) {
+                        VStack(spacing: PrismMetrics.chromeGap) {
+                            LiquidGlassDock(
+                                track: currentTrack,
+                                resolvedArtworkUri: resolvedDockArt,
+                                isPlaying: uiState.playbackState.isPlaying,
+                                isLiveRadio: uiState.radioState.active,
+                                canSkipNext: !uiState.radioState.active && uiState.playbackState.canSkipNext,
+                                artworkRevision: uiState.artworkRevision,
+                                onlineAllowed: uiState.settings.onlineMaterialsEnabled,
+                                hideArtwork: flightPhase != .closed,
+                                onOpenFullPlay: { openFullPlay(in: rootProxy) },
+                                onTogglePlay: { appActions?.togglePlayPause() },
+                                onNext: { appActions?.nextTrack() }
+                            )
 
-                        PrismFloatingTabBar(selectedPage: activeTab) { page in
-                            selectTopTab(page)
+                            PrismFloatingTabBar(selectedPage: activeTab) { page in
+                                selectTopTab(page)
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -395,52 +446,61 @@ public struct PrismRootShellView: View {
                 }
                 .ignoresSafeArea(.container, edges: .bottom)
 
-                // Full Play Overlay: shares exact PrismRootSpace safe-area origin (only backdrop ignores safe area)
-                // Defers TabView/Queue/Lyrics mounting during `.opening` zoom flight for zero-lag 120Hz entry!
+                // Full Play Overlay: FullPlayPullContainer applies .clipShape -> .offset -> .ignoresSafeArea()
+                // so the fluid backdrop bleeds cleanly edge-to-edge at rest while 120Hz pull-down drags incur
+                // ZERO FullPlayView.body re-evaluations and ZERO safe-area inset jumps!
                 if isFullPlayMounted {
-                    FullPlayView(
+                    FullPlayPullContainer(
                         hideArtwork: isHeroCoverFlying,
                         chromeOpacity: fullPlayChromeOpacity,
                         controlsOpacity: fullPlayControlsOpacity,
-                        deferSecondaryPages: flightPhase == .opening
+                        hasSettledOpen: flightPhase == .open,
+                        externalSafeAreaInsets: rootProxy.safeAreaInsets
                     ) { pullOffsetY, activePage in
                         dismissFullPlay(pullOffsetY: pullOffsetY, activePage: activePage, in: rootProxy)
                     }
                     .zIndex(10)
                 }
 
-                // Deterministic Root-Level Floating Hero Cover Flight (Dock 44x44 <-> FullPlay ~340x340)
-                if isHeroCoverFlying, let track = appState.playbackState.currentTrack {
-                    Group {
-                        if appState.fullPlayArtworkTrackId == track.id, let fullImage = appState.fullPlayArtworkImage {
-                            Color.clear
-                                .overlay {
-                                    Image(uiImage: fullImage)
-                                        .resizable()
-                                        .interpolation(.high)
-                                        .scaledToFill()
-                                }
-                                .clipped()
-                        } else {
-                            ArtworkImageView(
-                                uri: appState.resolvedArtworkURI(for: track),
-                                cornerRadius: heroCornerRadius,
-                                variantSeed: track.id,
-                                revision: appState.artworkRevision,
-                                targetPixelSize: 512,
-                                onlineAllowed: appState.settings.onlineMaterialsEnabled
+                // Pure-GPU Hero Cover Flight (fixed square target size + .scaleEffect + .position + analytic shadow)
+                if isHeroCoverFlying, let track = currentTrack {
+                    let heroShape = RoundedRectangle(cornerRadius: heroClipRadius, style: .continuous)
+                    ZStack {
+                        heroShape
+                            .fill(Color(white: 0.08))
+                            .shadow(
+                                color: Color.black.opacity(heroShadowOpacity),
+                                radius: 14,
+                                x: 0,
+                                y: 7
                             )
+
+                        Group {
+                            if uiState.fullPlayArtworkTrackId == track.id, let fullImage = uiState.fullPlayArtworkImage {
+                                Color.clear
+                                    .overlay {
+                                        Image(uiImage: fullImage)
+                                            .resizable()
+                                            .interpolation(.high)
+                                            .scaledToFill()
+                                    }
+                                    .clipped()
+                            } else {
+                                ArtworkImageView(
+                                    uri: resolvedDockArt,
+                                    cornerRadius: 0,
+                                    variantSeed: track.id,
+                                    revision: uiState.artworkRevision,
+                                    targetPixelSize: 512,
+                                    onlineAllowed: uiState.settings.onlineMaterialsEnabled
+                                )
+                            }
                         }
+                        .clipShape(heroShape)
                     }
-                    .frame(width: heroCoverRect.width, height: heroCoverRect.height)
-                    .clipShape(RoundedRectangle(cornerRadius: heroCornerRadius, style: .continuous))
-                    .shadow(
-                        color: Color.black.opacity(heroCornerRadius > 14 ? 0.40 : 0.24),
-                        radius: heroCornerRadius > 14 ? 26 : 8,
-                        x: 0,
-                        y: heroCornerRadius > 14 ? 14 : 4
-                    )
-                    .position(x: heroCoverRect.midX, y: heroCoverRect.midY)
+                    .frame(width: heroTargetSize, height: heroTargetSize)
+                    .scaleEffect(heroScale)
+                    .position(x: heroCenter.x, y: heroCenter.y)
                     .allowsHitTesting(false)
                     .zIndex(15)
                 }
@@ -460,7 +520,9 @@ public struct PrismRootShellView: View {
                 }
             }
             .onPreferenceChange(PrismFullPlayCoverFrameKey.self) { globalFrame in
-                guard globalFrame.width > 80 && globalFrame.height > 80 else { return }
+                // Silent, non-animating resting frame measurement ONLY while .open so dismissFullPlay
+                // always starts from the exact measured cover frame (even after rotation/compact layout).
+                guard flightPhase == .open, globalFrame.width > 80 && globalFrame.height > 80 else { return }
                 let rootOrigin = rootProxy.frame(in: .global).origin
                 let localFrame = globalFrame.offsetBy(dx: -rootOrigin.x, dy: -rootOrigin.y)
                 let changed = abs(localFrame.origin.x - fullPlayCoverFrame.origin.x) > 0.5
@@ -470,31 +532,9 @@ public struct PrismRootShellView: View {
                 if changed {
                     fullPlayCoverFrame = localFrame
                 }
-                if flightPhase == .opening && !hasStartedHeroFlight {
-                    // Defer by 1 main-queue tick so Frame 0 (heroCoverRect = dockCoverFrame) commits
-                    // before the spring launches to the exact measured resting frame (0.00pt error)!
-                    let token = flightToken
-                    DispatchQueue.main.async {
-                        launchOpenHeroSpring(to: localFrame, token: token)
-                    }
-                } else if flightPhase == .opening && hasStartedHeroFlight {
-                    let differs = abs(localFrame.origin.x - heroCoverRect.origin.x) > 1.0
-                        || abs(localFrame.origin.y - heroCoverRect.origin.y) > 1.0
-                        || abs(localFrame.width - heroCoverRect.width) > 1.0
-                        || abs(localFrame.height - heroCoverRect.height) > 1.0
-                    if differs {
-                        if animate {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.88)) {
-                                heroCoverRect = localFrame
-                            }
-                        } else {
-                            heroCoverRect = localFrame
-                        }
-                    }
-                }
             }
             .overlay(alignment: .top) {
-                if let notice = appState.notice, !notice.isEmpty {
+                if let notice = uiState.notice, !notice.isEmpty {
                     HStack(spacing: 10) {
                         Text(notice)
                             .font(.system(size: 13, weight: .medium))
@@ -502,7 +542,7 @@ public struct PrismRootShellView: View {
                             .lineLimit(2)
                         Spacer(minLength: 4)
                         Button {
-                            appState.dismissNotice()
+                            appActions?.dismissNotice()
                         } label: {
                             Image(systemName: "xmark")
                                 .font(.system(size: 12, weight: .bold))
@@ -522,27 +562,45 @@ public struct PrismRootShellView: View {
                     .zIndex(20)
                 }
             }
-            .animation(animate ? .easeInOut(duration: 0.22) : nil, value: appState.notice)
+            .animation(animate ? .easeInOut(duration: 0.22) : nil, value: uiState.notice)
         }
-        .sheet(item: $appState.activeSheet) { sheet in
-            let sheetColors: PrismPaletteColors = appState.isFullPlayPresented ? .dark : colors
+        .onAppear {
+            mountedTabs.insert(activeTabIndex)
+        }
+        .onChange(of: activeTabIndex) { _, nextIdx in
+            mountedTabs.insert(nextIdx)
+        }
+        .sheet(item: activeSheetBinding) { sheet in
+            let sheetColors: PrismPaletteColors = isFullPlayMounted ? .dark : colors
             let sheetScheme: ColorScheme = sheetColors.isDark ? .dark : .light
-            PrismSheetRouterView(sheet: sheet)
-                .environmentObject(appState)
-                .environmentObject(appState.progressState)
-                .environment(\.prismColors, sheetColors)
-                .environment(\.colorScheme, sheetScheme)
-                .environment(\.prismLiquidGlassEnabled, appState.settings.liquidGlassEnabled)
-                .environment(\.prismAnimationsEnabled, !appState.settings.reduceAnimations)
+            if let app = appActions {
+                PrismSheetRouterView(sheet: sheet)
+                    .environment(uiState)
+                    .environment(\.prismApp, app)
+                    .environmentObject(app)
+                    .environmentObject(app.progressState)
+                    .environment(\.prismColors, sheetColors)
+                    .environment(\.colorScheme, sheetScheme)
+                    .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
+                    .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
+            } else {
+                PrismSheetRouterView(sheet: sheet)
+                    .environment(uiState)
+                    .environment(\.prismColors, sheetColors)
+                    .environment(\.colorScheme, sheetScheme)
+                    .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
+                    .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
+            }
         }
-        .onChange(of: appState.playbackState.currentTrack == nil) { _, isNil in
+        .onChange(of: uiState.currentTrackId == nil) { _, isNil in
             if isNil && flightPhase != .closed {
                 flightToken &+= 1
                 hasStartedHeroFlight = false
                 flightPhase = .closed
+                fullPlaySettledOpen = false
                 fullPlayChromeOpacity = 0
                 fullPlayControlsOpacity = 0
-                appState.isFullPlayPresented = false
+                appActions?.isFullPlayPresented = false
             }
         }
     }
@@ -580,7 +638,8 @@ public struct PrismRootShellView: View {
                     SettingsView(
                         onBack: { if !homePath.isEmpty { homePath.removeLast() } },
                         onOpenOnlineSources: { homePath.append(.onlineSources) },
-                        onOpenEqualizer: { homePath.append(.equalizer) }
+                        onOpenEqualizer: { homePath.append(.equalizer) },
+                        onOpenLyricsSettings: { homePath.append(.lyricsSettings) }
                     )
                     .prismPushedScreen()
                 case .onlineSources:
@@ -590,6 +649,9 @@ public struct PrismRootShellView: View {
                     .prismPushedScreen()
                 case .equalizer:
                     EqualizerView(onBack: { if !homePath.isEmpty { homePath.removeLast() } })
+                        .prismPushedScreen()
+                case .lyricsSettings:
+                    LyricsSettingsView(onBack: { if !homePath.isEmpty { homePath.removeLast() } })
                         .prismPushedScreen()
                 }
             }
@@ -603,7 +665,7 @@ public struct PrismRootShellView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: String.self) { artistId in
-                if let artist = appState.artistGroups.first(where: { $0.id == artistId }) {
+                if let artist = uiState.artistGroups.first(where: { $0.id == artistId }) {
                     ArtistDetailView(artist: artist) {
                         if !artistsPath.isEmpty { artistsPath.removeLast() }
                     }
@@ -630,7 +692,8 @@ public struct PrismRootShellView: View {
                     SettingsView(
                         onBack: { if !libraryPath.isEmpty { libraryPath.removeLast() } },
                         onOpenOnlineSources: { libraryPath.append(.onlineSources) },
-                        onOpenEqualizer: { libraryPath.append(.equalizer) }
+                        onOpenEqualizer: { libraryPath.append(.equalizer) },
+                        onOpenLyricsSettings: { libraryPath.append(.lyricsSettings) }
                     )
                     .prismPushedScreen()
                 case .onlineSources:
@@ -640,6 +703,9 @@ public struct PrismRootShellView: View {
                     .prismPushedScreen()
                 case .equalizer:
                     EqualizerView(onBack: { if !libraryPath.isEmpty { libraryPath.removeLast() } })
+                        .prismPushedScreen()
+                case .lyricsSettings:
+                    LyricsSettingsView(onBack: { if !libraryPath.isEmpty { libraryPath.removeLast() } })
                         .prismPushedScreen()
                 }
             }
@@ -661,7 +727,7 @@ public struct PrismRootShellView: View {
                     }
                     .prismPushedScreen()
                 case .playlist(let id):
-                    if let playlist = appState.playlists.first(where: { $0.id == id }) {
+                    if let playlist = uiState.playlists.first(where: { $0.id == id }) {
                         PlaylistDetailView(playlist: playlist) {
                             if !playlistsPath.isEmpty { playlistsPath.removeLast() }
                         }
@@ -698,7 +764,7 @@ public struct PrismRootShellView: View {
                     )
                     .prismPushedScreen()
                 case .album(let albumId):
-                    if let album = appState.albumGroups.first(where: { $0.id == albumId }) {
+                    if let album = uiState.albumGroups.first(where: { $0.id == albumId }) {
                         AlbumDetailView(album: album) {
                             if !morePath.isEmpty { morePath.removeLast() }
                         }
@@ -723,7 +789,8 @@ public struct PrismRootShellView: View {
                     SettingsView(
                         onBack: { if !morePath.isEmpty { morePath.removeLast() } },
                         onOpenOnlineSources: { morePath.append(.onlineSources) },
-                        onOpenEqualizer: { morePath.append(.equalizer) }
+                        onOpenEqualizer: { morePath.append(.equalizer) },
+                        onOpenLyricsSettings: { morePath.append(.lyricsSettings) }
                     )
                     .prismPushedScreen()
                 case .onlineSources:
@@ -733,6 +800,9 @@ public struct PrismRootShellView: View {
                     .prismPushedScreen()
                 case .equalizer:
                     EqualizerView(onBack: { if !morePath.isEmpty { morePath.removeLast() } })
+                        .prismPushedScreen()
+                case .lyricsSettings:
+                    LyricsSettingsView(onBack: { if !morePath.isEmpty { morePath.removeLast() } })
                         .prismPushedScreen()
                 }
             }
@@ -753,123 +823,130 @@ public struct PrismRootShellView: View {
             }
             return
         }
-        appState.selectedPage = page
+        appActions?.selectedPage = page
     }
 
-    // MARK: - Deterministic Measured-Frame Cover Zoom Flight (Open & Dismiss)
+    // MARK: - Frame-0 Immediate Pure-GPU Cover Zoom Flight (Open & Dismiss)
 
-    private func estimatedFullPlayCoverRect(in rootProxy: GeometryProxy) -> CGRect {
+    private func restingFullPlayCoverRect(in rootProxy: GeometryProxy) -> CGRect {
         if fullPlayCoverFrame.width > 80 && fullPlayCoverFrame.height > 80 {
             return fullPlayCoverFrame
         }
-        return FullPlayLayoutMetrics.estimatedCoverRect(in: rootProxy.size)
-    }
-
-    private func launchOpenHeroSpring(to destination: CGRect, token: Int) {
-        guard flightToken == token, flightPhase == .opening, !hasStartedHeroFlight else { return }
-        hasStartedHeroFlight = true
-
-        withAnimation(.spring(response: 0.40, dampingFraction: 0.88)) {
-            heroCoverRect = destination
-            heroCornerRadius = 18
-            fullPlayChromeOpacity = 1.0
-        } completion: {
-            guard flightToken == token, flightPhase == .opening else { return }
-            hasStartedHeroFlight = false
-            fullPlayControlsOpacity = 1.0
-            flightPhase = .open
-        }
-
-        // Fade title & transport controls in AFTER the rising cover clears the lower/middle area
-        // so the flying cover never visually overlaps song title text.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) {
-            guard flightToken == token, flightPhase == .opening || flightPhase == .open else { return }
-            withAnimation(.easeOut(duration: 0.24)) {
-                fullPlayControlsOpacity = 1.0
-            }
-        }
+        return FullPlayLayoutMetrics.coverLayout(in: rootProxy.size, compact: false).coverRect
     }
 
     private func openFullPlay(in rootProxy: GeometryProxy) {
         guard flightPhase == .closed else { return }
-        guard appState.playbackState.currentTrack != nil else {
+        guard uiState.playbackState.currentTrack != nil else {
             selectTopTab(.library)
             return
         }
 
         flightToken &+= 1
         let token = flightToken
-        appState.activeSheet = nil
+        appActions?.activeSheet = nil
 
         if !animate || dockCoverFrame.width <= 10 {
             hasStartedHeroFlight = false
             fullPlayChromeOpacity = 1.0
             fullPlayControlsOpacity = 1.0
             flightPhase = .open
-            appState.isFullPlayPresented = true
+            fullPlaySettledOpen = true
+            appActions?.isFullPlayPresented = true
             return
         }
 
-        let startRect = dockCoverFrame
-        // Always invalidate cached fullPlayCoverFrame before open so Frame 0 measures the exact
-        // resting rect for the CURRENT track (handles 1-line vs 2-line title, buffering, rotation).
-        let fallbackTargetRect = FullPlayLayoutMetrics.estimatedCoverRect(in: rootProxy.size)
+        // Frame-0 deterministic target rect — matches FullPlayView.coverPage to 0.00pt on portrait phones!
+        let dest = FullPlayLayoutMetrics.coverLayout(in: rootProxy.size, compact: false).coverRect
+        let targetSize = max(dest.width, 160)
+        let startScale = max(0.05, dockCoverFrame.width / targetSize)
+        let startCenter = CGPoint(x: dockCoverFrame.midX, y: dockCoverFrame.midY)
+        let endCenter = CGPoint(x: dest.midX, y: dest.midY)
+        let startClipRadius = min(targetSize * 0.34, 10 / startScale)
 
         var initTx = Transaction()
         initTx.disablesAnimations = true
         withTransaction(initTx) {
-            fullPlayCoverFrame = .zero
             hasStartedHeroFlight = false
-            heroCoverRect = startRect
-            heroCornerRadius = 10
+            heroTargetSize = targetSize
+            heroScale = startScale
+            heroCenter = startCenter
+            heroClipRadius = startClipRadius
+            heroShadowOpacity = 0.22
             fullPlayChromeOpacity = 0.0
             fullPlayControlsOpacity = 0.0
             flightPhase = .opening
-            appState.isFullPlayPresented = true
+            appActions?.isFullPlayPresented = true
         }
 
-        // Fallback safety trigger if preference emission is delayed beyond ~2 frames (32ms)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.032) {
+        // Commit Frame 0 at dockCoverFrame, then launch the single uninterrupted GPU spring immediately
+        // (zero 32ms fallback delay, zero mid-flight re-layout!)
+        DispatchQueue.main.async {
             guard flightToken == token, flightPhase == .opening, !hasStartedHeroFlight else { return }
-            let dest = (fullPlayCoverFrame.width > 80 && fullPlayCoverFrame.height > 80)
-                ? fullPlayCoverFrame
-                : fallbackTargetRect
-            launchOpenHeroSpring(to: dest, token: token)
+            hasStartedHeroFlight = true
+
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
+                heroScale = 1.0
+                heroCenter = endCenter
+                heroClipRadius = 18
+                heroShadowOpacity = 0.36
+                fullPlayChromeOpacity = 1.0
+            } completion: {
+                guard flightToken == token, flightPhase == .opening else { return }
+                hasStartedHeroFlight = false
+                fullPlayControlsOpacity = 1.0
+                flightPhase = .open
+                fullPlaySettledOpen = true
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.085) {
+                guard flightToken == token, flightPhase == .opening || flightPhase == .open else { return }
+                withAnimation(.easeOut(duration: 0.22)) {
+                    fullPlayControlsOpacity = 1.0
+                }
+            }
         }
     }
 
     private func dismissFullPlay(pullOffsetY: CGFloat, activePage: Int, in rootProxy: GeometryProxy) {
         guard flightPhase == .open || flightPhase == .opening else { return }
-        let wasOpeningInFlight = (flightPhase == .opening && hasStartedHeroFlight && heroCoverRect.width > 10)
+        let wasOpeningInFlight = (flightPhase == .opening && hasStartedHeroFlight && heroTargetSize > 10)
         flightToken &+= 1
         let token = flightToken
 
         if !animate {
             hasStartedHeroFlight = false
             flightPhase = .closed
+            fullPlaySettledOpen = false
             fullPlayChromeOpacity = 0.0
             fullPlayControlsOpacity = 0.0
-            appState.isFullPlayPresented = false
+            appActions?.isFullPlayPresented = false
             return
         }
 
         let canFlyCover = activePage == 1 && dockCoverFrame.width > 10
         if canFlyCover {
-            // If dismissed mid-open, continue from current heroCoverRect instead of teleporting!
-            let startRect: CGRect
-            if wasOpeningInFlight {
-                startRect = heroCoverRect
-            } else {
-                let baseFullRect = estimatedFullPlayCoverRect(in: rootProxy)
-                startRect = baseFullRect.offsetBy(dx: 0, dy: max(0, pullOffsetY))
-            }
+            let baseFullRect = restingFullPlayCoverRect(in: rootProxy)
+            let targetSize = wasOpeningInFlight ? heroTargetSize : max(baseFullRect.width, 160)
+            let startScale: CGFloat = wasOpeningInFlight ? heroScale : 1.0
+            let startCenter: CGPoint = wasOpeningInFlight
+                ? heroCenter
+                : CGPoint(x: baseFullRect.midX, y: baseFullRect.midY + max(0, pullOffsetY))
+            let startClipRadius: CGFloat = wasOpeningInFlight ? heroClipRadius : 18
+
+            let endScale = max(0.05, dockCoverFrame.width / targetSize)
+            let endCenter = CGPoint(x: dockCoverFrame.midX, y: dockCoverFrame.midY)
+            let endClipRadius = min(targetSize * 0.34, 10 / endScale)
 
             var initTx = Transaction()
             initTx.disablesAnimations = true
             withTransaction(initTx) {
                 hasStartedHeroFlight = false
-                heroCoverRect = startRect
-                heroCornerRadius = 18
+                heroTargetSize = targetSize
+                heroScale = startScale
+                heroCenter = startCenter
+                heroClipRadius = startClipRadius
+                heroShadowOpacity = 0.36
                 flightPhase = .closing
             }
 
@@ -879,16 +956,19 @@ public struct PrismRootShellView: View {
                 withAnimation(.easeOut(duration: 0.14)) {
                     fullPlayControlsOpacity = 0.0
                 }
-                withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
-                    heroCoverRect = dockCoverFrame
-                    heroCornerRadius = 10
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                    heroScale = endScale
+                    heroCenter = endCenter
+                    heroClipRadius = endClipRadius
+                    heroShadowOpacity = 0.20
                     fullPlayChromeOpacity = 0.0
                 } completion: {
                     guard flightToken == token, flightPhase == .closing else { return }
                     hasStartedHeroFlight = false
                     fullPlayControlsOpacity = 0.0
                     flightPhase = .closed
-                    appState.isFullPlayPresented = false
+                    fullPlaySettledOpen = false
+                    appActions?.isFullPlayPresented = false
                 }
             }
         } else {
@@ -897,19 +977,21 @@ public struct PrismRootShellView: View {
             withTransaction(initTx) {
                 hasStartedHeroFlight = false
                 flightPhase = .closing
-                heroCoverRect = .zero
+                heroTargetSize = 0
+                heroCenter = .zero
             }
 
             DispatchQueue.main.async {
                 guard flightToken == token, flightPhase == .closing else { return }
-                withAnimation(.easeInOut(duration: 0.24)) {
+                withAnimation(.easeInOut(duration: 0.22)) {
                     fullPlayControlsOpacity = 0.0
                     fullPlayChromeOpacity = 0.0
                 } completion: {
                     guard flightToken == token, flightPhase == .closing else { return }
                     fullPlayControlsOpacity = 0.0
                     flightPhase = .closed
-                    appState.isFullPlayPresented = false
+                    fullPlaySettledOpen = false
+                    appActions?.isFullPlayPresented = false
                 }
             }
         }
@@ -944,6 +1026,6 @@ private extension View {
             .allowsHitTesting(isSelected)
             .accessibilityHidden(!isSelected)
             .zIndex(isSelected ? 1 : 0)
-            .animation(animate ? .easeOut(duration: 0.20) : nil, value: activeIndex)
+            .animation(animate ? .snappy(duration: 0.24) : nil, value: isSelected)
     }
 }

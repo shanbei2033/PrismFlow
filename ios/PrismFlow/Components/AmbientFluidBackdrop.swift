@@ -959,36 +959,20 @@ public struct AbstractCoverView: View {
     }
 
     public var body: some View {
-        Canvas { context, size in
-            let (c0, c1, c2) = palette
-            let rect = CGRect(origin: .zero, size: size)
-            context.fill(
-                Path(rect),
-                with: .linearGradient(
-                    Gradient(colors: [c0, c1]),
-                    startPoint: .zero,
-                    endPoint: CGPoint(x: size.width, y: size.height)
-                )
+        let (c0, c1, c2) = palette
+        // Lightweight GPU-composited SwiftUI gradients (zero per-cell CPU Canvas rasterization on 120Hz scroll!).
+        ZStack {
+            LinearGradient(
+                colors: [c0, c1],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
             )
-            let center = CGPoint(x: size.width * 0.74, y: size.height * 0.30)
-            let radius = min(size.width, size.height) * 0.67
-            context.fill(
-                Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
-                with: .radialGradient(
-                    Gradient(colors: [c2.opacity(0.41), .clear]),
-                    center: center,
-                    startRadius: 0,
-                    endRadius: radius
-                )
+            RadialGradient(
+                colors: [c2.opacity(0.42), c2.opacity(0.14), .clear],
+                center: UnitPoint(x: 0.74, y: 0.30),
+                startRadius: 2,
+                endRadius: 160
             )
-            for i in 1...11 {
-                let r = radius * (0.16 + Double(i) * 0.083)
-                let ring = Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
-                context.stroke(ring, with: .color(c2.opacity(max(0.02, 0.22 - Double(i) * 0.013))), lineWidth: 0.8)
-            }
-            let dotR = min(size.width, size.height) * 0.032
-            let dot = Path(ellipseIn: CGRect(x: center.x - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2))
-            context.fill(dot, with: .color(c2.opacity(0.68)))
         }
     }
 }
@@ -1004,40 +988,24 @@ public struct PrismGeneratedCoverView: View {
 
     public var body: some View {
         let palette = PrismCoverPalette.identity(seed: identity)
+        let ink = palette.colors.map(\.color)
         let dx = Double(prismStableHash(identity) % 79) / 100.0 + 0.1
-        Canvas { context, size in
-            let rect = CGRect(origin: .zero, size: size)
-            let ink = palette.colors.map(\.color)
-            context.fill(
-                Path(rect),
-                with: .linearGradient(
-                    Gradient(colors: [
-                        Color(prismHex: 0x303847),
-                        ink[0].opacity(subdued ? 0.45 : 0.86),
-                        ink[1].opacity(subdued ? 0.45 : 0.86),
-                    ]),
-                    startPoint: CGPoint(x: dx * size.width, y: 0),
-                    endPoint: CGPoint(x: (1 - dx) * size.width, y: size.height)
-                )
+        let alpha: Double = subdued ? 0.45 : 0.86
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(prismHex: 0x303847),
+                    ink[0].opacity(alpha),
+                    ink[1].opacity(alpha),
+                ],
+                startPoint: UnitPoint(x: dx, y: 0),
+                endPoint: UnitPoint(x: 1.0 - dx, y: 1.0)
             )
-            let center = CGPoint(x: size.width * 0.78, y: size.height * 0.34)
-            let radius = max(size.width, size.height) * 0.65
-            context.fill(
-                Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)),
-                with: .radialGradient(
-                    Gradient(colors: [ink[2].opacity(subdued ? 0.19 : 0.48), .clear]),
-                    center: center,
-                    startRadius: 0,
-                    endRadius: radius
-                )
-            )
-            context.fill(
-                Path(rect),
-                with: .linearGradient(
-                    Gradient(colors: [.clear, Color(prismHex: 0x080A12, alpha: 0.16), .clear]),
-                    startPoint: CGPoint(x: 0, y: size.height * 0.10),
-                    endPoint: CGPoint(x: size.width * 0.82, y: size.height * 0.89)
-                )
+            RadialGradient(
+                colors: [ink[2].opacity(subdued ? 0.19 : 0.48), .clear],
+                center: UnitPoint(x: 0.78, y: 0.34),
+                startRadius: 0,
+                endRadius: 140
             )
         }
     }

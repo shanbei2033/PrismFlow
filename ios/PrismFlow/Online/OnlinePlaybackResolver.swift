@@ -253,13 +253,115 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         }
     }
 
+    // MARK: - Slow Overseas Media Detection & Radio Resolution Helpers
+
+    public static func isSlowOverseasMediaURL(_ raw: String?) -> Bool {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: trimmed),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return isSlowOverseasHost(host)
+    }
+
+    /// Builds a clean `CatalogTrack` for a HITS Radio program, extracting `providerTrackId` strictly from
+    /// real pinned `online://<provider>/<id>` URIs (NEVER leaking `station_track_id` for `editorial` or `audius`).
+    public static func radioCatalogTrack(for program: HitsProgram, ignoreDirectURL: Bool = false) -> CatalogTrack {
+        var resolvedProvider: String? = {
+            let norm = normalizeOnlineProvider(program.provider)
+            return norm == "online" ? nil : norm
+        }()
+        var resolvedTrackId: String? = nil
+
+        if let rawURI = program.audioUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let components = URLComponents(string: rawURI),
+           let scheme = components.scheme?.lowercased(),
+           scheme == "online" || scheme == "hits" {
+            let rawHost = components.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            let normHost = normalizeOnlineProvider(rawHost)
+            let isPlaceholder = rawHost.isEmpty || placeholderVirtualHosts.contains(rawHost) || normHost == "online"
+            if !isPlaceholder {
+                let rawPath = components.percentEncodedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let decodedId = (rawPath.removingPercentEncoding ?? rawPath)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !decodedId.isEmpty {
+                    resolvedProvider = normHost
+                    resolvedTrackId = decodedId
+                }
+            }
+        }
+
+        return CatalogTrack(
+            id: "hits:\(program.id)",
+            title: program.title,
+            artist: program.artist,
+            album: program.album.isEmpty ? "HITS Radio" : program.album,
+            durationMs: program.durationMs,
+            artworkUri: program.coverUrl,
+            playbackUri: ignoreDirectURL ? nil : program.audioUrl,
+            provider: resolvedProvider,
+            providerTrackId: resolvedTrackId,
+            isLocal: false
+        )
+    }
+
+    public func resolveRadioProgram(
+        _ program: HitsProgram,
+        quality: OnlineQualityPreference = .high320,
+        ignoreDirectURL: Bool = false
+    ) async -> OnlinePlaybackResolution? {
+        let track = Self.radioCatalogTrack(for: program, ignoreDirectURL: ignoreDirectURL)
+        guard let res = await resolve(track: track, quality: quality) else { return nil }
+        return OnlinePlaybackResolution(
+            playbackUrl: res.playbackUrl,
+            provider: res.provider,
+            headers: res.headers,
+            coverUrl: res.coverUrl ?? program.coverUrl,
+            durationMs: res.durationMs ?? (program.durationMs > 0 ? program.durationMs : nil),
+            candidateKey: res.candidateKey,
+            attempt: res.attempt,
+            backupSourceName: res.backupSourceName
+        )
+    }
+
+    public func prefetchRadioProgram(
+        _ program: HitsProgram,
+        quality: OnlineQualityPreference = .high320,
+        audioCache: AudioCacheManagerProtocol? = nil,
+        cacheQualityTag: String? = nil
+    ) async {
+        guard OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline else { return }
+        let trackId = "hits:\(program.id)"
+        let effectiveTag = cacheQualityTag ?? quality.rawValue
+        let trackKey = AudioCacheManager.trackCacheKey(trackId: trackId, qualityTag: effectiveTag)
+        if audioCache?.cachedEntry(forKey: trackKey) != nil { return }
+        guard let res = await resolveRadioProgram(program, quality: quality),
+              let streamURL = URL(string: res.playbackUrl) else {
+            return
+        }
+        if let audioCache {
+            _ = await audioCache.precache(
+                url: streamURL,
+                headers: res.headers,
+                trackKey: trackKey,
+                expectedDurationMs: program.durationMs > 0 ? program.durationMs : (res.durationMs ?? 0),
+                fileExtension: nil
+            )
+        }
+    }
+
     // MARK: - OnlinePlaybackResolverProtocol
 
     public func resolve(
         track: CatalogTrack,
         quality: OnlineQualityPreference = .high320
     ) async -> OnlinePlaybackResolution? {
-        // 1. Direct file or already-resolved HTTPS audio URL (except virtual online:// / hits:// descriptors).
+        var overseasDirectCandidate: (url: String, host: String, provider: String)? = nil
+
+        // 1. Direct file or already-resolved non-overseas HTTPS/HTTP audio URL.
+        // Slow overseas hosts (e.g. api.audius.co in Mainland China) skip this early return so they enter
+        // resolutionCache + resolutionCoalescer and race Mainland China providers cleanly!
         if let direct = track.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines),
            let url = URL(string: direct) {
             let scheme = url.scheme?.lowercased() ?? ""
@@ -272,13 +374,17 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                 )
             }
             if (scheme == "https" || scheme == "http") && isPublicMediaStreamURL(direct) {
-                return OnlinePlaybackResolution(
-                    playbackUrl: direct,
-                    provider: normalizeOnlineProvider(track.provider),
-                    headers: playbackHeaders(for: track.provider ?? "online"),
-                    coverUrl: track.artworkUri,
-                    durationMs: track.durationMs > 0 ? track.durationMs : nil
-                )
+                if Self.isSlowOverseasMediaURL(direct), let host = url.host?.lowercased() {
+                    overseasDirectCandidate = (direct, host, normalizeOnlineProvider(track.provider))
+                } else {
+                    return OnlinePlaybackResolution(
+                        playbackUrl: direct,
+                        provider: normalizeOnlineProvider(track.provider),
+                        headers: playbackHeaders(for: track.provider ?? "online"),
+                        coverUrl: track.artworkUri,
+                        durationMs: track.durationMs > 0 ? track.durationMs : nil
+                    )
+                }
             }
         }
 
@@ -290,35 +396,44 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
             return cached
         }
 
-        // 2. Audius public stream shortcut.
-        if provider == "audius", let id = providerTrackId,
+        // Synthesize Audius candidate when provider == "audius" (handled through China race + circuit breaker below).
+        if overseasDirectCandidate == nil,
+           provider == "audius",
+           let id = providerTrackId,
            id.range(of: #"^[A-Za-z0-9_-]{1,64}$"#, options: .regularExpression) != nil {
-            let res = OnlinePlaybackResolution(
-                playbackUrl: "https://api.audius.co/v1/tracks/\(id)/stream",
-                provider: "audius",
-                coverUrl: track.artworkUri,
-                durationMs: track.durationMs > 0 ? track.durationMs : nil,
-                candidateKey: "audius:\(id)"
-            )
-            storeResolution(res, for: cacheKey, expectedEpoch: currentCacheEpoch())
-            return res
+            overseasDirectCandidate = ("https://api.audius.co/v1/tracks/\(id)/stream", "api.audius.co", "audius")
         }
 
-        // 3. Coalesced online multi-source race: deduplicates concurrent prefetch + user playback for the same track.
+        // 2. Coalesced online multi-source race: deduplicates concurrent prefetch + user playback for the same track.
         if OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline {
             let epochAtStart = currentCacheEpoch()
+            let overseasCand = overseasDirectCandidate
+            let effectiveProvider = provider == "audius" ? "online" : provider
+            let effectiveTrackId = provider == "audius" ? nil : providerTrackId
             if let resolved = await resolutionCoalescer.run(key: cacheKey, operation: { [self] in
                 if let hit = self.cachedResolution(for: cacheKey) {
                     return hit
                 }
-                guard let fresh = await self.resolveOnline(
-                    track: track,
-                    provider: provider,
-                    trackId: providerTrackId,
-                    quality: quality
-                ) else {
-                    return nil
+                let fresh: OnlinePlaybackResolution?
+                if let overseasCand {
+                    fresh = await self.resolveWithOverseasFallbackRace(
+                        track: track,
+                        chinaProvider: effectiveProvider,
+                        chinaTrackId: effectiveTrackId,
+                        overseasURL: overseasCand.url,
+                        overseasHost: overseasCand.host,
+                        overseasProvider: overseasCand.provider,
+                        quality: quality
+                    )
+                } else {
+                    fresh = await self.resolveOnline(
+                        track: track,
+                        provider: effectiveProvider,
+                        trackId: effectiveTrackId,
+                        quality: quality
+                    )
                 }
+                guard let fresh else { return nil }
                 self.storeResolution(fresh, for: cacheKey, expectedEpoch: epochAtStart)
                 return fresh
             }) {
@@ -326,11 +441,91 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
             }
         }
 
-        // 4. Local library exact match fallback when offline or all online sources fail.
+        // 3. Local library exact match fallback when offline or all online sources fail.
         if let localFallback = resolveFromLocalLibrary(matching: track) {
             return localFallback
         }
 
+        return nil
+    }
+
+    private func resolveWithOverseasFallbackRace(
+        track: CatalogTrack,
+        chinaProvider: String,
+        chinaTrackId: String?,
+        overseasURL: String,
+        overseasHost: String,
+        overseasProvider: String,
+        quality: OnlineQualityPreference
+    ) async -> OnlinePlaybackResolution? {
+        if await client.circuitBreaker.isDegraded(host: overseasHost) {
+            return await resolveOnline(track: track, provider: chinaProvider, trackId: chinaTrackId, quality: quality)
+        }
+
+        let isCNRegion = (Locale.current.region?.identifier ?? "").caseInsensitiveCompare("CN") == .orderedSame
+            || containsCjk(track.title) || containsCjk(track.artist)
+        let delayMs: Int64 = isCNRegion ? 250 : 0
+
+        return await Self.racePinnedAndSpeculative(
+            delayMs: delayMs,
+            pinned: { [self] in
+                await self.resolveOnline(track: track, provider: chinaProvider, trackId: chinaTrackId, quality: quality)
+            },
+            speculative: { [self] in
+                await self.probeOverseasDirectStream(
+                    url: overseasURL,
+                    host: overseasHost,
+                    provider: overseasProvider,
+                    track: track
+                )
+            }
+        )
+    }
+
+    private func probeOverseasDirectStream(
+        url overseasURL: String,
+        host overseasHost: String,
+        provider overseasProvider: String,
+        track: CatalogTrack
+    ) async -> OnlinePlaybackResolution? {
+        if Task.isCancelled { return nil }
+        if await client.circuitBreaker.isDegraded(host: overseasHost) { return nil }
+
+        let result: (finalURL: String, status: Int)? = await withTaskGroup(of: (finalURL: String, status: Int)?.self) { group in
+            group.addTask { [self] in
+                await self.probeAudioURL(url: overseasURL, durationMs: track.durationMs, provider: overseasProvider)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 1_400_000_000)
+                return nil
+            }
+            var winner: (finalURL: String, status: Int)?
+            for await candidate in group {
+                if let candidate {
+                    winner = candidate
+                    group.cancelAll()
+                    break
+                } else {
+                    group.cancelAll()
+                    break
+                }
+            }
+            return winner
+        }
+
+        if Task.isCancelled { return nil }
+        if let probed = result {
+            await client.circuitBreaker.recordSuccess(host: overseasHost)
+            return OnlinePlaybackResolution(
+                playbackUrl: probed.finalURL,
+                provider: overseasProvider,
+                headers: playbackHeaders(for: overseasProvider),
+                coverUrl: track.artworkUri,
+                durationMs: track.durationMs > 0 ? track.durationMs : nil,
+                candidateKey: "overseas:\(overseasProvider):\(track.id)"
+            )
+        }
+        await client.circuitBreaker.recordTransientFailure(host: overseasHost)
         return nil
     }
 
@@ -349,7 +544,8 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         let eligible = tracks.filter { !$0.isLocal }.prefix(max(1, maxCount))
         for track in eligible {
             if let direct = track.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               direct.hasPrefix("https://") || direct.hasPrefix("http://") || direct.hasPrefix("file://") {
+               !Self.isSlowOverseasMediaURL(direct),
+               (direct.hasPrefix("https://") || direct.hasPrefix("http://") || direct.hasPrefix("file://")) {
                 continue
             }
             let cacheKey = Self.resolutionCacheKey(for: track, quality: quality)
@@ -1028,7 +1224,8 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
                         track: track,
                         quality: quality,
                         fallbackCover: hit.coverUrl,
-                        fallbackDurationMs: hit.durationMs
+                        fallbackDurationMs: hit.durationMs,
+                        mediaMid: hit.mediaMid
                     ) {
                         return direct
                     }
@@ -1096,7 +1293,8 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
         track: CatalogTrack,
         quality: OnlineQualityPreference = .high320,
         fallbackCover: String? = nil,
-        fallbackDurationMs: Int64 = 0
+        fallbackDurationMs: Int64 = 0,
+        mediaMid: String? = nil
     ) async -> OnlinePlaybackResolution? {
         let routeKey = "direct:\(provider)"
         let startedAt = monotonicMillis()
@@ -1108,7 +1306,8 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
             coverUrl: track.artworkUri ?? fallbackCover,
             durationMs: effectiveDuration,
             quality: quality,
-            netEaseCookieHeader: cookieHeader
+            netEaseCookieHeader: cookieHeader,
+            mediaMid: mediaMid
         ) else {
             priority.failed(routeKey)
             return nil
@@ -1137,7 +1336,12 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
     ) async -> OnlinePlaybackResolution? {
         let routeKey = "gdstudio:\(provider)"
         let startedAt = monotonicMillis()
-        guard let url = await gdStudio.resolveStreamURL(source: provider, trackId: trackId, quality: quality) else {
+        guard let url = await gdStudio.resolveStreamURL(
+            source: provider,
+            trackId: trackId,
+            quality: quality,
+            expectedDurationMs: track.durationMs
+        ) else {
             priority.failed(routeKey)
             return nil
         }
@@ -1321,11 +1525,13 @@ public final class OnlinePlaybackResolver: OnlinePlaybackResolverProtocol, @unch
             ?? (status == 200 ? contentLengthHeader.flatMap(Int64.init) : nil)
             ?? 0
         guard totalSize > 0 else { return true }
-        // Reject classic 30s 128kbps (~480KB) VIP trial clips on both full-length tracks (>= 90s)
-        // AND unknown-duration tracks (durationMs == 0, e.g. GDStudio/QQ/editorial search results),
-        // while allowing explicitly short tracks (0 < durationMs < 90s) that satisfy 4,000 B/s.
+        // Reject 30s VIP trial clips (both 128kbps ~480KB and 320kbps ~1.2MB!):
+        // - Full-length tracks (>= 90s): require >= 8,500 B/s (~68 kbps -> >= 2.04 MB for a 4-min song), blocking 320k 30s trials.
+        // - Unknown-duration tracks (0): enforce 520 KB floor (complementing GDStudio br+size duration check).
+        // - Explicitly short tracks (0 < durationMs < 90s): keep 4,000 B/s so 40s interludes still pass.
         let floorBytes: Int64 = (durationMs == 0 || durationMs >= 90_000) ? trialClipMinBytes : 0
-        let durationBytes: Int64 = durationMs > 0 ? Int64(Double(durationMs) / 1000.0 * 4_000.0) : 0
+        let bytesPerSec: Double = durationMs >= 90_000 ? 8_500.0 : 4_000.0
+        let durationBytes: Int64 = durationMs > 0 ? Int64(Double(durationMs) / 1000.0 * bytesPerSec) : 0
         let minBytes = max(floorBytes, durationBytes)
         return totalSize >= minBytes
     }

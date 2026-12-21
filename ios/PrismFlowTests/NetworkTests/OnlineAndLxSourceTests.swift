@@ -843,6 +843,139 @@ final class OnlineAndLxSourceTests: XCTestCase {
         let survivingVal = await surviving.value
         XCTAssertEqual(survivingVal, "https://cdn.example.com/999.mp3")
     }
+
+    func testRound9OverseasRadioTrialGuardQQBatchedAndGDStudioSplitThrottling() async {
+        // 1. Slow overseas hosts & media URL detection (Audius, GitHub Pages, Raw GitHub).
+        XCTAssertTrue(isSlowOverseasHost("api.audius.co"))
+        XCTAssertTrue(isSlowOverseasHost("discoveryprovider.audius.co"))
+        XCTAssertTrue(isSlowOverseasHost("2755337087.github.io"))
+        XCTAssertTrue(isSlowOverseasHost("raw.githubusercontent.com"))
+        XCTAssertTrue(OnlinePlaybackResolver.isSlowOverseasMediaURL("https://api.audius.co/v1/tracks/abc123/stream"))
+        XCTAssertFalse(OnlinePlaybackResolver.isSlowOverseasMediaURL("https://m801.music.126.net/song.mp3"))
+        XCTAssertFalse(OnlinePlaybackResolver.isSlowOverseasMediaURL("http://ws.stream.qqmusic.qq.com/M500abc.mp3"))
+
+        // 2. Slow overseas circuit breaker opens for 180s on first transient failure.
+        let clock = OnlineTestClock(initial: 10_000)
+        let breaker = HostCircuitBreaker(clock: { clock.now })
+        await breaker.recordTransientFailure(host: "api.audius.co")
+        let degradedAt179s: Bool = await {
+            clock.advance(by: 179_000)
+            return await breaker.isDegraded(host: "api.audius.co")
+        }()
+        XCTAssertTrue(degradedAt179s)
+        clock.advance(by: 2_000)
+        let degradedAt181s = await breaker.isDegraded(host: "api.audius.co")
+        XCTAssertFalse(degradedAt181s)
+
+        // 3. OnlinePlaybackResolver.radioCatalogTrack strictly extracts real pinned provider IDs and never leaks editorial/audius IDs.
+        let window = HitsWindow(start: Date(), end: Date().addingTimeInterval(240))
+        let pinnedProg = HitsProgram(
+            id: "prog-1",
+            title: "十年",
+            artist: "陈奕迅",
+            album: "黑白灰",
+            provider: "netease",
+            audioUrl: "online://netease/65528",
+            coverUrl: "https://p1.music.126.net/c1.jpg",
+            window: window,
+            durationMs: 205_000
+        )
+        let pinnedTrack = OnlinePlaybackResolver.radioCatalogTrack(for: pinnedProg)
+        XCTAssertEqual(pinnedTrack.provider, "netease")
+        XCTAssertEqual(pinnedTrack.providerTrackId, "65528")
+
+        let editorialProg = HitsProgram(
+            id: "prog-2",
+            title: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            provider: "editorial",
+            audioUrl: "online://editorial/station_track_999",
+            coverUrl: nil,
+            window: window,
+            durationMs: 269_000
+        )
+        let editorialTrack = OnlinePlaybackResolver.radioCatalogTrack(for: editorialProg)
+        XCTAssertNil(editorialTrack.provider)
+        XCTAssertNil(editorialTrack.providerTrackId, "Editorial placeholder ID must NEVER leak into providerTrackId")
+
+        let audiusProg = HitsProgram(
+            id: "prog-3",
+            title: "Blinding Lights",
+            artist: "The Weeknd",
+            album: "After Hours",
+            provider: "audius",
+            audioUrl: "https://api.audius.co/v1/tracks/xyz/stream",
+            coverUrl: nil,
+            window: window,
+            durationMs: 200_000
+        )
+        let audiusTrack = OnlinePlaybackResolver.radioCatalogTrack(for: audiusProg, ignoreDirectURL: true)
+        XCTAssertNil(audiusTrack.playbackUri)
+        XCTAssertNil(audiusTrack.providerTrackId)
+
+        // 4. 320k 30s VIP trial guard (8,500 B/s floor for tracks >= 90s; 4,000 B/s preserved for explicit < 90s interludes).
+        XCTAssertFalse(
+            OnlinePlaybackResolver.isValidProbedAudioSize(
+                status: 206,
+                contentRangeHeader: "bytes 0-127/1200000",
+                contentLengthHeader: "128",
+                durationMs: 240_000
+            ),
+            "1.2 MB 320k 30s VIP trial on a 4-minute song must be rejected"
+        )
+        XCTAssertTrue(
+            OnlinePlaybackResolver.isValidProbedAudioSize(
+                status: 206,
+                contentRangeHeader: "bytes 0-127/3840000",
+                contentLengthHeader: "128",
+                durationMs: 240_000
+            )
+        )
+        XCTAssertTrue(
+            OnlinePlaybackResolver.isValidProbedAudioSize(
+                status: 206,
+                contentRangeHeader: "bytes 0-127/320000",
+                contentLengthHeader: "128",
+                durationMs: 40_000
+            ),
+            "Explicit short 40s interlude with 320 KB should still pass"
+        )
+
+        // 5. GDStudio URL parser rejects 30s VIP trials via br (kbps) & size (KB) and accepts full tracks / FLAC.
+        let gdTrial = #"{"url":"https://m801.music.126.net/trial.mp3","br":320,"size":1200}"#.data(using: .utf8)!
+        XCTAssertNil(parseGDStudioURLResponse(data: gdTrial, expectedDurationMs: 240_000))
+        let gdFull = #"{"url":"https://m801.music.126.net/full.mp3","br":320,"size":9600}"#.data(using: .utf8)!
+        XCTAssertEqual(parseGDStudioURLResponse(data: gdFull, expectedDurationMs: 240_000), "https://m801.music.126.net/full.mp3")
+        let gdFlac = #"{"url":"https://m801.music.126.net/lossless.flac","br":999,"size":55000}"#.data(using: .utf8)!
+        XCTAssertEqual(parseGDStudioURLResponse(data: gdFlac, expectedDurationMs: 240_000), "https://m801.music.126.net/lossless.flac")
+
+        // 6. GDStudioClient isolates playback vs background 429 cooldowns.
+        let gd = GDStudioClient()
+        await gd.clearThrottles()
+        await gd.recordThrottle(lane: .background, cooldownMs: 15_000)
+        let bgThrottled = await gd.isBackgroundThrottled()
+        let bgDeferred = await gd.isDeferred(types: "lyric", source: "netease", lane: .background)
+        let pbDeferred = await gd.isDeferred(types: "url", source: "netease", lane: .playback)
+        XCTAssertTrue(bgThrottled)
+        XCTAssertTrue(bgDeferred)
+        XCTAssertFalse(pbDeferred, "Background lyric 429 must NEVER block foreground playback lane")
+
+        // 7. QQ shc6 JSONP + media_mid extraction and batched POST musicu.fcg req_0..req_4 parser.
+        let qqJsonp = """
+        callback({"code":0,"data":{"song":{"list":[{"mid":"001SongMid123","name":"晴天","singer":[{"name":"周杰伦"}],"album":{"name":"叶惠美","mid":"002AlbMid"},"file":{"media_mid":"003MediaMid456"},"interval":269}]}}})
+        """.data(using: .utf8)!
+        let parsedQQ = parseQQDirectSearchTracks(data: qqJsonp)
+        XCTAssertEqual(parsedQQ.count, 1)
+        XCTAssertEqual(parsedQQ[0].id, "001SongMid123")
+        XCTAssertEqual(parsedQQ[0].mediaMid, "003MediaMid456")
+        XCTAssertEqual(parsedQQ[0].album, "叶惠美")
+
+        let qqBatched = """
+        {"req_0":{"data":{"midurlinfo":[{"purl":""}]}},"req_1":{"data":{"sip":["https://ws.stream.qqmusic.qq.com/"],"midurlinfo":[{"purl":"M800003MediaMid456.mp3?vkey=ABC"}]}}}
+        """.data(using: .utf8)!
+        XCTAssertEqual(parseQQDirectPlayURL(data: qqBatched), "https://ws.stream.qqmusic.qq.com/M800003MediaMid456.mp3?vkey=ABC")
+    }
 }
 
 private final class OnlineTestCounter: @unchecked Sendable {

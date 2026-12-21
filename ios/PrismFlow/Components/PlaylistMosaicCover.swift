@@ -79,7 +79,6 @@ public struct PlaylistMosaicCover: View {
                         Image(systemName: "heart.fill")
                             .font(.system(size: 40, weight: .semibold))
                             .foregroundStyle(Color(prismHex: 0xF1F1FA))
-                            .shadow(color: Color.black.opacity(0.28), radius: 8, x: 0, y: 4)
                     }
                 }
                 .clipShape(shape)
@@ -94,7 +93,7 @@ public struct PlaylistMosaicCover: View {
         if let uri, !uri.isEmpty {
             ArtworkImageView(
                 uri: uri,
-                cornerRadius: 2,
+                cornerRadius: 0,
                 variantSeed: "\(playlistId):\(index)",
                 revision: revision,
                 targetPixelSize: 220,

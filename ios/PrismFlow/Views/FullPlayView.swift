@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -5,56 +6,135 @@ import UIKit
 
 // MARK: - Deterministic Shared FullPlay Cover Layout Metrics
 
+public struct FullPlayCoverLayout: Equatable, Sendable {
+    public let coverSize: CGFloat
+    public let topPadding: CGFloat
+    public let coverRect: CGRect
+}
+
 public enum FullPlayLayoutMetrics {
     public static let headerHeight: CGFloat = 54
     public static let topBreathingPadding: CGFloat = 6
 
     public static func coverSize(containerSize: CGSize, compact: Bool) -> CGFloat {
-        let reserved: CGFloat = compact ? 185 : 270
+        let reserved: CGFloat = compact ? 236 : 356
         return min(
             max(min(containerSize.height - reserved, containerSize.width - 48), 160),
             368
         )
     }
 
-    /// Deterministic fallback resting cover rect in `PrismRootSpace` (same safe-area origin as `FullPlayView`).
-    public static func estimatedCoverRect(in rootSize: CGSize) -> CGRect {
+    /// Deterministic shared layout used identically by `PrismFlowApp` (Frame-0 Hero Cover Flight)
+    /// and `FullPlayView.coverPage` (zero flexible top Spacer -> 0.00pt exact across SE, Pro & Pro Max!).
+    public static func coverLayout(in rootSize: CGSize, compact: Bool = false) -> FullPlayCoverLayout {
         let headerTotal = topBreathingPadding + headerHeight
         let pageHeight = max(rootSize.height - headerTotal, 300)
-        let artSize = coverSize(containerSize: CGSize(width: rootSize.width, height: pageHeight), compact: false)
-        // Matches coverPage VStack: top Spacer + cover + title block + scrubber + transport + bottom actions + bottom Spacer.
-        let nonCoverStackHeight: CGFloat = 20 + 56 + 18 + 52 + 18 + 66 + 18 + 44 + 12
-        let topSpacer = max(4, (pageHeight - artSize - nonCoverStackHeight) * 0.5)
+        let artSize = coverSize(containerSize: CGSize(width: rootSize.width, height: pageHeight), compact: compact)
+        let fixedBelowCover: CGFloat = compact ? 236 : 348
+        let topPadding = max(8, min(36, (pageHeight - artSize - fixedBelowCover) * 0.42))
         let x = (rootSize.width - artSize) * 0.5
-        let y = headerTotal + topSpacer
-        return CGRect(x: x, y: y, width: artSize, height: artSize)
+        let y = headerTotal + topPadding
+        return FullPlayCoverLayout(
+            coverSize: artSize,
+            topPadding: topPadding,
+            coverRect: CGRect(x: x, y: y, width: artSize, height: artSize)
+        )
+    }
+
+    public static func estimatedCoverRect(in rootSize: CGSize) -> CGRect {
+        coverLayout(in: rootSize, compact: false).coverRect
     }
 }
 
-// MARK: - Full Play View (Unobstructed TabView Pager + Strictly Vertical UIPanGestureRecognizer + Safe-Area Header + Deterministic Cover Flight)
+// MARK: - Isolated 120Hz Pull-Down Model & Modifier (0 FullPlayView.body Re-Evals While Dragging!)
+
+@MainActor
+@Observable
+private final class FullPlayPullModel {
+    var offset: CGFloat = 0
+    var isPulling: Bool = false
+    var hasTriggeredDismiss: Bool = false
+}
+
+private struct FullPlayPullTransformModifier: ViewModifier {
+    let model: FullPlayPullModel
+
+    func body(content: Content) -> some View {
+        let y = model.offset
+        content
+            .clipShape(RoundedRectangle(cornerRadius: y > 2 ? 32 : 0, style: .continuous))
+            .offset(y: y)
+            .ignoresSafeArea()
+    }
+}
+
+public struct FullPlayPullContainer: View {
+    public let hideArtwork: Bool
+    public let chromeOpacity: Double
+    public let controlsOpacity: Double
+    public let hasSettledOpen: Bool
+    public let externalSafeAreaInsets: EdgeInsets
+    public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
+
+    @State private var pullModel = FullPlayPullModel()
+
+    public init(
+        hideArtwork: Bool = false,
+        chromeOpacity: Double = 1.0,
+        controlsOpacity: Double = 1.0,
+        hasSettledOpen: Bool = true,
+        externalSafeAreaInsets: EdgeInsets = EdgeInsets(),
+        onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
+    ) {
+        self.hideArtwork = hideArtwork
+        self.chromeOpacity = chromeOpacity
+        self.controlsOpacity = controlsOpacity
+        self.hasSettledOpen = hasSettledOpen
+        self.externalSafeAreaInsets = externalSafeAreaInsets
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        FullPlayView(
+            hideArtwork: hideArtwork,
+            chromeOpacity: chromeOpacity,
+            controlsOpacity: controlsOpacity,
+            hasSettledOpen: hasSettledOpen,
+            externalSafeAreaInsets: externalSafeAreaInsets,
+            pullModel: pullModel,
+            onDismiss: onDismiss
+        )
+        .modifier(FullPlayPullTransformModifier(model: pullModel))
+    }
+}
+
+// MARK: - Full Play View (Structurally Stable TabView Pager + Strictly Vertical UIPanGestureRecognizer + Safe-Area Header)
 
 public struct FullPlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
-    @EnvironmentObject private var appState: PrismAppState
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
 
     public let hideArtwork: Bool
     public let chromeOpacity: Double
     public let controlsOpacity: Double
-    /// Defers mounting heavy secondary pages (`TabView(.page)` / `QueuePage` / `WordLyricView`)
-    /// during the 360ms `.opening` zoom flight so entering FullPlay stays locked at 120Hz with zero hitch!
-    public let deferSecondaryPages: Bool
+    public let hasSettledOpen: Bool
+    public let externalSafeAreaInsets: EdgeInsets
+    private let pullModel: FullPlayPullModel
     public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
 
     /// 0 = Queue, 1 = Cover, 2 = Lyrics
     @State private var currentPage: Int = 1
-    @State private var pullOffset: CGFloat = 0
-    @State private var isPulling: Bool = false
     @State private var wideSplitOptIn: Bool = false
     @State private var showMoreMenu: Bool = false
     @State private var showEqualizerSheet: Bool = false
     @State private var queueActionIndex: Int?
-    @State private var hasTriggeredDismiss: Bool = false
+
+    // Staggered sibling mounts after .open settles (zero t=400ms hitch, zero TabView recreation!)
+    @State private var mountAirPlayPicker: Bool = false
+    @State private var mountQueuePage: Bool = false
+    @State private var mountLyricsPage: Bool = false
 
     // Decoupled foreground presentation + explicit outgoing snapshot stage so SwiftUI's
     // body-before-onChange frame NEVER flashes Cover B at center or snaps Cover A back on Next/Prev!
@@ -71,40 +151,53 @@ public struct FullPlayView: View {
     @State private var titleProgress: CGFloat = 1.0
     @State private var trackAnimToken: Int = 0
 
-    public init(
+    fileprivate init(
         hideArtwork: Bool = false,
         chromeOpacity: Double = 1.0,
         controlsOpacity: Double = 1.0,
-        deferSecondaryPages: Bool = false,
+        hasSettledOpen: Bool = true,
+        externalSafeAreaInsets: EdgeInsets = EdgeInsets(),
+        pullModel: FullPlayPullModel,
         onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
     ) {
         self.hideArtwork = hideArtwork
         self.chromeOpacity = chromeOpacity
         self.controlsOpacity = controlsOpacity
-        self.deferSecondaryPages = deferSecondaryPages
+        self.hasSettledOpen = hasSettledOpen
+        self.externalSafeAreaInsets = externalSafeAreaInsets
+        self.pullModel = pullModel
         self.onDismiss = onDismiss
     }
 
-    #if canImport(UIKit)
-    @MainActor
-    private static func keyWindowSafeAreaInsets() -> UIEdgeInsets {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
-        return window?.safeAreaInsets ?? .zero
-    }
-
-    @MainActor
-    private static func keyWindowBounds() -> CGRect {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
-        let window = activeScene?.windows.first(where: { $0.isKeyWindow }) ?? activeScene?.windows.first
-        return window?.bounds ?? .zero
-    }
-    #endif
-
     private var animate: Bool {
         animationsEnabled && !reduceMotion
+    }
+
+    private func handlePullChanged(_ translationY: CGFloat) {
+        if !pullModel.isPulling {
+            pullModel.isPulling = true
+        }
+        pullModel.offset = max(0, translationY)
+    }
+
+    private func handlePullEnded(translationY: CGFloat, velocityY: CGFloat, dismissThreshold: CGFloat) {
+        pullModel.isPulling = false
+        let shouldDismiss = translationY >= dismissThreshold
+            || (translationY >= dismissThreshold * 0.35 && velocityY >= 820)
+        if shouldDismiss {
+            triggerAtomicDismiss()
+        } else {
+            withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+                pullModel.offset = 0
+            }
+        }
+    }
+
+    private func handlePullCancelled() {
+        pullModel.isPulling = false
+        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
+            pullModel.offset = 0
+        }
     }
 
     private func backdropScrimAlpha(isSplit: Bool) -> Double {
@@ -118,51 +211,58 @@ public struct FullPlayView: View {
         }
     }
 
+    private func scheduleStaggeredSecondaryMounts() {
+        guard hasSettledOpen else { return }
+        if !mountAirPlayPicker {
+            DispatchQueue.main.async {
+                mountAirPlayPicker = true
+            }
+        }
+        if !mountQueuePage {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                mountQueuePage = true
+            }
+        }
+        if !mountLyricsPage {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.095) {
+                mountLyricsPage = true
+            }
+        }
+    }
+
     public var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            let globalFrame = proxy.frame(in: .global)
-            #if canImport(UIKit)
-            let winInsets = Self.keyWindowSafeAreaInsets()
-            let winBounds = Self.keyWindowBounds()
-            let winHeight = winBounds.height
-            #else
-            let winInsets = (top: CGFloat(0), bottom: CGFloat(0), left: CGFloat(0), right: CGFloat(0))
-            let winBounds = CGRect.zero
-            let winHeight: CGFloat = 0
-            #endif
-            let neededTopInset = max(0, max(proxy.safeAreaInsets.top, winInsets.top) - globalFrame.minY)
+            // Use externalSafeAreaInsets directly (zero UIApplication scan, zero globalFrame.minY
+            // mid-drag inset shrink, and exact 0.00pt match with PrismRootShellView's rootProxy.size!)
+            let neededTopInset = max(proxy.safeAreaInsets.top, externalSafeAreaInsets.top)
             let topInset = neededTopInset + FullPlayLayoutMetrics.topBreathingPadding
-            let neededBottomInset: CGFloat = winHeight > 0
-                ? max(0, max(proxy.safeAreaInsets.bottom, winInsets.bottom) - max(0, winHeight - globalFrame.maxY))
-                : 0
-            let bottomInset = neededBottomInset
-            let neededLeadingInset = max(0, max(proxy.safeAreaInsets.leading, winInsets.left) - globalFrame.minX)
-            let neededTrailingInset: CGFloat = winBounds.width > 0
-                ? max(0, max(proxy.safeAreaInsets.trailing, winInsets.right) - max(0, winBounds.width - globalFrame.maxX))
-                : 0
+            let bottomInset = max(proxy.safeAreaInsets.bottom, externalSafeAreaInsets.bottom)
+            let neededLeadingInset = max(proxy.safeAreaInsets.leading, externalSafeAreaInsets.leading)
+            let neededTrailingInset = max(proxy.safeAreaInsets.trailing, externalSafeAreaInsets.trailing)
             let isWide = size.width >= 560 && size.width > size.height
             let horizontalInset: CGFloat = isWide ? max(neededLeadingInset, neededTrailingInset) : 0
             let isSplit = isWide && wideSplitOptIn
             let dismissThreshold = min(116, size.height * 0.28)
-            let pullProgress = min(max(pullOffset / max(size.height, 1), 0), 1)
-            let pageHeight = max(size.height - topInset - bottomInset - FullPlayLayoutMetrics.headerHeight, 300)
+            let safeContentHeight = max(size.height - neededTopInset - bottomInset, 300)
+            let safeContentWidth = max(size.width - horizontalInset * 2, 240)
 
             VStack(spacing: 0) {
                 topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold)
                     .padding(.top, topInset)
+                    .opacity(controlsOpacity)
 
                 if isSplit {
                     HStack(spacing: 0) {
                         coverPage(
                             compact: true,
-                            containerSize: CGSize(width: max(size.width - horizontalInset * 2, 240) * 0.49, height: max(pageHeight, 260)),
+                            rootSize: CGSize(width: safeContentWidth * 0.49, height: safeContentHeight),
                             bottomInset: bottomInset,
                             dismissThreshold: dismissThreshold
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        if !deferSecondaryPages {
+                        if mountLyricsPage || hasSettledOpen {
                             WordLyricView(isActivePage: true) {
                                 openLyricTools()
                             }
@@ -170,33 +270,37 @@ public struct FullPlayView: View {
                             .padding(.bottom, bottomInset)
                         }
                     }
-                } else if deferSecondaryPages {
-                    // Ultra-lightweight Frame-0 Cover layout during `.opening` zoom flight:
-                    // exact same frame & geometry as TabView page 1, ZERO UIPageViewController / Queue / Lyrics hitch!
-                    coverPage(
-                        compact: false,
-                        containerSize: CGSize(width: max(size.width - horizontalInset * 2, 240), height: pageHeight),
-                        bottomInset: bottomInset,
-                        dismissThreshold: dismissThreshold
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
+                    // Structurally stable TabView from Frame 0 (zero t=400ms coverPage destruction/recreation!);
+                    // secondary pages (.tag(0) Queue & .tag(2) Lyrics) mount lazily across staggered runloop ticks.
                     TabView(selection: $currentPage) {
-                        queuePage(bottomInset: bottomInset)
-                            .tag(0)
+                        Group {
+                            if mountQueuePage || currentPage == 0 {
+                                queuePage(bottomInset: bottomInset)
+                            } else {
+                                Color.clear
+                            }
+                        }
+                        .tag(0)
 
                         coverPage(
                             compact: false,
-                            containerSize: CGSize(width: max(size.width - horizontalInset * 2, 240), height: pageHeight),
+                            rootSize: CGSize(width: safeContentWidth, height: safeContentHeight),
                             bottomInset: bottomInset,
                             dismissThreshold: dismissThreshold
                         )
                         .tag(1)
 
-                        WordLyricView(isActivePage: currentPage == 2) {
-                            openLyricTools()
+                        Group {
+                            if mountLyricsPage || currentPage == 2 {
+                                WordLyricView(isActivePage: currentPage == 2) {
+                                    openLyricTools()
+                                }
+                                .padding(.bottom, bottomInset)
+                            } else {
+                                Color.clear
+                            }
                         }
-                        .padding(.bottom, bottomInset)
                         .tag(2)
                     }
                     .tabViewStyle(.page(indexDisplayMode: .never))
@@ -205,20 +309,17 @@ public struct FullPlayView: View {
             .padding(.horizontal, horizontalInset)
             .frame(width: size.width, height: size.height)
             .background {
-                // Full edge-to-edge Metal-accelerated fluid backdrop ONLY ignores safe area
-                // so the Dynamic Island & home indicator are bathed in fluid color while topHeader stays below status bar!
+                // Full edge-to-edge Metal-accelerated fluid backdrop covers Dynamic Island & Home Indicator!
                 AmbientFluidBackdrop(
-                    mesh: appState.fullPlayMesh,
-                    movingAllowed: !isPulling && !deferSecondaryPages && chromeOpacity > 0.9,
+                    mesh: uiState.fullPlayMesh,
+                    movingAllowed: hasSettledOpen && !pullModel.isPulling && chromeOpacity > 0.99,
                     scrimAlpha: backdropScrimAlpha(isSplit: isSplit),
                     landscape: isWide
                 )
                 .ignoresSafeArea()
-                .modifier(PullDownCornerClipModifier(isPullingDown: pullOffset > 2))
+                .opacity(chromeOpacity)
                 .animation(animate ? .easeInOut(duration: 0.28) : nil, value: currentPage)
             }
-            .offset(y: pullOffset)
-            .opacity(chromeOpacity * (1.0 - Double(pullProgress) * 0.16))
             .onChange(of: isWide) { _, wide in
                 if !wide { wideSplitOptIn = false }
             }
@@ -226,20 +327,32 @@ public struct FullPlayView: View {
         .environment(\.colorScheme, .dark)
         .onAppear {
             seedPresentedTrackIfNeeded()
+            if hasSettledOpen {
+                scheduleStaggeredSecondaryMounts()
+            }
         }
-        .onChange(of: appState.playbackState.currentTrack?.id) { _, newId in
+        .onChange(of: hasSettledOpen) { _, settled in
+            if settled {
+                scheduleStaggeredSecondaryMounts()
+            }
+        }
+        .onChange(of: currentPage) { _, page in
+            if page == 0 && !mountQueuePage { mountQueuePage = true }
+            if page == 2 && !mountLyricsPage { mountLyricsPage = true }
+        }
+        .onChange(of: uiState.currentTrackId) { _, newId in
             handleTrackChange(to: newId)
         }
-        .onChange(of: appState.fullPlayArtworkImage) { _, newImg in
+        .onChange(of: uiState.fullPlayArtworkImage) { _, newImg in
             syncPresentedArtworkIfMatching(newImg)
         }
-        .onChange(of: appState.fullPlayArtworkTrackId) { _, _ in
-            syncPresentedArtworkIfMatching(appState.fullPlayArtworkImage)
+        .onChange(of: uiState.fullPlayArtworkTrackId) { _, _ in
+            syncPresentedArtworkIfMatching(uiState.fullPlayArtworkImage)
         }
-        .onChange(of: appState.playbackState.currentTrack?.title) { _, _ in
+        .onChange(of: uiState.playbackState.currentTrack?.title) { _, _ in
             syncPresentedMetadataForCurrentTrack()
         }
-        .onChange(of: appState.playbackState.currentTrack?.artist) { _, _ in
+        .onChange(of: uiState.playbackState.currentTrack?.artist) { _, _ in
             syncPresentedMetadataForCurrentTrack()
         }
         .confirmationDialog(
@@ -250,41 +363,50 @@ public struct FullPlayView: View {
             if let track = currentCatalogTrack {
                 if track.isLocal {
                     Button(PrismL10n.tr("更换封面", "Change cover")) {
-                        appState.activeSheet = .pickOnlineCover(track: track)
+                        appActions?.activeSheet = .pickOnlineCover(track: track)
                     }
                     Button(PrismL10n.tr("编辑艺人和专辑", "Edit artist and album")) {
-                        appState.activeSheet = .editTrackMetadata(track: track)
+                        appActions?.activeSheet = .editTrackMetadata(track: track)
                     }
                 }
                 Button(PrismL10n.tr("调整歌词 · 重新查找", "Adjust lyrics · Search again")) {
                     openLyricTools()
                 }
                 Button(PrismL10n.tr("手动挑选歌词", "Pick online lyrics")) {
-                    appState.activeSheet = .pickLyrics(track: track)
+                    appActions?.activeSheet = .pickLyrics(track: track)
                 }
-                Button(PrismL10n.tr("10 段均衡器", "10-Band Equalizer")) {
+                Button(PrismL10n.tr("10段EQ", "10-Band EQ")) {
                     showEqualizerSheet = true
                 }
                 Button(PrismL10n.tr("添加到歌单", "Add to playlist")) {
-                    appState.activeSheet = .addToPlaylist(track: track)
+                    appActions?.activeSheet = .addToPlaylist(track: track)
                 }
-                Button(appState.isFavorite(track.id) ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite")) {
-                    appState.toggleFavorite(track)
+                let _ = uiState.favoriteIdsVersion
+                Button((appActions?.isFavorite(track.id) ?? false) ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite")) {
+                    appActions?.toggleFavorite(track)
                 }
             } else {
-                Button(PrismL10n.tr("10 段均衡器", "10-Band Equalizer")) {
+                Button(PrismL10n.tr("10段EQ", "10-Band EQ")) {
                     showEqualizerSheet = true
                 }
             }
             Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) {}
         }
         .sheet(isPresented: $showEqualizerSheet) {
-            EqualizerView(isSheet: true)
-                .environmentObject(appState)
-                .environment(\.prismColors, PrismPaletteColors.dark)
-                .environment(\.colorScheme, .dark)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+            if let app = appActions {
+                EqualizerView(isSheet: true)
+                    .environmentObject(app)
+                    .environment(\.prismColors, PrismPaletteColors.dark)
+                    .environment(\.colorScheme, .dark)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            } else {
+                EqualizerView(isSheet: true)
+                    .environment(\.prismColors, PrismPaletteColors.dark)
+                    .environment(\.colorScheme, .dark)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
         }
         .confirmationDialog(
             queueActionTrackTitle,
@@ -294,22 +416,22 @@ public struct FullPlayView: View {
             ),
             titleVisibility: .visible
         ) {
-            if let idx = queueActionIndex, appState.playbackState.queue.indices.contains(idx) {
+            if let idx = queueActionIndex, uiState.playbackState.queue.indices.contains(idx) {
                 Button(PrismL10n.tr("播放", "Play")) {
-                    appState.playQueueIndex(idx)
+                    appActions?.playQueueIndex(idx)
                 }
                 if idx > 0 {
                     Button(PrismL10n.tr("上移", "Move up")) {
-                        appState.playbackEngine.moveQueueItem(from: idx, to: idx - 1)
+                        appActions?.playbackEngine.moveQueueItem(from: idx, to: idx - 1)
                     }
                 }
-                if idx + 1 < appState.playbackState.queue.count {
+                if idx + 1 < uiState.playbackState.queue.count {
                     Button(PrismL10n.tr("下移", "Move down")) {
-                        appState.playbackEngine.moveQueueItem(from: idx, to: idx + 1)
+                        appActions?.playbackEngine.moveQueueItem(from: idx, to: idx + 1)
                     }
                 }
                 Button(PrismL10n.tr("从队列移除", "Remove from queue"), role: .destructive) {
-                    appState.playbackEngine.removeFromQueue(at: idx)
+                    appActions?.playbackEngine.removeFromQueue(at: idx)
                 }
             }
             Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) {}
@@ -317,8 +439,8 @@ public struct FullPlayView: View {
     }
 
     private var currentCatalogTrack: CatalogTrack? {
-        guard let cur = appState.playbackState.currentTrack else { return nil }
-        return appState.snapshot.tracks.first(where: { $0.id == cur.id }) ?? cur.toCatalogTrack()
+        guard let cur = uiState.playbackState.currentTrack else { return nil }
+        return appActions?.snapshot.tracks.first(where: { $0.id == cur.id }) ?? cur.toCatalogTrack()
     }
 
     private static func displayTitle(for track: PlaybackTrack?) -> String {
@@ -328,20 +450,20 @@ public struct FullPlayView: View {
 
     private func resolveImmediateImage(for track: PlaybackTrack?) -> UIImage? {
         guard let track else { return nil }
-        if appState.fullPlayArtworkTrackId == track.id, let loaded = appState.fullPlayArtworkImage {
+        if uiState.fullPlayArtworkTrackId == track.id, let loaded = uiState.fullPlayArtworkImage {
             return loaded
         }
         return PrismArtworkLoader.shared.cachedImageInMemory(
-            uri: appState.resolvedArtworkURI(for: track),
+            uri: appActions?.resolvedArtworkURI(for: track) ?? track.artworkUri,
             targetPixelSize: 512,
-            revision: appState.artworkRevision,
+            revision: uiState.artworkRevision,
             allowSmallerFallback: true
         )
     }
 
     private func seedPresentedTrackIfNeeded() {
         guard presentedTrackId == nil else { return }
-        let track = appState.playbackState.currentTrack
+        let track = uiState.playbackState.currentTrack
         presentedTrackId = track?.id
         presentedImage = resolveImmediateImage(for: track)
         presentedTitle = Self.displayTitle(for: track)
@@ -350,14 +472,14 @@ public struct FullPlayView: View {
 
     private func syncPresentedArtworkIfMatching(_ newImg: UIImage?) {
         guard let activeId = presentedTrackId else { return }
-        if appState.fullPlayArtworkTrackId == activeId, let newImg {
+        if uiState.fullPlayArtworkTrackId == activeId, let newImg {
             if presentedImage !== newImg {
                 presentedImage = newImg
             }
-        } else if appState.playbackState.currentTrack?.id == activeId,
-                  appState.fullPlayArtworkImage == nil,
-                  appState.fullPlayArtworkTrackId == nil {
-            let currentUri = appState.resolvedArtworkURI(for: appState.playbackState.currentTrack) ?? ""
+        } else if uiState.playbackState.currentTrack?.id == activeId,
+                  uiState.fullPlayArtworkImage == nil,
+                  uiState.fullPlayArtworkTrackId == nil {
+            let currentUri = appActions?.resolvedArtworkURI(for: uiState.playbackState.currentTrack) ?? ""
             if currentUri.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && presentedImage != nil {
                 presentedImage = nil
             }
@@ -365,7 +487,7 @@ public struct FullPlayView: View {
     }
 
     private func syncPresentedMetadataForCurrentTrack() {
-        guard let track = appState.playbackState.currentTrack, track.id == presentedTrackId else { return }
+        guard let track = uiState.playbackState.currentTrack, track.id == presentedTrackId else { return }
         let updatedTitle = Self.displayTitle(for: track)
         let updatedArtist = track.artist
         if presentedTitle != updatedTitle { presentedTitle = updatedTitle }
@@ -373,7 +495,7 @@ public struct FullPlayView: View {
     }
 
     private func handleTrackChange(to newId: String?) {
-        let newTrack = appState.playbackState.currentTrack
+        let newTrack = uiState.playbackState.currentTrack
         let nextImage = resolveImmediateImage(for: newTrack)
         let nextTitle = Self.displayTitle(for: newTrack)
         let nextArtist = newTrack?.artist ?? ""
@@ -400,7 +522,7 @@ public struct FullPlayView: View {
         }
 
         let sign: CGFloat = {
-            switch appState.lastTrackTransitionDirection {
+            switch uiState.lastTrackTransitionDirection {
             case .forward: return 1.0
             case .backward: return -1.0
             case .neutral: return 0.0
@@ -463,21 +585,21 @@ public struct FullPlayView: View {
     }
 
     private var queueActionTrackTitle: String {
-        guard let idx = queueActionIndex, appState.playbackState.queue.indices.contains(idx) else {
+        guard let idx = queueActionIndex, uiState.playbackState.queue.indices.contains(idx) else {
             return PrismL10n.tr("队列选项", "Queue options")
         }
-        return appState.playbackState.queue[idx].title
+        return uiState.playbackState.queue[idx].title
     }
 
     private func openLyricTools() {
         guard let track = currentCatalogTrack else { return }
-        appState.activeSheet = .lyricTools(track: track)
+        appActions?.activeSheet = .lyricTools(track: track)
     }
 
     private func triggerAtomicDismiss() {
-        guard !hasTriggeredDismiss else { return }
-        hasTriggeredDismiss = true
-        onDismiss(pullOffset, currentPage)
+        guard !pullModel.hasTriggeredDismiss else { return }
+        pullModel.hasTriggeredDismiss = true
+        onDismiss(pullModel.offset, currentPage)
     }
 
     // MARK: - Top Header Bar
@@ -486,68 +608,57 @@ public struct FullPlayView: View {
         ZStack {
             VerticalPullDownGestureView(
                 onChanged: { translationY in
-                    isPulling = true
-                    pullOffset = max(0, translationY)
+                    handlePullChanged(translationY)
                 },
                 onEnded: { translationY, velocityY in
-                    isPulling = false
-                    let shouldDismiss = translationY >= dismissThreshold
-                        || (translationY >= dismissThreshold * 0.35 && velocityY >= 820)
-                    if shouldDismiss {
-                        triggerAtomicDismiss()
-                    } else {
-                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
-                            pullOffset = 0
-                        }
-                    }
+                    handlePullEnded(translationY: translationY, velocityY: velocityY, dismissThreshold: dismissThreshold)
                 },
                 onCancelled: {
-                    isPulling = false
-                    withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
-                        pullOffset = 0
-                    }
+                    handlePullCancelled()
                 }
             )
 
-            HStack {
-                PrismGlassIconButton(
-                    systemName: currentPage == 1 || isSplit ? "chevron.down" : "chevron.left",
-                    accessibilityLabel: PrismL10n.tr("返回", "Back"),
-                    tint: .white,
-                    useGlass: true,
-                    glassKind: .mediaOverlay
-                ) {
-                    if !isSplit && currentPage != 1 {
-                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
-                            currentPage = 1
-                        }
-                    } else {
-                        triggerAtomicDismiss()
-                    }
-                }
-                Spacer()
-                HStack(spacing: 6) {
-                    if isWide {
-                        PrismGlassIconButton(
-                            systemName: isSplit ? "rectangle" : "rectangle.split.2x1",
-                            accessibilityLabel: isSplit
-                                ? PrismL10n.tr("恢复单页", "Single page")
-                                : PrismL10n.tr("并排显示封面与歌词", "Split cover & lyrics"),
-                            tint: .white,
-                            useGlass: true,
-                            glassKind: .mediaOverlay
-                        ) {
-                            wideSplitOptIn.toggle()
-                        }
-                    }
+            PrismGlassContainer(spacing: 12) {
+                HStack {
                     PrismGlassIconButton(
-                        systemName: "ellipsis",
-                        accessibilityLabel: PrismL10n.tr("播放选项", "Playback options"),
+                        systemName: currentPage == 1 || isSplit ? "chevron.down" : "chevron.left",
+                        accessibilityLabel: PrismL10n.tr("返回", "Back"),
                         tint: .white,
                         useGlass: true,
                         glassKind: .mediaOverlay
                     ) {
-                        showMoreMenu = true
+                        if !isSplit && currentPage != 1 {
+                            withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.86) : nil) {
+                                currentPage = 1
+                            }
+                        } else {
+                            triggerAtomicDismiss()
+                        }
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        if isWide {
+                            PrismGlassIconButton(
+                                systemName: isSplit ? "rectangle" : "rectangle.split.2x1",
+                                accessibilityLabel: isSplit
+                                    ? PrismL10n.tr("恢复单页", "Single page")
+                                    : PrismL10n.tr("并排显示封面与歌词", "Split cover & lyrics"),
+                                tint: .white,
+                                useGlass: true,
+                                glassKind: .mediaOverlay
+                            ) {
+                                wideSplitOptIn.toggle()
+                            }
+                        }
+                        PrismGlassIconButton(
+                            systemName: "ellipsis",
+                            accessibilityLabel: PrismL10n.tr("播放选项", "Playback options"),
+                            tint: .white,
+                            useGlass: true,
+                            glassKind: .mediaOverlay
+                        ) {
+                            showMoreMenu = true
+                        }
                     }
                 }
             }
@@ -580,145 +691,140 @@ public struct FullPlayView: View {
 
     private func coverPage(
         compact: Bool,
-        containerSize: CGSize,
+        rootSize: CGSize,
         bottomInset: CGFloat,
         dismissThreshold: CGFloat
     ) -> some View {
-        let track = appState.playbackState.currentTrack
-        let artSize = FullPlayLayoutMetrics.coverSize(containerSize: containerSize, compact: compact)
+        let track = uiState.playbackState.currentTrack
+        let layout = FullPlayLayoutMetrics.coverLayout(in: rootSize, compact: compact)
+        let artSize = layout.coverSize
 
-        return VStack(spacing: compact ? 10 : 18) {
-            Spacer(minLength: 4)
+        return VStack(spacing: compact ? 10 : 14) {
+            let hasPresented = (presentedTrackId != nil)
+            let trackIdentity = presentedTrackId ?? track?.id ?? "PrismFlow"
+            let currentImage: UIImage? = hasPresented ? presentedImage : resolveImmediateImage(for: track)
+            let currentTitle = hasPresented ? presentedTitle : Self.displayTitle(for: track)
+            let currentArtist = hasPresented ? presentedArtist : (track?.artist ?? "")
+            let isSwitching = (outgoingSeed != nil)
+            let coverOffsetIn: CGFloat = isSwitching ? (activeSlideSign * 44.0 * (1.0 - coverProgress)) : 0
+            let coverOffsetOut: CGFloat = -activeSlideSign * 44.0 * coverProgress
+            let coverScaleIn: CGFloat = isSwitching ? (0.90 + 0.10 * coverProgress) : 1.0
+            let coverScaleOut: CGFloat = 1.0 - 0.10 * coverProgress
+            let titleOffsetIn: CGFloat = isSwitching ? (activeSlideSign * 18.0 * (1.0 - titleProgress)) : 0
+            let titleOffsetOut: CGFloat = -activeSlideSign * 18.0 * titleProgress
 
-            ZStack {
-                VerticalPullDownGestureView(
-                    onChanged: { translationY in
-                        isPulling = true
-                        pullOffset = max(0, translationY)
-                    },
-                    onEnded: { translationY, velocityY in
-                        isPulling = false
-                        let shouldDismiss = translationY >= dismissThreshold
-                            || (translationY >= dismissThreshold * 0.35 && velocityY >= 820)
-                        if shouldDismiss {
-                            triggerAtomicDismiss()
-                        } else {
-                            withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
-                                pullOffset = 0
-                            }
-                        }
-                    },
-                    onCancelled: {
-                        isPulling = false
-                        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
-                            pullOffset = 0
-                        }
-                    }
-                )
-
-                let hasPresented = (presentedTrackId != nil)
-                let trackIdentity = presentedTrackId ?? track?.id ?? "PrismFlow"
-                let currentImage: UIImage? = hasPresented ? presentedImage : resolveImmediateImage(for: track)
-                let currentTitle = hasPresented ? presentedTitle : Self.displayTitle(for: track)
-                let currentArtist = hasPresented ? presentedArtist : (track?.artist ?? "")
-                let isSwitching = (outgoingSeed != nil)
-                let coverOffsetIn: CGFloat = isSwitching ? (activeSlideSign * 44.0 * (1.0 - coverProgress)) : 0
-                let coverOffsetOut: CGFloat = -activeSlideSign * 44.0 * coverProgress
-                let coverScaleIn: CGFloat = isSwitching ? (0.90 + 0.10 * coverProgress) : 1.0
-                let coverScaleOut: CGFloat = 1.0 - 0.10 * coverProgress
-                let titleOffsetIn: CGFloat = isSwitching ? (activeSlideSign * 18.0 * (1.0 - titleProgress)) : 0
-                let titleOffsetOut: CGFloat = -activeSlideSign * 18.0 * titleProgress
-
-                VStack(spacing: compact ? 10 : 20) {
-                    // Stationary outer frame emits PrismFullPlayCoverFrameKey cleanly while outgoing & incoming
-                    // layers glide strictly in opposite directions even on rapid Next -> Prev reversals!
-                    ZStack {
-                        if let outSeed = outgoingSeed {
-                            FullPlayArtworkView(
-                                image: outgoingImage,
-                                seed: outSeed,
-                                cornerRadius: 18
-                            )
-                            .offset(x: animate ? coverOffsetOut : 0)
-                            .scaleEffect(animate ? coverScaleOut : 1.0)
-                            .opacity(Double(max(0, 1.0 - coverProgress)))
-                        }
-
+            VStack(spacing: compact ? 10 : 16) {
+                // Stationary outer frame emits PrismFullPlayCoverFrameKey cleanly while outgoing & incoming
+                // layers glide strictly in opposite directions even on rapid Next -> Prev reversals!
+                ZStack {
+                    if let outSeed = outgoingSeed {
                         FullPlayArtworkView(
-                            image: currentImage,
-                            seed: trackIdentity,
+                            image: outgoingImage,
+                            seed: outSeed,
                             cornerRadius: 18
                         )
-                        .offset(x: animate ? coverOffsetIn : 0)
-                        .scaleEffect(animate ? coverScaleIn : 1.0)
-                        .opacity(isSwitching ? Double(min(max(coverProgress, 0), 1)) : 1.0)
+                        .offset(x: animate ? coverOffsetOut : 0)
+                        .scaleEffect(animate ? coverScaleOut : 1.0)
+                        .opacity(Double(max(0, 1.0 - coverProgress)))
                     }
-                    .frame(width: artSize, height: artSize)
-                    .opacity(hideArtwork ? 0 : 1)
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear.preference(
-                                key: PrismFullPlayCoverFrameKey.self,
-                                value: (!isPulling && abs(pullOffset) < 0.5)
-                                    ? geo.frame(in: .global)
-                                    : .zero
-                            )
-                        }
+
+                    FullPlayArtworkView(
+                        image: currentImage,
+                        seed: trackIdentity,
+                        cornerRadius: 18
                     )
-                    .allowsHitTesting(false)
+                    .offset(x: animate ? coverOffsetIn : 0)
+                    .scaleEffect(animate ? coverScaleIn : 1.0)
+                    .opacity(isSwitching ? Double(min(max(coverProgress, 0), 1)) : 1.0)
+                }
+                .frame(width: artSize, height: artSize)
+                .opacity(hideArtwork ? 0 : 1)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: PrismFullPlayCoverFrameKey.self,
+                            value: (hasSettledOpen && !pullModel.isPulling)
+                                ? geo.frame(in: .global)
+                                : .zero
+                        )
+                    }
+                )
+                .allowsHitTesting(false)
 
-                    ZStack {
-                        if outgoingSeed != nil {
-                            VStack(spacing: 4) {
-                                Text(outgoingTitle)
-                                    .font(.system(size: compact ? 21 : 26, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(2)
-
-                                if !outgoingArtist.isEmpty {
-                                    Text(outgoingArtist)
-                                        .font(.system(size: compact ? 13 : 16, weight: .medium))
-                                        .foregroundStyle(Color.white.opacity(0.84))
-                                        .lineLimit(1)
-                                }
-                            }
-                            .offset(x: animate ? titleOffsetOut : 0)
-                            .opacity(Double(max(0, 1.0 - titleProgress)))
-                        }
-
+                // Fixed-height Title+Artist slot so 1-line <-> 2-line switches NEVER shift cover/controls vertically!
+                ZStack(alignment: .top) {
+                    if outgoingSeed != nil {
                         VStack(spacing: 4) {
-                            Text(currentTitle)
-                                .font(.system(size: compact ? 21 : 26, weight: .bold))
+                            Text(outgoingTitle)
+                                .font(.system(size: compact ? 21 : 25, weight: .bold))
                                 .foregroundStyle(.white)
                                 .multilineTextAlignment(.center)
                                 .lineLimit(2)
+                                .minimumScaleFactor(0.88)
 
-                            if !currentArtist.isEmpty {
-                                Text(currentArtist)
+                            if !outgoingArtist.isEmpty {
+                                Text(outgoingArtist)
                                     .font(.system(size: compact ? 13 : 16, weight: .medium))
                                     .foregroundStyle(Color.white.opacity(0.84))
                                     .lineLimit(1)
                             }
                         }
-                        .offset(x: animate ? titleOffsetIn : 0)
-                        .opacity(isSwitching ? Double(min(max(titleProgress, 0), 1)) : 1.0)
+                        .frame(maxWidth: .infinity)
+                        .offset(x: animate ? titleOffsetOut : 0)
+                        .opacity(Double(max(0, 1.0 - titleProgress)))
                     }
-                    .padding(.horizontal, 12)
-                    .opacity(controlsOpacity)
-                    .allowsHitTesting(false)
+
+                    VStack(spacing: 4) {
+                        Text(currentTitle)
+                            .font(.system(size: compact ? 21 : 25, weight: .bold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.88)
+
+                        if !currentArtist.isEmpty {
+                            Text(currentArtist)
+                                .font(.system(size: compact ? 13 : 16, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.84))
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .offset(x: animate ? titleOffsetIn : 0)
+                    .opacity(isSwitching ? Double(min(max(titleProgress, 0), 1)) : 1.0)
                 }
+                .frame(height: compact ? 58 : 80, alignment: .top)
+                .padding(.horizontal, 12)
+                .opacity(controlsOpacity)
+                .allowsHitTesting(false)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.top, layout.topPadding)
+            // Non-greedy .background pull-down zone spans header-to-title without ever altering layout height (0.00pt Hero handoff!)
+            .background {
+                VerticalPullDownGestureView(
+                    onChanged: { translationY in
+                        handlePullChanged(translationY)
+                    },
+                    onEnded: { translationY, velocityY in
+                        handlePullEnded(translationY: translationY, velocityY: velocityY, dismissThreshold: dismissThreshold)
+                    },
+                    onCancelled: {
+                        handlePullCancelled()
+                    }
+                )
             }
 
             Group {
                 FullPlayProgressScrubberContainer(
                     trackId: track?.id ?? "",
                     fallbackDurationMs: track?.durationMs ?? 0,
-                    canSeek: appState.playbackState.canSeek && !appState.radioState.active,
-                    isLive: appState.radioState.active,
-                    surfaceLuminance: appState.fullPlayMesh.surfaceLuminance
+                    radioDurationMs: uiState.radioState.durationMs,
+                    canSeek: uiState.playbackState.canSeek && !uiState.radioState.active,
+                    isLive: uiState.radioState.active,
+                    surfaceLuminance: uiState.fullPlayMesh.surfaceLuminance
                 ) { targetMs in
-                    appState.seek(to: targetMs)
+                    appActions?.seek(to: targetMs)
                 }
 
                 transportRow(compact: compact)
@@ -737,7 +843,7 @@ public struct FullPlayView: View {
                     .buttonStyle(PrismPressScaleButtonStyle())
                     .accessibilityLabel(PrismL10n.tr("播放队列", "Up Next"))
 
-                    if deferSecondaryPages {
+                    if !mountAirPlayPicker {
                         // Avoid synchronous AVRoutePickerView CoreMedia query (~10ms) on Frame 0 of .opening!
                         Image(systemName: "airplayaudio")
                             .font(.system(size: 17, weight: .medium))
@@ -762,14 +868,14 @@ public struct FullPlayView: View {
                     .accessibilityLabel(PrismL10n.tr("歌词", "Lyrics"))
                 }
 
-                if let error = appState.playbackState.error, !error.isEmpty {
+                if let error = uiState.playbackState.error, !error.isEmpty {
                     VStack(spacing: 4) {
                         Text(error)
                             .font(.system(size: 12))
                             .foregroundStyle(Color(prismHex: 0xFFDFD9))
                             .multilineTextAlignment(.center)
                         Button(PrismL10n.tr("重试", "Retry")) {
-                            appState.retryCurrentPlayback()
+                            appActions?.retryCurrentPlayback()
                         }
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.white)
@@ -787,7 +893,8 @@ public struct FullPlayView: View {
     // MARK: - Transport Row
 
     private func transportRow(compact: Bool) -> some View {
-        let mode = appState.playbackState.mode
+        let isRadioActive = uiState.radioState.active
+        let mode = uiState.playbackState.mode
         let modeSymbol: String = {
             switch mode {
             case .sequential: return "text.line.first.and.arrowtriangle.forward"
@@ -804,19 +911,27 @@ public struct FullPlayView: View {
             case .repeatOne: return PrismL10n.tr("单曲循环", "Repeat one")
             }
         }()
-        let isFav = currentCatalogTrack.map { appState.isFavorite($0.id) } ?? false
+        let _ = uiState.favoriteIdsVersion
+        let isFav = currentCatalogTrack.map { appActions?.isFavorite($0.id) ?? false } ?? false
         let playSize: CGFloat = compact ? 54 : 66
 
         return PrismGlassContainer(spacing: 14) {
             HStack {
-                PrismGlassIconButton(
-                    systemName: modeSymbol,
-                    accessibilityLabel: modeLabel,
-                    tint: .white,
-                    size: 46,
-                    iconSize: 19
-                ) {
-                    appState.cyclePlaybackMode()
+                if isRadioActive {
+                    // Hide playback mode control during live Radio while preserving centered Prev / Play / Next!
+                    Color.clear
+                        .frame(width: 46, height: 46)
+                        .accessibilityHidden(true)
+                } else {
+                    PrismGlassIconButton(
+                        systemName: modeSymbol,
+                        accessibilityLabel: modeLabel,
+                        tint: .white,
+                        size: 46,
+                        iconSize: 19
+                    ) {
+                        appActions?.cyclePlaybackMode()
+                    }
                 }
                 Spacer()
                 PrismGlassIconButton(
@@ -825,29 +940,29 @@ public struct FullPlayView: View {
                     tint: .white,
                     useGlass: true,
                     glassKind: .mediaOverlay,
-                    isEnabled: appState.playbackState.canSkipPrevious,
+                    isEnabled: !isRadioActive && uiState.playbackState.canSkipPrevious,
                     size: 48,
                     iconSize: 20
                 ) {
-                    appState.previousTrack()
+                    appActions?.previousTrack()
                 }
                 Spacer()
                 Button {
-                    appState.togglePlayPause()
+                    appActions?.togglePlayPause()
                 } label: {
                     ZStack {
                         Circle()
                             .fill(Color.white)
                             .frame(width: playSize, height: playSize)
                             .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 6)
-                        Image(systemName: appState.playbackState.isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: uiState.playbackState.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: compact ? 22 : 26, weight: .bold))
                             .foregroundStyle(Color(prismHex: 0x181922))
-                            .offset(x: appState.playbackState.isPlaying ? 0 : 1.5)
+                            .offset(x: uiState.playbackState.isPlaying ? 0 : 1.5)
                     }
                 }
                 .buttonStyle(PrismPressScaleButtonStyle())
-                .accessibilityLabel(appState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"))
+                .accessibilityLabel(uiState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"))
                 Spacer()
                 PrismGlassIconButton(
                     systemName: "forward.end.fill",
@@ -855,11 +970,11 @@ public struct FullPlayView: View {
                     tint: .white,
                     useGlass: true,
                     glassKind: .mediaOverlay,
-                    isEnabled: appState.playbackState.canSkipNext,
+                    isEnabled: !isRadioActive && uiState.playbackState.canSkipNext,
                     size: 48,
                     iconSize: 20
                 ) {
-                    appState.nextTrack()
+                    appActions?.nextTrack()
                 }
                 Spacer()
                 PrismGlassIconButton(
@@ -871,7 +986,7 @@ public struct FullPlayView: View {
                     iconSize: 20
                 ) {
                     if let track = currentCatalogTrack {
-                        appState.toggleFavorite(track)
+                        appActions?.toggleFavorite(track)
                     }
                 }
             }
@@ -882,8 +997,14 @@ public struct FullPlayView: View {
     // MARK: - Queue Page
 
     private func queuePage(bottomInset: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            if appState.playbackState.queue.isEmpty {
+        let queue = uiState.playbackState.queue
+        let currentIndex = uiState.playbackState.currentIndex
+        let resolvedCovers = uiState.resolvedOnlineCovers
+        let artRev = uiState.artworkRevision
+        let onlineEnabled = uiState.settings.onlineMaterialsEnabled
+
+        return VStack(spacing: 0) {
+            if queue.isEmpty {
                 Spacer()
                 PrismEmptyStateView(
                     title: PrismL10n.tr("队列是空的", "Queue is empty"),
@@ -895,25 +1016,25 @@ public struct FullPlayView: View {
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     LazyVStack(spacing: 4) {
-                        let queueItems = appState.playbackState.queue.enumerated().map {
+                        let queueItems = queue.enumerated().map {
                             QueueRowItem(offset: $0.offset, track: $0.element)
                         }
                         ForEach(queueItems) { row in
                             let index = row.offset
                             let track = row.track
-                            let isCurrent = index == appState.playbackState.currentIndex
+                            let isCurrent = index == currentIndex
                             HStack(spacing: 12) {
                                 Button {
-                                    appState.playQueueIndex(index)
+                                    appActions?.playQueueIndex(index)
                                 } label: {
                                     HStack(spacing: 12) {
                                         ArtworkImageView(
-                                            uri: appState.resolvedOnlineCovers[track.id] ?? track.artworkUri,
+                                            uri: resolvedCovers[track.id] ?? track.artworkUri,
                                             cornerRadius: 8,
                                             variantSeed: track.id,
-                                            revision: appState.artworkRevision,
+                                            revision: artRev,
                                             targetPixelSize: 256,
-                                            onlineAllowed: appState.settings.onlineMaterialsEnabled
+                                            onlineAllowed: onlineEnabled
                                         )
                                         .frame(width: 44, height: 44)
 
@@ -958,15 +1079,15 @@ public struct FullPlayView: View {
                 }
             }
 
-            if let current = appState.playbackState.currentTrack {
+            if let current = uiState.playbackState.currentTrack {
                 HStack(spacing: 10) {
                     ArtworkImageView(
-                        uri: appState.resolvedOnlineCovers[current.id] ?? current.artworkUri,
+                        uri: resolvedCovers[current.id] ?? current.artworkUri,
                         cornerRadius: 8,
                         variantSeed: current.id,
-                        revision: appState.artworkRevision,
+                        revision: artRev,
                         targetPixelSize: 256,
-                        onlineAllowed: appState.settings.onlineMaterialsEnabled
+                        onlineAllowed: onlineEnabled
                     )
                     .frame(width: 40, height: 40)
 
@@ -982,23 +1103,23 @@ public struct FullPlayView: View {
                     }
                     Spacer()
                     PrismGlassIconButton(
-                        systemName: appState.playbackState.isPlaying ? "pause.fill" : "play.fill",
-                        accessibilityLabel: appState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"),
+                        systemName: uiState.playbackState.isPlaying ? "pause.fill" : "play.fill",
+                        accessibilityLabel: uiState.playbackState.isPlaying ? PrismL10n.tr("暂停", "Pause") : PrismL10n.tr("播放", "Play"),
                         tint: .white,
                         size: 44,
                         iconSize: 18
                     ) {
-                        appState.togglePlayPause()
+                        appActions?.togglePlayPause()
                     }
                     PrismGlassIconButton(
                         systemName: "forward.end.fill",
                         accessibilityLabel: PrismL10n.tr("下一首", "Next"),
                         tint: .white,
-                        isEnabled: appState.playbackState.canSkipNext,
+                        isEnabled: !uiState.radioState.active && uiState.playbackState.canSkipNext,
                         size: 44,
                         iconSize: 17
                     ) {
-                        appState.nextTrack()
+                        appActions?.nextTrack()
                     }
                 }
                 .padding(.horizontal, 18)
@@ -1016,20 +1137,6 @@ private struct QueueRowItem: Identifiable {
     let offset: Int
     let track: PlaybackTrack
     var id: String { "\(offset)|\(track.id)" }
-}
-
-// MARK: - Conditional Pull-Down Rounded Top Corners (Zero Safe-Area Clipping at Rest)
-
-private struct PullDownCornerClipModifier: ViewModifier {
-    let isPullingDown: Bool
-
-    func body(content: Content) -> some View {
-        if isPullingDown {
-            content.clipShape(RoundedRectangle(cornerRadius: 32, style: .continuous))
-        } else {
-            content
-        }
-    }
 }
 
 // MARK: - Strictly Vertical-Only UIPanGestureRecognizer (Window Reference Frame — Zero Offset Oscillation!)
@@ -1112,27 +1219,81 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
     }
 }
 
-// MARK: - Isolated 200ms Progress Scrubber Container
+// MARK: - Isolated 200ms Progress Scrubber Container (With Isolated Live Radio Bridge)
 
 private struct FullPlayProgressScrubberContainer: View {
     @EnvironmentObject private var progressState: PlaybackProgressState
 
     let trackId: String
     let fallbackDurationMs: Int64
+    let radioDurationMs: Int64
     let canSeek: Bool
     let isLive: Bool
     let surfaceLuminance: Double
     let onSeek: (Int64) -> Void
 
     var body: some View {
-        FullPlaySeekBarView(
+        if isLive {
+            RadioLiveProgressBridge(
+                trackId: trackId,
+                playerPositionMs: progressState.positionMs,
+                playerDurationMs: progressState.durationMs,
+                fallbackDurationMs: fallbackDurationMs,
+                radioDurationMs: radioDurationMs,
+                surfaceLuminance: surfaceLuminance
+            )
+        } else {
+            FullPlaySeekBarView(
+                trackId: trackId,
+                positionMs: progressState.positionMs,
+                durationMs: progressState.durationMs > 0 ? progressState.durationMs : fallbackDurationMs,
+                canSeek: canSeek,
+                surfaceLuminance: surfaceLuminance,
+                onSeek: onSeek
+            )
+        }
+    }
+}
+
+/// Subscribes to `RadioProgressState` ONLY while live Radio is active so normal playback never observes 1s radio ticks.
+private struct RadioLiveProgressBridge: View {
+    @EnvironmentObject private var radioProgress: RadioProgressState
+
+    let trackId: String
+    let playerPositionMs: Int64
+    let playerDurationMs: Int64
+    let fallbackDurationMs: Int64
+    let radioDurationMs: Int64
+    let surfaceLuminance: Double
+
+    var body: some View {
+        let effectiveRadioDur = radioProgress.durationMs > 0 ? radioProgress.durationMs : radioDurationMs
+        let effectiveDuration: Int64
+        let effectivePosition: Int64
+        if playerDurationMs > 0 {
+            effectiveDuration = playerDurationMs
+            effectivePosition = (playerPositionMs <= 0 && radioProgress.elapsedMs > 0)
+                ? radioProgress.elapsedMs
+                : playerPositionMs
+        } else if effectiveRadioDur > 0 {
+            effectiveDuration = effectiveRadioDur
+            effectivePosition = radioProgress.elapsedMs > 0 ? radioProgress.elapsedMs : playerPositionMs
+        } else {
+            effectiveDuration = fallbackDurationMs
+            effectivePosition = playerPositionMs > 0 ? playerPositionMs : radioProgress.elapsedMs
+        }
+
+        let clampedPos = effectiveDuration > 0
+            ? min(max(effectivePosition, 0), effectiveDuration)
+            : max(effectivePosition, 0)
+
+        return FullPlaySeekBarView(
             trackId: trackId,
-            positionMs: progressState.positionMs,
-            durationMs: progressState.durationMs > 0 ? progressState.durationMs : fallbackDurationMs,
-            canSeek: canSeek,
-            isLive: isLive,
+            positionMs: clampedPos,
+            durationMs: effectiveDuration,
+            canSeek: false,
             surfaceLuminance: surfaceLuminance,
-            onSeek: onSeek
+            onSeek: { _ in }
         )
     }
 }
@@ -1146,7 +1307,6 @@ private struct FullPlaySeekBarView: View {
     let positionMs: Int64
     let durationMs: Int64
     let canSeek: Bool
-    let isLive: Bool
     let surfaceLuminance: Double
     let onSeek: (Int64) -> Void
 
@@ -1154,15 +1314,15 @@ private struct FullPlaySeekBarView: View {
     @State private var dragFraction: Double?
 
     private var isDragging: Bool {
-        isGestureActive && dragFraction != nil
+        canSeek && isGestureActive && dragFraction != nil
     }
 
     private var showsProgress: Bool {
-        durationMs > 0 && !isLive
+        durationMs > 0
     }
 
     private var activeFraction: Double {
-        if let dragFraction, isGestureActive { return dragFraction }
+        if canSeek, let dragFraction, isGestureActive { return dragFraction }
         guard showsProgress else { return 0 }
         return min(max(Double(positionMs) / Double(durationMs), 0), 1)
     }
@@ -1171,7 +1331,7 @@ private struct FullPlaySeekBarView: View {
         let trackHeight: CGFloat = (canSeek && isDragging) ? 13 : 6
         let trackBg = surfaceLuminance >= 0.39
             ? Color(prismHex: 0x9293A2, alpha: 0.42)
-            : Color.white.opacity(canSeek ? 0.30 : 0.20)
+            : Color.white.opacity(canSeek ? 0.30 : 0.24)
 
         VStack(spacing: 6) {
             GeometryReader { proxy in
@@ -1206,6 +1366,8 @@ private struct FullPlaySeekBarView: View {
                 )
             }
             .frame(height: 36)
+            // Disable hit-testing when non-seekable (e.g. live Radio) so horizontal TabView swipes pass straight through!
+            .allowsHitTesting(canSeek)
             .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78), value: isDragging)
             .accessibilityLabel(PrismL10n.tr("播放进度", "Playback position"))
             .onChange(of: trackId) { _, _ in
@@ -1218,9 +1380,9 @@ private struct FullPlaySeekBarView: View {
             }
 
             HStack {
-                Text(showsProgress ? prismFormatDuration(Int64((activeFraction * Double(durationMs)).rounded())) : "—:—")
+                Text(prismFormatDuration(showsProgress ? Int64((activeFraction * Double(durationMs)).rounded()) : max(0, positionMs)))
                 Spacer()
-                Text(isLive ? PrismL10n.tr("直播", "Live") : (showsProgress ? prismFormatDuration(durationMs) : "—:—"))
+                Text(prismFormatDuration(max(0, durationMs)))
             }
             .font(.system(size: 12, weight: .medium, design: .monospaced))
             .foregroundStyle(Color.white.opacity(0.84))

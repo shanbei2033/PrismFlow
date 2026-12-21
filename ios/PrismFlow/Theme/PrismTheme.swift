@@ -3,10 +3,12 @@ import SwiftUI
 // MARK: - Localization & Formatting
 
 public enum PrismL10n {
-    public static var isChinese: Bool {
+    /// Cached once at process startup so high-frequency 120Hz `body` evaluations never hit
+    /// `Locale.preferredLanguages` (CF mutex + NSArray bridging) on every string lookup.
+    public static let isChinese: Bool = {
         guard let preferred = Locale.preferredLanguages.first else { return false }
         return preferred.lowercased().hasPrefix("zh")
-    }
+    }()
 
     public static func tr(_ zh: String, _ en: String) -> String {
         isChinese ? zh : en

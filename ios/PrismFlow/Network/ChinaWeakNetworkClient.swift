@@ -96,8 +96,12 @@ public func isSlowOverseasHost(_ host: String) -> Bool {
     let lower = host.lowercased()
     return lower == "api.deezer.com" ||
         lower == "api.audius.co" ||
+        lower == "audius.co" ||
+        lower.hasSuffix(".audius.co") ||
         lower == "api.amll.dev" ||
         lower == "lrclib.net" ||
+        lower == "2755337087.github.io" ||
+        lower == "raw.githubusercontent.com" ||
         lower == "musicbrainz.org" ||
         lower == "theaudiodb.com" ||
         lower.hasSuffix(".theaudiodb.com") ||
@@ -367,7 +371,7 @@ public actor HostCircuitBreaker {
             state.openUntilMs = max(state.openUntilMs, now + clamped)
         } else if state.consecutiveFailures >= effectiveThreshold {
             let exponent = min(state.consecutiveFailures - effectiveThreshold, 4)
-            let base = isSlowOverseasHost(key) ? max(baseCooldownMs, 120_000) : baseCooldownMs
+            let base = isSlowOverseasHost(key) ? max(baseCooldownMs, 180_000) : baseCooldownMs
             let cooldown = min(base << exponent, maxCooldownMs)
             state.openUntilMs = max(state.openUntilMs, now + cooldown)
         }

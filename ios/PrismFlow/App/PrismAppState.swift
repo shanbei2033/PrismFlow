@@ -1,9 +1,75 @@
 import Combine
 import Foundation
+import Observation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
 #endif
+
+// MARK: - Per-Property @Observable UI State (120Hz Surgical Tab Isolation)
+
+/// Mirrors high-impact UI slices using iOS 17+ `@Observable` so Home, Artists, Library,
+/// Playlists, More, RootShell, and FullPlay ONLY re-render when the exact properties
+/// they read actually change (zero cross-tab invalidations on lyrics, mesh, enrichment, or tab switches!).
+@MainActor
+@Observable
+public final class PrismUIState {
+    public var selectedPage: PrismPage = .home
+    public var activeSheet: PrismActiveSheet?
+    public var notice: String?
+    public var settings: AppSettings = AppSettings()
+
+    public var artistGroups: [ArtistGroup] = []
+    public var albumGroups: [AlbumGroup] = []
+    public var portraitRevision: Int = 0
+    public var isRefreshingPortraits: Bool = false
+
+    public var catalogVersion: Int = 0
+    public var libraryTrackCount: Int = 0
+    public var isImporting: Bool = false
+    public var enrichmentStatus: EnrichmentStatus = .idle
+    public var artworkRevision: Int = 0
+
+    public var playlists: [SavedPlaylist] = []
+    public var favoriteTracks: [CatalogTrack] = []
+    public var favoriteIdsVersion: Int = 0
+    public var playlistFallbacks: [String: String] = [:]
+
+    public var homeFeed: PublicHomeFeed?
+    public var homeChannels: [PublicHomeSection] = []
+    public var homeExplore: [PublicHomeSection] = []
+    public var homeSectionCandidates: [String: [String]] = [:]
+    public var dailyAlbum: DailyAlbumEdition?
+    public var recommendations: [CatalogTrack] = []
+    public var recommendationsFromLibrary: Bool = false
+    public var homeLoading: Bool = false
+    public var homeMessage: String?
+    public var resolvedOnlineCovers: [String: String] = [:]
+
+    public var playbackState: PlaybackState = PlaybackState()
+    public var currentTrackId: String?
+    public var resolvingTrackId: String?
+    public var fullPlayArtworkImage: UIImage?
+    public var fullPlayArtworkTrackId: String?
+    public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
+    public var lastTrackTransitionDirection: TrackTransitionDirection = .neutral
+    public var radioState: RadioState = RadioState()
+
+    public init() {}
+}
+
+private struct PrismAppActionsEnvironmentKey: EnvironmentKey {
+    static let defaultValue: PrismAppState? = nil
+}
+
+public extension EnvironmentValues {
+    /// Non-observing action handle for `PrismAppState` so views observing `@Environment(PrismUIState.self)`
+    /// can dispatch playback/library actions without subscribing to all 43 `@Published` properties.
+    var prismApp: PrismAppState? {
+        get { self[PrismAppActionsEnvironmentKey.self] }
+        set { self[PrismAppActionsEnvironmentKey.self] = newValue }
+    }
+}
 
 // MARK: - Sheet Routing State
 
@@ -98,6 +164,7 @@ public final class RadioProgressState: ObservableObject {
 @MainActor
 public final class PrismAppState: ObservableObject {
 
+    public let uiState = PrismUIState()
     public let progressState: PlaybackProgressState
     public let radioProgressState = RadioProgressState()
 
@@ -124,80 +191,164 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: Navigation & UI Presentation
 
-    @Published public var selectedPage: PrismPage = .home
-    @Published public var isFullPlayPresented: Bool = false
-    @Published public var activeSheet: PrismActiveSheet?
-    @Published public var notice: String?
+    @Published public var selectedPage: PrismPage = .home {
+        didSet { if uiState.selectedPage != selectedPage { uiState.selectedPage = selectedPage } }
+    }
+    public var isFullPlayPresented: Bool = false
+    @Published public var activeSheet: PrismActiveSheet? {
+        didSet { if uiState.activeSheet?.id != activeSheet?.id { uiState.activeSheet = activeSheet } }
+    }
+    @Published public var notice: String? {
+        didSet { if uiState.notice != notice { uiState.notice = notice } }
+    }
     @Published public var netEaseAccount: NetEaseAccountSnapshot = .disconnected
     @Published public var equalizerState: EqualizerState = .default
-    @Published public private(set) var lastTrackTransitionDirection: TrackTransitionDirection = .neutral
+    @Published public private(set) var lastTrackTransitionDirection: TrackTransitionDirection = .neutral {
+        didSet { if uiState.lastTrackTransitionDirection != lastTrackTransitionDirection { uiState.lastTrackTransitionDirection = lastTrackTransitionDirection } }
+    }
     @Published public private(set) var trackTransitionSerial: Int = 0
 
     // MARK: Settings & Sources
 
-    @Published public var settings: AppSettings
+    @Published public var settings: AppSettings {
+        didSet { if uiState.settings != settings { uiState.settings = settings } }
+    }
     @Published public var sourceGroups: [SourceGroup] = []
     @Published public var sourceCheckResults: [String: SourceCheckResult] = [:]
     @Published public var testingSourceGroupIds: Set<String> = []
     @Published public var isTestingAllSources: Bool = false
-    @Published public var resolvedOnlineCovers: [String: String] = [:]
+    @Published public var resolvedOnlineCovers: [String: String] = [:] {
+        didSet {
+            if uiState.resolvedOnlineCovers != resolvedOnlineCovers {
+                uiState.resolvedOnlineCovers = resolvedOnlineCovers
+            }
+            rebuildHomeSectionCandidates()
+        }
+    }
     @Published public var cacheUsageText: String = ""
 
     // MARK: Local Library & Collections
 
     @Published public var snapshot: CatalogSnapshot = CatalogSnapshot() {
         didSet {
-            rebuildDerivedGroups()
+            catalogVersion &+= 1
+            if uiState.libraryTrackCount != snapshot.tracks.count {
+                uiState.libraryTrackCount = snapshot.tracks.count
+            }
+            if !suppressDerivedRebuildOnNextSnapshot {
+                rebuildDerivedGroups()
+            }
             rebuildCachedCollections()
         }
     }
-    @Published public private(set) var artistGroups: [ArtistGroup] = []
-    @Published public private(set) var albumGroups: [AlbumGroup] = []
-    @Published public private(set) var favoriteTracks: [CatalogTrack] = []
+    @Published public private(set) var catalogVersion: Int = 0 {
+        didSet { if uiState.catalogVersion != catalogVersion { uiState.catalogVersion = catalogVersion } }
+    }
+    @Published public private(set) var artistGroups: [ArtistGroup] = [] {
+        didSet { if uiState.artistGroups != artistGroups { uiState.artistGroups = artistGroups } }
+    }
+    @Published public private(set) var albumGroups: [AlbumGroup] = [] {
+        didSet { if uiState.albumGroups != albumGroups { uiState.albumGroups = albumGroups } }
+    }
+    @Published public private(set) var favoriteTracks: [CatalogTrack] = [] {
+        didSet { if uiState.favoriteTracks != favoriteTracks { uiState.favoriteTracks = favoriteTracks } }
+    }
     @Published public var sources: [CatalogSource] = []
-    @Published public var playlists: [SavedPlaylist] = []
-    @Published public var favoriteIdsVersion: Int = 0
+    @Published public var playlists: [SavedPlaylist] = [] {
+        didSet { if uiState.playlists != playlists { uiState.playlists = playlists } }
+    }
+    @Published public var favoriteIdsVersion: Int = 0 {
+        didSet { if uiState.favoriteIdsVersion != favoriteIdsVersion { uiState.favoriteIdsVersion = favoriteIdsVersion } }
+    }
     @Published public var recentTracks: [CatalogTrack] = []
-    @Published public var isImporting: Bool = false
-    @Published public var enrichmentStatus: EnrichmentStatus = .idle
-    @Published public var artworkRevision: Int = 0
+    @Published public var isImporting: Bool = false {
+        didSet { if uiState.isImporting != isImporting { uiState.isImporting = isImporting } }
+    }
+    @Published public var enrichmentStatus: EnrichmentStatus = .idle {
+        didSet { if uiState.enrichmentStatus != enrichmentStatus { uiState.enrichmentStatus = enrichmentStatus } }
+    }
+    @Published public var artworkRevision: Int = 0 {
+        didSet { if uiState.artworkRevision != artworkRevision { uiState.artworkRevision = artworkRevision } }
+    }
 
     // MARK: Artists & Portraits
 
-    @Published public var artistPortraits: [String: String] = [:] {
-        didSet { rebuildDerivedGroups() }
+    public var artistPortraits: [String: String] = [:]
+    @Published public var portraitRevision: Int = 0 {
+        didSet { if uiState.portraitRevision != portraitRevision { uiState.portraitRevision = portraitRevision } }
     }
-    @Published public var portraitRevision: Int = 0
-    @Published public var isRefreshingPortraits: Bool = false
+    @Published public var isRefreshingPortraits: Bool = false {
+        didSet { if uiState.isRefreshingPortraits != isRefreshingPortraits { uiState.isRefreshingPortraits = isRefreshingPortraits } }
+    }
 
     // MARK: Home Discovery & Online Search
 
     @Published public var homeFeed: PublicHomeFeed? {
-        didSet { rebuildCachedCollections() }
+        didSet {
+            if uiState.homeFeed != homeFeed { uiState.homeFeed = homeFeed }
+            rebuildCachedCollections()
+            rebuildHomeSectionCandidates()
+        }
     }
-    @Published public private(set) var homeChannels: [PublicHomeSection] = []
-    @Published public private(set) var homeExplore: [PublicHomeSection] = []
+    @Published public private(set) var homeChannels: [PublicHomeSection] = [] {
+        didSet {
+            if uiState.homeChannels != homeChannels { uiState.homeChannels = homeChannels }
+            rebuildHomeSectionCandidates()
+        }
+    }
+    @Published public private(set) var homeExplore: [PublicHomeSection] = [] {
+        didSet {
+            if uiState.homeExplore != homeExplore { uiState.homeExplore = homeExplore }
+            rebuildHomeSectionCandidates()
+        }
+    }
     @Published public var dailyAlbum: DailyAlbumEdition? {
-        didSet { rebuildCachedCollections() }
+        didSet {
+            if uiState.dailyAlbum != dailyAlbum { uiState.dailyAlbum = dailyAlbum }
+            rebuildCachedCollections()
+            rebuildHomeSectionCandidates()
+        }
     }
-    @Published public var recommendations: [CatalogTrack] = []
-    @Published public var recommendationsFromLibrary: Bool = false
-    @Published public var homeLoading: Bool = false
-    @Published public var homeMessage: String?
+    @Published public var recommendations: [CatalogTrack] = [] {
+        didSet { if uiState.recommendations != recommendations { uiState.recommendations = recommendations } }
+    }
+    @Published public var recommendationsFromLibrary: Bool = false {
+        didSet { if uiState.recommendationsFromLibrary != recommendationsFromLibrary { uiState.recommendationsFromLibrary = recommendationsFromLibrary } }
+    }
+    @Published public var homeLoading: Bool = false {
+        didSet { if uiState.homeLoading != homeLoading { uiState.homeLoading = homeLoading } }
+    }
+    @Published public var homeMessage: String? {
+        didSet { if uiState.homeMessage != homeMessage { uiState.homeMessage = homeMessage } }
+    }
 
     @Published public var onlineSearchResults: [CatalogTrack] = [] {
         didSet { rebuildCachedCollections() }
     }
     @Published public var isSearchingOnline: Bool = false
-    @Published public var resolvingTrackId: String?
+    @Published public var resolvingTrackId: String? {
+        didSet { if uiState.resolvingTrackId != resolvingTrackId { uiState.resolvingTrackId = resolvingTrackId } }
+    }
 
     // MARK: Playback & Lyrics
 
-    @Published public var playbackState: PlaybackState = PlaybackState()
+    @Published public var playbackState: PlaybackState = PlaybackState() {
+        didSet {
+            if uiState.playbackState != playbackState { uiState.playbackState = playbackState }
+            let nextId = playbackState.currentTrack?.id
+            if uiState.currentTrackId != nextId { uiState.currentTrackId = nextId }
+        }
+    }
     @Published public var availableOutputs: [AudioOutputRoute] = []
-    @Published public var fullPlayArtworkImage: UIImage?
-    @Published public private(set) var fullPlayArtworkTrackId: String?
-    @Published public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
+    @Published public var fullPlayArtworkImage: UIImage? {
+        didSet { if uiState.fullPlayArtworkImage !== fullPlayArtworkImage { uiState.fullPlayArtworkImage = fullPlayArtworkImage } }
+    }
+    @Published public private(set) var fullPlayArtworkTrackId: String? {
+        didSet { if uiState.fullPlayArtworkTrackId != fullPlayArtworkTrackId { uiState.fullPlayArtworkTrackId = fullPlayArtworkTrackId } }
+    }
+    @Published public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow") {
+        didSet { if uiState.fullPlayMesh != fullPlayMesh { uiState.fullPlayMesh = fullPlayMesh } }
+    }
 
     @Published public var lyrics: [TimedLyric] = []
     @Published public var plainLyrics: [String] = []
@@ -207,28 +358,38 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: HITS Live Radio
 
-    @Published public var radioState: RadioState = RadioState()
+    @Published public var radioState: RadioState = RadioState() {
+        didSet { if uiState.radioState != radioState { uiState.radioState = radioState } }
+    }
 
     // MARK: Internal Tasks & Subscriptions
 
     private var cancellables = Set<AnyCancellable>()
+    private let runtimePrefsBox: LockedRuntimePreferencesBox
+    private let stationController: StationController
     private let enrichmentQueue: MetadataEnrichmentQueue
     private var visibleLibraryIds: [String] = []
     private var lyricsTask: Task<Void, Never>?
     private var onlineSearchTask: Task<Void, Never>?
     private var fullPlayArtTask: Task<Void, Never>?
-    private var radioTickerTask: Task<Void, Never>?
-    private var isRadioViewVisible: Bool = false
     private var homeCoverWarmTask: Task<Void, Never>?
     private var dailyAlbumWarmTask: Task<Void, Never>?
     private var portraitTasks: [String: Task<Void, Never>] = [:]
+    private var pendingPortraitBatch: [String: String] = [:]
+    private var portraitBatchFlushTask: Task<Void, Never>?
     private var coverFallbackInFlight = Set<String>()
+    private var pendingEnrichmentPatches: [String: TrackMetadataPatch] = [:]
+    private var enrichmentFlushTask: Task<Void, Never>?
+    private var suppressDerivedRebuildOnNextSnapshot = false
+    private var pendingCoverBatch: [String: String] = [:]
+    private var coverBatchFlushTask: Task<Void, Never>?
     private var lastLyricsTrackId: String?
     private var lastArtworkKey: String?
     private var lastPrefetchKey: String = ""
     private var cachedOnlineTracksPool: [CatalogTrack] = []
     private var cachedPlaylistEntries: [String: [ResolvedPlaylistEntry]] = [:]
     private var cachedPlaylistCollages: [String: [String?]] = [:]
+    private var cachedPlaylistFallbacks: [String: String] = [:]
     private var recommendationBatch: Int = 0
     private var previousRecommendationIds: Set<String> = []
     private var pendingTransitionDirection: TrackTransitionDirection?
@@ -283,9 +444,26 @@ public final class PrismAppState: ObservableObject {
         self.netEaseAccountService = netEaseAccountService
 
         self.settings = settingsStore.settings
+        self.uiState.settings = settingsStore.settings
         self.equalizerState = equalizerStore.state
         self.netEaseAccount = netEaseAccountService.snapshot
+        let prefsBox = LockedRuntimePreferencesBox(
+            quality: settingsStore.settings.onlineQuality,
+            lyricPrefs: LyricSourcePreferences(settings: settingsStore.settings)
+        )
+        self.runtimePrefsBox = prefsBox
+        if let concreteLyrics = lyricsService as? LyricCoordinator {
+            concreteLyrics.setSourcePreferencesProvider { prefsBox.lyricPrefs }
+        }
+        self.stationController = StationController(
+            repository: radioService,
+            resolver: playbackResolver,
+            playbackEngine: playbackEngine,
+            audioCache: audioCache,
+            qualityProvider: { prefsBox.quality }
+        )
         OnlineMaterialsPolicy.setEnabled(settingsStore.settings.onlineMaterialsEnabled)
+        audioCache.isOnlineAllowed = { OnlineMaterialsPolicy.isEnabled() }
         playbackEngine.applyEqualizer(enabled: equalizerStore.state.enabled, gains: equalizerStore.state.gains)
         self.progressState = PlaybackProgressState(engine: playbackEngine)
         self.enrichmentQueue = MetadataEnrichmentQueue(
@@ -293,15 +471,27 @@ public final class PrismAppState: ObservableObject {
         )
         self.sourceGroups = musicSourcesStore.groups
         self.playlists = collectionsStore.playlists
+        self.uiState.playlists = collectionsStore.playlists
         self.recentTracks = collectionsStore.recentTracks
         self.playbackState = playbackEngine.state
+        self.uiState.playbackState = playbackEngine.state
+        self.uiState.currentTrackId = playbackEngine.state.currentTrack?.id
         self.availableOutputs = playbackEngine.availableOutputs
         self.cacheUsageText = ""
 
+        syncCacheQualityTag()
         rebuildCachedCollections()
         bindOnlineStreamResolver()
         bindPublishers()
         bindEnrichmentQueue()
+    }
+
+    private func syncCacheQualityTag() {
+        let base = settings.onlineQuality.rawValue
+        let tag = netEaseAccount.isVipAuthenticated ? "\(base)-vip" : base
+        if playbackEngine.cacheQualityTag != tag {
+            playbackEngine.cacheQualityTag = tag
+        }
     }
 
     /// Wires on-demand virtual `online://` stream resolution directly into `PlaybackEngine` so
@@ -372,9 +562,9 @@ public final class PrismAppState: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, !patch.isEmpty else { return }
                 self.overridesStore.setAutoEnrichedMetadata(trackId: trackId, patch: patch)
-                // Enriched tracks get a unique file:// artworkUri; do NOT bump artworkRevision globally
-                // or every visible ArtworkImageView across all tabs would bust NSCache and restart tasks!
-                self.applyOverrideToState(trackId: trackId, retriggerLyricsIfCurrent: true)
+                // Coalesce rapid 5-worker enrichment UI updates into a 350ms batch so scrolling LibraryView
+                // never triggers 5 separate catalog re-sorts per second!
+                self.enqueueEnrichmentPatch(trackId: trackId, patch: patch)
             }
         }
 
@@ -394,18 +584,37 @@ public final class PrismAppState: ObservableObject {
                 guard let self else { return }
                 let onlineChanged = self.settings.onlineMaterialsEnabled != updated.onlineMaterialsEnabled
                 let cacheLimitChanged = self.settings.audioCacheLimitGB != updated.audioCacheLimitGB
+                let qualityChanged = self.settings.onlineQuality != updated.onlineQuality
+                let previousLyricPrefs = LyricSourcePreferences(settings: self.settings)
+                let updatedLyricPrefs = LyricSourcePreferences(settings: updated)
+                let lyricSourcesChanged = previousLyricPrefs != updatedLyricPrefs
+                self.runtimePrefsBox.update(quality: updated.onlineQuality, lyricPrefs: updatedLyricPrefs)
                 self.settings = updated
                 if onlineChanged {
                     OnlineMaterialsPolicy.setEnabled(updated.onlineMaterialsEnabled)
+                }
+                if qualityChanged {
+                    self.syncCacheQualityTag()
+                }
+                if lyricSourcesChanged, self.playbackState.currentTrack != nil {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if let concreteLyrics = self.lyricsService as? LyricCoordinator {
+                            await concreteLyrics.invalidateNegativeCaches()
+                        }
+                        self.loadLyricsForCurrentTrack(forceOnline: true)
+                    }
                 }
                 if cacheLimitChanged {
                     let bytes = Int64(updated.audioCacheLimitGB * 1024 * 1024 * 1024)
                     let cache = self.audioCache
                     Task.detached(priority: .utility) { [weak self] in
                         cache.limitBytes = bytes
-                        let usage = cache.formattedUsageText()
+                        let usage = Self.formatCacheUsage(bytes: cache.currentUsageBytes())
                         await MainActor.run { [weak self] in
-                            self?.cacheUsageText = usage
+                            if let self, self.cacheUsageText != usage {
+                                self.cacheUsageText = usage
+                            }
                         }
                     }
                 }
@@ -416,6 +625,7 @@ public final class PrismAppState: ObservableObject {
                     }
                 } else if onlineChanged && !updated.onlineMaterialsEnabled {
                     self.enrichmentQueue.stop()
+                    self.stopRadio()
                 }
             }
             .store(in: &cancellables)
@@ -430,7 +640,23 @@ public final class PrismAppState: ObservableObject {
         netEaseAccountService.snapshotPublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] updated in
-                self?.netEaseAccount = updated
+                guard let self else { return }
+                let vipChanged = self.netEaseAccount.isVipAuthenticated != updated.isVipAuthenticated
+                self.netEaseAccount = updated
+                if vipChanged {
+                    self.syncCacheQualityTag()
+                }
+            }
+            .store(in: &cancellables)
+
+        audioCache.usageBytesPublisher
+            .receive(on: RunLoop.main)
+            .sink { [weak self] bytes in
+                guard let self else { return }
+                let next = Self.formatCacheUsage(bytes: bytes)
+                if self.cacheUsageText != next {
+                    self.cacheUsageText = next
+                }
             }
             .store(in: &cancellables)
 
@@ -443,6 +669,25 @@ public final class PrismAppState: ObservableObject {
             }
             .store(in: &cancellables)
 
+        stationController.onProgressTick = { [weak self] elapsedMs, durationMs in
+            guard let self else { return }
+            if self.radioProgressState.elapsedMs != elapsedMs {
+                self.radioProgressState.elapsedMs = elapsedMs
+            }
+            if self.radioProgressState.durationMs != durationMs {
+                self.radioProgressState.durationMs = durationMs
+            }
+        }
+
+        stationController.$state
+            .sink { [weak self] updated in
+                guard let self else { return }
+                if self.radioState != updated {
+                    self.radioState = updated
+                }
+            }
+            .store(in: &cancellables)
+
         playbackEngine.statePublisher
             .receive(on: RunLoop.main)
             .sink { [weak self] updated in
@@ -450,7 +695,13 @@ public final class PrismAppState: ObservableObject {
                 let previousTrackId = self.playbackState.currentTrack?.id
                 let previousArtUri = self.playbackState.currentTrack?.artworkUri
                 let previousIndex = self.playbackState.currentIndex
+                let previousError = self.playbackState.error
                 self.playbackState = updated
+
+                if let error = updated.error, !error.isEmpty, error != previousError,
+                   let failedTrack = updated.currentTrack, failedTrack.id.hasPrefix("hits:") {
+                    self.stationController.handlePlaybackFailure(forTrackId: failedTrack.id)
+                }
 
                 let current = updated.currentTrack
                 let nextResolvingId: String? = (updated.isBuffering && current?.isVirtualOnlineURI == true) ? current?.id : nil
@@ -515,9 +766,11 @@ public final class PrismAppState: ObservableObject {
         let cache = audioCache
         Task.detached(priority: .utility) { [weak self] in
             cache.limitBytes = initialLimitBytes
-            let usage = cache.formattedUsageText()
+            let usage = Self.formatCacheUsage(bytes: cache.currentUsageBytes())
             await MainActor.run { [weak self] in
-                self?.cacheUsageText = usage
+                if let self, self.cacheUsageText != usage {
+                    self.cacheUsageText = usage
+                }
             }
         }
 
@@ -559,6 +812,7 @@ public final class PrismAppState: ObservableObject {
 
     public func isFavorite(_ trackId: String) -> Bool {
         _ = favoriteIdsVersion
+        _ = uiState.favoriteIdsVersion
         return collectionsStore.isFavorite(trackId)
     }
 
@@ -582,14 +836,43 @@ public final class PrismAppState: ObservableObject {
 
         var entriesMap: [String: [ResolvedPlaylistEntry]] = [:]
         var collagesMap: [String: [String?]] = [:]
+        var fallbacksMap: [String: String] = [:]
         entriesMap.reserveCapacity(playlists.count)
         collagesMap.reserveCapacity(playlists.count)
+        fallbacksMap.reserveCapacity(playlists.count)
         for playlist in playlists {
-            entriesMap[playlist.id] = collectionsStore.resolveEntries(for: playlist, local: localTracks, online: pool)
+            let entries = collectionsStore.resolveEntries(for: playlist, local: localTracks, online: pool)
+            entriesMap[playlist.id] = entries
             collagesMap[playlist.id] = collectionsStore.resolveCollageArtwork(for: playlist, local: localTracks, online: pool)
+            if let fallback = entries.first(where: { $0.track.artworkUri?.isEmpty == false })?.track.artworkUri {
+                fallbacksMap[playlist.id] = fallback
+            }
         }
         cachedPlaylistEntries = entriesMap
         cachedPlaylistCollages = collagesMap
+        cachedPlaylistFallbacks = fallbacksMap
+        if uiState.playlistFallbacks != fallbacksMap {
+            uiState.playlistFallbacks = fallbacksMap
+        }
+    }
+
+    private func rebuildHomeSectionCandidates() {
+        var map: [String: [String]] = [:]
+        if let trending = homeFeed?.trending {
+            let arts = trending.tracks.compactMap { resolvedOnlineCover(for: $0) }
+            map[trending.id] = prismVariedArtworkCandidates(primary: arts.first, candidates: arts)
+        }
+        if let daily = dailyAlbum {
+            let arts = ([daily.album.coverUri].compactMap { $0 }) + daily.tracks.compactMap { resolvedOnlineCover(for: $0) }
+            map["daily:\(daily.album.id)"] = prismVariedArtworkCandidates(primary: arts.first, candidates: arts)
+        }
+        for section in homeChannels + homeExplore {
+            let arts = section.tracks.compactMap { resolvedOnlineCover(for: $0) }
+            map[section.id] = prismVariedArtworkCandidates(primary: arts.first, candidates: arts)
+        }
+        if uiState.homeSectionCandidates != map {
+            uiState.homeSectionCandidates = map
+        }
     }
 
     private func rebuildDerivedGroups() {
@@ -622,7 +905,7 @@ public final class PrismAppState: ObservableObject {
                 id: key,
                 name: entry.name,
                 tracks: entry.tracks,
-                portraitUri: portraits[key] ?? ArtistPortraitRepository.shared.cachedPortraitURIStringSync(for: entry.name),
+                portraitUri: portraits[key],
                 fallbackArtworkUri: entry.tracks.first(where: { $0.artworkUri?.isEmpty == false })?.artworkUri
             )
         }
@@ -692,6 +975,11 @@ public final class PrismAppState: ObservableObject {
         settingsStore.update { $0.lyricOffsetMs = 0 }
     }
 
+    private nonisolated static func formatCacheUsage(bytes: Int64) -> String {
+        let formatted = ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+        return PrismL10n.tr("已使用 \(formatted)", "Using \(formatted)")
+    }
+
     public func setCacheLimit(gb: Double) {
         let clamped = min(max(gb, 0.25), 16.0)
         settingsStore.update { $0.audioCacheLimitGB = clamped }
@@ -700,9 +988,11 @@ public final class PrismAppState: ObservableObject {
         Task.detached(priority: .utility) { [weak self] in
             cache.limitBytes = bytes
             cache.pruneToBudget()
-            let usage = cache.formattedUsageText()
+            let usage = Self.formatCacheUsage(bytes: cache.currentUsageBytes())
             await MainActor.run { [weak self] in
-                self?.cacheUsageText = usage
+                if let self, self.cacheUsageText != usage {
+                    self.cacheUsageText = usage
+                }
             }
         }
         showNotice(PrismL10n.tr("缓存上限已更新", "Cache limit updated"))
@@ -712,9 +1002,11 @@ public final class PrismAppState: ObservableObject {
         let cache = audioCache
         Task.detached(priority: .utility) { [weak self] in
             cache.clearAll()
-            let usage = cache.formattedUsageText()
+            let usage = Self.formatCacheUsage(bytes: cache.currentUsageBytes())
             await MainActor.run { [weak self] in
-                self?.cacheUsageText = usage
+                if let self, self.cacheUsageText != usage {
+                    self.cacheUsageText = usage
+                }
             }
         }
         diagnosticsStore.record(.cacheCleared)
@@ -976,11 +1268,13 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func nextTrack() {
+        guard !radioState.active else { return }
         pendingTransitionDirection = .forward
         playbackEngine.next()
     }
 
     public func previousTrack() {
+        guard !radioState.active else { return }
         if playbackEngine.progress.positionMs <= 3_000 && playbackState.canSkipPrevious {
             pendingTransitionDirection = .backward
         } else {
@@ -1001,10 +1295,12 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func seek(to ms: Int64) {
+        guard !radioState.active else { return }
         playbackEngine.seek(to: ms)
     }
 
     public func cyclePlaybackMode() {
+        guard !radioState.active else { return }
         playbackEngine.cyclePlaybackMode()
     }
 
@@ -1013,11 +1309,19 @@ public final class PrismAppState: ObservableObject {
             showNotice(PrismL10n.tr("请先在设置中开启在线资料", "Enable online materials in Settings first"))
             return
         }
-        playbackEngine.playNext(playable)
+        if radioState.active {
+            _ = stationController.appendAfterStation([playable])
+        } else {
+            playbackEngine.playNext(playable)
+        }
         if !track.isLocal {
             prefetchOnlineTracks([track])
         }
-        showNotice(PrismL10n.tr("已设为下一首播放", "Set to play next"))
+        showNotice(
+            radioState.active
+                ? PrismL10n.tr("已排入电台结束后播放", "Queued after radio ends")
+                : PrismL10n.tr("已设为下一首播放", "Set to play next")
+        )
     }
 
     public func addToQueue(_ track: CatalogTrack) {
@@ -1025,11 +1329,19 @@ public final class PrismAppState: ObservableObject {
             showNotice(PrismL10n.tr("请先在设置中开启在线资料", "Enable online materials in Settings first"))
             return
         }
-        playbackEngine.addToQueue(playable)
+        if radioState.active {
+            _ = stationController.appendAfterStation([playable])
+        } else {
+            playbackEngine.addToQueue(playable)
+        }
         if !track.isLocal {
             prefetchOnlineTracks([track])
         }
-        showNotice(PrismL10n.tr("已添加到播放队列", "Added to queue"))
+        showNotice(
+            radioState.active
+                ? PrismL10n.tr("已排入电台结束后播放", "Queued after radio ends")
+                : PrismL10n.tr("已添加到播放队列", "Added to queue")
+        )
     }
 
     public func retryCurrentPlayback() {
@@ -1213,18 +1525,28 @@ public final class PrismAppState: ObservableObject {
         homeChannels = rails.channels
         homeExplore = rails.explore
         rebuildRecommendations(from: feed, shuffle: false, warmCovers: false)
-        // Pre-warm persisted RemoteCovers for Trends & Rails immediately so Home renders with zero flash
+        // Pre-warm exact China-fast / local lead URIs from `uiState.homeSectionCandidates` (plus Trends & Daily Album)
+        // off Main Thread so Home cards & LazyHStack swipes hit O(1) NSCache with zero purple flash!
         var cachedCoverUris: [String] = []
         if let lead = feed.trending?.tracks.prefix(4) {
             cachedCoverUris.append(contentsOf: lead.compactMap { resolvedOnlineCover(for: $0) })
         }
-        for s in rails.channels + rails.explore {
-            if let art = s.tracks.first.flatMap({ resolvedOnlineCover(for: $0) }) {
-                cachedCoverUris.append(art)
+        if let daily = dailyAlbum {
+            if let explicit = daily.album.coverUri, !explicit.isEmpty {
+                cachedCoverUris.append(explicit)
+            }
+            cachedCoverUris.append(contentsOf: daily.tracks.prefix(2).compactMap { resolvedOnlineCover(for: $0) })
+        }
+        for candidates in uiState.homeSectionCandidates.values {
+            if let first = candidates.first, !first.isEmpty {
+                cachedCoverUris.append(first)
             }
         }
         if !cachedCoverUris.isEmpty {
-            PrismArtworkLoader.shared.preloadLocalFilesIntoMemory(uris: cachedCoverUris, targetPixelSize: 640, revision: 0)
+            let urisToPreload = cachedCoverUris
+            Task.detached(priority: .userInitiated) {
+                PrismArtworkLoader.shared.preloadLocalFilesIntoMemory(uris: urisToPreload, targetPixelSize: 640, revision: 0)
+            }
         }
         if let trendingTracks = feed.trending?.tracks {
             prefetchOnlineTracks(Array(trendingTracks.prefix(4)))
@@ -1392,7 +1714,7 @@ public final class PrismAppState: ObservableObject {
                 for await match in group {
                     if Task.isCancelled { group.cancelAll(); return }
                     if let (trackId, resolved) = match {
-                        self?.recordResolvedOnlineCover(resolved, for: trackId)
+                        self?.enqueueResolvedOnlineCoverBatch(resolved, for: trackId)
                     }
                     if idx < needsFallback.count {
                         let candidates = needsFallback[idx].tracks
@@ -1403,6 +1725,48 @@ public final class PrismAppState: ObservableObject {
                     }
                 }
             }
+            self?.flushPendingOnlineCoverBatch()
+        }
+    }
+
+    private func enqueueResolvedOnlineCoverBatch(_ resolved: String, for trackId: String) {
+        guard !resolved.isEmpty else { return }
+        if playbackState.currentTrack?.id == trackId {
+            recordResolvedOnlineCover(resolved, for: trackId)
+            return
+        }
+        pendingCoverBatch[trackId] = resolved
+        if coverBatchFlushTask == nil {
+            coverBatchFlushTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.flushPendingOnlineCoverBatch()
+            }
+        }
+    }
+
+    private func flushPendingOnlineCoverBatch() {
+        coverBatchFlushTask?.cancel()
+        coverBatchFlushTask = nil
+        guard !pendingCoverBatch.isEmpty else { return }
+        let batch = pendingCoverBatch
+        pendingCoverBatch.removeAll(keepingCapacity: true)
+        var next = resolvedOnlineCovers
+        var changed = false
+        var currentTrackUpdated = false
+        let currentId = playbackState.currentTrack?.id
+        for (trackId, uri) in batch {
+            if next[trackId] != uri {
+                next[trackId] = uri
+                changed = true
+                if trackId == currentId { currentTrackUpdated = true }
+            }
+        }
+        if changed {
+            resolvedOnlineCovers = next
+        }
+        if currentTrackUpdated {
+            refreshFullPlayArtwork(for: playbackState.currentTrack)
         }
     }
 
@@ -1577,13 +1941,49 @@ public final class PrismAppState: ObservableObject {
             )
             let resolvedMapped = mapped
             await MainActor.run { [weak self] in
-                guard let self else { return }
-                var next = self.artistPortraits
-                for (key, uri) in resolvedMapped {
-                    next[key] = uri
-                }
-                self.artistPortraits = next
+                self?.applyArtistPortraitsBatch(resolvedMapped)
             }
+        }
+    }
+
+    private func applyArtistPortraitPatch(key: String, uri: String?) {
+        guard artistPortraits[key] != uri else { return }
+        if let uri {
+            artistPortraits[key] = uri
+        } else {
+            artistPortraits.removeValue(forKey: key)
+        }
+        if let idx = artistGroups.firstIndex(where: { $0.id == key }),
+           artistGroups[idx].portraitUri != uri {
+            var updated = artistGroups
+            updated[idx].portraitUri = uri
+            artistGroups = updated
+        }
+    }
+
+    private func applyArtistPortraitsBatch(_ batch: [String: String]) {
+        guard !batch.isEmpty else { return }
+        var nextMap = artistPortraits
+        var changedKeys = Set<String>()
+        for (key, uri) in batch {
+            if nextMap[key] != uri {
+                nextMap[key] = uri
+                changedKeys.insert(key)
+            }
+        }
+        guard !changedKeys.isEmpty else { return }
+        artistPortraits = nextMap
+        var updatedGroups = artistGroups
+        var groupsChanged = false
+        for idx in updatedGroups.indices {
+            let key = updatedGroups[idx].id
+            if changedKeys.contains(key), let uri = nextMap[key], updatedGroups[idx].portraitUri != uri {
+                updatedGroups[idx].portraitUri = uri
+                groupsChanged = true
+            }
+        }
+        if groupsChanged {
+            artistGroups = updatedGroups
         }
     }
 
@@ -1675,10 +2075,93 @@ public final class PrismAppState: ObservableObject {
         return updated
     }
 
+    private func enqueueEnrichmentPatch(trackId: String, patch: TrackMetadataPatch) {
+        if let existing = pendingEnrichmentPatches[trackId] {
+            pendingEnrichmentPatches[trackId] = TrackMetadataPatch(
+                title: patch.title ?? existing.title,
+                artist: patch.artist ?? existing.artist,
+                album: patch.album ?? existing.album,
+                coverUri: patch.coverUri ?? existing.coverUri
+            )
+        } else {
+            pendingEnrichmentPatches[trackId] = patch
+        }
+        // Apply immediately if this is the actively playing track so FullPlay responds without delay.
+        if playbackState.currentTrack?.id == trackId {
+            flushPendingEnrichmentPatches()
+            return
+        }
+        if enrichmentFlushTask == nil {
+            enrichmentFlushTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.flushPendingEnrichmentPatches()
+            }
+        }
+    }
+
+    private func flushPendingEnrichmentPatches() {
+        enrichmentFlushTask?.cancel()
+        enrichmentFlushTask = nil
+        guard !pendingEnrichmentPatches.isEmpty else { return }
+        let batch = pendingEnrichmentPatches
+        pendingEnrichmentPatches.removeAll(keepingCapacity: true)
+
+        var updatedTracks = snapshot.tracks
+        var anyTrackChanged = false
+        var needsDerivedGroupRebuild = false
+        let currentTrackId = playbackState.currentTrack?.id
+        var updatedCurrentTrack: CatalogTrack?
+
+        var indexById: [String: Int] = [:]
+        indexById.reserveCapacity(updatedTracks.count)
+        for (i, t) in updatedTracks.enumerated() {
+            indexById[t.id] = i
+        }
+
+        for (trackId, _) in batch {
+            guard let idx = indexById[trackId] else { continue }
+            let old = updatedTracks[idx]
+            let applied = overridesStore.apply(to: old)
+            if applied != old {
+                if applied.artist != old.artist || applied.album != old.album {
+                    needsDerivedGroupRebuild = true
+                }
+                updatedTracks[idx] = applied
+                anyTrackChanged = true
+                if trackId == currentTrackId {
+                    updatedCurrentTrack = applied
+                }
+            }
+        }
+
+        if anyTrackChanged {
+            suppressDerivedRebuildOnNextSnapshot = !needsDerivedGroupRebuild
+            var nextSnapshot = snapshot
+            nextSnapshot.tracks = updatedTracks
+            snapshot = nextSnapshot
+            suppressDerivedRebuildOnNextSnapshot = false
+        }
+
+        if let current = updatedCurrentTrack,
+           let updatedPlayback = PlaybackTrack(catalogTrack: current) {
+            playbackEngine.updateTrackMetadata(updatedPlayback)
+            refreshFullPlayArtwork(for: updatedPlayback)
+            Task { [weak self] in
+                await LyricCoordinator.shared.invalidateNegativeCaches()
+                self?.loadLyricsForCurrentTrack(forceOnline: true)
+            }
+        }
+    }
+
     private func applyOverrideToState(trackId: String, retriggerLyricsIfCurrent: Bool) {
         if let idx = snapshot.tracks.firstIndex(where: { $0.id == trackId }) {
-            let updated = overridesStore.apply(to: snapshot.tracks[idx])
+            let old = snapshot.tracks[idx]
+            let updated = overridesStore.apply(to: old)
+            let groupKeysChanged = (updated.artist != old.artist || updated.album != old.album)
+            suppressDerivedRebuildOnNextSnapshot = !groupKeysChanged
             snapshot.tracks[idx] = updated
+            suppressDerivedRebuildOnNextSnapshot = false
             if playbackState.currentTrack?.id == trackId,
                let updatedPlayback = PlaybackTrack(catalogTrack: updated) {
                 playbackEngine.updateTrackMetadata(updatedPlayback)
@@ -1695,19 +2178,35 @@ public final class PrismAppState: ObservableObject {
 
     // MARK: - Artist Portraits
 
+    private func enqueueArtistPortraitPatch(key: String, uri: String) {
+        guard !uri.isEmpty, artistPortraits[key] != uri else { return }
+        pendingPortraitBatch[key] = uri
+        guard portraitBatchFlushTask == nil else { return }
+        portraitBatchFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.portraitBatchFlushTask = nil
+            let batch = self.pendingPortraitBatch
+            self.pendingPortraitBatch.removeAll(keepingCapacity: true)
+            if !batch.isEmpty {
+                self.applyArtistPortraitsBatch(batch)
+            }
+        }
+    }
+
     public func ensureArtistPortrait(artistName: String) {
         let key = Self.artistKey(artistName)
-        guard portraitTasks[key] == nil else { return }
+        guard artistPortraits[key] == nil, portraitTasks[key] == nil else { return }
         portraitTasks[key] = Task { [weak self] in
             guard let self else { return }
             defer { self.portraitTasks[key] = nil }
             if let cached = await self.portraitService.cachedPortraitURL(for: artistName) {
-                self.artistPortraits[key] = cached
+                self.enqueueArtistPortraitPatch(key: key, uri: cached)
                 return
             }
             guard self.settings.onlineMaterialsEnabled else { return }
             if let fetched = await self.portraitService.fetchPortrait(for: artistName, forceRefresh: false) {
-                self.artistPortraits[key] = fetched
+                self.enqueueArtistPortraitPatch(key: key, uri: fetched)
             }
         }
     }
@@ -1718,9 +2217,12 @@ public final class PrismAppState: ObservableObject {
         defer { isRefreshingPortraits = false }
 
         let refreshed = await portraitService.resetBackoffAndRefresh(artists: artistNames)
+        var mapped: [String: String] = [:]
+        mapped.reserveCapacity(refreshed.count)
         for (artist, uri) in refreshed {
-            artistPortraits[Self.artistKey(artist)] = uri
+            mapped[Self.artistKey(artist)] = uri
         }
+        applyArtistPortraitsBatch(mapped)
         PrismArtworkLoader.shared.clearMemoryCache()
         portraitRevision += 1
         showNotice(PrismL10n.tr("已刷新艺人头像", "Refreshed artist portraits"))
@@ -1730,7 +2232,7 @@ public final class PrismAppState: ObservableObject {
         let key = Self.artistKey(artistName)
         do {
             let storedURI = try await ArtistPortraitRepository.shared.replaceFromCandidate(candidate, for: artistName)
-            artistPortraits[key] = storedURI
+            applyArtistPortraitPatch(key: key, uri: storedURI)
             PrismArtworkLoader.shared.clearMemoryCache()
             portraitRevision += 1
             showNotice(PrismL10n.tr("已保存艺人头像", "Artist portrait saved"))
@@ -1751,7 +2253,7 @@ public final class PrismAppState: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 if let storedURI = savedURI {
-                    self.artistPortraits[key] = storedURI
+                    self.applyArtistPortraitPatch(key: key, uri: storedURI)
                     PrismArtworkLoader.shared.clearMemoryCache()
                     self.portraitRevision += 1
                     self.showNotice(PrismL10n.tr("已保存艺人头像", "Artist portrait saved"))
@@ -1765,7 +2267,7 @@ public final class PrismAppState: ObservableObject {
     public func restoreAutomaticArtistPortrait(for artistName: String) {
         let key = Self.artistKey(artistName)
         ArtistPortraitRepository.shared.discardManual(for: artistName)
-        artistPortraits.removeValue(forKey: key)
+        applyArtistPortraitPatch(key: key, uri: nil)
         PrismArtworkLoader.shared.clearMemoryCache()
         portraitRevision += 1
         ensureArtistPortrait(artistName: artistName)
@@ -2193,195 +2695,51 @@ public final class PrismAppState: ObservableObject {
         return plain.joined(separator: "\n")
     }
 
-    // MARK: - HITS Radio
+    // MARK: - HITS Radio (Unified StationController)
 
     public func setRadioViewVisible(_ visible: Bool) {
-        isRadioViewVisible = visible
-        syncRadioTickerState()
+        stationController.setViewVisible(visible)
     }
 
     public func refreshRadioSchedule(forceRefresh: Bool) async {
         guard settings.onlineMaterialsEnabled else {
-            radioState.phase = .offline
-            radioState.canStart = false
+            if radioState.phase != .offline || radioState.canStart {
+                var next = radioState
+                next.phase = .offline
+                next.canStart = false
+                radioState = next
+            }
             return
         }
-        radioState.phase = .loading
-        if let schedule = await radioService.fetchSchedule(forceRefresh: forceRefresh) {
-            radioState.schedule = schedule
-            updateRadioPosition(now: Date())
-            syncRadioTickerState()
+        if forceRefresh {
+            if radioState.phase == .playbackFailed {
+                stationController.retry()
+            } else {
+                stationController.refresh(force: true)
+            }
         } else {
-            radioState.phase = .error
-            radioState.canStart = false
+            stationController.ensureSchedule()
         }
     }
 
     public func startRadio() {
-        guard let schedule = radioState.schedule else {
-            Task {
-                await refreshRadioSchedule(forceRefresh: true)
-                if radioState.canStart { startRadio() }
-            }
+        guard settings.onlineMaterialsEnabled else {
+            showNotice(PrismL10n.tr("请先开启在线素材以收听电台", "Enable online materials to listen to radio"))
             return
         }
-        let pos = schedule.position(at: Date())
-        guard let program = pos.current, let audioUrl = program.audioUrl, !audioUrl.isEmpty else {
-            radioState.phase = .unavailable
-            return
-        }
-        radioState.active = true
-        radioState.buffering = true
-        updateRadioPosition(now: Date())
-        startRadioTicker()
-
-        if Self.isDirectlyPlayableURI(audioUrl) {
-            let track = PlaybackTrack(
-                id: "hits:\(program.id)",
-                title: program.title,
-                artist: program.artist,
-                album: "HITS Radio",
-                uri: audioUrl,
-                artworkUri: program.coverUrl,
-                durationMs: program.durationMs,
-                isLocal: false,
-                provider: program.provider
-            )
-            playbackEngine.playStream(track: track, offsetMs: pos.elapsedMs, headers: [:])
-            diagnosticsStore.record(.radioStarted)
-            return
-        }
-
-        // Resolve virtual online:// HITS program URI on-demand via OnlinePlaybackResolver
-        let quality = settings.onlineQuality
-        let programCatalogTrack = CatalogTrack(
-            id: "hits:\(program.id)",
-            title: program.title,
-            artist: program.artist,
-            album: program.album.isEmpty ? "HITS Radio" : program.album,
-            durationMs: program.durationMs,
-            artworkUri: program.coverUrl,
-            playbackUri: audioUrl,
-            provider: program.provider,
-            providerTrackId: program.id,
-            isLocal: false
-        )
-        Task { [weak self] in
-            guard let self else { return }
-            guard let resolution = await self.playbackResolver.resolve(track: programCatalogTrack, quality: quality) else {
-                guard self.radioState.active else { return }
-                self.radioState.active = false
-                self.radioState.buffering = false
-                self.radioState.phase = .unavailable
-                self.showNotice(PrismL10n.tr("当前电台节目暂时没有可用音源", "No playable audio source for this broadcast"))
-                return
-            }
-            guard self.radioState.active else { return }
-            let freshPos = schedule.position(at: Date())
-            let elapsedMs = freshPos.current?.id == program.id ? freshPos.elapsedMs : pos.elapsedMs
-            let resolvedTrack = PlaybackTrack(
-                id: "hits:\(program.id)",
-                title: program.title,
-                artist: program.artist,
-                album: "HITS Radio",
-                uri: resolution.playbackUrl,
-                artworkUri: program.coverUrl ?? resolution.coverUrl,
-                durationMs: program.durationMs > 0 ? program.durationMs : (resolution.durationMs ?? 0),
-                isLocal: false,
-                provider: resolution.provider,
-                headers: resolution.headers
-            )
-            self.playbackEngine.playStream(track: resolvedTrack, offsetMs: elapsedMs, headers: resolution.headers)
-            self.diagnosticsStore.record(.radioStarted)
-        }
+        stationController.start()
+        diagnosticsStore.record(.radioStarted)
     }
 
     public func stopRadio() {
-        guard radioState.active else { return }
-        radioState.active = false
-        radioState.buffering = false
-        syncRadioTickerState()
-        playbackEngine.stop()
+        guard stationController.isActive || radioState.active else { return }
+        stationController.stop()
         diagnosticsStore.record(.radioStopped)
     }
 
     private func stopRadioIfActive() {
-        if radioState.active {
-            radioState.active = false
-            radioState.buffering = false
-            syncRadioTickerState()
-        }
-    }
-
-    private func syncRadioTickerState() {
-        if (isRadioViewVisible || radioState.active) && radioState.schedule != nil {
-            if radioTickerTask == nil {
-                startRadioTicker()
-            }
-        } else {
-            radioTickerTask?.cancel()
-            radioTickerTask = nil
-        }
-    }
-
-    private func startRadioTicker() {
-        radioTickerTask?.cancel()
-        radioTickerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard !Task.isCancelled, let self else { break }
-                guard self.isRadioViewVisible || self.radioState.active else {
-                    self.radioTickerTask = nil
-                    break
-                }
-                self.updateRadioPosition(now: Date())
-            }
-        }
-    }
-
-    private func updateRadioPosition(now: Date) {
-        guard let schedule = radioState.schedule else { return }
-        let pos = schedule.position(at: now)
-        let newPhase: RadioPhase
-        switch pos.status {
-        case .live: newPhase = .live
-        case .sourceUnavailable: newPhase = .unavailable
-        case .standby: newPhase = .standby
-        case .offAir: newPhase = .offAir
-        case .scheduleExpired: newPhase = .expired
-        case .playbackFailed: newPhase = .playbackFailed
-        }
-        let newTitle = pos.current?.title
-        let newSubtitle = pos.current?.artist
-        let newNextTitle = pos.next.map { "\($0.title) · \($0.artist)" }
-        let newArtwork = pos.current?.coverUrl
-        let newDuration = pos.current?.durationMs ?? 0
-        let newCanStart = (pos.status == .live && pos.current?.audioUrl != nil)
-        let newBuffering = radioState.active ? playbackState.isBuffering : false
-
-        // Tick elapsedMs exclusively on RadioProgressState so the 5 mounted tabs NEVER re-render every 1s!
-        if radioProgressState.elapsedMs != pos.elapsedMs { radioProgressState.elapsedMs = pos.elapsedMs }
-        if radioProgressState.durationMs != newDuration { radioProgressState.durationMs = newDuration }
-
-        // Only mutate PrismAppState.radioState when program metadata/phase actually changes!
-        if radioState.phase != newPhase
-            || radioState.title != newTitle
-            || radioState.subtitle != newSubtitle
-            || radioState.nextTitle != newNextTitle
-            || radioState.artworkUri != newArtwork
-            || radioState.durationMs != newDuration
-            || radioState.canStart != newCanStart
-            || radioState.buffering != newBuffering {
-            var next = radioState
-            next.phase = newPhase
-            next.title = newTitle
-            next.subtitle = newSubtitle
-            next.nextTitle = newNextTitle
-            next.artworkUri = newArtwork
-            next.durationMs = newDuration
-            next.canStart = newCanStart
-            next.buffering = newBuffering
-            radioState = next
+        if stationController.isActive || radioState.active {
+            stationController.dismissForNewQueue()
         }
     }
 
@@ -2458,5 +2816,31 @@ public final class PrismAppState: ObservableObject {
                 "Speed test complete: \(okCount)/\(results.count) sources ready"
             )
         )
+    }
+}
+
+private final class LockedRuntimePreferencesBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _quality: OnlineQualityPreference
+    private var _lyricPrefs: LyricSourcePreferences
+
+    init(quality: OnlineQualityPreference, lyricPrefs: LyricSourcePreferences) {
+        self._quality = quality
+        self._lyricPrefs = lyricPrefs
+    }
+
+    var quality: OnlineQualityPreference {
+        lock.withLock { _quality }
+    }
+
+    var lyricPrefs: LyricSourcePreferences {
+        lock.withLock { _lyricPrefs }
+    }
+
+    func update(quality: OnlineQualityPreference, lyricPrefs: LyricSourcePreferences) {
+        lock.withLock {
+            _quality = quality
+            _lyricPrefs = lyricPrefs
+        }
     }
 }

@@ -11,6 +11,7 @@ public struct DirectChinaTrack: Equatable, Hashable, Sendable {
     public let durationMs: Int64
     public let coverUrl: String?
     public let directAudioUrl: String?
+    public let mediaMid: String?
 
     public init(
         provider: String,
@@ -20,7 +21,8 @@ public struct DirectChinaTrack: Equatable, Hashable, Sendable {
         album: String = "",
         durationMs: Int64 = 0,
         coverUrl: String? = nil,
-        directAudioUrl: String? = nil
+        directAudioUrl: String? = nil,
+        mediaMid: String? = nil
     ) {
         self.provider = provider
         self.id = id
@@ -30,6 +32,7 @@ public struct DirectChinaTrack: Equatable, Hashable, Sendable {
         self.durationMs = max(0, durationMs)
         self.coverUrl = coverUrl
         self.directAudioUrl = directAudioUrl
+        self.mediaMid = mediaMid
     }
 
     public func toCatalogTrack() -> CatalogTrack {
@@ -391,7 +394,7 @@ public func parseKugouDirectPlayURL(data: Data) -> String? {
 // MARK: - QQ Direct Parsers
 
 public func parseQQDirectSearchTracks(data: Data) -> [DirectChinaTrack] {
-    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    guard let root = decodeChinaJSONData(data) as? [String: Any],
           let dataObj = root["data"] as? [String: Any],
           let songObj = dataObj["song"] as? [String: Any] else {
         return []
@@ -426,20 +429,28 @@ public func parseQQDirectSearchTracks(data: Data) -> [DirectChinaTrack] {
         return out
     }
 
-    // Legacy client_search_cp format: data.song.list
+    // shc6/shc client_search_cp (new_json=1) & legacy format: data.song.list
     if let list = songObj["list"] as? [[String: Any]] {
         for item in list.prefix(12) {
-            let id = jsonString(item["mid"])
+            let midA = jsonString(item["mid"])
+            let id = !midA.isEmpty ? midA : jsonString(item["songmid"])
             let t1 = jsonString(item["title"])
-            let title = htmlDecodeMinimal(!t1.isEmpty ? t1 : jsonString(item["name"]))
+            let t2 = jsonString(item["name"])
+            let title = htmlDecodeMinimal(!t1.isEmpty ? t1 : (!t2.isEmpty ? t2 : jsonString(item["songname"])))
             guard !id.isEmpty, !title.isEmpty, seen.insert(id).inserted else { continue }
             let singers = (item["singer"] as? [[String: Any]]) ?? []
             let artist = singers.map { htmlDecodeMinimal(jsonString($0["name"])) }.filter { !$0.isEmpty }.joined(separator: ", ")
             let albumObj = item["album"] as? [String: Any]
-            let album = htmlDecodeMinimal(jsonString(albumObj?["name"]))
-            let albumMid = jsonString(albumObj?["mid"])
+            let albumRaw = jsonString(albumObj?["name"])
+            let album = htmlDecodeMinimal(!albumRaw.isEmpty ? albumRaw : jsonString(item["albumname"]))
+            let albumMidA = jsonString(albumObj?["mid"])
+            let albumMid = !albumMidA.isEmpty ? albumMidA : jsonString(item["albummid"])
             let cover = normalizeOnlineMediaURL(jsonString(albumObj?["picUrl"]))
                 ?? (!albumMid.isEmpty ? "https://y.gtimg.cn/music/photo_new/T002R500x500M000\(urlEncodeQueryComponent(albumMid)).jpg" : nil)
+            let fileObj = item["file"] as? [String: Any]
+            let rawMediaMid = [fileObj?["media_mid"], item["media_mid"], item["strMediaMid"]]
+                .map(jsonString)
+                .first(where: { !$0.isEmpty })
             let sec = jsonDouble(item["interval"]) ?? 0
             out.append(DirectChinaTrack(
                 provider: "qq",
@@ -448,7 +459,8 @@ public func parseQQDirectSearchTracks(data: Data) -> [DirectChinaTrack] {
                 artist: artist,
                 album: album,
                 durationMs: sec > 0 ? Int64(sec * 1000.0) : 0,
-                coverUrl: cover
+                coverUrl: cover,
+                mediaMid: rawMediaMid
             ))
         }
     }
@@ -456,31 +468,37 @@ public func parseQQDirectSearchTracks(data: Data) -> [DirectChinaTrack] {
 }
 
 public func parseQQDirectPlayURL(data: Data) -> String? {
-    guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-          let req0 = root["req_0"] as? [String: Any],
-          let dataObj = req0["data"] as? [String: Any],
-          let entries = dataObj["midurlinfo"] as? [[String: Any]],
-          let first = entries.first else {
+    guard let root = decodeChinaJSONData(data) as? [String: Any] else {
         return nil
     }
-    let purl = jsonString(first["purl"])
-    guard !purl.isEmpty else { return nil }
-    if let direct = normalizeAudioStreamURL(purl) {
-        return direct
-    }
-    let trimmed = purl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    if let sips = dataObj["sip"] as? [String] {
-        if let httpsSip = sips.first(where: { $0.lowercased().hasPrefix("https://") && isPublicMediaStreamURL($0) }) {
-            let base = httpsSip.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if let url = normalizeAudioStreamURL("\(base)/\(trimmed)") { return url }
+    // Check batched req_0..req_4 in quality-priority order (compatible with both batched POST and legacy req_0 responses).
+    let reqKeys = ["req_0", "req_1", "req_2", "req_3", "req_4"]
+    for reqKey in reqKeys {
+        guard let reqObj = root[reqKey] as? [String: Any],
+              let dataObj = reqObj["data"] as? [String: Any],
+              let entries = dataObj["midurlinfo"] as? [[String: Any]],
+              let first = entries.first else {
+            continue
         }
-        if let httpSip = sips.first(where: { $0.lowercased().hasPrefix("http://") && isPublicMediaStreamURL($0) }) {
-            let base = httpSip.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if let url = normalizeAudioStreamURL("\(base)/\(trimmed)") { return url }
+        let purl = jsonString(first["purl"])
+        guard !purl.isEmpty else { continue }
+        if let direct = normalizeAudioStreamURL(purl) {
+            return direct
         }
+        let trimmed = purl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let sips = dataObj["sip"] as? [String] {
+            if let httpsSip = sips.first(where: { $0.lowercased().hasPrefix("https://") && isPublicMediaStreamURL($0) }) {
+                let base = httpsSip.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if let url = normalizeAudioStreamURL("\(base)/\(trimmed)") { return url }
+            }
+            if let httpSip = sips.first(where: { $0.lowercased().hasPrefix("http://") && isPublicMediaStreamURL($0) }) {
+                let base = httpSip.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                if let url = normalizeAudioStreamURL("\(base)/\(trimmed)") { return url }
+            }
+        }
+        return normalizeAudioStreamURL("http://ws.stream.qqmusic.qq.com/\(trimmed)")
     }
-    // Preserve original HTTP scheme so probeAudioURL tries HTTPS first and falls back to HTTP if QQ CDN TLS fails.
-    return normalizeAudioStreamURL("http://ws.stream.qqmusic.qq.com/\(trimmed)")
+    return nil
 }
 
 // MARK: - DirectChinaProviders Actor (Fast Native China Search + Stream Resolution)
@@ -551,7 +569,8 @@ public actor DirectChinaProviders {
         coverUrl: String? = nil,
         durationMs: Int64 = 0,
         quality: OnlineQualityPreference = .high320,
-        netEaseCookieHeader: String? = nil
+        netEaseCookieHeader: String? = nil,
+        mediaMid: String? = nil
     ) async -> OnlinePlaybackResolution? {
         guard OnlineMaterialsPolicy.isEnabled(), !trackId.isEmpty else { return nil }
         let provider = normalizeOnlineProvider(rawProvider)
@@ -571,7 +590,7 @@ public actor DirectChinaProviders {
         case "kugou":
             return await resolveKugouDirect(trackId: trackId, coverUrl: coverUrl, durationMs: durationMs)
         case "qq":
-            return await resolveQQDirect(trackId: trackId, coverUrl: coverUrl, durationMs: durationMs)
+            return await resolveQQDirect(trackId: trackId, mediaMid: mediaMid, coverUrl: coverUrl, durationMs: durationMs, quality: quality)
         default:
             return nil
         }
@@ -601,24 +620,29 @@ public actor DirectChinaProviders {
 
         let (level, bitrate) = Self.netEaseLevel(for: quality)
 
-        // When user has authenticated NetEase cookies, prefer interface3 v1 endpoint for lossless/exhigh VIP streams.
+        // When user has authenticated NetEase cookies, prefer interface3 v1 POST endpoint for lossless/exhigh VIP streams.
         if hasAuthCookie,
-           let v1URL = URL(string: "https://interface3.music.163.com/api/song/enhance/player/url/v1?ids=%5B\(encoded)%5D&level=\(level)&encodeType=flac"),
-           let data = await fetchJSON(url: v1URL, headers: headers) {
-            if let streamURL = parseNetEaseDirectStreamURL(data: data, expectedDurationMs: durationMs) {
-                return OnlinePlaybackResolution(
-                    playbackUrl: streamURL,
-                    provider: "netease",
-                    headers: playbackHeaders(for: "netease"),
-                    coverUrl: coverUrl,
-                    durationMs: durationMs > 0 ? durationMs : nil,
-                    candidateKey: "direct:netease-vip:\(trackId)",
-                    backupSourceName: "网易云 · 会员直连"
-                )
-            }
-            // If v1 explicitly returned a 30s VIP trial clip, fail over immediately instead of wasting a 2nd serial NetEase round-trip.
-            if isNetEaseTrialClipResponse(data: data, expectedDurationMs: durationMs) {
-                return nil
+           let v1URL = URL(string: "https://interface3.music.163.com/api/song/enhance/player/url/v1") {
+            var postHeaders = headers
+            postHeaders["Content-Type"] = "application/x-www-form-urlencoded"
+            let encodeType = quality == .losslessFlac ? "flac" : "mp3"
+            let formBody = Data("ids=%5B\(encoded)%5D&level=\(level)&encodeType=\(encodeType)".utf8)
+            if let data = await postJSON(url: v1URL, headers: postHeaders, body: formBody) {
+                if let streamURL = parseNetEaseDirectStreamURL(data: data, expectedDurationMs: durationMs) {
+                    return OnlinePlaybackResolution(
+                        playbackUrl: streamURL,
+                        provider: "netease",
+                        headers: playbackHeaders(for: "netease"),
+                        coverUrl: coverUrl,
+                        durationMs: durationMs > 0 ? durationMs : nil,
+                        candidateKey: "direct:netease-vip:\(trackId)",
+                        backupSourceName: "网易云 · 会员直连"
+                    )
+                }
+                // If v1 explicitly returned a 30s VIP trial clip, fail over immediately instead of wasting a 2nd serial NetEase round-trip.
+                if isNetEaseTrialClipResponse(data: data, expectedDurationMs: durationMs) {
+                    return nil
+                }
             }
         }
 
@@ -717,14 +741,41 @@ public actor DirectChinaProviders {
 
     public func resolveQQDirect(
         trackId: String,
+        mediaMid: String? = nil,
         coverUrl: String? = nil,
-        durationMs: Int64 = 0
+        durationMs: Int64 = 0,
+        quality: OnlineQualityPreference = .high320
     ) async -> OnlinePlaybackResolution? {
-        let payloadObj: [String: Any] = [
-            "req_0": [
-                "module": "vkey.GetVkeyServer",
-                "method": "CgiGetVkey",
-                "param": [
+        guard let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return nil }
+        let effectiveMid = (mediaMid?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? mediaMid!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : trackId
+
+        // Batch quality filenames into ONE POST per `comm` (at most 2 HTTP calls total, never serial roundtrips).
+        let filenames: [String?]
+        switch quality {
+        case .losslessFlac:
+            filenames = ["F000\(effectiveMid).flac", "M800\(effectiveMid).mp3", "M500\(effectiveMid).mp3", "C400\(effectiveMid).m4a", nil]
+        case .high320:
+            filenames = ["M800\(effectiveMid).mp3", "M500\(effectiveMid).mp3", "C400\(effectiveMid).m4a", nil]
+        case .standard128:
+            filenames = ["M500\(effectiveMid).mp3", "C400\(effectiveMid).m4a", nil]
+        }
+
+        let commConfigs: [[String: Any]] = [
+            ["ct": 24, "cv": 0, "uin": "0", "format": "json", "platform": "yqq"],
+            ["ct": 11, "cv": 13050008, "uin": "0", "format": "json", "platform": "h5"]
+        ]
+
+        var postHeaders = Self.qqHeaders
+        postHeaders["Origin"] = "https://y.qq.com"
+        postHeaders["Content-Type"] = "application/json"
+
+        for comm in commConfigs {
+            if Task.isCancelled { return nil }
+            var payloadObj: [String: Any] = ["comm": comm]
+            for (idx, filename) in filenames.enumerated() {
+                var param: [String: Any] = [
                     "guid": "0",
                     "songmid": [trackId],
                     "songtype": [0],
@@ -732,26 +783,31 @@ public actor DirectChinaProviders {
                     "loginflag": 0,
                     "platform": "20"
                 ]
-            ]
-        ]
-        guard let payloadData = try? JSONSerialization.data(withJSONObject: payloadObj),
-              let payloadString = String(data: payloadData, encoding: .utf8),
-              let url = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data=\(urlEncodeQueryComponent(payloadString))") else {
-            return nil
+                if let filename {
+                    param["filename"] = [filename]
+                }
+                payloadObj["req_\(idx)"] = [
+                    "module": "vkey.GetVkeyServer",
+                    "method": "CgiGetVkey",
+                    "param": param
+                ]
+            }
+            guard let bodyData = try? JSONSerialization.data(withJSONObject: payloadObj),
+                  let data = await postJSON(url: url, headers: postHeaders, body: bodyData),
+                  let streamURL = parseQQDirectPlayURL(data: data) else {
+                continue
+            }
+            return OnlinePlaybackResolution(
+                playbackUrl: streamURL,
+                provider: "qq",
+                headers: playbackHeaders(for: "qq"),
+                coverUrl: coverUrl,
+                durationMs: durationMs > 0 ? durationMs : nil,
+                candidateKey: "direct:qq:\(trackId)",
+                backupSourceName: "QQ音乐直连"
+            )
         }
-        guard let data = await fetchJSON(url: url, headers: Self.qqHeaders),
-              let streamURL = parseQQDirectPlayURL(data: data) else {
-            return nil
-        }
-        return OnlinePlaybackResolution(
-            playbackUrl: streamURL,
-            provider: "qq",
-            headers: playbackHeaders(for: "qq"),
-            coverUrl: coverUrl,
-            durationMs: durationMs > 0 ? durationMs : nil,
-            candidateKey: "direct:qq:\(trackId)",
-            backupSourceName: "QQ音乐直连"
-        )
+        return nil
     }
 
     // MARK: - Direct Native Platform Search
@@ -851,15 +907,20 @@ public actor DirectChinaProviders {
 
     private func searchQQ(query: String, timeout: NetworkTimeoutBudget) async -> [DirectChinaTrack] {
         let encoded = urlEncodeQueryComponent(query)
+        // Prefer shc6/shc.y.qq.com (returns full album, duration, media_mid, cover; c.y.qq.com/soso returns HTTP 500).
+        for host in ["shc6.y.qq.com", "shc.y.qq.com"] {
+            if Task.isCancelled { return [] }
+            let searchString = "https://\(host)/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298&new_json=1&remoteplace=txt.yqq.song&searchid=1&t=0&aggr=1&cr=1&catZhida=1&lossless=0&flag_qc=0&p=1&n=12&w=\(encoded)&format=json"
+            if let url = URL(string: searchString),
+               let data = await fetchJSON(url: url, headers: Self.qqHeaders, timeout: timeout) {
+                let parsed = parseQQDirectSearchTracks(data: data)
+                if !parsed.isEmpty { return parsed }
+            }
+            if timeout.totalMillis <= 2_000 { break }
+        }
+        if Task.isCancelled { return [] }
         if let smartURL = URL(string: "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=\(encoded)&format=json"),
            let data = await fetchJSON(url: smartURL, headers: Self.qqHeaders, timeout: timeout) {
-            let parsed = parseQQDirectSearchTracks(data: data)
-            if !parsed.isEmpty { return parsed }
-        }
-        if Task.isCancelled || timeout.totalMillis <= 2_000 { return [] }
-        let legacyString = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?ct=24&qqmusic_ver=1298&new_json=1&remoteplace=txt.yqq.song&searchid=1&t=0&aggr=1&cr=1&catZhida=1&lossless=0&flag_qc=0&p=1&n=10&w=\(encoded)&format=json"
-        if let legacyURL = URL(string: legacyString),
-           let data = await fetchJSON(url: legacyURL, headers: Self.qqHeaders, timeout: timeout) {
             return parseQQDirectSearchTracks(data: data)
         }
         return []
@@ -908,6 +969,25 @@ public actor DirectChinaProviders {
             let response = try await client.get(
                 url: url,
                 headers: headers,
+                timeout: timeout,
+                maxBytes: 1_048_576,
+                maxRetries: 0
+            )
+            guard (200...299).contains(response.status) else { return nil }
+            return response.data
+        } catch {
+            return nil
+        }
+    }
+
+    private func postJSON(url: URL, headers: [String: String], body: Data, timeout: NetworkTimeoutBudget = .directChinaAPI) async -> Data? {
+        if Task.isCancelled { return nil }
+        do {
+            let response = try await client.send(
+                method: "POST",
+                url: url,
+                headers: headers,
+                body: body,
                 timeout: timeout,
                 maxBytes: 1_048_576,
                 maxRetries: 0

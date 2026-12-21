@@ -14,12 +14,20 @@ settings:
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
     DEVELOPMENT_TEAM: ""
-    ENABLE_TESTABILITY: "YES"
     ENABLE_USER_SCRIPT_SANDBOXING: "YES"
     MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "19"
+    CURRENT_PROJECT_VERSION: "20"
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: "NO"
+  configs:
+    Debug:
+      ENABLE_TESTABILITY: "YES"
+      SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+      SWIFT_COMPILATION_MODE: "singlefile"
+    Release:
+      ENABLE_TESTABILITY: "NO"
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      SWIFT_COMPILATION_MODE: "wholemodule"
 
 targets:
   PrismFlow:
@@ -43,10 +51,18 @@ targets:
         CODE_SIGNING_REQUIRED: "NO"
         CODE_SIGN_IDENTITY: ""
         SWIFT_VERSION: "5.9"
-        ENABLE_TESTABILITY: "YES"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: "YES"
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+          SWIFT_COMPILATION_MODE: "singlefile"
+        Release:
+          ENABLE_TESTABILITY: "NO"
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          SWIFT_COMPILATION_MODE: "wholemodule"
 
   PrismFlowTests:
     type: bundle.unit-test

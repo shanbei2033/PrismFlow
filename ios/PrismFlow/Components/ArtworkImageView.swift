@@ -505,12 +505,12 @@ public struct ArtworkImageView: View {
             revision: revision,
             allowSmallerFallback: true
         )
+        let isEmptyURI = (uri == nil || uri?.isEmpty == true)
         _image = State(initialValue: previewHit)
-        _loadedKey = State(initialValue: exactHit != nil ? initialKey : "")
+        _loadedKey = State(initialValue: (exactHit != nil || (isEmptyURI && onLoadFailed == nil)) ? initialKey : "")
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let key = currentKey
         let displayedImage = (loadedKey == key ? image : nil) ?? PrismArtworkLoader.shared.cachedImageInMemory(
             uri: uri,
@@ -531,23 +531,26 @@ public struct ArtworkImageView: View {
                     AbstractCoverView(variant: Int(prismStableHash(variantSeed) % 3))
                 }
             }
-            .clipped()
-            .clipShape(shape)
-            .contentShape(shape)
+            .modifier(ArtworkCornerClipModifier(cornerRadius: cornerRadius))
             .task(id: "\(key)|\(onlineAllowed)") {
                 guard let uri, !uri.isEmpty else {
-                    image = nil
-                    loadedKey = key
-                    onLoadFailed?()
+                    if image != nil { image = nil }
+                    if onLoadFailed != nil {
+                        if loadedKey != key { loadedKey = key }
+                        onLoadFailed?()
+                    }
                     return
                 }
+                guard loadedKey != key || image == nil else { return }
                 if let memHit = PrismArtworkLoader.shared.cachedImageInMemory(
                     uri: uri,
                     targetPixelSize: targetPixelSize,
                     revision: revision
                 ) {
-                    image = memHit
-                    loadedKey = key
+                    if image !== memHit || loadedKey != key {
+                        image = memHit
+                        loadedKey = key
+                    }
                     return
                 }
                 let loaded = await PrismArtworkLoader.shared.loadImage(
@@ -564,6 +567,21 @@ public struct ArtworkImageView: View {
                     }
                 }
             }
+    }
+}
+
+private struct ArtworkCornerClipModifier: ViewModifier {
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        if cornerRadius > 0 {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            content
+                .clipShape(shape)
+                .contentShape(shape)
+        } else {
+            content.clipped()
+        }
     }
 }
 
@@ -599,11 +617,9 @@ public struct EditorialArtworkView: View {
         self.allowSyncDiskLookup = allowSyncDiskLookup
         self.onExhausted = onExhausted
         let initialKey = "\(id)|\(candidates.joined(separator: ","))"
+        // Pure O(1) NSCache lookup on Main Thread (zero synchronous CGImageSource disk decode!).
         let memHit = candidates.lazy.compactMap { uri -> UIImage? in
-            if allowSyncDiskLookup {
-                return PrismArtworkLoader.shared.cachedImageInMemoryOrSyncDisk(uri: uri, targetPixelSize: 640, revision: 0)
-            }
-            return PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
+            PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
         }.first
         _image = State(initialValue: memHit)
         _loadedKey = State(initialValue: memHit != nil ? initialKey : "")
@@ -719,18 +735,23 @@ public struct FullPlayArtworkView: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         Color.clear
             .aspectRatio(1, contentMode: .fit)
+            .background {
+                // Fast CoreAnimation analytic rounded-rect shadow path (avoids offscreen 1024px alpha blur!).
+                shape
+                    .fill(Color(prismHex: 0x10131C))
+                    .shadow(color: Color.black.opacity(0.36), radius: 16, x: 0, y: 8)
+            }
             .overlay {
                 if let image {
                     Image(uiImage: image)
                         .resizable()
                         .interpolation(.high)
                         .scaledToFill()
+                        .clipShape(shape)
                 } else {
                     AbstractCoverView(variant: Int(prismStableHash(seed) % 3))
+                        .clipShape(shape)
                 }
             }
-            .clipped()
-            .clipShape(shape)
-            .shadow(color: Color.black.opacity(0.40), radius: 26, x: 0, y: 14)
     }
 }

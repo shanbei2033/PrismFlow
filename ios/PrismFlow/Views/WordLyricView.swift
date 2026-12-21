@@ -243,12 +243,12 @@ public struct WordLyricView: View {
         .animation(animate ? .easeInOut(duration: 0.28) : nil, value: blurRadius)
         .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .onTapGesture {
-            if isTimed {
+            if isTimed && !appState.radioState.active {
                 let target = max(0, line.startMs + appState.settings.lyricOffsetMs)
                 appState.seek(to: target)
                 isBrowsing = false
                 resumeAutoScrollAt = .distantPast
-            } else {
+            } else if !isTimed {
                 onOpenTools()
             }
         }
@@ -483,7 +483,8 @@ private struct WordKaraokeLineView: View {
 
     var body: some View {
         if isClockRunning {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: false)) { timeline in
+            // Native ProMotion 120Hz cadence (zero 60Hz clamp!).
+            TimelineView(.animation(paused: false)) { timeline in
                 Text(attributedLine(at: clockMs(at: timeline.date)))
                     .font(.system(size: fontSize, weight: .bold))
                     .lineSpacing(6)

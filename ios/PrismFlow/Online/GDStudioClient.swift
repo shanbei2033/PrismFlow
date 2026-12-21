@@ -80,12 +80,24 @@ public func parseGDStudioSearchResponse(data: Data, provider: String) -> [GDStud
     return results
 }
 
-public func parseGDStudioURLResponse(data: Data) -> String? {
+public func parseGDStudioURLResponse(data: Data, expectedDurationMs: Int64 = 0) -> String? {
     guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         return nil
     }
     let raw = htmlDecodeMinimal(jsonString(json["url"]))
-    return normalizeAudioStreamURL(raw)
+    guard let normalized = normalizeAudioStreamURL(raw) else { return nil }
+
+    // Reject 30s VIP trial clips using GDStudio's br (kbps) and size (KB when < 200_000, bytes otherwise).
+    let brKbps = jsonInt64(json["br"])
+    let rawSize = jsonInt64(json["size"])
+    if brKbps > 0 && rawSize > 0 && (expectedDurationMs == 0 || expectedDurationMs >= 90_000) {
+        let sizeBytes = rawSize < 200_000 ? rawSize * 1_024 : rawSize
+        let impliedDurationMs = (sizeBytes * 8) / brKbps
+        if impliedDurationMs < 45_000 {
+            return nil
+        }
+    }
+    return normalized
 }
 
 public func parseGDStudioPicResponse(data: Data) -> String? {
@@ -210,18 +222,27 @@ public actor GDStudioClient {
     private let client: ChinaWeakNetworkClient
     private let playbackSlots = AsyncSemaphore(value: 6)
     private let backgroundSlots = AsyncSemaphore(value: 3)
-    private var globalRetryAfterMs: Int64 = 0
+    private var playbackRetryAfterMs: Int64 = 0
+    private var backgroundRetryAfterMs: Int64 = 0
     private var deferredSources: [String: Int64] = [:]
 
     public init(client: ChinaWeakNetworkClient = .shared) {
         self.client = client
     }
 
-    public func isDeferred(types: String, source: String) -> Bool {
+    public func isDeferred(types: String, source: String, lane: RequestLane = .background) -> Bool {
         let now = monotonicMillis()
-        if now < globalRetryAfterMs { return true }
+        if lane == .playback {
+            if now < playbackRetryAfterMs { return true }
+        } else {
+            if now < backgroundRetryAfterMs { return true }
+        }
         let key = "\(types):\(source)"
         return (deferredSources[key] ?? 0) > now
+    }
+
+    public func isBackgroundThrottled() -> Bool {
+        monotonicMillis() < backgroundRetryAfterMs
     }
 
     private func deferSource(types: String, source: String, cooldownMs: Int64) {
@@ -229,8 +250,19 @@ public actor GDStudioClient {
         deferredSources["\(types):\(source)"] = max(deferredSources["\(types):\(source)"] ?? 0, until)
     }
 
-    private func deferGlobal(cooldownMs: Int64) {
-        globalRetryAfterMs = max(globalRetryAfterMs, monotonicMillis() + cooldownMs)
+    public func recordThrottle(lane: RequestLane, cooldownMs: Int64) {
+        let until = monotonicMillis() + max(1_000, cooldownMs)
+        if lane == .playback {
+            playbackRetryAfterMs = max(playbackRetryAfterMs, until)
+        } else {
+            backgroundRetryAfterMs = max(backgroundRetryAfterMs, until)
+        }
+    }
+
+    public func clearThrottles() {
+        playbackRetryAfterMs = 0
+        backgroundRetryAfterMs = 0
+        deferredSources.removeAll()
     }
 
     private enum GDRequestOutcome {
@@ -250,13 +282,13 @@ public actor GDStudioClient {
     ) async -> GDRequestOutcome {
         if Task.isCancelled { return .cancelled }
         guard OnlineMaterialsPolicy.isEnabled() else { return .accessDenied }
-        if isDeferred(types: types, source: source) { return .throttled }
+        if isDeferred(types: types, source: source, lane: lane) { return .throttled }
 
         let pool = lane == .playback ? playbackSlots : backgroundSlots
         do {
             return try await pool.withPermit { [self] () async -> GDRequestOutcome in
                 if Task.isCancelled { return .cancelled }
-                if await self.isDeferred(types: types, source: source) { return .throttled }
+                if await self.isDeferred(types: types, source: source, lane: lane) { return .throttled }
                 var pairs = [("types", types), ("source", source)]
                 pairs.append(contentsOf: queryItems)
                 let qs = pairs.map { "\($0.0)=\(urlEncodeQueryComponent($0.1))" }.joined(separator: "&")
@@ -270,8 +302,9 @@ public actor GDStudioClient {
                         maxRetries: 0
                     )
                     if response.status == 429 {
-                        let wait = parseRetryAfterMilliseconds(response.retryAfter) ?? 45_000
-                        await self.deferGlobal(cooldownMs: min(max(wait, 10_000), 180_000))
+                        let fallbackWait: Int64 = lane == .playback ? 30_000 : 15_000
+                        let wait = parseRetryAfterMilliseconds(response.retryAfter) ?? fallbackWait
+                        await self.recordThrottle(lane: lane, cooldownMs: min(max(wait, 10_000), 180_000))
                         return .throttled
                     }
                     if response.status == 403 {
@@ -353,7 +386,8 @@ public actor GDStudioClient {
     public func resolveStreamURL(
         source: String,
         trackId: String,
-        quality: OnlineQualityPreference = .high320
+        quality: OnlineQualityPreference = .high320,
+        expectedDurationMs: Int64 = 0
     ) async -> String? {
         let gdSource = Self.mapProviderToGDSource(source)
         let bitrates = quality.fallbackBitrates
@@ -366,7 +400,7 @@ public actor GDStudioClient {
             queryItems: [("id", trackId), ("br", String(preferred))],
             timeout: .directChinaAPI,
             lane: .playback
-        ), let url = parseGDStudioURLResponse(data: data) {
+        ), let url = parseGDStudioURLResponse(data: data, expectedDurationMs: expectedDurationMs) {
             return url
         }
 
@@ -386,7 +420,7 @@ public actor GDStudioClient {
                     ) else {
                         return nil
                     }
-                    return parseGDStudioURLResponse(data: data)
+                    return parseGDStudioURLResponse(data: data, expectedDurationMs: expectedDurationMs)
                 }
             }
             for await candidate in group {
@@ -455,40 +489,37 @@ public actor GDStudioClient {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedQuery.isEmpty else { return .unavailable(.notFound) }
 
-        let searchSources = ["netease", "kuwo", "joox"]
+        // Sequential 1->2 source fallback (netease first, kuwo only if netease misses) to prevent 429 rate-limit storms.
+        let searchSources = ["netease", "kuwo"]
         var hits: [GDStudioTrack] = []
+        var seen = Set<String>()
         var anySucceeded = false
         var sawThrottled = false
         var sawTransient = false
 
-        await withTaskGroup(of: (String, GDRequestOutcome).self) { group in
-            for source in searchSources {
-                group.addTask { [self] in
-                    let outcome = await self.requestOutcome(
-                        types: "search",
-                        source: source,
-                        queryItems: [("name", trimmedQuery), ("count", "6"), ("pages", "1")],
-                        timeout: .publicSearch
-                    )
-                    return (source, outcome)
+        for source in searchSources {
+            if Task.isCancelled { return .unavailable(.timeout) }
+            let outcome = await self.requestOutcome(
+                types: "search",
+                source: source,
+                queryItems: [("name", trimmedQuery), ("count", "6"), ("pages", "1")],
+                timeout: .publicSearch,
+                lane: .background
+            )
+            switch outcome {
+            case .data(let data):
+                anySucceeded = true
+                for item in parseGDStudioSearchResponse(data: data, provider: source) where seen.insert("\(item.provider):\(item.id)").inserted {
+                    hits.append(item)
                 }
+            case .throttled:
+                sawThrottled = true
+            case .transient, .accessDenied:
+                sawTransient = true
+            case .cancelled:
+                return .unavailable(.timeout)
             }
-            var seen = Set<String>()
-            for await (source, outcome) in group {
-                switch outcome {
-                case .data(let data):
-                    anySucceeded = true
-                    for item in parseGDStudioSearchResponse(data: data, provider: source) where seen.insert("\(item.provider):\(item.id)").inserted {
-                        hits.append(item)
-                    }
-                case .throttled:
-                    sawThrottled = true
-                case .transient, .accessDenied:
-                    sawTransient = true
-                case .cancelled:
-                    break
-                }
-            }
+            if !hits.isEmpty || sawThrottled { break }
         }
 
         if Task.isCancelled { return .unavailable(.timeout) }

@@ -14,6 +14,7 @@ public struct AmllText: Equatable, Sendable {
 
 private let ttmlNamespace = "http://www.w3.org/ns/ttml"
 private let ttmlMetaNamespace = "http://www.w3.org/ns/ttml#metadata"
+private let itunesTtmlNamespace = "http://music.apple.com/lyric-ttml-internal"
 private let maxAmllTtmlBytes = 384 * 1024
 private let maxAmllLines = 2_000
 private let maxAmllDurationMs: Int64 = 3_602_000
@@ -56,7 +57,9 @@ public func amllMillis(_ raw: String?) -> Int64? {
     return total <= maxAmllDurationMs ? total : nil
 }
 
-/// Parses AMLL TTML into main vocal lines with word-level timing, skipping translation/background/romanization roles.
+/// Parses AMLL & Apple Music TTML into main vocal lines with word-level timing.
+/// Captures BOTH inline `<span ttm:role="x-translation">` AND Apple `<head><metadata><itunes:translations><itunes:translation><itunes:text for="L1">`
+/// strictly into `TimedLyric.translation` while keeping main vocal `text` and `words` pure (never polluting main vocal words!).
 public func parseAmllTtml(_ xml: String) -> AmllText? {
     guard (1...maxAmllTtmlBytes).contains(xml.count) else { return nil }
     let fullRange = NSRange(xml.startIndex..<xml.endIndex, in: xml)
@@ -71,14 +74,30 @@ public func parseAmllTtml(_ xml: String) -> AmllText? {
     parser.delegate = delegate
 
     guard parser.parse(), !delegate.aborted, !delegate.lines.isEmpty else { return nil }
+    let finalLines = delegate.lines.map { entry -> TimedLyric in
+        var line = entry.line
+        if (line.translation?.isEmpty ?? true),
+           let key = entry.itunesKey,
+           let headTrans = delegate.headTranslations[key],
+           !headTrans.isEmpty {
+            line.translation = headTrans
+        }
+        return line
+    }.sorted { $0.startMs < $1.startMs }
     return AmllText(
-        lines: delegate.lines.sorted { $0.startMs < $1.startMs },
+        lines: finalLines,
         durationMs: delegate.durationMs
     )
 }
 
 private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
-    var lines: [TimedLyric] = []
+    struct ParsedLineEntry {
+        let line: TimedLyric
+        let itunesKey: String?
+    }
+
+    var lines: [ParsedLineEntry] = []
+    var headTranslations: [String: String] = [:]
     var durationMs: Int64?
     var aborted = false
 
@@ -87,8 +106,20 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
     private var paragraphDepth = -1
     private var skipDepth = -1
     private var tokenDepth = -1
+    private var inlineTransDepth = -1
+    private var headTransContainerDepth = -1
+    private var headTransLangPriority = 0
+    private var headTransTextDepth = -1
+    private var headTransTargetKey: String?
+    private var headTransBuffer = ""
+    private var headTransPriorities: [String: Int] = [:]
 
     private var paragraphBegin: Int64?
+    private var paragraphItunesKey: String?
+    private var paragraphInlineTranslation = ""
+    private var paragraphInlineTranslationPriority = 0
+    private var inlineTransBuffer = ""
+    private var inlineTransPriority = 0
     private var tokenStart: Int64 = 0
     private var tokenEnd: Int64 = 0
     private var tokenTextStartOffset: Int = 0
@@ -99,6 +130,15 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
     private func abort(_ parser: XMLParser) {
         aborted = true
         parser.abortParsing()
+    }
+
+    private static func languagePriority(_ lang: String?) -> Int {
+        guard let raw = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return 2
+        }
+        if raw.hasPrefix("zh-hans") || raw == "zh-cn" || raw == "zh-sg" || raw == "zh" { return 4 }
+        if raw.hasPrefix("zh-hant") || raw == "zh-tw" || raw == "zh-hk" { return 3 }
+        return 1
     }
 
     func parser(
@@ -114,9 +154,36 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
             abort(parser)
             return
         }
+
+        // Capture Apple Music `<head><metadata><itunes:translations><itunes:translation lang="zh-Hans"><itunes:text for="L1">`.
+        if bodyDepth == -1 && namespaceURI == itunesTtmlNamespace {
+            if elementName == "translation" {
+                headTransContainerDepth = depth
+                let lang = attributeDict["xml:lang"] ?? attributeDict["lang"]
+                headTransLangPriority = Self.languagePriority(lang)
+                return
+            }
+            if elementName == "text", headTransContainerDepth != -1 {
+                if let target = attributeDict["for"]?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty {
+                    headTransTextDepth = depth
+                    headTransTargetKey = target
+                    headTransBuffer = ""
+                }
+                return
+            }
+            return
+        }
+
         if skipDepth != -1 { return }
 
         let role = attributeDict["ttm:role"] ?? attributeDict["role"] ?? attributeDict["\(ttmlMetaNamespace):role"]
+        if paragraphDepth != -1 && (role == "x-translation" || role == "translation") && inlineTransDepth == -1 {
+            inlineTransDepth = depth
+            let lang = attributeDict["xml:lang"] ?? attributeDict["lang"]
+            inlineTransPriority = Self.languagePriority(lang)
+            inlineTransBuffer = ""
+            return
+        }
         let isExcludedRole = role?.hasPrefix("x-") == true ||
             role == "translation" || role == "background" || role == "romanization"
         if namespaceURI != ttmlNamespace || isExcludedRole {
@@ -132,6 +199,9 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
             if bodyDepth > 0 && paragraphDepth == -1 {
                 paragraphDepth = depth
                 paragraphBegin = amllMillis(attributeDict["begin"])
+                paragraphItunesKey = (attributeDict["itunes:key"] ?? attributeDict["key"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+                paragraphInlineTranslation = ""
+                paragraphInlineTranslationPriority = 0
                 text = ""
                 words = []
                 plain = false
@@ -141,7 +211,7 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
                 appendCharacters(" ", parser: parser)
             }
         case "span":
-            if paragraphDepth > 0 && tokenDepth == -1 {
+            if paragraphDepth > 0 && tokenDepth == -1 && inlineTransDepth == -1 {
                 if let first = amllMillis(attributeDict["begin"]),
                    let last = amllMillis(attributeDict["end"]),
                    last >= first {
@@ -157,11 +227,23 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
+        if headTransTextDepth != -1 {
+            if headTransBuffer.count + string.count <= 2048 {
+                headTransBuffer.append(string)
+            }
+            return
+        }
+        if inlineTransDepth != -1 {
+            if inlineTransBuffer.count + string.count <= 2048 {
+                inlineTransBuffer.append(string)
+            }
+            return
+        }
         appendCharacters(string, parser: parser)
     }
 
     private func appendCharacters(_ string: String, parser: XMLParser) {
-        guard paragraphDepth != -1, skipDepth == -1, !string.isEmpty else { return }
+        guard paragraphDepth != -1, skipDepth == -1, inlineTransDepth == -1, !string.isEmpty else { return }
         if text.count + string.count > 8192 { abort(parser); return }
         let range = NSRange(string.startIndex..<string.endIndex, in: string)
         let piece = TtmlPatterns.xmlSpaces.stringByReplacingMatches(in: string, range: range, withTemplate: " ")
@@ -189,6 +271,41 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
+        if depth == headTransTextDepth {
+            if let key = headTransTargetKey {
+                let clean = TtmlPatterns.xmlSpaces.stringByReplacingMatches(
+                    in: headTransBuffer,
+                    range: NSRange(headTransBuffer.startIndex..<headTransBuffer.endIndex, in: headTransBuffer),
+                    withTemplate: " "
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty, headTransLangPriority >= (headTransPriorities[key] ?? 0) {
+                    headTranslations[key] = clean
+                    headTransPriorities[key] = headTransLangPriority
+                }
+            }
+            headTransTextDepth = -1
+            headTransTargetKey = nil
+            headTransBuffer = ""
+        }
+        if depth == headTransContainerDepth {
+            headTransContainerDepth = -1
+            headTransLangPriority = 0
+        }
+        if depth == inlineTransDepth {
+            let clean = TtmlPatterns.xmlSpaces.stringByReplacingMatches(
+                in: inlineTransBuffer,
+                range: NSRange(inlineTransBuffer.startIndex..<inlineTransBuffer.endIndex, in: inlineTransBuffer),
+                withTemplate: " "
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty,
+               paragraphInlineTranslation.isEmpty || inlineTransPriority > paragraphInlineTranslationPriority {
+                paragraphInlineTranslation = clean
+                paragraphInlineTranslationPriority = inlineTransPriority
+            }
+            inlineTransDepth = -1
+            inlineTransBuffer = ""
+            inlineTransPriority = 0
+        }
         if depth == skipDepth { skipDepth = -1 }
         if depth == tokenDepth {
             if tokenTextStartOffset <= text.count {
@@ -215,10 +332,22 @@ private final class AmllXmlDelegate: NSObject, XMLParserDelegate {
                         break
                     }
                 }
-                let row = TimedLyric(startMs: first, text: trimmedLine, words: words)
-                lines.append((plain || !row.hasWordTiming) ? TimedLyric(startMs: first, text: trimmedLine) : row)
+                let inlineTransClean = TtmlPatterns.xmlSpaces.stringByReplacingMatches(
+                    in: paragraphInlineTranslation,
+                    range: NSRange(paragraphInlineTranslation.startIndex..<paragraphInlineTranslation.endIndex, in: paragraphInlineTranslation),
+                    withTemplate: " "
+                ).trimmingCharacters(in: .whitespacesAndNewlines)
+                let trans: String? = inlineTransClean.isEmpty ? nil : inlineTransClean
+                let row = TimedLyric(startMs: first, text: trimmedLine, translation: trans, words: words)
+                let finalRow = (plain || !row.hasWordTiming)
+                    ? TimedLyric(startMs: first, text: trimmedLine, translation: trans)
+                    : row
+                lines.append(ParsedLineEntry(line: finalRow, itunesKey: paragraphItunesKey))
             }
             paragraphDepth = -1
+            paragraphItunesKey = nil
+            paragraphInlineTranslation = ""
+            paragraphInlineTranslationPriority = 0
         }
         if depth == bodyDepth { bodyDepth = -1 }
         depth -= 1

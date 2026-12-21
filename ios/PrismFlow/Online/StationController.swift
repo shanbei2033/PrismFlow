@@ -8,31 +8,57 @@ private final class StationTasksBox: @unchecked Sendable {
     var loadTask: Task<Void, Never>?
     var tickTask: Task<Void, Never>?
     var playResolveTask: Task<Void, Never>?
+    var prewarmTask: Task<Void, Never>?
 
     func setLoad(_ task: Task<Void, Never>?) {
-        lock.lock(); loadTask = task; lock.unlock()
+        lock.withLock { loadTask = task }
     }
     func hasLoad() -> Bool {
-        lock.lock(); defer { lock.unlock() }; return loadTask != nil
+        lock.withLock { loadTask != nil }
     }
     func setTick(_ task: Task<Void, Never>?) {
-        lock.lock(); tickTask?.cancel(); tickTask = task; lock.unlock()
+        let prev = lock.withLock { () -> Task<Void, Never>? in
+            let old = tickTask
+            tickTask = task
+            return old
+        }
+        prev?.cancel()
+    }
+    func hasTick() -> Bool {
+        lock.withLock { tickTask != nil }
     }
     func setPlayResolve(_ task: Task<Void, Never>?) {
-        lock.lock(); playResolveTask?.cancel(); playResolveTask = task; lock.unlock()
+        let prev = lock.withLock { () -> Task<Void, Never>? in
+            let old = playResolveTask
+            playResolveTask = task
+            return old
+        }
+        prev?.cancel()
+    }
+    func setPrewarm(_ task: Task<Void, Never>?) {
+        let prev = lock.withLock { () -> Task<Void, Never>? in
+            let old = prewarmTask
+            prewarmTask = task
+            return old
+        }
+        prev?.cancel()
     }
     func cancelAll() {
-        lock.lock()
-        let l = loadTask; let t = tickTask; let p = playResolveTask
-        loadTask = nil; tickTask = nil; playResolveTask = nil
-        lock.unlock()
-        l?.cancel(); t?.cancel(); p?.cancel()
+        let (l, t, p, w) = lock.withLock { () -> (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+            let snapshot = (loadTask, tickTask, playResolveTask, prewarmTask)
+            loadTask = nil; tickTask = nil; playResolveTask = nil; prewarmTask = nil
+            return snapshot
+        }
+        l?.cancel(); t?.cancel(); p?.cancel(); w?.cancel()
     }
 }
 
 @MainActor
 public final class StationController: ObservableObject {
     @Published public private(set) var state: RadioState = RadioState()
+
+    /// Decoupled 1s elapsed/duration tick callback (feeds `RadioProgressState` so 5 mounted tabs never re-render every 1s).
+    public var onProgressTick: ((Int64, Int64) -> Void)?
 
     private struct PriorQueue {
         let tracks: [PlaybackTrack]
@@ -45,14 +71,21 @@ public final class StationController: ObservableObject {
     private let repository: HitsRadioServiceProtocol
     private let resolver: OnlinePlaybackResolverProtocol
     private let playbackEngine: PlaybackEngineProtocol?
+    private let audioCache: AudioCacheManagerProtocol?
     private let connectivity: ConnectivityMonitor
+    private let qualityProvider: @Sendable () -> OnlineQualityPreference
     private let tasksBox = StationTasksBox()
 
     private var schedule: HitsSchedule?
     private var lastFetchAtMs: Int64 = 0
     private var pendingStart = false
+    private var isViewVisible = false
     private var prior: PriorQueue?
     private var queuedAfterStation: [PlaybackTrack] = []
+    private var currentActiveProgram: HitsProgram?
+    private var lastPrewarmedKey: String?
+    private var isResolvingProgram = false
+    private var retriedFailureProgramIds: Set<String> = []
     private lazy var session: HitsSession<PriorQueue?> = makeSession()
 
     public var isActive: Bool { session.isActive }
@@ -61,17 +94,28 @@ public final class StationController: ObservableObject {
         repository: HitsRadioServiceProtocol = HitsScheduleRepository.shared,
         resolver: OnlinePlaybackResolverProtocol = OnlinePlaybackResolver.shared,
         playbackEngine: PlaybackEngineProtocol? = nil,
-        connectivity: ConnectivityMonitor = .shared
+        audioCache: AudioCacheManagerProtocol? = nil,
+        connectivity: ConnectivityMonitor = .shared,
+        qualityProvider: @escaping @Sendable () -> OnlineQualityPreference = { .high320 }
     ) {
         self.repository = repository
         self.resolver = resolver
         self.playbackEngine = playbackEngine
+        self.audioCache = audioCache
         self.connectivity = connectivity
-        startTicker()
+        self.qualityProvider = qualityProvider
     }
 
     deinit {
         tasksBox.cancelAll()
+    }
+
+    public func setViewVisible(_ visible: Bool) {
+        isViewVisible = visible
+        syncTicker()
+        if visible, let schedule {
+            publish(position: session.tick(schedule: schedule, now: Date()))
+        }
     }
 
     private func makeSession() -> HitsSession<PriorQueue?> {
@@ -82,19 +126,23 @@ public final class StationController: ObservableObject {
                 let snap = PriorQueue(
                     tracks: st.queue,
                     index: st.currentIndex,
-                    positionMs: st.positionMs,
+                    positionMs: engine.progress.positionMs,
                     wasPlaying: st.isPlaying,
                     mode: st.mode
                 )
                 self.prior = snap
                 self.queuedAfterStation.removeAll()
+                engine.setPlaybackMode(.sequential)
                 return snap
             },
-            playAtOffset: { [weak self] program, offsetMs in
-                self?.beginPlayingProgram(program, offsetMs: offsetMs)
+            playAtOffset: { [weak self] program, _ in
+                self?.beginPlayingProgram(program, bypassCache: false)
             },
             pauseStation: { [weak self] in
                 self?.tasksBox.setPlayResolve(nil)
+                self?.tasksBox.setPrewarm(nil)
+                self?.isResolvingProgram = false
+                self?.currentActiveProgram = nil
                 guard let engine = self?.playbackEngine else { return }
                 if engine.state.currentTrack?.id.hasPrefix("hits:") == true {
                     engine.pause()
@@ -115,6 +163,8 @@ public final class StationController: ObservableObject {
                             engine.seek(to: saved.positionMs)
                         }
                     }
+                } else if let saved {
+                    engine.setPlaybackMode(saved.mode)
                 }
                 self.queuedAfterStation.removeAll()
                 self.prior = nil
@@ -122,61 +172,166 @@ public final class StationController: ObservableObject {
         )
     }
 
-    private func beginPlayingProgram(_ program: HitsProgram, offsetMs: Int64) {
+    private static func clampedLiveOffsetMs(for program: HitsProgram, now: Date) -> Int64? {
+        guard now < program.window.end else { return nil }
+        let rawOffset = max(0, Int64(now.timeIntervalSince(program.window.start) * 1000.0))
+        if program.durationMs > 2_000 {
+            return min(rawOffset, program.durationMs - 2_000)
+        }
+        return rawOffset
+    }
+
+    private func beginPlayingProgram(_ program: HitsProgram, bypassCache: Bool) {
         tasksBox.setPlayResolve(nil)
+        currentActiveProgram = program
         guard let engine = playbackEngine else { return }
 
-        let task = Task { [weak self] in
-            guard let self else { return }
-            let resolvedURL: String
-            var headers: [String: String] = [:]
+        let trackId = "hits:\(program.id)"
+        let qualityTag = engine.cacheQualityTag
+        let trackKey = AudioCacheManager.trackCacheKey(trackId: trackId, qualityTag: qualityTag)
 
-            if let direct = program.audioUrl,
-               (direct.lowercased().hasPrefix("https://") || direct.lowercased().hasPrefix("http://")) {
-                resolvedURL = direct
-            } else {
-                let catalogTrack = CatalogTrack(
-                    id: "hits:\(program.id)",
-                    title: program.title,
-                    artist: program.artist,
-                    album: program.album,
-                    durationMs: program.durationMs,
-                    artworkUri: program.coverUrl,
-                    playbackUri: program.audioUrl,
-                    provider: program.provider,
-                    isLocal: false
-                )
-                if let res = await self.resolver.resolve(track: catalogTrack, quality: .high320) {
-                    resolvedURL = res.playbackUrl
-                    headers = res.headers
-                } else {
-                    self.session.playbackFailed()
-                    if let schedule = self.schedule {
-                        self.publish(position: self.session.tick(schedule: schedule, now: Date()))
-                    }
-                    return
-                }
-            }
-
-            if Task.isCancelled || !self.session.isActive { return }
-            let now = Date()
-            if now >= program.window.end { return }
-            let liveOffsetMs = max(0, Int64(now.timeIntervalSince(program.window.start) * 1000.0))
-            let track = PlaybackTrack(
-                id: "hits:\(program.id)",
+        // 1. Cache-first 0ms transition: if position.next was pre-cached onto disk, start immediately with zero network RTT!
+        if !bypassCache, audioCache?.cachedEntry(forKey: trackKey) != nil {
+            isResolvingProgram = false
+            guard let liveOffsetMs = Self.clampedLiveOffsetMs(for: program, now: Date()) else { return }
+            let cachedTrack = PlaybackTrack(
+                id: trackId,
                 title: program.title,
                 artist: program.artist,
-                album: program.album,
-                uri: resolvedURL,
+                album: program.album.isEmpty ? "HITS Radio" : program.album,
+                uri: "online://hits/\(urlEncodeQueryComponent(program.id))",
                 artworkUri: program.coverUrl,
                 durationMs: program.durationMs,
                 isLocal: false,
-                provider: program.provider,
+                provider: program.provider
+            )
+            engine.playStream(track: cachedTrack, offsetMs: liveOffsetMs, headers: [:])
+            return
+        }
+
+        let quality = qualityProvider()
+        isResolvingProgram = true
+        if !state.buffering {
+            state.buffering = true
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.currentActiveProgram?.id == program.id {
+                    self.isResolvingProgram = false
+                }
+            }
+            let resolvedURL: String
+            var headers: [String: String] = [:]
+            var resolvedCover = program.coverUrl
+            var resolvedDuration = program.durationMs
+            var resolvedProvider = program.provider
+
+            // Only bypass resolver when audioUrl is already a validated public China-fast non-overseas direct stream.
+            if !bypassCache,
+               let direct = program.audioUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               isPublicMediaStreamURL(direct),
+               !OnlinePlaybackResolver.isSlowOverseasMediaURL(direct) {
+                resolvedURL = direct
+            } else {
+                let res: OnlinePlaybackResolution?
+                if let concrete = self.resolver as? OnlinePlaybackResolver {
+                    res = await concrete.resolveRadioProgram(program, quality: quality, ignoreDirectURL: bypassCache)
+                } else {
+                    let catalogTrack = OnlinePlaybackResolver.radioCatalogTrack(for: program, ignoreDirectURL: bypassCache)
+                    res = await self.resolver.resolve(track: catalogTrack, quality: quality)
+                }
+                guard let res else {
+                    guard !Task.isCancelled, self.session.isActive else { return }
+                    self.isResolvingProgram = false
+                    self.session.playbackFailed()
+                    if let schedule = self.schedule {
+                        self.publish(position: self.session.tick(schedule: schedule, now: Date()))
+                    } else if self.state.buffering {
+                        self.state.buffering = false
+                    }
+                    return
+                }
+                resolvedURL = res.playbackUrl
+                headers = res.headers
+                resolvedCover = res.coverUrl ?? program.coverUrl
+                if resolvedDuration <= 0, let dur = res.durationMs {
+                    resolvedDuration = dur
+                }
+                resolvedProvider = res.provider
+            }
+
+            if Task.isCancelled || !self.session.isActive { return }
+            self.isResolvingProgram = false
+            guard let liveOffsetMs = Self.clampedLiveOffsetMs(for: program, now: Date()) else { return }
+            let track = PlaybackTrack(
+                id: trackId,
+                title: program.title,
+                artist: program.artist,
+                album: program.album.isEmpty ? "HITS Radio" : program.album,
+                uri: resolvedURL,
+                artworkUri: resolvedCover,
+                durationMs: resolvedDuration,
+                isLocal: false,
+                provider: resolvedProvider,
                 headers: headers
             )
             engine.playStream(track: track, offsetMs: liveOffsetMs, headers: headers)
+            if let schedule = self.schedule {
+                self.publish(position: self.session.tick(schedule: schedule, now: Date()))
+            }
         }
         tasksBox.setPlayResolve(task)
+    }
+
+    private func prewarmNextProgramIfNeeded(_ nextProgram: HitsProgram?) {
+        guard session.isActive,
+              OnlineMaterialsPolicy.isEnabled(),
+              let nextProgram else {
+            return
+        }
+        let quality = qualityProvider()
+        let qualityTag = playbackEngine?.cacheQualityTag ?? quality.rawValue
+        let prewarmKey = "\(nextProgram.id)|\(qualityTag)"
+        guard prewarmKey != lastPrewarmedKey else { return }
+        lastPrewarmedKey = prewarmKey
+        let cache = audioCache
+        let resolverRef = resolver
+        let task = Task.detached(priority: .utility) {
+            if Task.isCancelled { return }
+            if let concrete = resolverRef as? OnlinePlaybackResolver {
+                await concrete.prefetchRadioProgram(
+                    nextProgram,
+                    quality: quality,
+                    audioCache: cache,
+                    cacheQualityTag: qualityTag
+                )
+            } else {
+                let track = OnlinePlaybackResolver.radioCatalogTrack(for: nextProgram)
+                _ = await resolverRef.resolve(track: track, quality: quality)
+            }
+        }
+        tasksBox.setPrewarm(task)
+    }
+
+    /// Hooked from `PlaybackEngine` errors for `hits:` tracks: evicts any corrupt cached file and retries ONCE
+    /// via Mainland China `OnlinePlaybackResolver` before escalating to `session.playbackFailed()`.
+    public func handlePlaybackFailure(forTrackId trackId: String) {
+        guard session.isActive, trackId.hasPrefix("hits:") else { return }
+        if let program = currentActiveProgram,
+           "hits:\(program.id)" == trackId,
+           retriedFailureProgramIds.insert(program.id).inserted {
+            let qualityTag = playbackEngine?.cacheQualityTag ?? qualityProvider().rawValue
+            let trackKey = AudioCacheManager.trackCacheKey(trackId: trackId, qualityTag: qualityTag)
+            audioCache?.evict(key: trackKey)
+            if let concrete = resolver as? OnlinePlaybackResolver,
+               let failedUri = playbackEngine?.state.currentTrack?.uri {
+                concrete.invalidateCache(for: failedUri)
+            }
+            beginPlayingProgram(program, bypassCache: true)
+            return
+        }
+        notifyPlaybackFailed()
     }
 
     // MARK: - Public Controls
@@ -212,10 +367,12 @@ public final class StationController: ObservableObject {
                     self.pendingStart = false
                     if loaded.position(at: now).status == .live {
                         let pos = self.session.start(schedule: loaded, now: now)
+                        self.syncTicker()
                         self.publish(position: pos)
                         return
                     }
                 }
+                self.syncTicker()
                 let pos = self.session.tick(schedule: loaded, now: now)
                 self.publish(position: pos)
             } else {
@@ -236,22 +393,33 @@ public final class StationController: ObservableObject {
         pendingStart = false
         let now = Date()
         guard !session.isActive, loaded.position(at: now).status == .live else { return }
+        retriedFailureProgramIds.removeAll()
+        lastPrewarmedKey = nil
         let pos = session.start(schedule: loaded, now: now)
+        syncTicker()
         publish(position: pos)
     }
 
     public func stop() {
         pendingStart = false
         tasksBox.setPlayResolve(nil)
+        tasksBox.setPrewarm(nil)
+        isResolvingProgram = false
+        currentActiveProgram = nil
+        lastPrewarmedKey = nil
+        retriedFailureProgramIds.removeAll()
         session.stop()
+        syncTicker()
         if let loaded = schedule {
             publish(position: loaded.position(at: Date()))
         } else {
             state.active = false
+            state.buffering = false
         }
     }
 
     public func retry() {
+        retriedFailureProgramIds.removeAll()
         if state.phase == .error || state.phase == .expired || state.phase == .offline {
             refresh(force: true)
         } else if let loaded = schedule {
@@ -263,6 +431,7 @@ public final class StationController: ObservableObject {
 
     public func dismissForNewQueue() {
         pendingStart = false
+        tasksBox.setPrewarm(nil)
         guard session.isActive else { return }
         prior = nil
         stop()
@@ -283,13 +452,27 @@ public final class StationController: ObservableObject {
         }
     }
 
-    // MARK: - 1s Live Clock Ticker
+    // MARK: - Gated 1s Live Clock Ticker (Runs Strictly When Visible or Active)
+
+    private func syncTicker() {
+        if (isViewVisible || session.isActive) && schedule != nil {
+            if !tasksBox.hasTick() {
+                startTicker()
+            }
+        } else {
+            tasksBox.setTick(nil)
+        }
+    }
 
     private func startTicker() {
         let task = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self, !Task.isCancelled, let loaded = self.schedule else { continue }
+                guard let self, !Task.isCancelled else { break }
+                guard self.isViewVisible || self.session.isActive, let loaded = self.schedule else {
+                    self.tasksBox.setTick(nil)
+                    break
+                }
                 let pos = self.session.tick(schedule: loaded, now: Date())
                 self.publish(position: pos)
                 if self.session.isActive && pos.status == .scheduleExpired &&
@@ -315,22 +498,45 @@ public final class StationController: ObservableObject {
         let subtitle: String? = current.map { prog in
             prog.album.isEmpty ? prog.artist : "\(prog.artist) · \(prog.album)"
         }
-        let nextTitle: String? = position.next.map { "\($0.title) - \($0.artist)" }
-        let buffering = session.isActive && (playbackEngine?.state.isBuffering ?? false)
+        let nextTitle: String? = position.next.map { "\($0.title) · \($0.artist)" }
+        let buffering = session.isActive && (isResolvingProgram || (playbackEngine?.state.isBuffering ?? false))
+        let durationMs = current?.durationMs ?? 0
+        let canStart = position.status == .live && !session.isActive
 
-        state = RadioState(
-            phase: phase,
-            title: current?.title,
-            subtitle: subtitle,
-            nextTitle: nextTitle,
-            active: session.isActive,
-            canStart: position.status == .live && !session.isActive,
-            artworkUri: current?.coverUrl,
-            elapsedMs: position.elapsedMs,
-            durationMs: current?.durationMs ?? 0,
-            buffering: buffering,
-            schedule: schedule,
-            errorMessage: nil
-        )
+        // Emit 1s elapsed/duration tick via decoupled callback (zero global SwiftUI invalidations!).
+        onProgressTick?(position.elapsedMs, durationMs)
+
+        // Pre-resolve & pre-cache position.next in the background while current program plays.
+        if session.isActive {
+            prewarmNextProgramIfNeeded(position.next)
+        }
+
+        // Only mutate @Published state when program metadata/phase/active/buffering actually changes!
+        if state.phase != phase
+            || state.title != current?.title
+            || state.subtitle != subtitle
+            || state.nextTitle != nextTitle
+            || state.active != session.isActive
+            || state.canStart != canStart
+            || state.artworkUri != current?.coverUrl
+            || state.durationMs != durationMs
+            || state.buffering != buffering
+            || state.schedule != schedule
+            || state.errorMessage != nil {
+            state = RadioState(
+                phase: phase,
+                title: current?.title,
+                subtitle: subtitle,
+                nextTitle: nextTitle,
+                active: session.isActive,
+                canStart: canStart,
+                artworkUri: current?.coverUrl,
+                elapsedMs: 0,
+                durationMs: durationMs,
+                buffering: buffering,
+                schedule: schedule,
+                errorMessage: nil
+            )
+        }
     }
 }
