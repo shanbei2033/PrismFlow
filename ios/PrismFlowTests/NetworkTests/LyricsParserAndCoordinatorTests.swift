@@ -457,7 +457,7 @@ final class LyricsParserAndCoordinatorTests: XCTestCase {
         ]
 
         // 1. Foreign word-synced winner emits immediately via onProvisionalLines, then merges parallel NetEase translations within <= 1.2s grace.
-        let coordinator = LyricCoordinator(lineGraceMs: 200, sourceTimeoutMs: 2_000, translationBackfillGraceMs: 500)
+        let coordinator = LyricCoordinator(sourceTimeoutMs: 2_000, lineGraceMs: 200, translationBackfillGraceMs: 500)
         let provisionalCalled = LockedFlag()
         let key = OnlineLyricKey(title: "Never Gonna Give You Up", artist: "Rick Astley", durationSeconds: 213)
         let outcome = await coordinator.raceSources(
