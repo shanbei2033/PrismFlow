@@ -1,29 +1,37 @@
-# PrismFlow 当前交接｜2026-12-21（`v0.2.0-beta.7`：修复 FullPlay 下拉顶栏白块遮挡与浅色状态栏隐形 + 双端方案 A 居中三封面趋势卡片）
+# PrismFlow 当前交接｜2026-12-22（`v0.2.0-beta.8`：三端通用 4 频道策展电台 + iOS FullPlay 120Hz 零底栏跳动与下拉封面缩放 + 顶栏羽化渐隐 + 在线歌词搜艺人 + 列表式语言选择）
 
-> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.6`、`v0.2.0-beta.5`、`v0.2.0-beta.4`、`v0.2.0-beta.3`、`v0.2.0-beta.2`、`v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
+> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.7`、`v0.2.0-beta.6`、`v0.2.0-beta.5`、`v0.2.0-beta.4`、`v0.2.0-beta.3`、`v0.2.0-beta.2`、`v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
 
-## 当前状态（`v0.2.0-beta.7` Pre-Release 已发布）
+## 当前状态（`v0.2.0-beta.8` Pre-Release 已发布）
 
-- **活跃开发目录与分支**：`F:\Project\PrismFlow-ios`，分支 `feat/ios-and-android-fixes`（已发布 [v0.2.0-beta.7](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.7)）。
-- **iOS 产物与云构建（Round 13 终版，首次推送一次全绿，Xcode 26.6 Release `-O` WMO 0 警告）**：
-  - 提交：`b1e9379b237f808bc2a8fb2c451404539c256eaa`（Build `24`，8 个精准变更文件）
-  - GitHub Actions：`macos-26` · Xcode 26.6 (`17F113`) · Swift 6.3.3 · iOS 26.5 SDK · [Run #50811714146](https://github.com/shanbei2033/PrismFlow/actions/runs/50811714146)（**0 Swift 警告**，Debug + Release `-O` WMO 均 0 警告）
-  - 单测基线：**138 / 138 XCTest 通过，0 失败**（覆盖 16 组套件，含新增 `testFullPlayStatusBarCoverageThresholdAcrossOpenPullDownAndDismiss` 与方案 A 趋势卡片对称性断言）。
-  - 单一纯净包：`PrismFlow-iOS.ipa`（Build `24`，`4,526,388` bytes，SHA-256：`48c75e117c23fa86321742b34a3796de43aaa4acc5a2bfc58d94d3cf72b2b2d9`）。
-- **Android 产物、单测与真模拟器验收（Round 13 终版）**：
-  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.7.apk`（`46,053,252` bytes，SHA-256：`c454e804b822979ad7ef7aa6bef56cc20e3a24bf76c3a2e05cfeea396eddc189`）
-  - 宿主测试基线（Gradle 8.13 `--rerun-tasks`）：**309 / 310 通过（0 失败、0 错误、1 项可选跳过 `EmbeddedAudioTagsTest`，0 Kotlin 编译警告**，`PrismRound11UiPolicyTest` 9/9 通过）。
-  - **真模拟器视觉验收（`Pixel_8_API_35`，Android 15，同签名 `adb install -r` 保留用户数据）**：实机截屏核验浅色与深色双模式下的全新 **方案 A 居中三封面 `Top 100 趋势` 卡片**（四角圆角完整无切平、三张 3D 封面居中对称展开、底部标题与播放键完全无重叠），全程 `logcat` **0 闪退 / 0 ANR**。
+- **活跃开发目录与分支**：`F:\Project\PrismFlow-ios`，分支 `feat/ios-and-android-fixes`（已发布 [v0.2.0-beta.8](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.8)）。
+- **三端通用电台曲库资产**：`shared/radio/radio-catalog-v1.json`、`ios/PrismFlow/Resources/radio-catalog-v1.json`、`app/src/main/assets/radio-catalog-v1.json`（及 `.ipa`/`.apk` 包内副本）五份 **逐字节一致**（`65,683` bytes，SHA-256：`1f7bd581c499c67cbb17b70887fadffcdf73cfb200da8a7f6a87ec3ad8de7b0d`，206 首高辨识度曲目、0 条 `audius`/外链），配套规范 [shared/radio/PRISM-RADIO-V1-SPEC.md](shared/radio/PRISM-RADIO-V1-SPEC.md)（含 `.NET 10` 0 警告编译通过的 Windows C# 参考实现与 4 频道黄金向量）及 [docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md](docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md) §9。
+- **iOS 产物与云构建（Round 14 终版，首次推送一次全绿，Xcode 26.6 Release `-O` WMO 0 警告）**：
+  - 提交：`83931fc1598c79f92bbc801ae9bc03397c06df1a`（Build `25`）
+  - GitHub Actions：`macos-26` · Xcode 26.6 (`17F113`) · Swift 6.3.3 · iOS 26.5 SDK · [Run #50838567776](https://github.com/shanbei2033/PrismFlow/actions/runs/50838567776)（**0 Swift 警告**，Debug + Release `-O` WMO 均 0 警告）
+  - 单测基线：**146 / 146 XCTest 通过，0 失败**（覆盖 17 组套件，新增 `Round14RadioAndLyricTests` 6/6 与 `FullPlayAndBackdropTests` 9/9）。
+  - 单一纯净包：`PrismFlow-iOS.ipa`（Build `25`，`4,723,150` bytes，SHA-256：`6fad1ed274d65c941fb6d2002d1dfaffe9ec4f8012b91214f3dde4fb517c2d35`，已验证内含 `Payload/PrismFlow.app/radio-catalog-v1.json`）。
+- **Android 产物、单测与真模拟器验收（Round 14 终版）**：
+  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.8.apk`（`46,359,286` bytes，SHA-256：`2d747a389fa98851c4751f2926c4fb2f8af68388fe9e9a4a1b0f4700aa5a4388`，已验证内含 `assets/radio-catalog-v1.json`）。
+  - 宿主测试基线（Gradle 8.13 `--rerun-tasks`）：**314 / 315 通过（0 失败、0 错误、1 项可选跳过 `EmbeddedAudioTagsTest`，0 Kotlin 编译警告**，`PrismRadioCatalogV1Test` 5/5 全过）。
+  - **真模拟器验收（`Pixel_8_API_35`，Android 15，同签名 `adb install -r` 保留用户数据）**：实测 4 频道切换与跨 00:00 CST 午夜换日排播、设置单行列表式语言勾选弹窗（简/繁/英实时切换）及首页羽化渐隐，全程 `logcat` **0 闪退 / 0 ANR / 0 `audius` 日志**。
 
-## Round 13（`v0.2.0-beta.7`）核心修复与交付清单
+## Round 14（`v0.2.0-beta.8`）核心修复与交付清单
 
-1. **iOS 修复打开 / 下拉 FullPlay 时顶栏被 69pt 白块遮挡 & 浅色模式状态栏白字隐形**
-   - 将 `PrismStatusBarBackdrop` 从受 `PrismBackgroundRecedeModifier` 缩放裁剪的标签页容器中彻底移出，提升至根 `ZStack`（`.zIndex(5)`，严格位于标签页之上、FullPlay `.zIndex(10)` 之下），物理锁定在 `0..<topInset`（+ 6pt 柔边）并同步背景压暗系数，彻底消除 `首页` / `曲库` 整行顶栏被白块覆盖的问题。
-   - 新增 `FullPlayPagerMetrics.coversStatusBar(...)` 与隔离 `FullPlayStatusBarSyncView`：浅色模式下仅当 FullPlay 实际覆盖顶部状态栏时切换为白色状态栏图标；一旦下拉露出浅色背景或尚未升至顶部时自动保持黑色状态栏图标，消除白底白字隐形。
-   - 按用户确认保留底栏玻璃通透感与 FullPlay 下拉顶部留白原样未动。
-2. **双端按用户选定的「方案 A」重做 `Top 100 趋势` 卡片排版并修复顶部裁切**
-   - **iOS (`HomeView.swift`)** 修复 `homeFeedScroll` 顶部贴边与背景 `.scaleEffect(1.38)` 溢出裁剪（添加 `.padding(.top, 6)`、`.contentMargins(.top, 0, for: .scrollContent)` 及 `.drawingGroup(opaque: true)` 前的严格 `.clipped()`）；
-   - **iOS & Android (`PrismMobilePages.kt`)** 同步落地 `204pt/dp` 高、完整 `22pt/dp` 圆角的 **方案 A 居中三封面展台**：上半区正中对称展开 3 张 3D 叠放封面（左 `-8°` `84`、右 `+8°` `84`、中间冠军封面 `104` 居中突出带柔和阴影与高光描边），下半区柔和暗色渐变托底，左下角 `Top 100 趋势` + 右下角磨砂圆形播放键，零胶囊、零歌单列表、零重叠。
+1. **三端通用 4 频道精品电台（`PRISM-RADIO-V1` · iOS / Android / Windows 规范）**
+   - 内置 4 频道策展曲库 `radio-catalog-v1.json`（`精选综合 FM` 按北京时间早/午/傍晚/深夜自动换氛围、`华语金曲 FM`、`欧美流行 FM`、`深夜微醺 FM`，206 首耐听经典、彻底移除 `audius` 死链）；三端共享按北京时间确定性洗牌与 3 曲艺人防扎堆算法（`FNV-1a-64` + `SplitMix64`），并在 iOS/Android 实现播放失败自动静默跳过（上限 6 首）及下一首音频与高清封面静默预解析/预缓存。
+2. **iOS FullPlay 120fps 性能、零底栏跳动、下拉封面缩放与按钮弹性回弹**
+   - 移除 `PrismBackgroundRecedeModifier` 的全屏 `.scaleEffect(0.96)`（彻底解决退场时底部菜单栏与播放栏先抬起再跳回原位并大幅减负 GPU）；将 `Queue`/`Lyrics`/`AirPlay` 延迟至动画停稳后（或用户手动触发时）挂载消除 360ms 开场中途卡顿；恢复手指下拉实时跟手封面缩小（`1.0 → 0.54`，松手无缝收至 `0.42`）；为顶栏「返回」与「更多」按钮加入 `PrismBouncyPressButtonStyle`（`0.86` 缩放、阻尼 `0.52` + 轻触觉）且在下拉手势中严格排除按钮区。
+3. **双端首页顶栏柔和羽化渐隐（保留方案 A 趋势卡片不动）**
+   - iOS `HomeView` 改用悬浮 `floatingHomeHeader` + `24pt` 非拦截底部羽化渐变（Android `PrismHome` 同步加 `24dp` 滚动激活渐隐），向上滚动时 `Top 100 趋势` 卡片柔和淡入顶栏下方，不再被生硬斩断。
+4. **双端在线歌词挑选弹窗新增「可编辑搜索 + 一键仅搜艺人歌词」**
+   - 解决日语/外语歌名被翻译成英文搜不到歌词的痛点：支持直接修改歌名/艺人重搜，或一键「仅搜艺人歌词」跨网易云/QQ/酷狗/LRCLIB 检索该艺人全部候选并按时长亲和度置顶原语言版本。
+5. **双端设置页「语言」改为原生列表式勾选**
+   - 移除原先 4 枚胶囊按钮，改为单行 `语言` 入口点开 4 行带勾列表（跟随系统 / 简体中文 / 繁體中文 / English）。
+
+## Round 13（`v0.2.0-beta.7`）历史摘要（已全部继承）
+
+- iOS CI Run `#50811714146`（138/138 XCTests，0 警告），Android 309/310 测试；修复 iOS FullPlay 下拉时 `PrismStatusBarBackdrop` 随缩放遮挡顶栏与浅色模式状态栏白字隐形，并双端按方案 A 重做居中三封面 3D `Top 100 趋势` 卡片。
 
 ## Round 12（`v0.2.0-beta.6`）历史摘要（已全部继承）
 
