@@ -501,6 +501,7 @@ final class Round10AppleMusicBridgeTests: XCTestCase {
             artworkCacheDirectory: tempDir.appendingPathComponent("covers-reg", isDirectory: true),
             prepareFallbackDelayNs: 10_000_000,
             playGuardDurationSec: 0,
+            seekGuardDurationSec: 0,
             deactivateSuppressionDurationSec: 1.5
         )
         let qm = PlaybackQueueManager(storageDirectory: tempDir)

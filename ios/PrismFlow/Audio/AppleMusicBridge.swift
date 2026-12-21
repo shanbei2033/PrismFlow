@@ -529,7 +529,7 @@ public final class AppleMusicBridge: AppleMusicBridgeProtocol {
         }
     }
 
-    private static let maxCachedCompanionCovers = 20
+    nonisolated private static let maxCachedCompanionCovers = 20
 
     private let transport: AppleMusicTransportProtocol
     private let teardown: BridgeTeardownState
