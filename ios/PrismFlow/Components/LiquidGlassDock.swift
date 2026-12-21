@@ -27,6 +27,7 @@ public struct PrismFullPlayCoverFrameKey: PreferenceKey {
 public struct LiquidGlassDock: View {
     @Environment(\.prismColors) private var colors
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.prismAnimationsEnabled) private var animationsEnabled
 
     public let track: PlaybackTrack?
     public let resolvedArtworkUri: String?
@@ -37,6 +38,7 @@ public struct LiquidGlassDock: View {
     public let artworkRevision: Int
     public let onlineAllowed: Bool
     public let hideArtwork: Bool
+    public let transitionDirection: TrackTransitionDirection
     public let includeGlassBackground: Bool
     public let externalSwipeUpOffset: Binding<CGFloat>?
     public let onOpenFullPlay: () -> Void
@@ -44,6 +46,19 @@ public struct LiquidGlassDock: View {
     public let onNext: () -> Void
 
     @State private var localSwipeUpOffset: CGFloat = 0
+
+    // Decoupled foreground + outgoing snapshot stage for zero-flash directional Dock track switch!
+    @State private var presentedTrackId: String?
+    @State private var presentedTitle: String = ""
+    @State private var presentedArtist: String = ""
+    @State private var presentedArtUri: String?
+    @State private var outgoingTrackId: String?
+    @State private var outgoingTitle: String = ""
+    @State private var outgoingArtist: String = ""
+    @State private var outgoingArtUri: String?
+    @State private var slideSign: CGFloat = 0
+    @State private var switchProgress: CGFloat = 1.0
+    @State private var switchToken: Int = 0
 
     public init(
         track: PlaybackTrack?,
@@ -55,6 +70,7 @@ public struct LiquidGlassDock: View {
         artworkRevision: Int = 0,
         onlineAllowed: Bool = true,
         hideArtwork: Bool = false,
+        transitionDirection: TrackTransitionDirection = .neutral,
         includeGlassBackground: Bool = true,
         externalSwipeUpOffset: Binding<CGFloat>? = nil,
         onOpenFullPlay: @escaping () -> Void,
@@ -70,11 +86,104 @@ public struct LiquidGlassDock: View {
         self.artworkRevision = artworkRevision
         self.onlineAllowed = onlineAllowed
         self.hideArtwork = hideArtwork
+        self.transitionDirection = transitionDirection
         self.includeGlassBackground = includeGlassBackground
         self.externalSwipeUpOffset = externalSwipeUpOffset
         self.onOpenFullPlay = onOpenFullPlay
         self.onTogglePlay = onTogglePlay
         self.onNext = onNext
+    }
+
+    private var animate: Bool {
+        animationsEnabled && !reduceMotion
+    }
+
+    private var effectiveArtUri: String? {
+        resolvedArtworkUri ?? track?.artworkUri
+    }
+
+    private func displayTitle(for t: PlaybackTrack?) -> String {
+        if let title = t?.title, !title.isEmpty { return title }
+        return PrismL10n.tr("未在播放", "Not Playing")
+    }
+
+    private func displayArtist(for t: PlaybackTrack?) -> String {
+        if let artist = t?.artist, !artist.isEmpty { return artist }
+        return PrismL10n.tr("PrismFlow 音乐", "PrismFlow Music")
+    }
+
+    private func syncDockTrackIfNeeded() {
+        let newId = track?.id
+        let newTitle = displayTitle(for: track)
+        let newArtist = displayArtist(for: track)
+        let newArt = effectiveArtUri
+
+        guard let oldId = presentedTrackId else {
+            presentedTrackId = newId
+            presentedTitle = newTitle
+            presentedArtist = newArtist
+            presentedArtUri = newArt
+            outgoingTrackId = nil
+            switchProgress = 1.0
+            return
+        }
+
+        guard oldId != newId else {
+            if presentedTitle != newTitle { presentedTitle = newTitle }
+            if presentedArtist != newArtist { presentedArtist = newArtist }
+            if presentedArtUri != newArt { presentedArtUri = newArt }
+            return
+        }
+
+        switchToken &+= 1
+        let token = switchToken
+
+        guard animate else {
+            outgoingTrackId = nil
+            presentedTrackId = newId
+            presentedTitle = newTitle
+            presentedArtist = newArtist
+            presentedArtUri = newArt
+            switchProgress = 1.0
+            return
+        }
+
+        let dirSign: CGFloat = {
+            switch transitionDirection {
+            case .backward: return -1.0
+            case .forward, .neutral: return 1.0
+            }
+        }()
+
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            outgoingTrackId = oldId
+            outgoingTitle = presentedTitle
+            outgoingArtist = presentedArtist
+            outgoingArtUri = presentedArtUri
+            presentedTrackId = newId
+            presentedTitle = newTitle
+            presentedArtist = newArtist
+            presentedArtUri = newArt
+            slideSign = dirSign
+            switchProgress = 0.0
+        }
+
+        DispatchQueue.main.async {
+            guard switchToken == token else { return }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
+                switchProgress = 1.0
+            } completion: {
+                guard switchToken == token else { return }
+                var cleanTx = Transaction()
+                cleanTx.disablesAnimations = true
+                withTransaction(cleanTx) {
+                    outgoingTrackId = nil
+                    switchProgress = 1.0
+                }
+            }
+        }
     }
 
     private var effectiveSwipeUpOffset: CGFloat {
@@ -89,19 +198,47 @@ public struct LiquidGlassDock: View {
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
 
+        let activeId = presentedTrackId ?? track?.id ?? "PrismFlow"
+        let activeArt = presentedTrackId != nil ? presentedArtUri : effectiveArtUri
+        let activeTitle = presentedTrackId != nil ? presentedTitle : displayTitle(for: track)
+        let activeArtist = presentedTrackId != nil ? presentedArtist : displayArtist(for: track)
+        let isSwitching = (outgoingTrackId != nil)
+        let inOffset: CGFloat = isSwitching ? (slideSign * 14.0 * (1.0 - switchProgress)) : 0
+        let outOffset: CGFloat = -slideSign * 14.0 * switchProgress
+        let inOpacity = isSwitching ? Double(min(max(switchProgress, 0), 1)) : 1.0
+        let outOpacity = Double(max(0, 1.0 - switchProgress))
+
         ZStack(alignment: .bottom) {
             HStack(spacing: 10) {
                 Button(action: onOpenFullPlay) {
                     HStack(spacing: 10) {
-                        ArtworkImageView(
-                            uri: resolvedArtworkUri ?? track?.artworkUri,
-                            cornerRadius: 10,
-                            variantSeed: track?.id ?? "PrismFlow",
-                            revision: artworkRevision,
-                            targetPixelSize: 256,
-                            onlineAllowed: onlineAllowed
-                        )
+                        ZStack {
+                            if let outId = outgoingTrackId {
+                                ArtworkImageView(
+                                    uri: outgoingArtUri,
+                                    cornerRadius: 10,
+                                    variantSeed: outId,
+                                    revision: artworkRevision,
+                                    targetPixelSize: 256,
+                                    onlineAllowed: onlineAllowed
+                                )
+                                .offset(x: outOffset)
+                                .opacity(outOpacity)
+                            }
+
+                            ArtworkImageView(
+                                uri: activeArt,
+                                cornerRadius: 10,
+                                variantSeed: activeId,
+                                revision: artworkRevision,
+                                targetPixelSize: 256,
+                                onlineAllowed: onlineAllowed
+                            )
+                            .offset(x: inOffset)
+                            .opacity(inOpacity)
+                        }
                         .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .opacity(hideArtwork ? 0 : 1)
                         .background(
                             GeometryReader { geo in
@@ -114,32 +251,45 @@ public struct LiquidGlassDock: View {
                             }
                         )
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(
-                                track?.title.isEmpty == false
-                                    ? (track?.title ?? "")
-                                    : PrismL10n.tr("未在播放", "Not Playing")
-                            )
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(colors.onSurface)
-                            .lineLimit(1)
+                        ZStack(alignment: .leading) {
+                            if outgoingTrackId != nil {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(outgoingTitle)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(colors.onSurface)
+                                        .lineLimit(1)
 
-                            HStack(spacing: 4) {
-                                if isAppleMusicActive {
-                                    Image(systemName: "applelogo")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(colors.primary)
+                                    Text(outgoingArtist)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                        .lineLimit(1)
                                 }
-                                Text(
-                                    track?.artist.isEmpty == false
-                                        ? (track?.artist ?? "")
-                                        : PrismL10n.tr("PrismFlow 音乐", "PrismFlow Music")
-                                )
-                                .font(.system(size: 12))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                                .lineLimit(1)
+                                .offset(x: outOffset)
+                                .opacity(outOpacity)
                             }
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(activeTitle)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(colors.onSurface)
+                                    .lineLimit(1)
+
+                                HStack(spacing: 4) {
+                                    if isAppleMusicActive {
+                                        Image(systemName: "applelogo")
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(colors.primary)
+                                    }
+                                    Text(activeArtist)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .offset(x: inOffset)
+                            .opacity(inOpacity)
                         }
+                        .clipped()
                         Spacer(minLength: 2)
                     }
                     .frame(maxHeight: .infinity)
@@ -206,5 +356,27 @@ public struct LiquidGlassDock: View {
                     }
                 }
         )
+        .onAppear {
+            syncDockTrackIfNeeded()
+        }
+        .onChange(of: track?.id) { _, _ in
+            syncDockTrackIfNeeded()
+        }
+        .onChange(of: effectiveArtUri) { _, newUri in
+            if presentedTrackId == track?.id, presentedArtUri != newUri {
+                presentedArtUri = newUri
+            }
+        }
+        .onChange(of: track?.title) { _, _ in
+            if presentedTrackId == track?.id {
+                presentedTitle = displayTitle(for: track)
+                presentedArtist = displayArtist(for: track)
+            }
+        }
+        .onChange(of: track?.artist) { _, _ in
+            if presentedTrackId == track?.id {
+                presentedArtist = displayArtist(for: track)
+            }
+        }
     }
 }

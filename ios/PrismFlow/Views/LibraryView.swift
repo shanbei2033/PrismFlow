@@ -53,9 +53,16 @@ public struct LibraryView: View {
 
     public let onOpenSettings: () -> Void
 
+    private enum LibraryTrackFilter: Hashable {
+        case all
+        case local
+        case online
+    }
+
     @State private var searchOpen = false
     @State private var query = ""
     @State private var sortOrder: TrackSortOrder = .titleAscending
+    @State private var sourceFilter: LibraryTrackFilter = .all
     @State private var showFolderPicker = false
     @State private var showFilesPicker = false
     @State private var displayedTracks: [CatalogTrack] = []
@@ -70,11 +77,18 @@ public struct LibraryView: View {
             return
         }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base: [CatalogTrack]
+        let searched: [CatalogTrack]
         if trimmed.isEmpty {
-            base = appActions.snapshot.tracks
+            searched = appActions.snapshot.tracks
         } else {
-            base = appActions.snapshot.search(trimmed)
+            searched = appActions.snapshot.search(trimmed)
+        }
+        let activeFilter: LibraryTrackFilter = uiState.savedOnlineTrackCount > 0 ? sourceFilter : .all
+        let base: [CatalogTrack]
+        switch activeFilter {
+        case .all: base = searched
+        case .local: base = searched.filter(\.isLocal)
+        case .online: base = searched.filter { !$0.isLocal }
         }
         switch sortOrder {
         case .titleAscending:
@@ -153,16 +167,31 @@ public struct LibraryView: View {
                         .accessibilityLabel(PrismL10n.tr("排序与导入", "Sort and import"))
 
                         if !tracks.isEmpty {
-                            PrismGlassPillButton(
-                                title: PrismL10n.tr("全部播放", "Play all"),
-                                systemName: "play.fill"
+                            PrismGlassIconButton(
+                                systemName: "play.fill",
+                                accessibilityLabel: PrismL10n.tr("全部播放", "Play all"),
+                                tint: colors.onPrimaryContainer,
+                                size: 44,
+                                iconSize: 16
                             ) {
                                 appActions?.playAll(tracks)
                             }
+                            .background(Circle().fill(colors.primaryContainer))
                         }
                     }
                 }
             )
+
+            if uiState.savedOnlineTrackCount > 0 {
+                HStack(spacing: 8) {
+                    filterChip(.all, title: PrismL10n.tr("全部", "All"))
+                    filterChip(.local, title: PrismL10n.tr("本地", "Local"))
+                    filterChip(.online, title: PrismL10n.tr("在线", "Online"))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, PrismMetrics.horizontalPadding)
+                .padding(.bottom, 8)
+            }
 
             if searchOpen {
                 PrismSearchBar(
@@ -234,6 +263,7 @@ public struct LibraryView: View {
                             isResolving: resolvingTrackId == track.id,
                             artworkRevision: artworkRevision,
                             onlineAllowed: onlineEnabled,
+                            showCloudBadge: !track.isLocal,
                             enableLongPressMenu: false,
                             onPlay: { appActions?.playTrack(track, inContext: tracks) },
                             onMenu: { appActions?.activeSheet = .trackOptions(track: track, contextTracks: tracks) }
@@ -243,9 +273,9 @@ public struct LibraryView: View {
                         .listRowBackground(Color.clear)
                         .listRowInsets(EdgeInsets())
                         .onAppear {
-                            if track.artworkUri?.isEmpty != false
+                            if track.isLocal && (track.artworkUri?.isEmpty != false
                                 || track.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                || track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                || track.album.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                                 appActions?.enrichVisibleTracks(ids: [track.id])
                             }
                         }
@@ -276,6 +306,15 @@ public struct LibraryView: View {
         .onChange(of: sortOrder) { _, _ in
             rebuildDisplayedTracks()
         }
+        .onChange(of: sourceFilter) { _, _ in
+            rebuildDisplayedTracks()
+        }
+        .onChange(of: uiState.savedOnlineTrackCount) { _, count in
+            if count == 0 && sourceFilter != .all {
+                sourceFilter = .all
+            }
+            rebuildDisplayedTracks()
+        }
         .sheet(isPresented: $showFolderPicker) {
             DocumentPickerView(contentTypes: [.folder], allowsMultipleSelection: false) { urls in
                 Task { await appActions?.importURLs(urls) }
@@ -286,6 +325,26 @@ public struct LibraryView: View {
                 Task { await appActions?.importURLs(urls) }
             }
         }
+    }
+
+    private func filterChip(_ filter: LibraryTrackFilter, title: String) -> some View {
+        let selected = sourceFilter == filter
+        return Button {
+            withAnimation(.snappy(duration: 0.20)) {
+                sourceFilter = filter
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? colors.onPrimaryContainer : colors.onSurfaceVariant)
+                .padding(.horizontal, 14)
+                .frame(height: 32)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(selected ? colors.primaryContainer : colors.surfaceVariant.opacity(0.75))
+                )
+        }
+        .buttonStyle(.plain)
     }
 }
 

@@ -420,6 +420,7 @@ public struct PrismRootShellView: View {
                         artworkRevision: uiState.artworkRevision,
                         onlineAllowed: uiState.settings.onlineMaterialsEnabled,
                         hideDockArtwork: isHeroCoverFlying,
+                        transitionDirection: uiState.lastTrackTransitionDirection,
                         activeTab: activeTab,
                         onOpenFullPlay: { openFullPlay(in: rootProxy) },
                         onTogglePlay: { appActions?.togglePlayPause() },
@@ -460,24 +461,32 @@ public struct PrismRootShellView: View {
                     .zIndex(10)
                 }
 
-                // Pure-GPU Hero Cover Flight (fixed square target size + .scaleEffect + .position + analytic shadow)
+                // Pure-GPU Hero Cover Flight (1:1 pixel parity with FullPlayArtworkView: identical UIImage,
+                // cornerRadius 18pt, opaque backing + analytic shadow radius 16, y 8 -> 0-frame handoff flash!)
                 if isHeroCoverFlying, let track = currentTrack {
                     let heroShape = RoundedRectangle(cornerRadius: heroClipRadius, style: .continuous)
+                    let heroImage: UIImage? = (uiState.fullPlayArtworkTrackId == track.id ? uiState.fullPlayArtworkImage : nil)
+                        ?? PrismArtworkLoader.shared.cachedImageInMemory(
+                            uri: resolvedDockArt,
+                            targetPixelSize: 1024,
+                            revision: uiState.artworkRevision,
+                            allowSmallerFallback: true
+                        )
                     ZStack {
                         heroShape
-                            .fill(Color(white: 0.08))
+                            .fill(Color(prismHex: 0x10131C))
                             .shadow(
                                 color: Color.black.opacity(heroShadowOpacity),
-                                radius: 14,
+                                radius: 16,
                                 x: 0,
-                                y: 7
+                                y: 8
                             )
 
                         Group {
-                            if uiState.fullPlayArtworkTrackId == track.id, let fullImage = uiState.fullPlayArtworkImage {
+                            if let heroImage {
                                 Color.clear
                                     .overlay {
-                                        Image(uiImage: fullImage)
+                                        Image(uiImage: heroImage)
                                             .resizable()
                                             .interpolation(.high)
                                             .scaledToFill()
@@ -489,7 +498,7 @@ public struct PrismRootShellView: View {
                                     cornerRadius: 0,
                                     variantSeed: track.id,
                                     revision: uiState.artworkRevision,
-                                    targetPixelSize: 512,
+                                    targetPixelSize: 1024,
                                     onlineAllowed: uiState.settings.onlineMaterialsEnabled
                                 )
                             }
@@ -569,7 +578,7 @@ public struct PrismRootShellView: View {
             mountedTabs.insert(nextIdx)
         }
         .sheet(item: activeSheetBinding) { sheet in
-            let sheetColors: PrismPaletteColors = isFullPlayMounted ? .dark : colors
+            let sheetColors = colors
             let sheetScheme: ColorScheme = sheetColors.isDark ? .dark : .light
             if let app = appActions {
                 PrismSheetRouterView(sheet: sheet)
@@ -579,6 +588,7 @@ public struct PrismRootShellView: View {
                     .environmentObject(app.progressState)
                     .environment(\.prismColors, sheetColors)
                     .environment(\.colorScheme, sheetScheme)
+                    .preferredColorScheme(sheetScheme)
                     .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
                     .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
             } else {
@@ -586,6 +596,7 @@ public struct PrismRootShellView: View {
                     .environment(uiState)
                     .environment(\.prismColors, sheetColors)
                     .environment(\.colorScheme, sheetScheme)
+                    .preferredColorScheme(sheetScheme)
                     .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
                     .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
             }
@@ -869,7 +880,7 @@ public struct PrismRootShellView: View {
             heroScale = startScale
             heroCenter = startCenter
             heroClipRadius = startClipRadius
-            heroShadowOpacity = 0.22
+            heroShadowOpacity = 0.24
             fullPlayChromeOpacity = 0.0
             flightPhase = .opening
             appActions?.isFullPlayPresented = true
@@ -889,9 +900,15 @@ public struct PrismRootShellView: View {
                 fullPlayChromeOpacity = 1.0
             } completion: {
                 guard flightToken == token, flightPhase == .opening else { return }
-                hasStartedHeroFlight = false
-                flightPhase = .open
-                fullPlaySettledOpen = true
+                // Atomic zero-animation handoff: Hero Cover unmounts and FullPlayView.hideArtwork flips false
+                // on the exact same frame so there is ZERO crossfade/opacity dip on settle!
+                var settleTx = Transaction()
+                settleTx.disablesAnimations = true
+                withTransaction(settleTx) {
+                    hasStartedHeroFlight = false
+                    flightPhase = .open
+                    fullPlaySettledOpen = true
+                }
             }
         }
     }
@@ -945,15 +962,19 @@ public struct PrismRootShellView: View {
                     heroScale = endScale
                     heroCenter = endCenter
                     heroClipRadius = endClipRadius
-                    heroShadowOpacity = 0.20
+                    heroShadowOpacity = 0.22
                     fullPlayChromeOpacity = 0.0
                 } completion: {
                     guard flightToken == token, flightPhase == .closing else { return }
-                    hasStartedHeroFlight = false
-                    flightPhase = .closed
-                    fullPlaySettledOpen = false
-                    appActions?.isFullPlayPresented = false
-                    appActions?.setLyricsPageActive(false)
+                    var settleTx = Transaction()
+                    settleTx.disablesAnimations = true
+                    withTransaction(settleTx) {
+                        hasStartedHeroFlight = false
+                        flightPhase = .closed
+                        fullPlaySettledOpen = false
+                        appActions?.isFullPlayPresented = false
+                        appActions?.setLyricsPageActive(false)
+                    }
                 }
             }
         } else {
@@ -997,6 +1018,7 @@ private struct PrismFloatingChromeBar: View {
     let artworkRevision: Int
     let onlineAllowed: Bool
     let hideDockArtwork: Bool
+    let transitionDirection: TrackTransitionDirection
     let activeTab: PrismPage
     let onOpenFullPlay: () -> Void
     let onTogglePlay: () -> Void
@@ -1020,6 +1042,7 @@ private struct PrismFloatingChromeBar: View {
                 artworkRevision: artworkRevision,
                 onlineAllowed: onlineAllowed,
                 hideArtwork: hideDockArtwork,
+                transitionDirection: transitionDirection,
                 includeGlassBackground: false,
                 externalSwipeUpOffset: $dockSwipeUpOffset,
                 onOpenFullPlay: onOpenFullPlay,

@@ -9,6 +9,7 @@ public struct PrismGlassIconButton: View {
     public let accessibilityLabel: String
     public let tint: Color?
     public let useGlass: Bool
+    public let activateNativeGlass: Bool
     public let glassKind: PrismGlassKind
     public let isEnabled: Bool
     public let size: CGFloat
@@ -20,6 +21,7 @@ public struct PrismGlassIconButton: View {
         accessibilityLabel: String,
         tint: Color? = nil,
         useGlass: Bool = false,
+        activateNativeGlass: Bool = true,
         glassKind: PrismGlassKind = .control,
         isEnabled: Bool = true,
         size: CGFloat = PrismMetrics.minTapTarget,
@@ -30,6 +32,7 @@ public struct PrismGlassIconButton: View {
         self.accessibilityLabel = accessibilityLabel
         self.tint = tint
         self.useGlass = useGlass
+        self.activateNativeGlass = activateNativeGlass
         self.glassKind = glassKind
         self.isEnabled = isEnabled
         self.size = max(size, PrismMetrics.minTapTarget)
@@ -45,7 +48,7 @@ public struct PrismGlassIconButton: View {
                 .foregroundStyle(isEnabled ? fg : fg.opacity(0.34))
                 .frame(width: size, height: size)
                 .contentShape(Circle())
-                .modifier(ConditionalGlassCircleModifier(useGlass: useGlass, kind: glassKind))
+                .modifier(ConditionalGlassCircleModifier(useGlass: useGlass, activateNativeGlass: activateNativeGlass, kind: glassKind))
         }
         .buttonStyle(PrismPressScaleButtonStyle())
         .disabled(!isEnabled)
@@ -54,15 +57,56 @@ public struct PrismGlassIconButton: View {
 }
 
 private struct ConditionalGlassCircleModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.prismLiquidGlassEnabled) private var glassEnabled
+
     let useGlass: Bool
+    let activateNativeGlass: Bool
     let kind: PrismGlassKind
+
+    private var useOpticalClearDisc: Bool {
+        guard kind == .mediaOverlay, !activateNativeGlass, glassEnabled, !reduceTransparency else {
+            return false
+        }
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            return true
+        }
+        #endif
+        return false
+    }
 
     func body(content: Content) -> some View {
         if useGlass {
             content.background {
-                Color.clear
-                    .prismLiquidGlass(in: Circle(), kind: kind, interactive: kind != .mediaOverlay)
-                    .allowsHitTesting(false)
+                ZStack {
+                    if useOpticalClearDisc {
+                        // Flight-phase & scrolling-card optical disc matching iOS 26 .clear glass profile
+                        // (0 CABackdropLayer alpha-0 pop while fading 0->1, optically seamless settle handoff!)
+                        Circle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.075), Color.white.opacity(0.025)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .overlay(
+                                Circle().strokeBorder(
+                                    LinearGradient(
+                                        colors: [Color.white.opacity(0.34), Color.white.opacity(0.08)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 0.75
+                                )
+                            )
+                    } else {
+                        Color.clear
+                            .prismLiquidGlass(in: Circle(), kind: kind, interactive: true)
+                    }
+                }
+                .allowsHitTesting(false)
             }
         } else {
             content
@@ -722,6 +766,7 @@ public struct PrismTrackRowView: View {
     public let artworkRevision: Int
     public let onlineAllowed: Bool
     public let showInformationBadge: Bool
+    public let showCloudBadge: Bool
     public let enableLongPressMenu: Bool
     public let onPlay: () -> Void
     public let onMenu: () -> Void
@@ -734,6 +779,7 @@ public struct PrismTrackRowView: View {
         artworkRevision: Int = 0,
         onlineAllowed: Bool = true,
         showInformationBadge: Bool = false,
+        showCloudBadge: Bool = false,
         enableLongPressMenu: Bool = false,
         onPlay: @escaping () -> Void,
         onMenu: @escaping () -> Void,
@@ -745,6 +791,7 @@ public struct PrismTrackRowView: View {
         self.artworkRevision = artworkRevision
         self.onlineAllowed = onlineAllowed
         self.showInformationBadge = showInformationBadge
+        self.showCloudBadge = showCloudBadge
         self.enableLongPressMenu = enableLongPressMenu
         self.onPlay = onPlay
         self.onMenu = onMenu
@@ -809,11 +856,20 @@ public struct PrismTrackRowView: View {
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(isCurrent ? colors.primary : colors.onSurface)
                             .lineLimit(2)
-                        if !detailText.isEmpty {
-                            Text(detailText)
-                                .font(.system(size: 12))
-                                .foregroundStyle(colors.onSurfaceVariant)
-                                .lineLimit(1)
+                        if !detailText.isEmpty || showCloudBadge {
+                            HStack(spacing: 4) {
+                                if showCloudBadge {
+                                    Image(systemName: "icloud")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(colors.primary)
+                                }
+                                if !detailText.isEmpty {
+                                    Text(detailText)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(colors.onSurfaceVariant)
+                                        .lineLimit(1)
+                                }
+                            }
                         }
                         if showInformationBadge && !canAttemptPlayback {
                             Text(PrismL10n.tr("离线不可播", "Offline unavailable"))

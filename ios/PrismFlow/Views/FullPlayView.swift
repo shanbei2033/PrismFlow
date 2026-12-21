@@ -109,6 +109,7 @@ public struct FullPlayPullContainer: View {
 public struct FullPlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.prismAnimationsEnabled) private var animationsEnabled
+    @Environment(\.prismColors) private var appColors
     @Environment(PrismUIState.self) private var uiState
     @Environment(\.prismApp) private var appActions
 
@@ -123,6 +124,7 @@ public struct FullPlayView: View {
     @State private var currentPage: Int = 1
     @State private var wideSplitOptIn: Bool = false
     @State private var showMoreMenu: Bool = false
+    @State private var pendingMoreAction: (() -> Void)?
     @State private var showEqualizerSheet: Bool = false
     @State private var queueActionIndex: Int?
 
@@ -294,10 +296,10 @@ public struct FullPlayView: View {
             .padding(.horizontal, horizontalInset)
             .frame(width: size.width, height: size.height)
             .background {
-                // Full edge-to-edge Metal-accelerated fluid backdrop — 100% identical vivid ambient
-                // color across Queue, Cover & Lyrics (zero black scrim, zero swipe animation pass!).
+                // Full edge-to-edge Apple Music-style organic flowing silk artwork + accent glow backdrop
                 AmbientFluidBackdrop(
                     mesh: uiState.fullPlayMesh,
+                    silkImage: uiState.fullPlaySilkImage,
                     movingAllowed: hasSettledOpen && !pullModel.isPulling && chromeOpacity > 0.99,
                     scrimAlpha: 0.0,
                     landscape: isWide
@@ -348,57 +350,50 @@ public struct FullPlayView: View {
         .onChange(of: uiState.playbackState.currentTrack?.artist) { _, _ in
             syncPresentedMetadataForCurrentTrack()
         }
-        .confirmationDialog(
-            PrismL10n.tr("播放选项", "Playback options"),
-            isPresented: $showMoreMenu,
-            titleVisibility: .visible
-        ) {
-            if let track = currentCatalogTrack {
-                if track.isLocal {
-                    Button(PrismL10n.tr("更换封面", "Change cover")) {
-                        appActions?.activeSheet = .pickOnlineCover(track: track)
-                    }
-                    Button(PrismL10n.tr("编辑艺人和专辑", "Edit artist and album")) {
-                        appActions?.activeSheet = .editTrackMetadata(track: track)
-                    }
-                }
-                Button(PrismL10n.tr("调整歌词 · 重新查找", "Adjust lyrics · Search again")) {
-                    openLyricTools()
-                }
-                Button(PrismL10n.tr("手动挑选歌词", "Pick online lyrics")) {
-                    appActions?.activeSheet = .pickLyrics(track: track)
-                }
-                Button(PrismL10n.tr("10段EQ", "10-Band EQ")) {
-                    showEqualizerSheet = true
-                }
-                if !uiState.playbackState.isAppleMusicCompanion {
-                    Button(PrismL10n.tr("添加到歌单", "Add to playlist")) {
-                        appActions?.activeSheet = .addToPlaylist(track: track)
-                    }
-                    let _ = uiState.favoriteIdsVersion
-                    Button((appActions?.isFavorite(track.id) ?? false) ? PrismL10n.tr("取消收藏", "Remove favorite") : PrismL10n.tr("收藏", "Favorite")) {
-                        appActions?.toggleFavorite(track)
-                    }
-                }
-            } else {
-                Button(PrismL10n.tr("10段EQ", "10-Band EQ")) {
-                    showEqualizerSheet = true
-                }
+        .sheet(isPresented: $showMoreMenu, onDismiss: {
+            let nextAction = pendingMoreAction
+            pendingMoreAction = nil
+            nextAction?()
+        }) {
+            let sheetColors = appColors
+            let sheetScheme: ColorScheme = sheetColors.isDark ? .dark : .light
+            if let app = appActions {
+                PlaybackOptionsSheet(
+                    track: currentCatalogTrack,
+                    isRadioActive: uiState.radioState.active,
+                    isAppleMusicCompanion: uiState.playbackState.isAppleMusicCompanion,
+                    onDeferredAction: { action in
+                        pendingMoreAction = action
+                        showMoreMenu = false
+                    },
+                    onOpenEqualizer: { showEqualizerSheet = true }
+                )
+                .environment(uiState)
+                .environment(\.prismApp, app)
+                .environmentObject(app)
+                .environment(\.prismColors, sheetColors)
+                .environment(\.colorScheme, sheetScheme)
+                .preferredColorScheme(sheetScheme)
+                .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
+                .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
             }
-            Button(PrismL10n.tr("取消", "Cancel"), role: .cancel) {}
         }
         .sheet(isPresented: $showEqualizerSheet) {
+            let sheetColors = appColors
+            let sheetScheme: ColorScheme = sheetColors.isDark ? .dark : .light
             if let app = appActions {
                 EqualizerView(isSheet: true)
                     .environmentObject(app)
-                    .environment(\.prismColors, PrismPaletteColors.dark)
-                    .environment(\.colorScheme, .dark)
+                    .environment(\.prismColors, sheetColors)
+                    .environment(\.colorScheme, sheetScheme)
+                    .preferredColorScheme(sheetScheme)
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             } else {
                 EqualizerView(isSheet: true)
-                    .environment(\.prismColors, PrismPaletteColors.dark)
-                    .environment(\.colorScheme, .dark)
+                    .environment(\.prismColors, sheetColors)
+                    .environment(\.colorScheme, sheetScheme)
+                    .preferredColorScheme(sheetScheme)
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
@@ -452,7 +447,7 @@ public struct FullPlayView: View {
         }
         return PrismArtworkLoader.shared.cachedImageInMemory(
             uri: appActions?.resolvedArtworkURI(for: track) ?? track.artworkUri,
-            targetPixelSize: 512,
+            targetPixelSize: 1024,
             revision: uiState.artworkRevision,
             allowSmallerFallback: true
         )
@@ -621,6 +616,7 @@ public struct FullPlayView: View {
                     accessibilityLabel: PrismL10n.tr("返回", "Back"),
                     tint: .white,
                     useGlass: true,
+                    activateNativeGlass: hasSettledOpen,
                     glassKind: .mediaOverlay
                 ) {
                     if !isSplit && currentPage != 1 {
@@ -641,6 +637,7 @@ public struct FullPlayView: View {
                                 : PrismL10n.tr("并排显示封面与歌词", "Split cover & lyrics"),
                             tint: .white,
                             useGlass: true,
+                            activateNativeGlass: hasSettledOpen,
                             glassKind: .mediaOverlay
                         ) {
                             wideSplitOptIn.toggle()
@@ -651,6 +648,7 @@ public struct FullPlayView: View {
                         accessibilityLabel: PrismL10n.tr("播放选项", "Playback options"),
                         tint: .white,
                         useGlass: true,
+                        activateNativeGlass: hasSettledOpen,
                         glassKind: .mediaOverlay
                     ) {
                         showMoreMenu = true
@@ -697,7 +695,9 @@ public struct FullPlayView: View {
         return VStack(spacing: compact ? 10 : 14) {
             let hasPresented = (presentedTrackId != nil)
             let trackIdentity = presentedTrackId ?? track?.id ?? "PrismFlow"
-            let currentImage: UIImage? = hasPresented ? presentedImage : resolveImmediateImage(for: track)
+            let currentImage: UIImage? = hasPresented
+                ? (presentedImage ?? resolveImmediateImage(for: track))
+                : resolveImmediateImage(for: track)
             let currentTitle = hasPresented ? presentedTitle : Self.displayTitle(for: track)
             let currentArtist = hasPresented ? presentedArtist : (track?.artist ?? "")
             let isSwitching = (outgoingSeed != nil)
@@ -960,6 +960,7 @@ public struct FullPlayView: View {
                 accessibilityLabel: PrismL10n.tr("上一首", "Previous"),
                 tint: .white,
                 useGlass: true,
+                activateNativeGlass: hasSettledOpen,
                 glassKind: .mediaOverlay,
                 isEnabled: !isRadioActive && uiState.playbackState.canSkipPrevious,
                 size: 48,
@@ -990,6 +991,7 @@ public struct FullPlayView: View {
                 accessibilityLabel: PrismL10n.tr("下一首", "Next"),
                 tint: .white,
                 useGlass: true,
+                activateNativeGlass: hasSettledOpen,
                 glassKind: .mediaOverlay,
                 isEnabled: !isRadioActive && uiState.playbackState.canSkipNext,
                 size: 48,
@@ -1016,20 +1018,50 @@ public struct FullPlayView: View {
 
     // MARK: - Queue Page
 
+    private static let radioTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+
     private func queuePage(bottomInset: CGFloat) -> some View {
         let queue = uiState.playbackState.queue
         let currentIndex = uiState.playbackState.currentIndex
+        let isRadioActive = uiState.radioState.active
         let isAppleMusicCompanion = uiState.playbackState.isAppleMusicCompanion
         let resolvedCovers = uiState.resolvedOnlineCovers
         let artRev = uiState.artworkRevision
         let onlineEnabled = uiState.settings.onlineMaterialsEnabled
 
+        let now = Date()
+        let upcomingRadioPrograms: [HitsProgram] = {
+            guard isRadioActive, let schedule = uiState.radioState.schedule else { return [] }
+            let activeTrackId = uiState.playbackState.currentTrack?.id
+            let currentProgram = schedule.programs.first { $0.window.contains(now) }
+                ?? schedule.programs.first { program in
+                    guard let activeTrackId else { return false }
+                    return activeTrackId == program.id || activeTrackId == "hits:\(program.id)"
+                }
+            let cutoff = currentProgram?.window.end ?? now
+            return Array(
+                schedule.programs
+                    .filter { program in
+                        program.id != currentProgram?.id
+                            && !program.window.contains(now)
+                            && program.window.start >= cutoff.addingTimeInterval(-1.0)
+                            && program.window.end > now
+                    }
+                    .sorted { $0.window.start < $1.window.start }
+                    .prefix(24)
+            )
+        }()
+
         return VStack(spacing: 0) {
-            if isAppleMusicCompanion {
+            if isRadioActive {
                 HStack(spacing: 6) {
-                    Image(systemName: "applelogo")
+                    Image(systemName: "dot.radiowaves.left.and.right")
                         .font(.system(size: 12, weight: .semibold))
-                    Text(PrismL10n.tr("Apple Music 联动中 · 队列由系统音乐控制", "Apple Music linked · Queue managed by Music.app"))
+                    Text(PrismL10n.tr("HITS 直播电台 · 即将播出", "HITS Live Radio · Coming Up"))
                         .font(.system(size: 12, weight: .medium))
                 }
                 .foregroundStyle(.white)
@@ -1039,87 +1071,157 @@ public struct FullPlayView: View {
                 .background(Capsule().fill(Color.white.opacity(0.16)))
                 .padding(.top, 6)
                 .padding(.bottom, 4)
-            }
 
-            if queue.isEmpty {
-                Spacer()
-                PrismEmptyStateView(
-                    title: PrismL10n.tr("队列是空的", "Queue is empty"),
-                    detail: PrismL10n.tr("播放一首歌或把歌曲添加到队列。", "Play a song or add tracks to the queue."),
-                    systemName: "list.bullet",
-                    foregroundOverride: .white
-                )
-                .shadow(color: Color.black.opacity(0.36), radius: 3, x: 0, y: 1.5)
-                Spacer()
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 4) {
-                        let queueItems = queue.enumerated().map {
-                            QueueRowItem(offset: $0.offset, track: $0.element)
-                        }
-                        ForEach(queueItems) { row in
-                            let index = row.offset
-                            let track = row.track
-                            let isCurrent = index == currentIndex
-                            HStack(spacing: 12) {
-                                Button {
-                                    guard !isAppleMusicCompanion else { return }
-                                    appActions?.playQueueIndex(index)
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        ArtworkImageView(
-                                            uri: resolvedCovers[track.id] ?? track.artworkUri,
-                                            cornerRadius: 8,
-                                            variantSeed: track.id,
-                                            revision: artRev,
-                                            targetPixelSize: 256,
-                                            onlineAllowed: onlineEnabled
-                                        )
-                                        .frame(width: 44, height: 44)
+                if upcomingRadioPrograms.isEmpty {
+                    Spacer()
+                    PrismEmptyStateView(
+                        title: PrismL10n.tr("暂无后续节目", "No upcoming programs"),
+                        detail: PrismL10n.tr("当前节目表播完后将自动刷新。", "The schedule refreshes automatically when new programs arrive."),
+                        systemName: "dot.radiowaves.left.and.right",
+                        foregroundOverride: .white
+                    )
+                    .shadow(color: Color.black.opacity(0.36), radius: 3, x: 0, y: 1.5)
+                    Spacer()
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 4) {
+                            ForEach(upcomingRadioPrograms) { program in
+                                HStack(spacing: 12) {
+                                    ArtworkImageView(
+                                        uri: program.coverUrl,
+                                        cornerRadius: 8,
+                                        variantSeed: program.id,
+                                        revision: artRev,
+                                        targetPixelSize: 160,
+                                        onlineAllowed: onlineEnabled
+                                    )
+                                    .frame(width: 44, height: 44)
 
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(track.title)
-                                                .font(.system(size: 14, weight: .semibold))
-                                                .foregroundStyle(isCurrent ? Color(prismHex: 0xDAD8FF) : .white)
-                                                .shadow(color: Color.black.opacity(0.38), radius: 2.5, x: 0, y: 1)
-                                                .lineLimit(2)
-                                            if !track.artist.isEmpty {
-                                                Text(track.artist)
-                                                    .font(.system(size: 12))
-                                                    .foregroundStyle(Color.white.opacity(0.84))
-                                                    .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
-                                                    .lineLimit(1)
-                                            }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(program.title)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .shadow(color: Color.black.opacity(0.38), radius: 2.5, x: 0, y: 1)
+                                            .lineLimit(1)
+                                        if !program.artist.isEmpty {
+                                            Text(program.artist)
+                                                .font(.system(size: 12))
+                                                .foregroundStyle(Color.white.opacity(0.84))
+                                                .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
+                                                .lineLimit(1)
                                         }
-                                        Spacer(minLength: 4)
                                     }
-                                    .contentShape(Rectangle())
+                                    Spacer(minLength: 6)
+                                    Text(Self.radioTimeFormatter.string(from: program.window.start))
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(Color.white.opacity(0.82))
+                                        .shadow(color: Color.black.opacity(0.30), radius: 2, x: 0, y: 1)
                                 }
-                                .buttonStyle(.plain)
-                                .disabled(isAppleMusicCompanion)
-
-                                if !isAppleMusicCompanion {
-                                    PrismGlassIconButton(
-                                        systemName: "ellipsis",
-                                        accessibilityLabel: PrismL10n.tr("队列选项", "Queue options"),
-                                        tint: Color.white.opacity(0.86),
-                                        size: 44,
-                                        iconSize: 16
-                                    ) {
-                                        queueActionIndex = index
-                                    }
-                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 6)
+                                .padding(.horizontal, 8)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(isCurrent ? Color.white.opacity(0.16) : Color.clear)
-                            )
-                            .padding(.horizontal, 8)
                         }
+                        .padding(.vertical, 8)
                     }
-                    .padding(.vertical, 8)
+                }
+            } else {
+                if isAppleMusicCompanion {
+                    HStack(spacing: 6) {
+                        Image(systemName: "applelogo")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(PrismL10n.tr("Apple Music 联动中 · 队列由系统音乐控制", "Apple Music linked · Queue managed by Music.app"))
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .foregroundStyle(.white)
+                    .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.white.opacity(0.16)))
+                    .padding(.top, 6)
+                    .padding(.bottom, 4)
+                }
+
+                if queue.isEmpty {
+                    Spacer()
+                    PrismEmptyStateView(
+                        title: PrismL10n.tr("队列是空的", "Queue is empty"),
+                        detail: PrismL10n.tr("播放一首歌或把歌曲添加到队列。", "Play a song or add tracks to the queue."),
+                        systemName: "list.bullet",
+                        foregroundOverride: .white
+                    )
+                    .shadow(color: Color.black.opacity(0.36), radius: 3, x: 0, y: 1.5)
+                    Spacer()
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 4) {
+                            let queueItems = queue.enumerated().map {
+                                QueueRowItem(offset: $0.offset, track: $0.element)
+                            }
+                            ForEach(queueItems) { row in
+                                let index = row.offset
+                                let track = row.track
+                                let isCurrent = index == currentIndex
+                                HStack(spacing: 12) {
+                                    Button {
+                                        guard !isAppleMusicCompanion else { return }
+                                        appActions?.playQueueIndex(index)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            ArtworkImageView(
+                                                uri: resolvedCovers[track.id] ?? track.artworkUri,
+                                                cornerRadius: 8,
+                                                variantSeed: track.id,
+                                                revision: artRev,
+                                                targetPixelSize: 256,
+                                                onlineAllowed: onlineEnabled
+                                            )
+                                            .frame(width: 44, height: 44)
+
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(track.title)
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundStyle(isCurrent ? Color(prismHex: 0xDAD8FF) : .white)
+                                                    .shadow(color: Color.black.opacity(0.38), radius: 2.5, x: 0, y: 1)
+                                                    .lineLimit(2)
+                                                if !track.artist.isEmpty {
+                                                    Text(track.artist)
+                                                        .font(.system(size: 12))
+                                                        .foregroundStyle(Color.white.opacity(0.84))
+                                                        .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                            Spacer(minLength: 4)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isAppleMusicCompanion)
+
+                                    if !isAppleMusicCompanion {
+                                        PrismGlassIconButton(
+                                            systemName: "ellipsis",
+                                            accessibilityLabel: PrismL10n.tr("队列选项", "Queue options"),
+                                            tint: Color.white.opacity(0.86),
+                                            size: 44,
+                                            iconSize: 16
+                                        ) {
+                                            queueActionIndex = index
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(isCurrent ? Color.white.opacity(0.16) : Color.clear)
+                                )
+                                .padding(.horizontal, 8)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    }
                 }
             }
 

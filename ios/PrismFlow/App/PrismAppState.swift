@@ -53,7 +53,10 @@ public final class PrismUIState {
     public var appleMusicAuthStatus: AppleMusicAuthorizationStatus = .notDetermined
     public var fullPlayArtworkImage: UIImage?
     public var fullPlayArtworkTrackId: String?
+    public var fullPlaySilkImage: UIImage?
     public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
+    public var savedOnlineTrackCount: Int = 0
+    public var savedOnlineIdsVersion: Int = 0
     public var lastTrackTransitionDirection: TrackTransitionDirection = .neutral
     public var radioState: RadioState = RadioState()
 
@@ -265,6 +268,9 @@ public final class PrismAppState: ObservableObject {
     @Published public var favoriteIdsVersion: Int = 0 {
         didSet { if uiState.favoriteIdsVersion != favoriteIdsVersion { uiState.favoriteIdsVersion = favoriteIdsVersion } }
     }
+    @Published public var savedOnlineIdsVersion: Int = 0 {
+        didSet { if uiState.savedOnlineIdsVersion != savedOnlineIdsVersion { uiState.savedOnlineIdsVersion = savedOnlineIdsVersion } }
+    }
     @Published public var recentTracks: [CatalogTrack] = []
     @Published public var isImporting: Bool = false {
         didSet { if uiState.isImporting != isImporting { uiState.isImporting = isImporting } }
@@ -351,6 +357,9 @@ public final class PrismAppState: ObservableObject {
     @Published public private(set) var fullPlayArtworkTrackId: String? {
         didSet { if uiState.fullPlayArtworkTrackId != fullPlayArtworkTrackId { uiState.fullPlayArtworkTrackId = fullPlayArtworkTrackId } }
     }
+    @Published public private(set) var fullPlaySilkImage: UIImage? {
+        didSet { if uiState.fullPlaySilkImage !== fullPlaySilkImage { uiState.fullPlaySilkImage = fullPlaySilkImage } }
+    }
     @Published public var fullPlayMesh: PrismFlowMesh = PrismFlowMesh.fallback(seed: "PrismFlow") {
         didSet { if uiState.fullPlayMesh != fullPlayMesh { uiState.fullPlayMesh = fullPlayMesh } }
     }
@@ -396,7 +405,9 @@ public final class PrismAppState: ObservableObject {
     private var cachedPlaylistCollages: [String: [String?]] = [:]
     private var cachedPlaylistFallbacks: [String: String] = [:]
     private var recommendationBatch: Int = 0
-    private var previousRecommendationIds: Set<String> = []
+    private var recentRecommendationBatches: [[String]] = []
+    private var latestLocalSnapshot: CatalogSnapshot = CatalogSnapshot()
+    private var hdCoverRescueAttempted = Set<String>()
     private var pendingTransitionDirection: TrackTransitionDirection?
     private var eqPersistTask: Task<Void, Never>?
     private var noticeDismissTask: Task<Void, Never>?
@@ -880,6 +891,33 @@ public final class PrismAppState: ObservableObject {
         return collectionsStore.isFavorite(trackId)
     }
 
+    public func isSavedInLibrary(_ track: CatalogTrack) -> Bool {
+        _ = savedOnlineIdsVersion
+        _ = uiState.savedOnlineIdsVersion
+        return track.isLocal || collectionsStore.isSavedOnlineTrack(track: track)
+    }
+
+    public func toggleSaveOnlineTrackToLibrary(_ track: CatalogTrack) {
+        guard !track.isLocal else { return }
+        if collectionsStore.isSavedOnlineTrack(track: track) {
+            if collectionsStore.removeOnlineTrackFromLibrary(track: track) {
+                savedOnlineIdsVersion += 1
+                snapshot = applyOverrides(to: latestLocalSnapshot)
+                showNotice(PrismL10n.tr("已从曲库移除", "Removed from library"))
+            }
+        } else {
+            var enriched = track
+            if let cover = resolvedOnlineCover(for: track), !cover.isEmpty {
+                enriched.artworkUri = cover
+            }
+            if collectionsStore.addOnlineTrackToLibrary(enriched) {
+                savedOnlineIdsVersion += 1
+                snapshot = applyOverrides(to: latestLocalSnapshot)
+                showNotice(PrismL10n.tr("已添加到曲库", "Added to library"))
+            }
+        }
+    }
+
     private func rebuildCachedCollections() {
         var pool = onlineSearchResults
         if let trending = homeFeed?.trending?.tracks { pool.append(contentsOf: trending) }
@@ -1085,6 +1123,7 @@ public final class PrismAppState: ObservableObject {
         await portraitService.clearAutoCache()
         PrismArtworkLoader.shared.clearMemoryCache()
         artistPortraits.removeAll()
+        hdCoverRescueAttempted.removeAll()
         artworkRevision += 1
         portraitRevision += 1
         let reloaded = await catalogRepository.loadSnapshot()
@@ -1152,6 +1191,14 @@ public final class PrismAppState: ObservableObject {
     }
 
     public func removeTrackFromLibrary(_ track: CatalogTrack) async {
+        if !track.isLocal {
+            if collectionsStore.removeOnlineTrackFromLibrary(track: track) {
+                savedOnlineIdsVersion += 1
+                snapshot = applyOverrides(to: latestLocalSnapshot)
+                showNotice(PrismL10n.tr("已从曲库移除", "Removed from library"))
+            }
+            return
+        }
         let updated = await catalogRepository.removeTrack(id: track.id)
         snapshot = applyOverrides(to: updated)
         showNotice(PrismL10n.tr("已从曲库移除", "Removed from library"))
@@ -1321,7 +1368,8 @@ public final class PrismAppState: ObservableObject {
         let titleKey = remote.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let artistKey = remote.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return snapshot.tracks.first { local in
-            Self.isDirectlyPlayableURI(local.playbackUri)
+            local.isLocal
+                && Self.isDirectlyPlayableURI(local.playbackUri)
                 && local.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == titleKey
                 && (artistKey.isEmpty || local.artist.lowercased().contains(artistKey))
         }
@@ -1550,9 +1598,17 @@ public final class PrismAppState: ObservableObject {
     }
 
     private func rebuildRecommendations(from feed: PublicHomeFeed, shuffle: Bool = false, warmCovers: Bool = false) {
+        var rollingPrevious = Set<String>()
         if shuffle {
             recommendationBatch &+= 1
-            previousRecommendationIds = Set(recommendations.map(\.id))
+            let currentIds = recommendations.map(\.id)
+            if !currentIds.isEmpty {
+                recentRecommendationBatches.append(currentIds)
+                if recentRecommendationBatches.count > 3 {
+                    recentRecommendationBatches.removeFirst(recentRecommendationBatches.count - 3)
+                }
+            }
+            rollingPrevious = Set(recentRecommendationBatches.flatMap { $0 })
         }
         let mixed = mixHomeRecommendations(
             feed: feed,
@@ -1560,10 +1616,15 @@ public final class PrismAppState: ObservableObject {
             history: recentTracks,
             online: settings.onlineMaterialsEnabled,
             batch: recommendationBatch,
-            previous: shuffle ? previousRecommendationIds : [],
-            limit: 10
+            previous: shuffle ? rollingPrevious : [],
+            limit: 7
         )
         if !mixed.tracks.isEmpty {
+            // If the candidate pool is small enough that every returned track was in the 3-batch window,
+            // clear the window so the next tap remembers only the newly displayed batch and rotates cleanly.
+            if shuffle && !rollingPrevious.isEmpty && mixed.tracks.allSatisfy({ rollingPrevious.contains($0.id) }) {
+                recentRecommendationBatches = []
+            }
             recommendations = mixed.tracks
             recommendationsFromLibrary = mixed.fromLibrary
         } else {
@@ -1576,7 +1637,7 @@ public final class PrismAppState: ObservableObject {
                 }
             }
             if shuffle { fallback.shuffle() }
-            recommendations = Array(fallback.prefix(10))
+            recommendations = Array(fallback.prefix(7))
         }
         if warmCovers {
             warmRecommendationCovers()
@@ -1624,7 +1685,7 @@ public final class PrismAppState: ObservableObject {
 
     private func warmRecommendationCovers() {
         guard settings.onlineMaterialsEnabled else { return }
-        for track in recommendations.prefix(10) {
+        for track in recommendations.prefix(7) {
             if !prismIsChinaFastArtworkURL(resolvedOnlineCover(for: track)) {
                 requestOnlineCoverFallback(for: track)
             }
@@ -1695,7 +1756,7 @@ public final class PrismAppState: ObservableObject {
         for section in explore {
             inspectSection(section.tracks)
         }
-        for track in recommendations.prefix(10) where !track.isLocal {
+        for track in recommendations.prefix(7) where !track.isLocal {
             let current = resolvedOnlineCover(for: track)
             if prismIsChinaFastArtworkURL(current), let url = current {
                 if seenPreloadUrls.insert(url).inserted {
@@ -2056,7 +2117,7 @@ public final class PrismAppState: ObservableObject {
 
     private func syncEnrichmentQueueCatalog(autoStart: Bool) {
         enrichmentQueue.updateCatalog(
-            tracks: snapshot.tracks,
+            tracks: snapshot.tracks.filter(\.isLocal),
             currentId: playbackState.currentTrack?.id,
             visibleIds: visibleLibraryIds,
             autoStart: autoStart
@@ -2135,8 +2196,23 @@ public final class PrismAppState: ObservableObject {
     }
 
     private func applyOverrides(to raw: CatalogSnapshot) -> CatalogSnapshot {
+        latestLocalSnapshot = raw
         var updated = raw
-        updated.tracks = raw.tracks.map { overridesStore.apply(to: $0) }
+        var merged: [CatalogTrack] = raw.tracks.map { overridesStore.apply(to: $0) }
+        var seenIds = Set(merged.map(\.id))
+        let savedOnline = collectionsStore.savedOnlineTracks
+        if uiState.savedOnlineTrackCount != savedOnline.count {
+            uiState.savedOnlineTrackCount = savedOnline.count
+        }
+        for onlineTrack in savedOnline where seenIds.insert(onlineTrack.id).inserted {
+            var applied = overridesStore.apply(to: onlineTrack)
+            applied.isLocal = false
+            if let rescued = resolvedOnlineCovers[applied.id], !rescued.isEmpty {
+                applied.artworkUri = rescued
+            }
+            merged.append(applied)
+        }
+        updated.tracks = merged
         return updated
     }
 
@@ -2346,6 +2422,7 @@ public final class PrismAppState: ObservableObject {
             fullPlayArtTask?.cancel()
             fullPlayArtworkImage = nil
             fullPlayArtworkTrackId = nil
+            fullPlaySilkImage = nil
             fullPlayMesh = PrismFlowMesh.fallback(seed: "PrismFlow")
             lastArtworkKey = nil
             return
@@ -2357,6 +2434,7 @@ public final class PrismAppState: ObservableObject {
         lastArtworkKey = key
 
         let isSameTrack = (fullPlayArtworkTrackId == track.id)
+        let initialCacheId = "\(track.id)|\(effectiveArtUri ?? "")|\(artworkRevision)"
 
         // Synchronously seed from O(1) NSCache on track switch (or when blank) so FullPlay open
         // and track skips NEVER flash a placeholder while 1024px high-res loads asynchronously,
@@ -2380,20 +2458,128 @@ public final class PrismAppState: ObservableObject {
             if fullPlayArtworkTrackId != nil { fullPlayArtworkTrackId = nil }
         }
 
+        if let cachedSilk = PrismArtworkLoader.shared.cachedSilkBackdropImage(cacheIdentity: initialCacheId) {
+            if fullPlaySilkImage !== cachedSilk {
+                fullPlaySilkImage = cachedSilk
+            }
+        } else if !isSameTrack && !hasArtworkURI {
+            if fullPlaySilkImage != nil { fullPlaySilkImage = nil }
+        }
+
         fullPlayArtTask?.cancel()
         let fallbackSeed = track.id
         fullPlayArtTask = Task { [weak self] in
             guard let self else { return }
-            var loadedImage = await PrismArtworkLoader.shared.loadImage(
-                uri: effectiveArtUri,
-                targetPixelSize: 1024,
-                revision: self.artworkRevision,
-                onlineAllowed: self.settings.onlineMaterialsEnabled
-            )
+            var finalArtUri = effectiveArtUri
+            let catalogTrack = track.toCatalogTrack()
+            let currentRev = self.artworkRevision
+            let onlineAllowed = self.settings.onlineMaterialsEnabled
+            let isOverseasRemote: Bool = {
+                guard let raw = effectiveArtUri?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !raw.isEmpty else { return false }
+                let lower = raw.lowercased()
+                guard lower.hasPrefix("http://") || lower.hasPrefix("https://") else { return false }
+                let normalizedHttps = lower.hasPrefix("http://")
+                    ? "https://" + raw.dropFirst(7)
+                    : raw
+                return !isChinaFastArtworkHost(normalizedHttps)
+            }()
+            let isCompanionTrack = self.playbackState.isAppleMusicCompanion
+                || track.id.hasPrefix("apple_music:")
+                || track.uri.lowercased().hasPrefix("applemusic://companion/")
+            let shouldPreemptRescue = !track.isLocal
+                && !isCompanionTrack
+                && onlineAllowed
+                && !self.hdCoverRescueAttempted.contains(track.id)
+                && (isOverseasRemote || !hasArtworkURI)
+
+            var loadedImage: UIImage?
+            var preemptedRescueURL: String?
+            var didRunRescue = false
+            if shouldPreemptRescue {
+                // Race initial load (capped at 1.4s on overseas CDNs like api.deezer.com) concurrently
+                // with China-fast HD rescue so Trends FullPlay covers land in ~350-600ms instead of 4-8s!
+                async let initialLoad = PrismArtworkLoader.shared.loadImage(
+                    uri: effectiveArtUri,
+                    targetPixelSize: 1024,
+                    revision: currentRev,
+                    onlineAllowed: onlineAllowed,
+                    timeoutSeconds: 1.4
+                )
+                async let concurrentRescue = TitleMetadataRepository.shared.resolveHighResCover(for: catalogTrack)
+                loadedImage = await initialLoad
+                let initialEdge: Int = loadedImage?.cgImage.map { max($0.width, $0.height) } ?? 0
+                if initialEdge < 600 {
+                    preemptedRescueURL = await concurrentRescue
+                    didRunRescue = true
+                }
+            } else {
+                loadedImage = await PrismArtworkLoader.shared.loadImage(
+                    uri: effectiveArtUri,
+                    targetPixelSize: 1024,
+                    revision: currentRev,
+                    onlineAllowed: onlineAllowed
+                )
+            }
             if loadedImage == nil && track.isLocal,
-               let data = await self.catalogRepository.extractEmbeddedArtwork(for: track.toCatalogTrack()) {
+               let data = await self.catalogRepository.extractEmbeddedArtwork(for: catalogTrack) {
                 loadedImage = UIImage(data: data)
             }
+            guard !Task.isCancelled else { return }
+
+            // China-fast HD Cover Rescue for online tracks (nil or < 600px on longest edge):
+            // Never downgrades an existing larger image and only records hdCoverRescueAttempted
+            // once a >= 600px HD cover actually lands (so offline/transient failures retry on reconnect).
+            let decodedMaxEdge: Int = loadedImage?.cgImage.map { max($0.width, $0.height) } ?? 0
+            if !track.isLocal,
+               !isCompanionTrack,
+               self.settings.onlineMaterialsEnabled,
+               (loadedImage == nil || decodedMaxEdge < 600),
+               !self.hdCoverRescueAttempted.contains(track.id) {
+                let rescuedURL: String?
+                if didRunRescue {
+                    rescuedURL = preemptedRescueURL
+                } else {
+                    rescuedURL = await TitleMetadataRepository.shared.resolveHighResCover(for: catalogTrack)
+                }
+                guard !Task.isCancelled else { return }
+                if let rescuedURL,
+                   !rescuedURL.isEmpty,
+                   let hdImage = await PrismArtworkLoader.shared.loadImage(
+                    uri: rescuedURL,
+                    targetPixelSize: 1024,
+                    revision: self.artworkRevision,
+                    onlineAllowed: true,
+                    timeoutSeconds: 3.0
+                   ),
+                   !Task.isCancelled {
+                    let rescuedEdge: Int = hdImage.cgImage.map { max($0.width, $0.height) } ?? 0
+                    if rescuedEdge > decodedMaxEdge {
+                        loadedImage = hdImage
+                        finalArtUri = rescuedURL
+                        // Update resolvedOnlineCovers & lastArtworkKey in-place WITHOUT cancelling this task.
+                        self.lastArtworkKey = "\(track.id)|\(rescuedURL)|\(self.artworkRevision)|\(self.settings.onlineMaterialsEnabled)"
+                        if self.resolvedOnlineCovers[track.id] != rescuedURL {
+                            self.resolvedOnlineCovers[track.id] = rescuedURL
+                        }
+                        if self.collectionsStore.isSavedOnlineTrack(track: catalogTrack) {
+                            self.collectionsStore.updateSavedOnlineTrackArtwork(id: track.id, artworkUri: rescuedURL)
+                            if let idx = self.snapshot.tracks.firstIndex(where: { $0.id == track.id }),
+                               self.snapshot.tracks[idx].artworkUri != rescuedURL {
+                                self.snapshot.tracks[idx].artworkUri = rescuedURL
+                            }
+                        }
+                    }
+                    if rescuedEdge >= 600 {
+                        self.hdCoverRescueAttempted.insert(track.id)
+                        if self.hdCoverRescueAttempted.count > 256 {
+                            self.hdCoverRescueAttempted.removeAll(keepingCapacity: true)
+                            self.hdCoverRescueAttempted.insert(track.id)
+                        }
+                    }
+                }
+            }
+
             guard !Task.isCancelled else { return }
             if loadedImage == nil && self.fullPlayArtworkTrackId == track.id && self.fullPlayArtworkImage != nil && hasArtworkURI {
                 // Keep existing artwork on transient decode/network miss rather than wiping to placeholder.
@@ -2405,13 +2591,22 @@ public final class PrismAppState: ObservableObject {
                 }
             }
             let meshSourceImage = loadedImage ?? (self.fullPlayArtworkTrackId == track.id ? self.fullPlayArtworkImage : nil)
-            let mesh = await PrismArtworkLoader.shared.extractMesh(
+            let finalCacheId = "\(fallbackSeed)|\(finalArtUri ?? "")|\(self.artworkRevision)"
+            async let meshTask = PrismArtworkLoader.shared.extractMesh(
                 for: meshSourceImage,
-                cacheIdentity: "\(fallbackSeed)|\(effectiveArtUri ?? "")|\(self.artworkRevision)"
+                cacheIdentity: finalCacheId
             )
+            async let silkTask = PrismArtworkLoader.shared.prepareSilkBackdropImage(
+                for: meshSourceImage,
+                cacheIdentity: finalCacheId
+            )
+            let (mesh, silk) = await (meshTask, silkTask)
             guard !Task.isCancelled else { return }
             if self.fullPlayMesh != mesh {
                 self.fullPlayMesh = mesh
+            }
+            if self.fullPlaySilkImage !== silk {
+                self.fullPlaySilkImage = silk
             }
         }
     }

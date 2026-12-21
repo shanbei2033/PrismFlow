@@ -222,6 +222,7 @@ public protocol CollectionsStoreProtocol: AnyObject {
     var favoriteIds: Set<String> { get }
     var playlists: [SavedPlaylist] { get }
     var recentTracks: [CatalogTrack] { get }
+    var savedOnlineTracks: [CatalogTrack] { get }
 
     func isFavorite(_ trackId: String) -> Bool
     @discardableResult func toggleFavorite(_ trackId: String) -> Bool
@@ -239,9 +240,34 @@ public protocol CollectionsStoreProtocol: AnyObject {
     func resolveEntries(for playlist: SavedPlaylist, local: [CatalogTrack], online: [CatalogTrack]) -> [ResolvedPlaylistEntry]
     func resolveCollageArtwork(for playlist: SavedPlaylist, local: [CatalogTrack], online: [CatalogTrack]) -> [String?]
     func recordRecent(_ track: CatalogTrack)
+    @discardableResult func addOnlineTrackToLibrary(_ track: CatalogTrack) -> Bool
+    @discardableResult func removeOnlineTrackFromLibrary(id: String) -> Bool
+    @discardableResult func removeOnlineTrackFromLibrary(track: CatalogTrack) -> Bool
+    func isSavedOnlineTrack(_ id: String) -> Bool
+    func isSavedOnlineTrack(track: CatalogTrack) -> Bool
+    func updateSavedOnlineTrackArtwork(id: String, artworkUri: String)
 }
 
 public extension CollectionsStoreProtocol {
+    var savedOnlineTracks: [CatalogTrack] { [] }
+
+    @discardableResult
+    func addOnlineTrackToLibrary(_ track: CatalogTrack) -> Bool { false }
+
+    @discardableResult
+    func removeOnlineTrackFromLibrary(id: String) -> Bool { false }
+
+    @discardableResult
+    func removeOnlineTrackFromLibrary(track: CatalogTrack) -> Bool {
+        removeOnlineTrackFromLibrary(id: track.id)
+    }
+
+    func isSavedOnlineTrack(_ id: String) -> Bool { false }
+
+    func isSavedOnlineTrack(track: CatalogTrack) -> Bool { isSavedOnlineTrack(track.id) }
+
+    func updateSavedOnlineTrackArtwork(id: String, artworkUri: String) {}
+
     @discardableResult
     func toggleFavorite(track: CatalogTrack) -> Bool {
         toggleFavorite(track.id)

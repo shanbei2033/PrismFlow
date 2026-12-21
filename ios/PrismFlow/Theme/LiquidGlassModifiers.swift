@@ -81,18 +81,26 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
         let highContrast = contrast == .increased
 
         if kind == .mediaOverlay {
-            // Pure optical translucent disc for FullPlay media overlay controls:
-            // eliminates iOS 26 `.glassEffect(.clear)` opacity-snap flash on FullPlay enter/exit,
-            // saves 4 CABackdropLayer passes over AmbientFluidBackdrop, and honors Reduce Transparency & Increase Contrast!
-            let fillColor: Color = reduceTransparency
-                ? Color.black.opacity(0.62)
-                : Color.white.opacity(highContrast ? 0.24 : 0.14)
-            let rimColor = Color.white.opacity(highContrast ? 0.55 : (reduceTransparency ? 0.32 : 0.24))
-            content
-                .background(fillColor, in: shape)
-                .overlay(
-                    shape.strokeBorder(rimColor, lineWidth: highContrast ? 1.1 : 0.75)
-                )
+            // Native iOS 26 `.glassEffect(.clear.interactive(), in: shape)` for FullPlay media overlay buttons
+            // (applied strictly inside `.background` on `Color.clear` BEHIND the crisp white SF Symbol so
+            // icons stay razor-sharp!), honoring Reduce Transparency, Reduce Motion, Increase Contrast, and iOS 17/18!
+            if !isGlassActive || reduceTransparency {
+                let fillColor = Color.black.opacity(reduceTransparency ? 0.68 : 0.56)
+                let rimColor = Color.white.opacity(highContrast ? 0.55 : 0.28)
+                content
+                    .background(fillColor, in: shape)
+                    .overlay(shape.strokeBorder(rimColor, lineWidth: highContrast ? 1.1 : 0.75))
+            } else {
+                #if compiler(>=6.2)
+                if #available(iOS 26.0, *) {
+                    nativeLiquidGlassBody(content: content)
+                } else {
+                    mediaOverlayOpticalFallback(content: content, shape: shape, highContrast: highContrast)
+                }
+                #else
+                mediaOverlayOpticalFallback(content: content, shape: shape, highContrast: highContrast)
+                #endif
+            }
         } else if !isGlassActive {
             content
                 .background(plainBackground(dark: dark), in: shape)
@@ -154,6 +162,19 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
             .glassEffect(configuredGlass, in: shape)
     }
     #endif
+
+    private func mediaOverlayOpticalFallback(content: Content, shape: S, highContrast: Bool) -> some View {
+        let fillColor = Color.white.opacity(highContrast ? 0.24 : 0.15)
+        let rimColor = Color.white.opacity(highContrast ? 0.55 : 0.26)
+        return content
+            .background {
+                ZStack {
+                    shape.fill(AnyShapeStyle(.ultraThinMaterial))
+                    shape.fill(fillColor)
+                }
+            }
+            .overlay(shape.strokeBorder(rimColor, lineWidth: highContrast ? 1.1 : 0.75))
+    }
 
     private func fallbackGlassBody(content: Content, dark: Bool, highContrast: Bool) -> some View {
         let topRimOpacity: Double = {

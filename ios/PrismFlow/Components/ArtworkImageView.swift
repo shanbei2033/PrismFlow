@@ -1,5 +1,6 @@
 import Combine
 import CoreGraphics
+import CoreImage
 import ImageIO
 import SwiftUI
 #if canImport(UIKit)
@@ -12,7 +13,12 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     public static let shared = PrismArtworkLoader()
 
     private let memoryCache = NSCache<NSString, UIImage>()
+    private let silkBackdropCache = NSCache<NSString, UIImage>()
     private let meshCache = NSCache<NSString, FlowMeshBox>()
+    private static let sharedCIContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false,
+    ])
     private let session: URLSession
     private let resolverLock = NSLock()
     private var _localURLResolver: (@Sendable (URL) -> (url: URL, scopedRoots: [URL]))?
@@ -64,6 +70,8 @@ public final class PrismArtworkLoader: @unchecked Sendable {
     private init() {
         memoryCache.countLimit = 320
         memoryCache.totalCostLimit = 80 * 1024 * 1024 // 80 MB decoded bitmap budget
+        silkBackdropCache.countLimit = 24
+        silkBackdropCache.totalCostLimit = 2 * 1024 * 1024
         meshCache.countLimit = 96
 
         let config = URLSessionConfiguration.default
@@ -80,6 +88,7 @@ public final class PrismArtworkLoader: @unchecked Sendable {
 
     public func clearMemoryCache() {
         memoryCache.removeAllObjects()
+        silkBackdropCache.removeAllObjects()
         meshCache.removeAllObjects()
     }
 
@@ -310,6 +319,64 @@ public final class PrismArtworkLoader: @unchecked Sendable {
         let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
         memoryCache.setObject(prepared, forKey: finalKey, cost: max(cost, 1))
         return prepared
+    }
+
+    /// Pre-bakes a tiny 72x72 silk-blurred & vibrance-boosted cover artwork UIImage off Main Thread
+    /// (<20 KB RAM) for Apple Music-style counter-rotating organic FullPlay fluid backdrops!
+    public func cachedSilkBackdropImage(cacheIdentity: String) -> UIImage? {
+        silkBackdropCache.object(forKey: cacheIdentity as NSString)
+    }
+
+    public func prepareSilkBackdropImage(for image: UIImage?, cacheIdentity: String) async -> UIImage? {
+        let key = cacheIdentity as NSString
+        if let existing = silkBackdropCache.object(forKey: key) {
+            return existing
+        }
+        guard let cgImage = image?.cgImage else { return nil }
+        let baked: UIImage? = await Task.detached(priority: .userInitiated) {
+            let side = 72
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            guard let ctx = CGContext(
+                data: nil,
+                width: side,
+                height: side,
+                bitsPerComponent: 8,
+                bytesPerRow: side * 4,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) else { return nil }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+            guard let tiny = ctx.makeImage() else { return nil }
+
+            let input = CIImage(cgImage: tiny)
+            let extent = input.extent
+            let clamped = input.clampedToExtent()
+            let blurred = clamped.applyingGaussianBlur(sigma: 10.5).cropped(to: extent)
+            let vibrant: CIImage
+            if let filter = CIFilter(name: "CIColorControls") {
+                filter.setValue(blurred, forKey: kCIInputImageKey)
+                filter.setValue(1.52, forKey: kCIInputSaturationKey)
+                filter.setValue(1.06, forKey: kCIInputContrastKey)
+                filter.setValue(-0.04, forKey: kCIInputBrightnessKey)
+                vibrant = (filter.outputImage ?? blurred).cropped(to: extent)
+            } else {
+                vibrant = blurred
+            }
+            guard let outCG = Self.sharedCIContext.createCGImage(vibrant, from: extent) else {
+                return UIImage(cgImage: tiny)
+            }
+            return UIImage(cgImage: outCG)
+        }.value
+
+        if let baked {
+            let prepared = await baked.byPreparingForDisplay() ?? baked
+            let cost = Int(prepared.size.width * prepared.size.height * prepared.scale * prepared.scale * 4)
+            silkBackdropCache.setObject(prepared, forKey: key, cost: max(cost, 1))
+            return prepared
+        }
+        return nil
     }
 
     public func extractMesh(for image: UIImage?, cacheIdentity: String) async -> PrismFlowMesh {
@@ -673,6 +740,7 @@ public struct EditorialArtworkView: View {
     public let id: String
     public let candidates: [String]
     public let variant: Int
+    public let targetPixelSize: Int
     public let onlineAllowed: Bool
     public let allowSyncDiskLookup: Bool
     public let onExhausted: (() -> Void)?
@@ -681,13 +749,14 @@ public struct EditorialArtworkView: View {
     @State private var loadedKey: String = ""
 
     private var currentKey: String {
-        "\(id)|\(candidates.joined(separator: ","))"
+        "\(id)|\(targetPixelSize)|\(candidates.joined(separator: ","))"
     }
 
     public init(
         id: String,
         candidates: [String],
         variant: Int = 0,
+        targetPixelSize: Int = 640,
         onlineAllowed: Bool = true,
         allowSyncDiskLookup: Bool = false,
         onExhausted: (() -> Void)? = nil
@@ -695,13 +764,14 @@ public struct EditorialArtworkView: View {
         self.id = id
         self.candidates = candidates
         self.variant = variant
+        self.targetPixelSize = targetPixelSize
         self.onlineAllowed = onlineAllowed
         self.allowSyncDiskLookup = allowSyncDiskLookup
         self.onExhausted = onExhausted
-        let initialKey = "\(id)|\(candidates.joined(separator: ","))"
+        let initialKey = "\(id)|\(targetPixelSize)|\(candidates.joined(separator: ","))"
         // Pure O(1) NSCache lookup on Main Thread (zero synchronous CGImageSource disk decode!).
         let memHit = candidates.lazy.compactMap { uri -> UIImage? in
-            PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
+            PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: targetPixelSize, revision: 0, allowSmallerFallback: true)
         }.first
         _image = State(initialValue: memHit)
         _loadedKey = State(initialValue: memHit != nil ? initialKey : "")
@@ -709,8 +779,9 @@ public struct EditorialArtworkView: View {
 
     public var body: some View {
         let key = currentKey
+        let px = targetPixelSize
         let displayedImage = (loadedKey == key ? image : nil) ?? candidates.lazy.compactMap { uri -> UIImage? in
-            PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: 640, revision: 0)
+            PrismArtworkLoader.shared.cachedImageInMemory(uri: uri, targetPixelSize: px, revision: 0, allowSmallerFallback: true)
         }.first
 
         Color.clear
@@ -732,7 +803,7 @@ public struct EditorialArtworkView: View {
                     return
                 }
                 if let memHit = candidates.lazy.compactMap({
-                    PrismArtworkLoader.shared.cachedImageInMemory(uri: $0, targetPixelSize: 640, revision: 0)
+                    PrismArtworkLoader.shared.cachedImageInMemory(uri: $0, targetPixelSize: px, revision: 0, allowSmallerFallback: true)
                 }).first {
                     if !Task.isCancelled {
                         image = memHit
@@ -747,7 +818,7 @@ public struct EditorialArtworkView: View {
                     if Task.isCancelled { return }
                     if let loaded = await PrismArtworkLoader.shared.loadImage(
                         uri: localUrl,
-                        targetPixelSize: 640,
+                        targetPixelSize: px,
                         revision: 0,
                         onlineAllowed: false
                     ) {
@@ -768,7 +839,7 @@ public struct EditorialArtworkView: View {
                                 group.addTask {
                                     await PrismArtworkLoader.shared.loadImage(
                                         uri: remoteUrl,
-                                        targetPixelSize: 640,
+                                        targetPixelSize: px,
                                         revision: 0,
                                         onlineAllowed: true,
                                         timeoutSeconds: 2.2

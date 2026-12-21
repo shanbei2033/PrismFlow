@@ -32,9 +32,30 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         }
     }
 
+    private struct SavedOnlineTracksFile: Codable, Sendable {
+        var version: Int = 1
+        var tracks: [CatalogTrack] = []
+
+        enum CodingKeys: String, CodingKey {
+            case version, tracks
+        }
+
+        init(tracks: [CatalogTrack] = []) {
+            self.version = 1
+            self.tracks = tracks
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            self.tracks = try c.decodeIfPresent([CatalogTrack].self, forKey: .tracks) ?? []
+        }
+    }
+
     private final class CoalescedWriteBox: @unchecked Sendable {
         let lock = NSLock()
         var pending: [String: PersistedState] = [:]
+        var pendingSavedOnline: [String: SavedOnlineTracksFile] = [:]
     }
 
     private static let writeQueue = DispatchQueue(label: "io.prismflow.collections.write", qos: .utility)
@@ -42,8 +63,10 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
 
     private let storageDirectory: URL
     private let fileURL: URL
+    private let savedOnlineFileURL: URL
     private let lock = NSLock()
     private var state: PersistedState
+    private var _savedOnlineTracks: [CatalogTrack]
 
     public var favoriteIds: Set<String> {
         lock.lock()
@@ -63,11 +86,18 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         return state.recents
     }
 
+    public var savedOnlineTracks: [CatalogTrack] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _savedOnlineTracks
+    }
+
     public init(storageDirectory: URL? = nil) {
         let dir = storageDirectory ?? Self.defaultDirectory()
         self.storageDirectory = dir
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.fileURL = dir.appendingPathComponent("collections-v2.json")
+        self.savedOnlineFileURL = dir.appendingPathComponent("saved-online-tracks-v1.json")
         var loaded = Self.loadFromDisk(url: self.fileURL) ?? PersistedState()
         for i in loaded.playlists.indices {
             if let cover = loaded.playlists[i].customCoverUri {
@@ -83,6 +113,15 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
             }
         }
         self.state = loaded
+
+        var loadedOnline = Self.loadSavedOnlineFromDisk(url: self.savedOnlineFileURL)?.tracks ?? []
+        for i in loadedOnline.indices {
+            loadedOnline[i].isLocal = false
+            if let art = loadedOnline[i].artworkUri {
+                loadedOnline[i].artworkUri = SandboxPathRebaser.rebaseManagedFileURI(art, storageDirectory: dir)
+            }
+        }
+        self._savedOnlineTracks = loadedOnline.filter { !$0.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     // MARK: - Favorites (Local + Persistent Online Snapshots)
@@ -417,6 +456,141 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         lock.unlock()
     }
 
+    // MARK: - Persistent Saved Online Tracks (User Library · Survives Local Rescans)
+
+    public func isSavedOnlineTrack(_ id: String) -> Bool {
+        let clean = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return _savedOnlineTracks.contains { $0.id == clean }
+    }
+
+    public func isSavedOnlineTrack(track: CatalogTrack) -> Bool {
+        let clean = track.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+        let identity = PlaylistProviderIdentity.safe(provider: track.provider, trackId: track.providerTrackId)
+        lock.lock()
+        defer { lock.unlock() }
+        return _savedOnlineTracks.contains { existing in
+            existing.id == clean ||
+                (identity != nil &&
+                    PlaylistProviderIdentity.safe(provider: existing.provider, trackId: existing.providerTrackId) == identity)
+        }
+    }
+
+    @discardableResult
+    public func addOnlineTrackToLibrary(_ track: CatalogTrack) -> Bool {
+        let cleanId = track.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, cleanId.count <= 220, !track.isLocal else { return false }
+        let rawUriLower = (track.playbackUri ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Never persist ephemeral Mode 2 Apple Music companion sessions or live HITS Radio schedule items into Library
+        if rawUriLower.hasPrefix("applemusic://companion/") || cleanId.lowercased().hasPrefix("hits:") {
+            return false
+        }
+
+        var snapshot = Self.sanitizedSnapshot(from: track)
+        snapshot.isLocal = false
+        snapshot.title = Self.cleanSavedText(snapshot.title)
+        snapshot.artist = Self.cleanSavedText(snapshot.artist)
+        snapshot.album = Self.cleanSavedText(snapshot.album)
+        snapshot.artworkUri = Self.safeArtworkHint(snapshot.artworkUri)
+        if snapshot.title.isEmpty {
+            snapshot.title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !snapshot.title.isEmpty else { return false }
+
+        // Ensure every saved online track stays durably playable via virtual online:// URI
+        // (never leaving playbackUri nil or freezing an expiring signed CDN token on disk; keeps applemusic://track/<id> intact).
+        let trimmedPlayURI = snapshot.playbackUri?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let lowerPlayURI = trimmedPlayURI.lowercased()
+        let hasProvider = !(snapshot.provider?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let isExpiringHTTPStream = lowerPlayURI.hasPrefix("http") && (
+            hasProvider ||
+                lowerPlayURI.contains("?") ||
+                lowerPlayURI.contains("music.126.net") ||
+                lowerPlayURI.contains("qq.com") ||
+                lowerPlayURI.contains("kuwo.cn") ||
+                lowerPlayURI.contains("kugou.com") ||
+                lowerPlayURI.contains("migu.cn") ||
+                lowerPlayURI.contains(".m3u8")
+        )
+        if trimmedPlayURI.isEmpty || lowerPlayURI.hasPrefix("file://") || isExpiringHTTPStream {
+            snapshot.playbackUri = PlaybackTrack.virtualOnlineURI(for: snapshot)
+        }
+
+        let incomingIdentity = PlaylistProviderIdentity.safe(provider: snapshot.provider, trackId: snapshot.providerTrackId)
+
+        lock.lock()
+        defer { lock.unlock() }
+        if let existingIdx = _savedOnlineTracks.firstIndex(where: { existing in
+            existing.id == cleanId ||
+                (incomingIdentity != nil &&
+                    PlaylistProviderIdentity.safe(provider: existing.provider, trackId: existing.providerTrackId) == incomingIdentity)
+        }) {
+            var merged = _savedOnlineTracks[existingIdx]
+            if (merged.artworkUri?.isEmpty ?? true), let art = snapshot.artworkUri {
+                merged.artworkUri = art
+            }
+            if merged.durationMs <= 0 && snapshot.durationMs > 0 {
+                merged.durationMs = snapshot.durationMs
+            }
+            if merged != _savedOnlineTracks[existingIdx] {
+                _savedOnlineTracks[existingIdx] = merged
+                saveSavedOnlineLocked()
+            }
+            return false
+        }
+
+        _savedOnlineTracks.insert(snapshot, at: 0)
+        saveSavedOnlineLocked()
+        return true
+    }
+
+    @discardableResult
+    public func removeOnlineTrackFromLibrary(id: String) -> Bool {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        let before = _savedOnlineTracks.count
+        _savedOnlineTracks.removeAll { $0.id == cleanId }
+        guard _savedOnlineTracks.count != before else { return false }
+        saveSavedOnlineLocked()
+        return true
+    }
+
+    @discardableResult
+    public func removeOnlineTrackFromLibrary(track: CatalogTrack) -> Bool {
+        let cleanId = track.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let identity = PlaylistProviderIdentity.safe(provider: track.provider, trackId: track.providerTrackId)
+        guard !cleanId.isEmpty || identity != nil else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        let before = _savedOnlineTracks.count
+        _savedOnlineTracks.removeAll { existing in
+            (!cleanId.isEmpty && existing.id == cleanId) ||
+                (identity != nil &&
+                    PlaylistProviderIdentity.safe(provider: existing.provider, trackId: existing.providerTrackId) == identity)
+        }
+        guard _savedOnlineTracks.count != before else { return false }
+        saveSavedOnlineLocked()
+        return true
+    }
+
+    public func updateSavedOnlineTrackArtwork(id: String, artworkUri: String) {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty, let safeArt = Self.safeArtworkHint(artworkUri) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = _savedOnlineTracks.firstIndex(where: { $0.id == cleanId }),
+              _savedOnlineTracks[idx].artworkUri != safeArt else {
+            return
+        }
+        _savedOnlineTracks[idx].artworkUri = safeArt
+        saveSavedOnlineLocked()
+    }
+
     // MARK: - Internal Helpers
 
     private func updatePlaylist(id: String, mutate: (SavedPlaylist) -> SavedPlaylist?) -> Bool {
@@ -532,6 +706,39 @@ public final class CollectionsStore: CollectionsStoreProtocol, @unchecked Sendab
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("PrismFlow", isDirectory: true)
+    }
+
+    private static func loadSavedOnlineFromDisk(url: URL) -> SavedOnlineTracksFile? {
+        let data: Data? = Self.writeQueue.sync {
+            Self.flushPendingSavedOnlineWrite(for: url)
+            return try? Data(contentsOf: url)
+        }
+        guard let data else { return nil }
+        return try? JSONDecoder().decode(SavedOnlineTracksFile.self, from: data)
+    }
+
+    private static func flushPendingSavedOnlineWrite(for targetURL: URL) {
+        let key = SandboxPathRebaser.canonicalFilePath(for: targetURL)
+        coalescedWrites.lock.lock()
+        let snapshot = coalescedWrites.pendingSavedOnline.removeValue(forKey: key)
+        coalescedWrites.lock.unlock()
+        guard let snapshot, let data = try? JSONEncoder().encode(snapshot) else { return }
+        try? data.write(to: targetURL, options: .atomic)
+    }
+
+    private func saveSavedOnlineLocked() {
+        let snapshot = SavedOnlineTracksFile(tracks: _savedOnlineTracks)
+        let targetURL = savedOnlineFileURL
+        let key = SandboxPathRebaser.canonicalFilePath(for: targetURL)
+        Self.coalescedWrites.lock.lock()
+        let needsSchedule = (Self.coalescedWrites.pendingSavedOnline[key] == nil)
+        Self.coalescedWrites.pendingSavedOnline[key] = snapshot
+        Self.coalescedWrites.lock.unlock()
+        if needsSchedule {
+            Self.writeQueue.async {
+                Self.flushPendingSavedOnlineWrite(for: targetURL)
+            }
+        }
     }
 
     private static func loadFromDisk(url: URL) -> PersistedState? {

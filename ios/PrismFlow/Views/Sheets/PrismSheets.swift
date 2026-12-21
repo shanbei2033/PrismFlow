@@ -102,6 +102,22 @@ public struct TrackOptionsSheet: View {
                         appState.toggleFavorite(track)
                         dismiss()
                     }
+                    if !track.isLocal
+                        && !track.id.lowercased().hasPrefix("hits:")
+                        && !(track.playbackUri?.lowercased().hasPrefix("applemusic://companion/") ?? false) {
+                        let _ = appState.savedOnlineIdsVersion
+                        let inLibrary = appState.isSavedInLibrary(track)
+                        PrismOptionRow(
+                            systemName: inLibrary ? "checkmark.circle.fill" : "plus.circle",
+                            title: inLibrary
+                                ? PrismL10n.tr("从曲库移除", "Remove from library")
+                                : PrismL10n.tr("添加到曲库", "Add to library"),
+                            isDestructive: inLibrary
+                        ) {
+                            appState.toggleSaveOnlineTrackToLibrary(track)
+                            dismiss()
+                        }
+                    }
                     PrismOptionRow(systemName: "rectangle.stack.badge.plus", title: PrismL10n.tr("添加到歌单", "Add to playlist")) {
                         appState.activeSheet = .addToPlaylist(track: track)
                     }
@@ -131,7 +147,6 @@ public struct TrackOptionsSheet: View {
                 }
                 .padding(.bottom, 20)
             }
-            .background(colors.surface)
             .navigationTitle(PrismL10n.tr("曲目选项", "Track options"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -387,7 +402,6 @@ public struct OnlineCoverPickerSheet: View {
                 }
                 .padding(.vertical, 10)
             }
-            .background(colors.surface)
             .navigationTitle(PrismL10n.tr("选择封面", "Choose artwork"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -519,7 +533,6 @@ public struct ArtistPortraitPickerSheet: View {
                 }
                 .padding(.vertical, 10)
             }
-            .background(colors.surface)
             .navigationTitle(artistName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -674,7 +687,6 @@ public struct LyricToolsSheet: View {
                 }
                 .padding(.vertical, 12)
             }
-            .background(colors.surface)
             .navigationTitle(PrismL10n.tr("调整歌词", "Adjust lyrics"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -777,7 +789,6 @@ public struct LyricPickerSheet: View {
                 }
                 .padding(.vertical, 10)
             }
-            .background(colors.surface)
             .navigationTitle(PrismL10n.tr("挑选在线歌词", "Pick online lyrics"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1100,6 +1111,187 @@ public struct PlaylistCollageSheet: View {
                         dismiss()
                     }
                     .disabled(!isReady)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+// MARK: - 1B. FullPlay Playback Options Sheet (Spring-Animated Native Sheet)
+
+public struct PlaybackOptionsSheet: View {
+    @Environment(\.prismColors) private var colors
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var appState: PrismAppState
+
+    let track: CatalogTrack?
+    let isRadioActive: Bool
+    let isAppleMusicCompanion: Bool
+    let onDeferredAction: (@escaping () -> Void) -> Void
+    let onOpenEqualizer: () -> Void
+
+    public init(
+        track: CatalogTrack?,
+        isRadioActive: Bool,
+        isAppleMusicCompanion: Bool,
+        onDeferredAction: @escaping (@escaping () -> Void) -> Void,
+        onOpenEqualizer: @escaping () -> Void
+    ) {
+        self.track = track
+        self.isRadioActive = isRadioActive
+        self.isAppleMusicCompanion = isAppleMusicCompanion
+        self.onDeferredAction = onDeferredAction
+        self.onOpenEqualizer = onOpenEqualizer
+    }
+
+    private func openAfterDismiss(_ action: @escaping () -> Void) {
+        onDeferredAction(action)
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let track {
+                        HStack(spacing: 12) {
+                            ArtworkImageView(
+                                uri: appState.resolvedOnlineCover(for: track),
+                                cornerRadius: 12,
+                                variantSeed: track.id,
+                                revision: appState.artworkRevision,
+                                targetPixelSize: 200,
+                                onlineAllowed: appState.settings.onlineMaterialsEnabled
+                            )
+                            .frame(width: 52, height: 52)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(track.title)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(colors.onSurface)
+                                    .lineLimit(1)
+                                Text(track.displayArtist)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(colors.onSurfaceVariant)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 18)
+                        .padding(.top, 8)
+                        .padding(.bottom, 10)
+
+                        Divider().padding(.horizontal, 18)
+
+                        let canToggleOnlineLibrary = !track.isLocal
+                            && !isRadioActive
+                            && !isAppleMusicCompanion
+                            && !track.id.lowercased().hasPrefix("hits:")
+                            && !(track.playbackUri?.lowercased().hasPrefix("applemusic://companion/") ?? false)
+
+                        if canToggleOnlineLibrary {
+                            let _ = appState.savedOnlineIdsVersion
+                            let inLibrary = appState.isSavedInLibrary(track)
+                            PrismOptionRow(
+                                systemName: inLibrary ? "checkmark.circle.fill" : "plus.circle",
+                                title: inLibrary
+                                    ? PrismL10n.tr("从曲库移除", "Remove from library")
+                                    : PrismL10n.tr("添加到曲库", "Add to library"),
+                                isDestructive: inLibrary
+                            ) {
+                                appState.toggleSaveOnlineTrackToLibrary(track)
+                                dismiss()
+                            }
+                        }
+
+                        if !isAppleMusicCompanion {
+                            let _ = appState.favoriteIdsVersion
+                            let isFav = appState.isFavorite(track.id)
+                            PrismOptionRow(
+                                systemName: isFav ? "heart.fill" : "heart",
+                                title: isFav
+                                    ? PrismL10n.tr("取消收藏", "Remove favorite")
+                                    : PrismL10n.tr("收藏到我最爱的", "Add to favorites")
+                            ) {
+                                appState.toggleFavorite(track)
+                                dismiss()
+                            }
+                            PrismOptionRow(
+                                systemName: "rectangle.stack.badge.plus",
+                                title: PrismL10n.tr("添加到歌单", "Add to playlist")
+                            ) {
+                                openAfterDismiss {
+                                    appState.activeSheet = .addToPlaylist(track: track)
+                                }
+                            }
+                        }
+
+                        if track.isLocal {
+                            PrismOptionRow(
+                                systemName: "photo",
+                                title: PrismL10n.tr("更换封面", "Change cover")
+                            ) {
+                                openAfterDismiss {
+                                    appState.activeSheet = .pickOnlineCover(track: track)
+                                }
+                            }
+                            PrismOptionRow(
+                                systemName: "pencil",
+                                title: PrismL10n.tr("编辑艺人和专辑", "Edit artist and album")
+                            ) {
+                                openAfterDismiss {
+                                    appState.activeSheet = .editTrackMetadata(track: track)
+                                }
+                            }
+                        }
+
+                        PrismOptionRow(
+                            systemName: "text.quote",
+                            title: PrismL10n.tr("调整歌词 · 重新查找", "Adjust lyrics · Search again")
+                        ) {
+                            openAfterDismiss {
+                                appState.activeSheet = .lyricTools(track: track)
+                            }
+                        }
+
+                        PrismOptionRow(
+                            systemName: "quote.bubble",
+                            title: PrismL10n.tr("手动挑选歌词", "Pick online lyrics")
+                        ) {
+                            openAfterDismiss {
+                                appState.activeSheet = .pickLyrics(track: track)
+                            }
+                        }
+                    }
+
+                    PrismOptionRow(
+                        systemName: "slider.vertical.3",
+                        title: PrismL10n.tr("10段EQ", "10-Band EQ")
+                    ) {
+                        openAfterDismiss {
+                            onOpenEqualizer()
+                        }
+                    }
+
+                    if let track {
+                        PrismOptionRow(
+                            systemName: "info.circle",
+                            title: PrismL10n.tr("曲目信息", "Track information")
+                        ) {
+                            openAfterDismiss {
+                                appState.activeSheet = .trackInfo(track: track)
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, 20)
+            }
+            .navigationTitle(PrismL10n.tr("播放选项", "Playback options"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(PrismL10n.tr("关闭", "Close")) { dismiss() }
                 }
             }
         }

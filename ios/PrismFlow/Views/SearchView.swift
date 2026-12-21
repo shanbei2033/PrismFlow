@@ -101,11 +101,14 @@ public struct SearchView: View {
                                     isResolving: appState.resolvingTrackId == track.id,
                                     artworkRevision: appState.artworkRevision,
                                     onlineAllowed: appState.settings.onlineMaterialsEnabled,
+                                    showCloudBadge: !track.isLocal,
                                     onPlay: { appState.playTrack(track, inContext: locals) },
                                     onMenu: { appState.activeSheet = .trackOptions(track: track, contextTracks: locals) }
                                 )
                                 .onAppear {
-                                    appState.enrichVisibleTracks(ids: [track.id])
+                                    if track.isLocal {
+                                        appState.enrichVisibleTracks(ids: [track.id])
+                                    }
                                 }
                             }
                         } else {

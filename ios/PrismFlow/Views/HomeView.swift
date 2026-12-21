@@ -84,15 +84,11 @@ public struct HomeView: View {
                     if let trending {
                         let trendingCandidates = sectionCandidates[trending.id]
                             ?? trending.tracks.compactMap { resolvedCover(for: $0) }
-                        EditorialCardView(
-                            id: trending.id,
-                            title: trending.title.isEmpty ? PrismL10n.tr("趋势", "Trending") : trending.title,
-                            subtitle: trending.subtitle,
-                            badgeLabel: nil,
-                            primaryArt: trendingCandidates.first,
-                            candidateArts: trendingCandidates,
-                            preorderedCandidates: sectionCandidates[trending.id],
-                            variant: 1,
+                        TrendsFanHeroCardView(
+                            section: trending,
+                            resolvedCovers: Array(trending.tracks.prefix(4)).map { resolvedCover(for: $0) },
+                            fallbackCandidates: trendingCandidates,
+                            artworkRevision: uiState.artworkRevision,
                             onlineAllowed: onlineEnabled,
                             onOpen: { onOpenSection(trending) },
                             onPlay: trending.tracks.isEmpty ? nil : { appActions?.playAll(trending.tracks) },
@@ -100,7 +96,6 @@ public struct HomeView: View {
                                 appActions?.requestSectionCoverFallback(for: trending.tracks)
                             }
                         )
-                        .frame(height: 208)
                         .padding(.horizontal, PrismMetrics.horizontalPadding)
                     } else if uiState.homeLoading {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -539,5 +534,222 @@ public struct FeatureDetailView: View {
         .onAppear {
             appState.prefetchOnlineTracks(Array(section.tracks.prefix(4)))
         }
+    }
+}
+
+// MARK: - Plan A: Apple Music Editorial Tilted Album Fan Trends Hero Card
+
+private struct TrendsFanHeroCardView: View {
+    let section: PublicHomeSection
+    let resolvedCovers: [String?]
+    let fallbackCandidates: [String]
+    let artworkRevision: Int
+    let onlineAllowed: Bool
+    let onOpen: () -> Void
+    let onPlay: (() -> Void)?
+    let onCoverExhausted: (() -> Void)?
+
+    private var topTracks: [CatalogTrack] {
+        Array(section.tracks.prefix(3))
+    }
+
+    private func coverURI(at index: Int) -> String? {
+        if resolvedCovers.indices.contains(index), let direct = resolvedCovers[index], !direct.isEmpty {
+            return direct
+        }
+        if fallbackCandidates.indices.contains(index) {
+            return fallbackCandidates[index]
+        }
+        return fallbackCandidates.first
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
+        let titleText = section.title.isEmpty ? PrismL10n.tr("趋势", "Trending") : section.title
+
+        ZStack(alignment: .bottomTrailing) {
+            Button(action: onOpen) {
+                let backdropCandidates: [String] = {
+                    var list: [String] = []
+                    if let lead = coverURI(at: 0), !lead.isEmpty {
+                        list.append(lead)
+                    }
+                    for uri in fallbackCandidates where !uri.isEmpty && !list.contains(uri) {
+                        list.append(uri)
+                    }
+                    return list
+                }()
+
+                ZStack {
+                    // Static blurred multi-cover ambient glow + editorial scrim flattened into one
+                    // Metal-cached texture via .drawingGroup(opaque: true) for 0ms/frame 120Hz scrolling!
+                    ZStack {
+                        EditorialArtworkView(
+                            id: "\(section.id)-hero-bg",
+                            candidates: backdropCandidates,
+                            variant: 1,
+                            targetPixelSize: 256,
+                            onlineAllowed: onlineAllowed,
+                            onExhausted: onCoverExhausted
+                        )
+                        .scaleEffect(1.38)
+                        .blur(radius: 20)
+
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.78), location: 0.0),
+                                .init(color: Color(prismHex: 0x101322, alpha: 0.62), location: 0.56),
+                                .init(color: Color(prismHex: 0x0D101B, alpha: 0.44), location: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    }
+                    .drawingGroup(opaque: true)
+
+                    HStack(alignment: .center, spacing: 12) {
+                        // Left: Editorial Badge + Bold Title + Compact Top 3 Live Song Preview
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(PrismL10n.tr("TOP 100 · 今日趋势", "TOP 100 · TODAY"))
+                                .font(.system(size: 11, weight: .bold))
+                                .tracking(0.6)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .foregroundStyle(.white.opacity(0.94))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(Capsule().fill(Color.white.opacity(0.18)))
+
+                            Text(titleText)
+                                .font(.system(size: 25, weight: .bold))
+                                .foregroundStyle(.white)
+                                .shadow(color: Color.black.opacity(0.32), radius: 3, x: 0, y: 1)
+                                .lineLimit(1)
+
+                            if !topTracks.isEmpty {
+                                VStack(alignment: .leading, spacing: 3.5) {
+                                    ForEach(Array(topTracks.enumerated()), id: \.element.id) { idx, track in
+                                        HStack(spacing: 5) {
+                                            Text("\(idx + 1)")
+                                                .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                                                .foregroundStyle(Color.white.opacity(0.68))
+                                                .frame(width: 12, alignment: .leading)
+                                            Text(track.artist.isEmpty ? track.title : "\(track.title) · \(track.artist)")
+                                                .font(.system(size: 12.5, weight: .medium))
+                                                .foregroundStyle(Color.white.opacity(idx == 0 ? 0.96 : 0.80))
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .padding(.top, 2)
+                            } else if !section.subtitle.isEmpty {
+                                Text(section.subtitle)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(Color.white.opacity(0.84))
+                                    .lineLimit(2)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        // Right: 3D Tilted Overlapping Album Cover Fan (#3 back -> #2 mid -> #1 front)
+                        ZStack {
+                            fanCoverTile(
+                                uri: coverURI(at: 2),
+                                seed: topTracks.dropFirst(2).first?.id ?? "\(section.id)-3",
+                                size: 80,
+                                rotation: 12,
+                                offsetX: 20,
+                                offsetY: -6,
+                                opacity: 0.82
+                            )
+                            fanCoverTile(
+                                uri: coverURI(at: 1),
+                                seed: topTracks.dropFirst(1).first?.id ?? "\(section.id)-2",
+                                size: 88,
+                                rotation: 6,
+                                offsetX: 8,
+                                offsetY: 0,
+                                opacity: 0.92
+                            )
+                            fanCoverTile(
+                                uri: coverURI(at: 0),
+                                seed: topTracks.first?.id ?? "\(section.id)-1",
+                                size: 102,
+                                rotation: -3,
+                                offsetX: -10,
+                                offsetY: 4,
+                                opacity: 1.0,
+                                emphasizeRim: true
+                            )
+                        }
+                        .frame(width: 128, height: 126)
+                        .padding(.bottom, 16)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 16)
+                }
+                .frame(height: 208)
+                .clipShape(shape)
+                .overlay(
+                    shape.strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+
+            if let onPlay {
+                // Content-layer editorial frosted Play button (no scrolling CABackdropLayer per Apple HIG)
+                PrismGlassIconButton(
+                    systemName: "play.fill",
+                    accessibilityLabel: PrismL10n.tr("播放趋势榜单", "Play trending"),
+                    tint: .white,
+                    useGlass: true,
+                    activateNativeGlass: false,
+                    glassKind: .mediaOverlay,
+                    size: 46,
+                    iconSize: 18,
+                    action: onPlay
+                )
+                .padding(14)
+            }
+        }
+    }
+
+    private func fanCoverTile(
+        uri: String?,
+        seed: String,
+        size: CGFloat,
+        rotation: Double,
+        offsetX: CGFloat,
+        offsetY: CGFloat,
+        opacity: Double,
+        emphasizeRim: Bool = false
+    ) -> some View {
+        let tileShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return ZStack {
+            tileShape
+                .fill(Color(white: 0.10))
+                .shadow(color: Color.black.opacity(emphasizeRim ? 0.42 : 0.28), radius: emphasizeRim ? 10 : 6, x: 0, y: emphasizeRim ? 5 : 3)
+
+            ArtworkImageView(
+                uri: uri,
+                cornerRadius: 0,
+                variantSeed: seed,
+                revision: artworkRevision,
+                targetPixelSize: 256,
+                onlineAllowed: onlineAllowed
+            )
+            .clipShape(tileShape)
+            .overlay(
+                tileShape.strokeBorder(
+                    Color.white.opacity(emphasizeRim ? 0.34 : 0.16),
+                    lineWidth: emphasizeRim ? 0.9 : 0.5
+                )
+            )
+        }
+        .frame(width: size, height: size)
+        .rotationEffect(.degrees(rotation))
+        .offset(x: offsetX, y: offsetY)
+        .opacity(opacity)
+        .allowsHitTesting(false)
     }
 }

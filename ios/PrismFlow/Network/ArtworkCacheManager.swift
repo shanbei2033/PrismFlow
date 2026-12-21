@@ -220,6 +220,57 @@ public func sizedArtworkURL(_ urlString: String, targetPixels: Int) -> String {
     return workingURL
 }
 
+private let knownPlaceholderNetEaseArtworkIds: Set<String> = [
+    "109951165647004069",
+    "109951165812420806",
+    "3250156395654666",
+    "18777459580949494",
+    "19115009651789984",
+    "109951163240682406",
+    "18686200114669622",
+    "5639395138885805"
+]
+
+/// Returns `true` strictly for Mainland-China-fast (or Akamai-China-edge) HTTPS artwork CDNs,
+/// rejecting slow/geo-blocked overseas hosts like `api.deezer.com`, `dzcdn.net`, `coverartarchive.org`, and `audius.co`.
+public func isChinaFastArtworkHost(_ urlString: String) -> Bool {
+    guard let components = URLComponents(string: urlString),
+          components.scheme?.lowercased() == "https",
+          let host = components.host?.lowercased(),
+          !host.isEmpty else {
+        return false
+    }
+    let fastDomains = [
+        "mzstatic.com",
+        "music.126.net",
+        "y.gtimg.cn",
+        "y.qq.com",
+        "kuwo.cn",
+        "kugou.com",
+        "migu.cn"
+    ]
+    return fastDomains.contains { host == $0 || host.hasSuffix(".\($0)") }
+}
+
+/// Validates that `urlString` points to a real, non-placeholder, Mainland-China-fast HTTPS cover URL
+/// and returns its HD-upgraded URL (`1200px` Apple, `1000px` NetEase, `800px` QQ).
+public func usableHighResChinaCoverURL(_ urlString: String?) -> String? {
+    guard let normalized = normalizeOnlineMediaURL(urlString),
+          isChinaFastArtworkHost(normalized) else {
+        return nil
+    }
+    let lower = normalized.lowercased()
+    if lower.contains("_0.jpg") || lower.contains("t002r300x300m000.jpg") || lower.contains("t002r500x500m000.jpg") || lower.contains("t002r800x800m000.jpg") {
+        return nil
+    }
+    if lower.contains("music.126.net") {
+        for placeholderId in knownPlaceholderNetEaseArtworkIds where lower.contains(placeholderId) {
+            return nil
+        }
+    }
+    return sizedArtworkURL(normalized, targetPixels: 1200)
+}
+
 // MARK: - Artwork Cache Manager (Manual vs Auto Cache Separation)
 
 public final class ArtworkCacheManager: @unchecked Sendable {

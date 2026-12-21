@@ -300,6 +300,138 @@ final class ArtistPortraitRepositoryTests: XCTestCase {
         XCTAssertFalse(mgr.isRemoteCoverUpgradeAttempted(for: smallKey))
     }
 
+    func testRound11ChinaFastHighResCoverRescueSelectionCoalescingAndTimeout() async {
+        // 1. China-fast host whitelist & placeholder rejection.
+        XCTAssertTrue(isChinaFastArtworkHost("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb.jpg"))
+        XCTAssertTrue(isChinaFastArtworkHost("https://p1.music.126.net/abc/123.jpg"))
+        XCTAssertTrue(isChinaFastArtworkHost("https://y.gtimg.cn/music/photo_new/T002R300x300M000001abc.jpg"))
+        XCTAssertFalse(isChinaFastArtworkHost("https://api.deezer.com/album/123/image"))
+        XCTAssertFalse(isChinaFastArtworkHost("https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg"))
+
+        XCTAssertEqual(
+            usableHighResChinaCoverURL("https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb.jpg"),
+            "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1200x1200bb.jpg"
+        )
+        XCTAssertEqual(
+            usableHighResChinaCoverURL("http://p1.music.126.net/abc/123.jpg?param=130y130"),
+            "https://p1.music.126.net/abc/123.jpg?param=1000y1000"
+        )
+        XCTAssertEqual(
+            usableHighResChinaCoverURL("https://y.gtimg.cn/music/photo_new/T002R300x300M000001abc.jpg"),
+            "https://y.gtimg.cn/music/photo_new/T002R800x800M000001abc.jpg"
+        )
+        // Placeholders & overseas URLs rejected.
+        XCTAssertNil(usableHighResChinaCoverURL("https://p1.music.126.net/a/109951165647004069.jpg"))
+        XCTAssertNil(usableHighResChinaCoverURL("https://y.gtimg.cn/music/photo_new/T002R300x300M000.jpg"))
+        XCTAssertNil(usableHighResChinaCoverURL("https://y.gtimg.cn/music/photo_new/T001R500x500M000abc_0.jpg"))
+        XCTAssertNil(usableHighResChinaCoverURL("https://api.deezer.com/album/123/image?size=xl"))
+
+        // 2. DirectChinaTrack scoring rejects Live mismatch, wrong artist & >15s duration delta.
+        let trendsTrack = CatalogTrack(
+            id: "trends:1",
+            title: "Blinding Lights",
+            artist: "The Weeknd",
+            album: "After Hours",
+            durationMs: 200_000,
+            artworkUri: "https://api.deezer.com/album/123/image",
+            isLocal: false
+        )
+        let badAndGoodHits: [DirectChinaTrack] = [
+            DirectChinaTrack(
+                provider: "netease", id: "1", title: "Blinding Lights (Live)", artist: "The Weeknd",
+                album: "Live", durationMs: 200_000, coverUrl: "https://p1.music.126.net/live/1.jpg"
+            ),
+            DirectChinaTrack(
+                provider: "netease", id: "2", title: "Blinding Lights", artist: "Random Cover Band",
+                album: "Tribute", durationMs: 200_000, coverUrl: "https://p1.music.126.net/cov/2.jpg"
+            ),
+            DirectChinaTrack(
+                provider: "netease", id: "3", title: "Blinding Lights", artist: "The Weeknd",
+                album: "After Hours", durationMs: 260_000, coverUrl: "https://p1.music.126.net/long/3.jpg"
+            ),
+            DirectChinaTrack(
+                provider: "netease", id: "4", title: "Blinding Lights", artist: "The Weeknd",
+                album: "After Hours", durationMs: 200_040, coverUrl: "https://p1.music.126.net/studio/4.jpg?param=130y130"
+            )
+        ]
+        let picked = TitleMetadataRepository.bestHighResCoverCandidate(
+            from: badAndGoodHits, for: trendsTrack, source: "netease", targetEdge: 1000
+        )
+        XCTAssertEqual(picked?.url, "https://p1.music.126.net/studio/4.jpg?param=1000y1000")
+
+        // 3. Preference ranking: 1200 iTunes > 1000 NetEase > 800 QQ.
+        let ranked = TitleMetadataRepository.selectBestHighResCover(from: [
+            TitleMetadataRepository.HighResCoverCandidate(
+                url: "https://y.gtimg.cn/music/photo_new/T002R500x500M000001abc.jpg",
+                source: "qq", targetEdge: 800, score: 100
+            ),
+            TitleMetadataRepository.HighResCoverCandidate(
+                url: "https://p1.music.126.net/studio/4.jpg",
+                source: "netease", targetEdge: 1000, score: 100
+            ),
+            TitleMetadataRepository.HighResCoverCandidate(
+                url: "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/100x100bb.jpg",
+                source: "itunes", targetEdge: 1200, score: 100
+            )
+        ])
+        XCTAssertEqual(ranked, "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/aa/1200x1200bb.jpg")
+
+        // 4. Race behavior: NetEase 1000px wins after short grace when iTunes stalls, and concurrent calls coalesce
+        //    deterministically regardless of macOS CI task scheduling order!
+        let repo = TitleMetadataRepository()
+        let itunesCalls = PortraitTestCounter()
+        let mockItunes: @Sendable () async -> TitleMetadataRepository.HighResCoverCandidate? = {
+            itunesCalls.increment()
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            return nil
+        }
+        let mockNetEase: @Sendable () async -> TitleMetadataRepository.HighResCoverCandidate? = {
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            return TitleMetadataRepository.HighResCoverCandidate(
+                url: "https://p1.music.126.net/studio/4.jpg?param=300y300",
+                source: "netease", targetEdge: 1000, score: 100
+            )
+        }
+        let mockQQ: @Sendable () async -> TitleMetadataRepository.HighResCoverCandidate? = {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            return nil
+        }
+        async let r1 = repo.resolveHighResCoverForTesting(
+            for: trendsTrack,
+            timeoutMs: 1_500,
+            itunesGraceMs: 100,
+            itunesLookup: mockItunes,
+            neteaseLookup: mockNetEase,
+            qqLookup: mockQQ
+        )
+        async let r2 = repo.resolveHighResCoverForTesting(
+            for: trendsTrack,
+            timeoutMs: 1_500,
+            itunesGraceMs: 100,
+            itunesLookup: mockItunes,
+            neteaseLookup: mockNetEase,
+            qqLookup: mockQQ
+        )
+        let (firstResult, secondResult) = await (r1, r2)
+        XCTAssertEqual(firstResult, "https://p1.music.126.net/studio/4.jpg?param=1000y1000")
+        XCTAssertEqual(secondResult, "https://p1.music.126.net/studio/4.jpg?param=1000y1000")
+        XCTAssertEqual(itunesCalls.value, 1, "Concurrent FullPlay + prewarm cover rescues must coalesce to 1 lookup")
+
+        // 5. Hard wall timeout caps hanging sources cleanly.
+        let slowTrack = CatalogTrack(id: "trends:slow", title: "Slow Song", artist: "Slow Artist", album: "", durationMs: 180_000, isLocal: false)
+        let startMs = monotonicMillis()
+        let timedOut = await repo.resolveHighResCoverForTesting(
+            for: slowTrack,
+            timeoutMs: 120,
+            itunesGraceMs: 50,
+            itunesLookup: { try? await Task.sleep(nanoseconds: 2_000_000_000); return nil },
+            neteaseLookup: { try? await Task.sleep(nanoseconds: 2_000_000_000); return nil },
+            qqLookup: { try? await Task.sleep(nanoseconds: 2_000_000_000); return nil }
+        )
+        XCTAssertNil(timedOut)
+        XCTAssertLessThan(monotonicMillis() - startMs, 600)
+    }
+
     private func makeTestJPEG(width: Int, height: Int) -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ctx = CGContext(
@@ -316,4 +448,11 @@ final class ArtistPortraitRepositoryTests: XCTestCase {
         CGImageDestinationFinalize(dest)
         return mutable as Data
     }
+}
+
+private final class PortraitTestCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
 }

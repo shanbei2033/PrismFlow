@@ -647,7 +647,7 @@ public final class PrismOrganicFieldRaster {
     private func ease(_ v: Float) -> Float { smooth(min(max(v, 0), 1)) }
 }
 
-// MARK: - Ambient Fluid Backdrop View (0% CPU GPU MeshGradient on iOS 18+, Background-Thread Raster on iOS 17)
+// MARK: - Apple Music-Style Organic Flowing Silk Artwork + Vibrant Accent Orbs Backdrop
 
 public struct AmbientFluidBackdrop: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -655,59 +655,82 @@ public struct AmbientFluidBackdrop: View {
     @Environment(\.scenePhase) private var scenePhase
 
     public let mesh: PrismFlowMesh
+    public let silkImage: UIImage?
     public let movingAllowed: Bool
     public let scrimAlpha: Double
     public let landscape: Bool
 
     @State private var previousMesh: PrismFlowMesh
+    @State private var previousSilkImage: UIImage?
     @State private var transitionStartDate: Date = .distantPast
-    @State private var startDate: Date = Date()
-    @State private var fallbackImage: CGImage?
+    @State private var accumulatedElapsed: Double = 0
+    @State private var resumeDate: Date? = Date()
 
     public init(
         mesh: PrismFlowMesh,
+        silkImage: UIImage? = nil,
         movingAllowed: Bool = true,
         scrimAlpha: Double = 0.0,
         landscape: Bool = false
     ) {
         self.mesh = mesh
+        self.silkImage = silkImage
         self.movingAllowed = movingAllowed
         self.scrimAlpha = scrimAlpha
         self.landscape = landscape
         _previousMesh = State(initialValue: mesh)
+        _previousSilkImage = State(initialValue: silkImage)
     }
 
     private var isMoving: Bool {
         movingAllowed && animationsEnabled && !reduceMotion && scenePhase == .active
     }
 
-    private static let meshTransitionDuration: Double = 0.65
+    private static let transitionDuration: Double = 0.85
 
     public var body: some View {
-        ZStack {
-            mesh.restingSurfaceColor
+        let baseSwatches = accentColors(for: mesh)
 
-            if #available(iOS 18.0, *) {
-                // Single continuous GPU MeshGradient TimelineView (paused when !isMoving) so
-                // pull-down gestures and .opening -> .open NEVER jump the fluid phase back to 0!
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isMoving)) { timeline in
-                    let elapsed = Float(max(0, timeline.date.timeIntervalSince(startDate)))
-                    let activeMesh = isMoving
-                        ? blendedMesh(from: previousMesh, to: mesh, at: timeline.date)
-                        : mesh
-                    gpuFluidMesh(mesh: activeMesh, seconds: elapsed)
-                }
-            } else {
-                // iOS 17 fallback: rasterized strictly OFF the main thread via background Task.detached.
-                if let fallbackImage {
-                    Color.clear
-                        .overlay {
-                            Image(decorative: fallbackImage, scale: 1.0, orientation: .up)
-                                .resizable()
-                                .interpolation(.medium)
-                                .scaledToFill()
+        ZStack {
+            // Deep luminous resting canvas derived from dominant cover swatch
+            baseSwatches.deepBase
+
+            // 30fps GPU-composited Apple Music organic fluid engine (near-0% CPU, 0 vertical stripes!):
+            // 3 counter-rotating scaled-up (2.0x-2.5x) 72x72 silk-blurred artwork layers orbiting
+            // on non-periodic cycles (18s, 26s, 34s) + 2 vibrant Accent Color radial light orbs
+            // drifting along gentle Lissajous orbits (15s, 23s) with soft .screen luminosity!
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isMoving)) { timeline in
+                let elapsed: Double = {
+                    guard isMoving, let resume = resumeDate else { return accumulatedElapsed }
+                    return accumulatedElapsed + max(0, timeline.date.timeIntervalSince(resume))
+                }()
+                let blendProgress = min(max(timeline.date.timeIntervalSince(transitionStartDate) / Self.transitionDuration, 0), 1)
+                let eased = isMoving ? (blendProgress * blendProgress * (3 - 2 * blendProgress)) : 1.0
+                let activeMesh = (eased < 0.999) ? previousMesh.blend(with: mesh, t: Float(eased)) : mesh
+                let swatches = (eased < 0.999) ? accentColors(for: activeMesh) : baseSwatches
+
+                GeometryReader { geo in
+                    let span = max(geo.size.width, geo.size.height)
+                    ZStack {
+                        // Outgoing silk artwork crossfade during 0.85s track transition
+                        if eased < 0.999, let prevImg = previousSilkImage, prevImg !== silkImage {
+                            silkArtworkLayers(image: prevImg, span: span, seconds: elapsed)
+                                .opacity(1.0 - eased)
                         }
-                        .clipped()
+
+                        if let curImg = silkImage {
+                            silkArtworkLayers(image: curImg, span: span, seconds: elapsed)
+                                .opacity(previousSilkImage !== silkImage && eased < 0.999 ? eased : 1.0)
+                        } else {
+                            // Clean rich multi-orb ambient fallback when track has no cover image
+                            noCoverOrganicGradient(swatches: swatches, span: span, seconds: elapsed)
+                        }
+
+                        // 2 Vibrant Accent Color Radial Light Orbs (Lissajous orbits, soft .screen glow)
+                        accentLightOrbs(swatches: swatches, size: geo.size, seconds: elapsed)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
                 }
             }
 
@@ -733,91 +756,192 @@ public struct AmbientFluidBackdrop: View {
             )
         }
         .ignoresSafeArea()
-        .onChange(of: mesh) { oldValue, _ in
-            // Capture the currently displayed mid-blend mesh so rapid track skips never snap!
+        .onChange(of: isMoving) { _, moving in
             let now = Date()
-            previousMesh = isMoving ? blendedMesh(from: previousMesh, to: oldValue, at: now) : oldValue
-            transitionStartDate = now
+            if moving {
+                resumeDate = now
+            } else {
+                if let resume = resumeDate {
+                    accumulatedElapsed += max(0, now.timeIntervalSince(resume))
+                }
+                resumeDate = nil
+            }
         }
-        .task(id: "\(mesh.rgb.prefix(6).map { Int($0) })|\(landscape)|\(isMoving)") {
-            if #available(iOS 18.0, *) {
+        .onChange(of: mesh) { oldValue, newValue in
+            guard isMoving else {
+                previousMesh = newValue
+                transitionStartDate = .distantPast
                 return
             }
-            let currentMesh = mesh
-            let isLandscape = landscape
-            let moving = isMoving
-            let width = isLandscape ? 64 : 44
-            let height = isLandscape ? 44 : 64
-            let initial = await Task.detached(priority: .utility) {
-                let r = PrismOrganicFieldRaster(width: width, height: height)
-                return r.renderCGImage(seconds: 0, mesh: currentMesh)
-            }.value
-            if !Task.isCancelled, let initial {
-                fallbackImage = initial
+            let now = Date()
+            let progress = min(max(Float(now.timeIntervalSince(transitionStartDate) / Self.transitionDuration), 0), 1)
+            previousMesh = previousMesh.blend(with: oldValue, t: progress)
+            transitionStartDate = now
+        }
+        .onChange(of: silkImage) { oldImg, newImg in
+            guard oldImg !== newImg else { return }
+            guard isMoving else {
+                previousSilkImage = newImg
+                transitionStartDate = .distantPast
+                return
             }
-            guard moving else { return }
-            let baseDate = startDate
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 83_000_000) // ~12fps strictly off-main-thread on iOS 17
-                if Task.isCancelled { break }
-                let secs = Float(max(0, Date().timeIntervalSince(baseDate)))
-                let frame = await Task.detached(priority: .utility) {
-                    let r = PrismOrganicFieldRaster(width: width, height: height)
-                    return r.renderCGImage(seconds: secs, mesh: currentMesh)
-                }.value
-                if !Task.isCancelled, let frame {
-                    fallbackImage = frame
-                }
-            }
+            previousSilkImage = oldImg
+            transitionStartDate = Date()
         }
     }
 
-    @available(iOS 18.0, *)
-    private func gpuFluidMesh(mesh: PrismFlowMesh, seconds: Float) -> some View {
-        let t = Double(seconds)
-        let c0 = meshSwatchColor(mesh, index: 0, lightTarget: 0.44)
-        let c1 = meshSwatchColor(mesh, index: 1, lightTarget: 0.50)
-        let c2 = meshSwatchColor(mesh, index: 2, lightTarget: 0.42)
-        let c3 = meshSwatchColor(mesh, index: 3, lightTarget: 0.34)
-        let c4 = meshSwatchColor(mesh, index: 4, lightTarget: 0.38)
-        let c5 = meshSwatchColor(mesh, index: 5, lightTarget: 0.30)
+    /// 3 counter-rotating scaled-up silk artwork layers on non-periodic 18s / 26s / 34s cycles.
+    private func silkArtworkLayers(image: UIImage, span: CGFloat, seconds t: Double) -> some View {
+        let twoPi = Double.pi * 2.0
+        let angle1 = (t / 18.0) * twoPi
+        let angle2 = -(t / 26.0) * twoPi + 1.4
+        let angle3 = (t / 34.0) * twoPi + 3.1
 
-        let m0 = blendSwatchColor(mesh, a: 0, b: 3, lightTarget: 0.48)
-        let m1 = blendSwatchColor(mesh, a: 1, b: 4, lightTarget: 0.54)
-        let m2 = blendSwatchColor(mesh, a: 2, b: 5, lightTarget: 0.46)
+        let drift1X = CGFloat(sin(t * 0.21)) * span * 0.12
+        let drift1Y = CGFloat(cos(t * 0.17)) * span * 0.10
+        let drift2X = CGFloat(cos(t * 0.15 + 0.8)) * span * 0.15
+        let drift2Y = CGFloat(sin(t * 0.19 + 1.3)) * span * 0.13
+        let drift3X = CGFloat(sin(t * 0.12 + 2.4)) * span * 0.14
+        let drift3Y = CGFloat(cos(t * 0.14 + 0.6)) * span * 0.14
 
-        let dx1 = Float(sin(t * 0.31) * 0.09)
-        let dy1 = Float(cos(t * 0.27) * 0.08)
-        let dx2 = Float(cos(t * 0.23 + 1.1) * 0.11)
-        let dy2 = Float(sin(t * 0.29 + 0.7) * 0.09)
+        return ZStack {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(width: span * 2.00, height: span * 2.00)
+                .rotationEffect(.radians(angle1))
+                .offset(x: drift1X, y: drift1Y)
+                .opacity(0.95)
 
-        return MeshGradient(
-            width: 3,
-            height: 3,
-            points: [
-                SIMD2<Float>(0.0, 0.0),
-                SIMD2<Float>(0.5 + dx1 * 0.5, 0.0),
-                SIMD2<Float>(1.0, 0.0),
-                SIMD2<Float>(0.0, 0.48 + dy1 * 0.5),
-                SIMD2<Float>(0.5 + dx2, 0.48 + dy2),
-                SIMD2<Float>(1.0, 0.52 - dy1 * 0.5),
-                SIMD2<Float>(0.0, 1.0),
-                SIMD2<Float>(0.5 - dx1 * 0.5, 1.0),
-                SIMD2<Float>(1.0, 1.0),
-            ],
-            colors: [
-                c0, c1, c2,
-                m0, m1, m2,
-                c3, c4, c5,
-            ],
-            smoothsColors: true
-        )
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(width: span * 2.15, height: span * 2.15)
+                .rotationEffect(.radians(angle2))
+                .offset(x: drift2X, y: drift2Y)
+                .blendMode(.plusLighter)
+                .opacity(0.36)
+
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+                .frame(width: span * 2.30, height: span * 2.30)
+                .rotationEffect(.radians(angle3))
+                .offset(x: drift3X, y: drift3Y)
+                .blendMode(.screen)
+                .opacity(0.32)
+        }
     }
 
-    private func blendedMesh(from start: PrismFlowMesh, to target: PrismFlowMesh, at date: Date) -> PrismFlowMesh {
-        let progress = min(max(Float(date.timeIntervalSince(transitionStartDate) / Self.meshTransitionDuration), 0), 1)
-        let eased = progress * progress * (3 - 2 * progress)
-        return start.blend(with: target, t: eased)
+    private func noCoverOrganicGradient(
+        swatches: (deepBase: Color, primaryAccent: Color, secondaryAccent: Color, tertiary: Color),
+        span: CGFloat,
+        seconds t: Double
+    ) -> some View {
+        let a1 = (t / 22.0) * Double.pi * 2.0
+        let a2 = -(t / 30.0) * Double.pi * 2.0
+        return ZStack {
+            LinearGradient(
+                colors: [swatches.primaryAccent, swatches.deepBase, swatches.tertiary],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            RadialGradient(
+                colors: [swatches.secondaryAccent.opacity(0.75), swatches.primaryAccent.opacity(0.35), .clear],
+                center: UnitPoint(x: 0.5 + 0.28 * cos(a1), y: 0.38 + 0.22 * sin(a1)),
+                startRadius: 10,
+                endRadius: span * 0.72
+            )
+            RadialGradient(
+                colors: [swatches.tertiary.opacity(0.70), .clear],
+                center: UnitPoint(x: 0.5 + 0.30 * sin(a2), y: 0.66 + 0.22 * cos(a2)),
+                startRadius: 10,
+                endRadius: span * 0.68
+            )
+        }
+    }
+
+    /// 2 vibrant Accent Color radial light orbs drifting along gentle 15s & 23s Lissajous orbits.
+    private func accentLightOrbs(
+        swatches: (deepBase: Color, primaryAccent: Color, secondaryAccent: Color, tertiary: Color),
+        size: CGSize,
+        seconds t: Double
+    ) -> some View {
+        let twoPi = Double.pi * 2.0
+        let span = max(size.width, size.height)
+
+        // Orb 1: 15s Lissajous orbit
+        let p1 = (t / 15.0) * twoPi
+        let orb1X = CGFloat(sin(p1)) * size.width * 0.32
+        let orb1Y = CGFloat(sin(p1 * 2.0 + 0.7)) * size.height * 0.24 - size.height * 0.12
+
+        // Orb 2: 23s Lissajous orbit (counter-phase)
+        let p2 = (t / 23.0) * twoPi + 1.9
+        let orb2X = CGFloat(cos(p2)) * size.width * 0.34
+        let orb2Y = CGFloat(sin(p2 * 1.5 + 1.1)) * size.height * 0.26 + size.height * 0.14
+
+        return ZStack {
+            RadialGradient(
+                colors: [
+                    swatches.primaryAccent.opacity(0.56),
+                    swatches.primaryAccent.opacity(0.18),
+                    .clear,
+                ],
+                center: .center,
+                startRadius: 4,
+                endRadius: span * 0.52
+            )
+            .frame(width: span * 1.05, height: span * 1.05)
+            .offset(x: orb1X, y: orb1Y)
+            .blendMode(.screen)
+
+            RadialGradient(
+                colors: [
+                    swatches.secondaryAccent.opacity(0.48),
+                    swatches.secondaryAccent.opacity(0.14),
+                    .clear,
+                ],
+                center: .center,
+                startRadius: 4,
+                endRadius: span * 0.48
+            )
+            .frame(width: span * 0.96, height: span * 0.96)
+            .offset(x: orb2X, y: orb2Y)
+            .blendMode(.screen)
+        }
+    }
+
+    private func accentColors(for mesh: PrismFlowMesh) -> (deepBase: Color, primaryAccent: Color, secondaryAccent: Color, tertiary: Color) {
+        // Pick the two most vibrant distinct swatches from the 6 cover samples for glowing accent orbs
+        var scored: [(index: Int, sat: Double, h: Double, l: Double)] = []
+        scored.reserveCapacity(6)
+        for i in 0..<6 {
+            let base = i * 3
+            guard mesh.rgb.count >= base + 3 else { continue }
+            let hsl = Self.rgbToHSL(
+                r: Double(mesh.rgb[base]) / 255.0,
+                g: Double(mesh.rgb[base + 1]) / 255.0,
+                b: Double(mesh.rgb[base + 2]) / 255.0
+            )
+            scored.append((i, hsl.s, hsl.h, hsl.l))
+        }
+        scored.sort { $0.sat > $1.sat }
+        let pIdx = scored.first?.index ?? 0
+        let sIdx = scored.first(where: { cand in
+            guard let first = scored.first else { return false }
+            let diff = abs(cand.h - first.h)
+            return min(diff, 360.0 - diff) >= 22.0
+        })?.index ?? (scored.dropFirst().first?.index ?? 1)
+        let tIdx = scored.last?.index ?? 4
+
+        let deepBase = meshSwatchColor(mesh, index: tIdx, lightTarget: 0.22)
+        let primaryAccent = meshSwatchColor(mesh, index: pIdx, lightTarget: 0.50)
+        let secondaryAccent = meshSwatchColor(mesh, index: sIdx, lightTarget: 0.46)
+        let tertiary = meshSwatchColor(mesh, index: 3, lightTarget: 0.34)
+        return (deepBase, primaryAccent, secondaryAccent, tertiary)
     }
 
     private func meshSwatchColor(_ mesh: PrismFlowMesh, index: Int, lightTarget: Double) -> Color {
@@ -829,49 +953,6 @@ public struct AmbientFluidBackdrop: View {
         return Self.vibrantJewelColor(r: r, g: g, b: b, lightTarget: lightTarget)
     }
 
-    /// Interpolates two swatches in shortest-arc HSL hue space instead of linear RGB averaging
-    /// so complementary cover colors (e.g. cyan + orange) NEVER cancel out into muddy gray!
-    private func blendSwatchColor(_ mesh: PrismFlowMesh, a: Int, b: Int, lightTarget: Double) -> Color {
-        let ba = a * 3
-        let bb = b * 3
-        guard mesh.rgb.count >= max(ba, bb) + 3 else { return mesh.restingSurfaceColor }
-        let hslA = Self.rgbToHSL(
-            r: Double(mesh.rgb[ba]) / 255.0,
-            g: Double(mesh.rgb[ba + 1]) / 255.0,
-            b: Double(mesh.rgb[ba + 2]) / 255.0
-        )
-        let hslB = Self.rgbToHSL(
-            r: Double(mesh.rgb[bb]) / 255.0,
-            g: Double(mesh.rgb[bb + 1]) / 255.0,
-            b: Double(mesh.rgb[bb + 2]) / 255.0
-        )
-
-        let blendedH: Double
-        if hslA.s < 0.08 && hslB.s < 0.08 {
-            blendedH = hslA.h
-        } else if hslA.s < 0.08 {
-            blendedH = hslB.h
-        } else if hslB.s < 0.08 {
-            blendedH = hslA.h
-        } else {
-            // Weight hue toward the richer swatch and follow shortest angular arc around the hue wheel.
-            let weightB = hslB.s / max(hslA.s + hslB.s, 0.001)
-            var deltaH = (hslB.h - hslA.h).truncatingRemainder(dividingBy: 360.0)
-            if deltaH > 180.0 { deltaH -= 360.0 }
-            if deltaH < -180.0 { deltaH += 360.0 }
-            var h = (hslA.h + deltaH * weightB).truncatingRemainder(dividingBy: 360.0)
-            if h < 0 { h += 360.0 }
-            blendedH = h
-        }
-
-        // Preserve dominant saturation instead of averaging chroma downward.
-        let combinedS = max(max(hslA.s, hslB.s) * 0.88, (hslA.s + hslB.s) * 0.5)
-        let combinedL = (hslA.l + hslB.l) * 0.5
-        return Self.jewelColorFromHSL(h: blendedH, s: combinedS, l: combinedL, lightTarget: lightTarget)
-    }
-
-    /// Lifts chromatic saturation into luminous jewel tones while preserving monochrome/B&W covers
-    /// and compressing overly bright highlights so FullPlay feels vibrant (never muddy gray!).
     private static func vibrantJewelColor(r: Double, g: Double, b: Double, lightTarget: Double) -> Color {
         let hsl = rgbToHSL(r: r, g: g, b: b)
         return jewelColorFromHSL(h: hsl.h, s: hsl.s, l: hsl.l, lightTarget: lightTarget)

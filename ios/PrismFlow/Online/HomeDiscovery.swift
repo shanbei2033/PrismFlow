@@ -155,16 +155,44 @@ public func mixHomeRecommendations(
         candidates.append(contentsOf: extra)
     }
 
-    func deterministicTieHash(_ id: String) -> Int {
+    func deterministicTieHash(_ id: String) -> UInt64 {
         var h: UInt64 = 14695981039346656037
         for byte in "\(id):\(batch)".utf8 {
             h ^= UInt64(byte)
             h &*= 1099511628211
         }
-        return Int(truncatingIfNeeded: h)
+        // SplitMix64 finalizer ensures full bit avalanche across batch = 0, 1, 2, 3...
+        h ^= h >> 33
+        h &*= 0xff51afd7ed558ccd
+        h ^= h >> 33
+        h &*= 0xc4ceb9fe1a85ec53
+        h ^= h >> 33
+        return h
+    }
+
+    func broadTasteBand(_ score: Int) -> Int {
+        if score >= 50 { return 2 }
+        if score > 0 { return 1 }
+        if score == 0 { return 0 }
+        return -1
     }
 
     let ranked = candidates.sorted { lhs, rhs in
+        if batch > 0 {
+            // "换一批": ALWAYS rank unseen tracks strictly before previously shown tracks so
+            // personalized taste scores never pin slots 1..6 across refreshes!
+            if !previous.isEmpty {
+                let lPrev = previous.contains(lhs.track.id)
+                let rPrev = previous.contains(rhs.track.id)
+                if lPrev != rPrev { return !lPrev && rPrev }
+            }
+            let lBand = broadTasteBand(lhs.score)
+            let rBand = broadTasteBand(rhs.score)
+            if lBand != rBand { return lBand > rBand }
+            return deterministicTieHash(lhs.track.id) < deterministicTieHash(rhs.track.id)
+        }
+
+        // Initial Home load (batch == 0): crisp taste-weighted personalization
         let lBucket = Int(floor(Double(lhs.score) / 5.0))
         let rBucket = Int(floor(Double(rhs.score) / 5.0))
         if lBucket != rBucket { return lBucket > rBucket }

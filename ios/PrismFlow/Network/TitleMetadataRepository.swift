@@ -129,21 +129,30 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
 
     private let client: ChinaWeakNetworkClient
     private let artworkCache: ArtworkCacheManager
+    private let appleMusicCatalog: AppleMusicCatalogService
+    private let directProviders: DirectChinaProviders
     private let dataFileURL: URL
 
     private let lock = NSLock()
     private var albumCovers: [String: String] = [:]
     private var albumCoverOrder: [String] = []
+    private var highResCoverCache: [String: (url: String?, expiresAtMs: Int64)] = [:]
+    private var highResCoverOrder: [String] = []
+    private let highResCoverCoalescer = InFlightRequestCoalescer<String, HighResCoverFetchOutcome>()
     private var providerFailures: [MetadataSource: Int] = [:]
     private var providerDegradedUntil: [MetadataSource: Int64] = [:]
 
     public init(
         client: ChinaWeakNetworkClient = .shared,
         artworkCache: ArtworkCacheManager = .shared,
+        appleMusicCatalog: AppleMusicCatalogService = .shared,
+        directProviders: DirectChinaProviders = .shared,
         storageDirectory: URL? = nil
     ) {
         self.client = client
         self.artworkCache = artworkCache
+        self.appleMusicCatalog = appleMusicCatalog
+        self.directProviders = directProviders
         let base = storageDirectory
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -197,6 +206,8 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
         lock.lock()
         albumCovers.removeAll()
         albumCoverOrder.removeAll()
+        highResCoverCache.removeAll()
+        highResCoverOrder.removeAll()
         lock.unlock()
     }
 
@@ -1471,6 +1482,290 @@ public final class TitleMetadataRepository: MetadataEnrichmentServiceProtocol, @
             recordProviderTransientFailure(.theAudioDB, now: monotonicMillis())
             report(nil, "n/a", .transient)
             return MetadataSourceOutcome(attempted: true, retryableFailure: true, failure: .transient)
+        }
+    }
+
+    // MARK: - China-Fast High-Res FullPlay Cover Rescue (iTunes 1200 + NetEase 1000 + QQ 800)
+
+    public struct HighResCoverCandidate: Equatable, Sendable {
+        public let url: String
+        public let source: String
+        public let targetEdge: Int
+        public let score: Double
+
+        public init(url: String, source: String, targetEdge: Int, score: Double) {
+            self.url = url
+            self.source = source
+            self.targetEdge = targetEdge
+            self.score = score
+        }
+    }
+
+    private struct HighResCoverFetchOutcome: Sendable {
+        let url: String?
+        let timedOut: Bool
+    }
+
+    private enum HighResRaceEvent: Sendable {
+        case source(String, HighResCoverCandidate?)
+        case graceExpired
+        case deadlineExpired
+    }
+
+    private static let highResRescueTimeoutMs: Int64 = 2_600
+    private static let highResItunesGraceMs: Int64 = 250
+    private static let highResSearchBudget = NetworkTimeoutBudget(connectMillis: 1_000, readMillis: 1_600, totalMillis: 2_300)
+
+    /// Selects the highest-confidence Mainland-China-fast HD artwork URL (`>= 800px` target) from candidate hits.
+    public static func selectBestHighResCover(from candidates: [HighResCoverCandidate]) -> String? {
+        let valid: [(candidate: HighResCoverCandidate, cleanURL: String)] = candidates.compactMap { cand in
+            guard cand.score >= 75.0, let clean = usableHighResChinaCoverURL(cand.url) else { return nil }
+            return (cand, clean)
+        }
+        guard !valid.isEmpty else { return nil }
+        let sorted = valid.sorted { lhs, rhs in
+            let lHigh = lhs.candidate.score >= 92.0
+            let rHigh = rhs.candidate.score >= 92.0
+            if lHigh != rHigh { return lHigh && !rHigh }
+            if lhs.candidate.targetEdge != rhs.candidate.targetEdge {
+                return lhs.candidate.targetEdge > rhs.candidate.targetEdge
+            }
+            return lhs.candidate.score > rhs.candidate.score
+        }
+        return sorted.first?.cleanURL
+    }
+
+    /// Scores direct China provider search results (`netease` or `qq`) against `track` with edition/artist/duration
+    /// guards and returns the best China-fast HD cover candidate (`1000px` NetEase / `800px` QQ).
+    public static func bestHighResCoverCandidate(
+        from hits: [DirectChinaTrack],
+        for track: CatalogTrack,
+        source: String,
+        targetEdge: Int
+    ) -> HighResCoverCandidate? {
+        let cleanTitle = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanTitle.isEmpty else { return nil }
+        let cleanArtist = usefulTag(track.artist)
+        let cleanAlbum = usefulTag(track.album)
+        let localWantsCover = isCoverOrTributeNoise(title: cleanTitle, album: cleanAlbum ?? "", artist: cleanArtist ?? "")
+        let targetVersions = appleMusicVersionTags(cleanTitle)
+
+        var best: HighResCoverCandidate?
+        for hit in hits.prefix(8) {
+            guard let usableURL = usableHighResChinaCoverURL(hit.coverUrl) else { continue }
+            if !localWantsCover && isCoverOrTributeNoise(title: hit.title, album: hit.album, artist: hit.artist) {
+                continue
+            }
+            if appleMusicVersionTags(hit.title) != targetVersions {
+                continue
+            }
+            if track.durationMs > 10_000 && hit.durationMs > 10_000 && abs(hit.durationMs - track.durationMs) > 15_000 {
+                continue
+            }
+            let score = appleMusicScoreCatalogEntry(
+                queryTitle: cleanTitle,
+                queryArtist: cleanArtist,
+                queryAlbum: cleanAlbum,
+                entryTitles: [hit.title],
+                entryArtists: hit.artist.isEmpty ? [] : [hit.artist],
+                entryAlbums: hit.album.isEmpty ? [] : [hit.album]
+            )
+            guard score >= 75.0 else { continue }
+            if best == nil || score > best!.score {
+                best = HighResCoverCandidate(url: usableURL, source: source, targetEdge: targetEdge, score: score)
+            }
+        }
+        return best
+    }
+
+    /// Rescues blurry/overseas FullPlay covers (such as Deezer Trends thumbnails) by concurrently racing
+    /// Mainland-China-fast HD artwork providers: Apple iTunes (`1200x1200bb.jpg`) + NetEase (`1000y1000`) + QQ (`800x800`).
+    /// Single-flight coalesced per track with a hard `<= 2.6s` wall timeout.
+    public func resolveHighResCover(for track: CatalogTrack) async -> String? {
+        guard OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline else { return nil }
+        let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+
+        let cleanArtist = usefulTag(track.artist)
+        let cleanAlbum = usefulTag(track.album)
+        let cacheKey = "\(track.id)|\(appleMusicNormalize(title))|\(appleMusicNormalize(cleanArtist ?? ""))"
+
+        if let cached = cachedHighResCover(for: cacheKey) {
+            return cached.url
+        }
+
+        let coreTitle = appleMusicCoreTitle(title)
+        let queryTitle = coreTitle.isEmpty ? title : coreTitle
+        let searchQuery = [queryTitle, primaryArtistHint(cleanArtist)]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let outcome = await highResCoverCoalescer.run(key: cacheKey) { [self] in
+            await self.raceHighResCoverSources(
+                timeoutMs: Self.highResRescueTimeoutMs,
+                itunesGraceMs: Self.highResItunesGraceMs,
+                itunesLookup: { [appleMusicCatalog] in
+                    // Use canonical default `"hk"` so FullPlay cover rescue coalesces & shares the exact 30-min cache
+                    // entry with LyricCoordinator (AppleMusicCatalogService already races `us`+`hk` for non-CJK tracks!).
+                    guard let identity = await appleMusicCatalog.resolveIdentity(
+                        title: title,
+                        artist: cleanArtist,
+                        album: cleanAlbum,
+                        durationMs: track.durationMs,
+                        preferredStorefront: "hk"
+                    ),
+                    let hdURL = usableHighResChinaCoverURL(identity.hdArtworkUrl) else {
+                        return nil
+                    }
+                    return HighResCoverCandidate(url: hdURL, source: "itunes", targetEdge: 1200, score: 100.0)
+                },
+                neteaseLookup: { [directProviders] in
+                    guard !searchQuery.isEmpty else { return nil }
+                    let hits = await directProviders.search(provider: "netease", query: searchQuery, timeout: Self.highResSearchBudget)
+                    return Self.bestHighResCoverCandidate(from: hits, for: track, source: "netease", targetEdge: 1000)
+                },
+                qqLookup: { [directProviders] in
+                    guard !searchQuery.isEmpty else { return nil }
+                    let hits = await directProviders.search(provider: "qq", query: searchQuery, timeout: Self.highResSearchBudget)
+                    return Self.bestHighResCoverCandidate(from: hits, for: track, source: "qq", targetEdge: 800)
+                }
+            )
+        }
+
+        if let outcome {
+            if let url = outcome.url {
+                storeHighResCoverCache(url: url, for: cacheKey, ttlMs: 30 * 60_000)
+                return url
+            } else if !outcome.timedOut {
+                storeHighResCoverCache(url: nil, for: cacheKey, ttlMs: 2 * 60_000)
+            }
+        }
+        return nil
+    }
+
+    func resolveHighResCoverForTesting(
+        for track: CatalogTrack,
+        timeoutMs: Int64 = 2_600,
+        itunesGraceMs: Int64 = 250,
+        itunesLookup: @escaping @Sendable () async -> HighResCoverCandidate?,
+        neteaseLookup: @escaping @Sendable () async -> HighResCoverCandidate?,
+        qqLookup: @escaping @Sendable () async -> HighResCoverCandidate?
+    ) async -> String? {
+        let cacheKey = "\(track.id)|\(appleMusicNormalize(track.title))|\(appleMusicNormalize(track.artist))"
+        if let cached = cachedHighResCover(for: cacheKey) {
+            return cached.url
+        }
+        let outcome = await highResCoverCoalescer.run(key: cacheKey) { [self] in
+            await self.raceHighResCoverSources(
+                timeoutMs: timeoutMs,
+                itunesGraceMs: itunesGraceMs,
+                itunesLookup: itunesLookup,
+                neteaseLookup: neteaseLookup,
+                qqLookup: qqLookup
+            )
+        }
+        if let outcome, let url = outcome.url {
+            storeHighResCoverCache(url: url, for: cacheKey, ttlMs: 30 * 60_000)
+            return url
+        }
+        return nil
+    }
+
+    private func raceHighResCoverSources(
+        timeoutMs: Int64,
+        itunesGraceMs: Int64,
+        itunesLookup: @escaping @Sendable () async -> HighResCoverCandidate?,
+        neteaseLookup: @escaping @Sendable () async -> HighResCoverCandidate?,
+        qqLookup: @escaping @Sendable () async -> HighResCoverCandidate?
+    ) async -> HighResCoverFetchOutcome {
+        if Task.isCancelled { return HighResCoverFetchOutcome(url: nil, timedOut: true) }
+        return await withTaskGroup(of: HighResRaceEvent.self) { group in
+            group.addTask { .source("itunes", await itunesLookup()) }
+            group.addTask { .source("netease", await neteaseLookup()) }
+            group.addTask { .source("qq", await qqLookup()) }
+            let deadlineNs = UInt64(max(100, timeoutMs)) * 1_000_000
+            group.addTask {
+                try? await Task.sleep(nanoseconds: deadlineNs)
+                return .deadlineExpired
+            }
+
+            var collected: [HighResCoverCandidate] = []
+            var remainingSources = 3
+            var itunesFinished = false
+            var graceScheduled = false
+            var timedOut = false
+
+            for await event in group {
+                switch event {
+                case .deadlineExpired:
+                    timedOut = true
+                    group.cancelAll()
+                    return HighResCoverFetchOutcome(url: Self.selectBestHighResCover(from: collected), timedOut: timedOut)
+                case .graceExpired:
+                    if let winner = Self.selectBestHighResCover(from: collected) {
+                        group.cancelAll()
+                        return HighResCoverFetchOutcome(url: winner, timedOut: false)
+                    }
+                case let .source(name, candidate):
+                    remainingSources = max(0, remainingSources - 1)
+                    if name == "itunes" { itunesFinished = true }
+                    if let candidate, usableHighResChinaCoverURL(candidate.url) != nil {
+                        collected.append(candidate)
+                        // Apple iTunes 1200x1200bb.jpg with high confidence wins immediately!
+                        if name == "itunes" && candidate.score >= 92.0 {
+                            group.cancelAll()
+                            return HighResCoverFetchOutcome(url: Self.selectBestHighResCover(from: collected), timedOut: false)
+                        }
+                        // Strong NetEase 1000px or QQ 800px hit: give Apple iTunes a short grace window, then return fast!
+                        if candidate.score >= 92.0 && !itunesFinished && !graceScheduled {
+                            graceScheduled = true
+                            let graceNs = UInt64(max(20, itunesGraceMs)) * 1_000_000
+                            group.addTask {
+                                try? await Task.sleep(nanoseconds: graceNs)
+                                return .graceExpired
+                            }
+                        } else if itunesFinished && candidate.score >= 92.0 {
+                            group.cancelAll()
+                            return HighResCoverFetchOutcome(url: Self.selectBestHighResCover(from: collected), timedOut: false)
+                        }
+                    } else if name == "itunes" && collected.contains(where: { $0.score >= 92.0 }) {
+                        // iTunes returned nil while a high-confidence China HD cover is already waiting -> exit immediately!
+                        group.cancelAll()
+                        return HighResCoverFetchOutcome(url: Self.selectBestHighResCover(from: collected), timedOut: false)
+                    }
+                    if remainingSources == 0 {
+                        group.cancelAll()
+                        return HighResCoverFetchOutcome(url: Self.selectBestHighResCover(from: collected), timedOut: false)
+                    }
+                }
+            }
+            group.cancelAll()
+            return HighResCoverFetchOutcome(url: Self.selectBestHighResCover(from: collected), timedOut: timedOut)
+        }
+    }
+
+    private func cachedHighResCover(for key: String) -> (url: String?, expiresAtMs: Int64)? {
+        lock.withLock {
+            guard let entry = highResCoverCache[key] else { return nil }
+            if monotonicMillis() < entry.expiresAtMs {
+                return entry
+            }
+            highResCoverCache.removeValue(forKey: key)
+            highResCoverOrder.removeAll { $0 == key }
+            return nil
+        }
+    }
+
+    private func storeHighResCoverCache(url: String?, for key: String, ttlMs: Int64) {
+        lock.withLock {
+            highResCoverCache[key] = (url, monotonicMillis() + ttlMs)
+            highResCoverOrder.removeAll { $0 == key }
+            highResCoverOrder.append(key)
+            while highResCoverOrder.count > 256 {
+                let oldest = highResCoverOrder.removeFirst()
+                highResCoverCache.removeValue(forKey: oldest)
+            }
         }
     }
 }
