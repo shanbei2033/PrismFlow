@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import PrismFlow
@@ -180,7 +181,7 @@ final class Round14RadioAndLyricTests: XCTestCase {
         XCTAssertEqual(schedule.position(at: nextDayBeijing).status, .scheduleExpired)
     }
 
-    // MARK: - 2. Settings Backward Compatibility & Auto-Skip Cap
+    // MARK: - 2. Settings Backward Compatibility & No-Auto-Skip Live Radio Policy
 
     func testAppSettingsRadioChannelIdDefaultAndBackwardCompatibility() throws {
         let fresh = AppSettings()
@@ -202,7 +203,11 @@ final class Round14RadioAndLyricTests: XCTestCase {
         XCTAssertNil(radio.daypartLabel)
     }
 
-    func testAutoSkipPolicyAdvancesCleanlyAndStopsAtMaxConsecutiveSkips() {
+    @MainActor
+    func testRadioSkipPolicyDisablesFailureAutoSkipAndSurfacesLocalizedError() {
+        let originalLang = PrismL10n.language
+        defer { PrismL10n.setLanguage(originalLang, persist: false) }
+
         let base = Date()
         let programs: [HitsProgram] = (0..<10).map { i in
             HitsProgram(
@@ -221,34 +226,331 @@ final class Round14RadioAndLyricTests: XCTestCase {
             )
         }
 
-        var failed: Set<String> = ["slot-0"]
-        let firstSkip = PrismRadioSkipPolicy.nextPlayableProgram(
+        // Failure auto-skip is strictly disabled (0 skips) so Radio stays cleanly on the failed live slot.
+        XCTAssertFalse(PrismRadioSkipPolicy.autoSkipOnFailureEnabled)
+        XCTAssertEqual(PrismRadioSkipPolicy.maxConsecutiveSkips, 0)
+        XCTAssertEqual(PrismAppState.maxConsecutiveRadioSkips, 0)
+
+        let skipped = PrismRadioSkipPolicy.nextPlayableProgram(
             after: programs[0],
             in: programs,
-            failedIds: failed,
+            failedIds: ["slot-0"],
             consecutiveSkips: 0
         )
-        XCTAssertEqual(firstSkip?.id, "slot-1")
+        XCTAssertNil(skipped)
 
-        // Skip wraps cleanly from last slot back to first non-failed slot.
-        failed.insert("slot-9")
-        let wrappedSkip = PrismRadioSkipPolicy.nextPlayableProgram(
-            after: programs[9],
+        let forcedSkipped = PrismRadioSkipPolicy.nextPlayableProgram(
+            after: programs[0],
             in: programs,
-            failedIds: failed,
-            consecutiveSkips: 5
+            failedIds: ["slot-0"],
+            consecutiveSkips: 0,
+            maxSkips: 6
         )
-        XCTAssertEqual(wrappedSkip?.id, "slot-1")
+        XCTAssertNil(forcedSkipped)
 
-        // Halts strictly at maxConsecutiveSkips == 6 to prevent offline infinite loops.
-        XCTAssertEqual(PrismRadioSkipPolicy.maxConsecutiveSkips, 6)
-        let capped = PrismRadioSkipPolicy.nextPlayableProgram(
-            after: programs[1],
-            in: programs,
-            failedIds: failed,
-            consecutiveSkips: 6
+        PrismL10n.setLanguage(.zhHans, persist: false)
+        XCTAssertEqual(
+            PrismRadioSkipPolicy.trackUnavailableErrorMessage,
+            "当前曲目暂无可用音源，可点击重试或等待下一首节目"
         )
-        XCTAssertNil(capped)
+        PrismL10n.setLanguage(.en, persist: false)
+        XCTAssertEqual(
+            PrismRadioSkipPolicy.trackUnavailableErrorMessage,
+            "Track unavailable — tap Retry or wait for the next program"
+        )
+    }
+
+    private final class MutableClockBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: Date
+
+        init(_ initial: Date) {
+            self.current = initial
+        }
+
+        func now() -> Date {
+            lock.withLock { current }
+        }
+
+        func set(_ next: Date) {
+            lock.withLock { current = next }
+        }
+    }
+
+    private struct StaticRadioScheduleService: HitsRadioServiceProtocol {
+        let schedule: HitsSchedule
+
+        func fetchSchedule(forceRefresh: Bool) async -> HitsSchedule? {
+            schedule
+        }
+    }
+
+    private final class ControlledRadioResolver: OnlinePlaybackResolverProtocol, @unchecked Sendable {
+        private let lock = NSLock()
+        private var resolutionsByTitle: [String: OnlinePlaybackResolution] = [:]
+
+        func setResolution(_ resolution: OnlinePlaybackResolution?, forTitle title: String) {
+            lock.withLock {
+                resolutionsByTitle[title] = resolution
+            }
+        }
+
+        func resolve(track: CatalogTrack, quality: OnlineQualityPreference) async -> OnlinePlaybackResolution? {
+            lock.withLock {
+                resolutionsByTitle[track.title]
+            }
+        }
+
+        func checkSourceGroup(_ group: SourceGroup, sampleTrack: CatalogTrack?) async -> SourceCheckResult {
+            SourceCheckResult(title: group.name, provider: "test", outcome: "ok")
+        }
+
+        func importSource(data: Data, subscriptionUrl: String?) async throws -> SourceGroup {
+            SourceGroup(name: "test", sources: [])
+        }
+
+        func subscribeSource(url: URL) async throws -> SourceGroup {
+            SourceGroup(name: "test", sources: [])
+        }
+    }
+
+    private final class RecordingRadioAudioCache: AudioCacheManagerProtocol, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _limitBytes: Int64 = 100 * 1024 * 1024
+        private var evictedKeys: [String] = []
+
+        var limitBytes: Int64 {
+            get { lock.withLock { _limitBytes } }
+            set { lock.withLock { _limitBytes = newValue } }
+        }
+
+        func snapshotEvictedKeys() -> [String] {
+            lock.withLock { evictedKeys }
+        }
+
+        func cachedURL(for remoteURL: URL) -> URL? { nil }
+        func store(data: Data, for remoteURL: URL, fileExtension: String?) throws -> URL {
+            FileManager.default.temporaryDirectory
+        }
+        func evict(key: String) {
+            lock.withLock { evictedKeys.append(key) }
+        }
+        func currentUsageBytes() -> Int64 { 0 }
+        func formattedUsageText() -> String { "0 B" }
+        func pruneToBudget() {}
+        func clearAll() {}
+    }
+
+    @MainActor
+    private final class RecordingRadioPlaybackEngine: PlaybackEngineProtocol {
+        private let stateSubject = CurrentValueSubject<PlaybackState, Never>(PlaybackState())
+        var state: PlaybackState { stateSubject.value }
+        var statePublisher: AnyPublisher<PlaybackState, Never> { stateSubject.eraseToAnyPublisher() }
+        var availableOutputs: [AudioOutputRoute] { [] }
+        var playedTrackIds: [String] = []
+        var pauseCallCount: Int = 0
+
+        func play(track: PlaybackTrack) {
+            playStream(track: track, offsetMs: 0, headers: track.headers)
+        }
+
+        func playQueue(_ tracks: [PlaybackTrack], startIndex: Int, autoPlay: Bool) {
+            var next = state
+            next.queue = tracks
+            next.currentIndex = tracks.isEmpty ? -1 : min(max(0, startIndex), tracks.count - 1)
+            next.isPlaying = autoPlay && !tracks.isEmpty
+            stateSubject.send(next)
+        }
+
+        func playStream(track: PlaybackTrack, offsetMs: Int64) {
+            playStream(track: track, offsetMs: offsetMs, headers: track.headers)
+        }
+
+        func playStream(track: PlaybackTrack, offsetMs: Int64, headers: [String: String]) {
+            playedTrackIds.append(track.id)
+            var next = state
+            next.queue = [track]
+            next.currentIndex = 0
+            next.positionMs = offsetMs
+            next.durationMs = track.durationMs
+            next.isPlaying = true
+            next.isBuffering = false
+            next.error = nil
+            stateSubject.send(next)
+        }
+
+        func togglePlayPause() {}
+        func play() {}
+        func pause() {
+            pauseCallCount += 1
+            var next = state
+            next.isPlaying = false
+            stateSubject.send(next)
+        }
+        func stop() {
+            pauseCallCount += 1
+            stateSubject.send(PlaybackState())
+        }
+        func seek(to positionMs: Int64) {}
+        func next() {}
+        func previous() {}
+        func playQueueIndex(_ index: Int) {}
+        func playNext(_ track: PlaybackTrack) {}
+        func addToQueue(_ track: PlaybackTrack) {}
+        func removeFromQueue(at index: Int) {}
+        func moveQueueItem(from source: Int, to destination: Int) {}
+        func setPlaybackMode(_ mode: PlaybackMode) {}
+        func cyclePlaybackMode() {}
+        func toggleShuffle() {}
+        func cycleRepeatMode() {}
+        func updateTrackMetadata(_ track: PlaybackTrack) {}
+        func saveSnapshot() {}
+        func restoreSnapshot() -> Bool { false }
+    }
+
+    @MainActor
+    func testStationControllerFailureStaysOnSlotAllowsRetryAndRollsOverAtWindowEnd() async throws {
+        let originalLang = PrismL10n.language
+        defer { PrismL10n.setLanguage(originalLang, persist: false) }
+        PrismL10n.setLanguage(.zhHans, persist: false)
+
+        let iso = ISO8601DateFormatter()
+        let t0 = try XCTUnwrap(iso.date(from: "2026-12-21T04:00:00Z")) // 12:00 Beijing
+        let t1 = t0.addingTimeInterval(200)
+        let t2 = t1.addingTimeInterval(200)
+
+        let slot1 = HitsProgram(
+            id: "slot-1",
+            title: "Slot 1 Track",
+            artist: "Artist One",
+            album: "Album One",
+            provider: "PRISM-FM",
+            audioUrl: "online://radio/curated-fm/slot-1",
+            coverUrl: nil,
+            window: HitsWindow(start: t0, end: t1),
+            durationMs: 200_000
+        )
+        let slot2 = HitsProgram(
+            id: "slot-2",
+            title: "Slot 2 Track",
+            artist: "Artist Two",
+            album: "Album Two",
+            provider: "PRISM-FM",
+            audioUrl: "online://radio/curated-fm/slot-2",
+            coverUrl: nil,
+            window: HitsWindow(start: t1, end: t2),
+            durationMs: 200_000
+        )
+        let schedule = HitsSchedule(
+            dateString: "2026-12-21",
+            programs: [slot1, slot2],
+            offAir: [],
+            timeZoneOffsetSeconds: PrismRadioCatalogEngine.beijingTimeZoneOffsetSeconds
+        )
+
+        let clock = MutableClockBox(t0.addingTimeInterval(15))
+        let resolver = ControlledRadioResolver()
+        let engine = RecordingRadioPlaybackEngine()
+        let audioCache = RecordingRadioAudioCache()
+        let controller = StationController(
+            repository: StaticRadioScheduleService(schedule: schedule),
+            resolver: resolver,
+            playbackEngine: engine,
+            audioCache: audioCache,
+            connectivity: ConnectivityMonitor(),
+            nowProvider: { clock.now() }
+        )
+        defer { controller.stop() }
+
+        func waitUntil(timeoutMs: Int = 1_500, _ predicate: () -> Bool) async {
+            let steps = max(1, timeoutMs / 10)
+            for _ in 0..<steps {
+                if predicate() { return }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+
+        // 1. Start while a prior track was playing and Slot 1 cannot resolve:
+        // must stay strictly on Slot 1 (0 auto-skips to Slot 2), surface the exact localized error message,
+        // and stop/pause playback cleanly.
+        engine.playQueue(
+            [PlaybackTrack(id: "local-prior", title: "Prior Song", artist: "Local", uri: "file:///prior.mp3", isLocal: true)],
+            startIndex: 0,
+            autoPlay: true
+        )
+        controller.start()
+        await waitUntil { controller.state.phase == .playbackFailed }
+
+        XCTAssertTrue(controller.isActive)
+        XCTAssertEqual(controller.state.phase, .playbackFailed)
+        XCTAssertEqual(controller.state.title, "Slot 1 Track")
+        XCTAssertEqual(
+            controller.state.errorMessage,
+            "当前曲目暂无可用音源，可点击重试或等待下一首节目"
+        )
+        XCTAssertFalse(controller.state.buffering)
+        XCTAssertFalse(engine.state.isPlaying, "Failed Radio slot must stop/pause playback cleanly")
+        XCTAssertGreaterThan(engine.pauseCallCount, 0)
+        XCTAssertTrue(engine.playedTrackIds.isEmpty, "Failed Radio slot must NEVER auto-skip to Slot 2")
+
+        // 2. Further live ticks inside Slot 1's window keep staying on Slot 1 without skipping.
+        clock.set(t0.addingTimeInterval(90))
+        controller.tick()
+        XCTAssertEqual(controller.state.phase, .playbackFailed)
+        XCTAssertEqual(controller.state.title, "Slot 1 Track")
+        XCTAssertTrue(engine.playedTrackIds.isEmpty)
+
+        // 3. Manual retry() within Slot 1 evicts any stale cache for Slot 1, re-attempts Slot 1, and resumes live playback.
+        let expectedSlot1CacheKey = AudioCacheManager.trackCacheKey(trackId: "hits:slot-1", qualityTag: engine.cacheQualityTag)
+        resolver.setResolution(
+            OnlinePlaybackResolution(
+                playbackUrl: "https://cdn.example.com/slot-1.mp3",
+                provider: "netease",
+                durationMs: 200_000
+            ),
+            forTitle: "Slot 1 Track"
+        )
+        clock.set(t0.addingTimeInterval(120))
+        controller.retry()
+        await waitUntil { engine.playedTrackIds.count == 1 }
+
+        XCTAssertTrue(audioCache.snapshotEvictedKeys().contains(expectedSlot1CacheKey))
+        XCTAssertEqual(controller.state.phase, .live)
+        XCTAssertEqual(controller.state.title, "Slot 1 Track")
+        XCTAssertNil(controller.state.errorMessage)
+        XCTAssertEqual(engine.playedTrackIds, ["hits:slot-1"])
+
+        // 4. Mid-track playback failure evicts stale cache, stays cleanly on Slot 1 (no auto-skip) and pauses playback.
+        let pausesBefore = engine.pauseCallCount
+        let evictionsBefore = audioCache.snapshotEvictedKeys().count
+        controller.handlePlaybackFailure(forTrackId: "hits:slot-1")
+        XCTAssertEqual(controller.state.phase, .playbackFailed)
+        XCTAssertEqual(controller.state.title, "Slot 1 Track")
+        XCTAssertEqual(
+            controller.state.errorMessage,
+            "当前曲目暂无可用音源，可点击重试或等待下一首节目"
+        )
+        XCTAssertGreaterThan(audioCache.snapshotEvictedKeys().count, evictionsBefore)
+        XCTAssertGreaterThan(engine.pauseCallCount, pausesBefore)
+        XCTAssertEqual(engine.playedTrackIds, ["hits:slot-1"])
+
+        // 5. Natural live-schedule rollover: once now >= slot1.window.end, automatically advances and plays Slot 2!
+        resolver.setResolution(
+            OnlinePlaybackResolution(
+                playbackUrl: "https://cdn.example.com/slot-2.mp3",
+                provider: "netease",
+                durationMs: 200_000
+            ),
+            forTitle: "Slot 2 Track"
+        )
+        clock.set(t1.addingTimeInterval(5))
+        controller.tick()
+        await waitUntil { engine.playedTrackIds.count == 2 }
+
+        XCTAssertEqual(controller.state.phase, .live)
+        XCTAssertEqual(controller.state.title, "Slot 2 Track")
+        XCTAssertNil(controller.state.errorMessage)
+        XCTAssertEqual(engine.playedTrackIds, ["hits:slot-1", "hits:slot-2"])
     }
 
     // MARK: - 3. Artist-Only Lyric Query Plan, Relaxed Parsing & Duration-Boosted Ranking

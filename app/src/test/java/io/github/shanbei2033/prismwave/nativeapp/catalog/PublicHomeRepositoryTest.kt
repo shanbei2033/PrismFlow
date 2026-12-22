@@ -1,5 +1,9 @@
 package io.github.shanbei2033.prismwave.nativeapp.catalog
 
+import java.io.IOException
+import java.util.Collections
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -38,5 +42,77 @@ class PublicHomeRepositoryTest {
         assertEquals(PublicHomeIssue.FORMAT, issue("<html>fake</html>"))
         assertEquals(PublicHomeIssue.TIMEOUT,classifyPublicHomeIssue(java.net.SocketTimeoutException()))
         assertEquals(PublicHomeIssue.TLS,classifyPublicHomeIssue(javax.net.ssl.SSLException("fixture")))
+    }
+
+    @Test fun chinaFastCdnLadderOrderAndFastFailoverRacingWork() = runBlocking {
+        assertEquals(
+            listOf(
+                "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/home/latest_home.json",
+                "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/home/latest_home.json",
+                "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/home/latest_home.json",
+                "https://api.github.com/repos/shanbei2033/prismwave-hits/contents/home/latest_home.json?ref=main",
+            ),
+            PublicHomeRepository.MIRROR_FEEDS,
+        )
+        assertEquals(650L, PublicHomeRepository.MIRROR_STAGGER_MS)
+        assertEquals(12_000L, PublicHomeRepository.OVERALL_TIMEOUT_MS)
+
+        val validPayload = """{"schemaVersion":8,"editionDate":"2026-12-22","topPlaylist":{"id":"today","tracks":[{"title":"晴天","artist":"周杰伦"}]}}"""
+            .encodeToByteArray()
+
+        // 1. Immediate failover: cdn.jsdelivr & fastly fail immediately -> raw.githubusercontent wins without waiting for stagger!
+        val attempted = Collections.synchronizedList(mutableListOf<String>())
+        val startMs = System.nanoTime() / 1_000_000L
+        val (_, parsed) = raceOfficialHomeFeeds(
+            language = "zh-Hans",
+            staggerMs = 650L,
+            overallTimeoutMs = 5_000L,
+        ) { url ->
+            attempted += url
+            when (url) {
+                PublicHomeRepository.CDN_FEED, PublicHomeRepository.FASTLY_CDN_FEED -> throw IOException("edge error")
+                PublicHomeRepository.FEED -> validPayload
+                else -> error("API mirror should not be touched after raw succeeds")
+            }
+        }
+        val elapsedFailover = (System.nanoTime() / 1_000_000L) - startMs
+        assertEquals("2026-12-22", parsed.editionDate)
+        assertEquals(
+            listOf(PublicHomeRepository.CDN_FEED, PublicHomeRepository.FASTLY_CDN_FEED, PublicHomeRepository.FEED),
+            attempted,
+        )
+        assertTrue("Immediate failover should skip 650ms stagger, took ${elapsedFailover}ms", elapsedFailover < 500L)
+
+        // 2. Slow primary stagger: cdn.jsdelivr hangs -> fastly.jsdelivr triggers after stagger and wins!
+        val slowAttempted = Collections.synchronizedList(mutableListOf<String>())
+        val (_, fastlyParsed) = raceOfficialHomeFeeds(
+            language = "zh-Hans",
+            staggerMs = 60L,
+            overallTimeoutMs = 2_000L,
+        ) { url ->
+            slowAttempted += url
+            when (url) {
+                PublicHomeRepository.CDN_FEED -> {
+                    delay(1_500L)
+                    validPayload
+                }
+                PublicHomeRepository.FASTLY_CDN_FEED -> validPayload
+                else -> throw IOException("unexpected mirror $url")
+            }
+        }
+        assertEquals("2026-12-22", fastlyParsed.editionDate)
+        assertEquals(listOf(PublicHomeRepository.CDN_FEED, PublicHomeRepository.FASTLY_CDN_FEED), slowAttempted)
+
+        // 3. Strict 2 MB payload limit is enforced before JSON parsing.
+        val oversizedError = runCatching {
+            raceOfficialHomeFeeds(
+                language = "zh-Hans",
+                urls = listOf(PublicHomeRepository.CDN_FEED),
+                staggerMs = 10L,
+                overallTimeoutMs = 1_000L,
+            ) { ByteArray(PublicHomeRepository.MAX_BYTES + 1) }
+        }.exceptionOrNull()
+        assertTrue(oversizedError is HomeFeedFailure)
+        assertEquals(PublicHomeIssue.SIZE, (oversizedError as HomeFeedFailure).reason)
     }
 }

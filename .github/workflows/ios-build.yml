@@ -3,8 +3,13 @@ name: iOS Build & IPA
 on:
   push:
     branches:
-      - feat/ios-and-android-fixes
+      - ios
       - main
+      - feat/ios-and-android-fixes
+    paths:
+      - 'ios/**'
+      - 'shared/radio/**'
+      - '.github/workflows/ios-build.yml'
   workflow_dispatch:
 
 permissions:
@@ -112,6 +117,10 @@ jobs:
           retention-days: 30
 
       - name: Publish ios-latest GitHub prerelease
+        if: >-
+          github.ref == 'refs/heads/ios' ||
+          github.ref == 'refs/heads/main' ||
+          github.ref == 'refs/heads/feat/ios-and-android-fixes'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

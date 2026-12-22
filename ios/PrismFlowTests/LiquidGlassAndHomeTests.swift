@@ -242,6 +242,49 @@ final class LiquidGlassAndHomeTests: XCTestCase {
         XCTAssertTrue(PrismLiquidGlassStyle.usesInteractiveGlass(interactive: true, reduceMotion: false))
         XCTAssertFalse(PrismLiquidGlassStyle.usesInteractiveGlass(interactive: true, reduceMotion: true))
         XCTAssertFalse(PrismLiquidGlassStyle.usesInteractiveGlass(interactive: false, reduceMotion: false))
+
+        // Plan A Glass-OFF `.mediaOverlay` surface style: airy white translucent disc (NO black fill!)
+        // while Reduce Transparency stays cleanly accessible with an opaque high-contrast surface.
+        XCTAssertEqual(
+            PrismLiquidGlassStyle.mediaOverlaySurfaceStyle(glassEnabled: false, reduceTransparency: false),
+            .planATranslucentDisc
+        )
+        XCTAssertEqual(
+            PrismLiquidGlassStyle.mediaOverlaySurfaceStyle(glassEnabled: false, reduceTransparency: true),
+            .reducedTransparencyOpaque
+        )
+        XCTAssertEqual(
+            PrismLiquidGlassStyle.mediaOverlaySurfaceStyle(glassEnabled: true, reduceTransparency: true),
+            .reducedTransparencyOpaque
+        )
+        XCTAssertEqual(
+            PrismLiquidGlassStyle.mediaOverlaySurfaceStyle(
+                glassEnabled: true,
+                reduceTransparency: false,
+                nativeLiquidGlassAvailable: true
+            ),
+            .nativeLiquidGlass
+        )
+        XCTAssertEqual(
+            PrismLiquidGlassStyle.mediaOverlaySurfaceStyle(
+                glassEnabled: true,
+                reduceTransparency: false,
+                nativeLiquidGlassAvailable: false
+            ),
+            .opticalFallback
+        )
+
+        let plainStandard = PrismLiquidGlassStyle.mediaOverlayPlainDiscSpec(highContrast: false)
+        XCTAssertEqual(plainStandard.fillWhiteOpacity, 0.14, accuracy: 0.0001)
+        XCTAssertEqual(plainStandard.rim.topOpacity, 0.44, accuracy: 0.0001)
+        XCTAssertEqual(plainStandard.rim.bottomOpacity, 0.16, accuracy: 0.0001)
+        XCTAssertEqual(plainStandard.rim.lineWidth, 0.75, accuracy: 0.001)
+
+        let plainHC = PrismLiquidGlassStyle.mediaOverlayPlainDiscSpec(highContrast: true)
+        XCTAssertEqual(plainHC.fillWhiteOpacity, 0.24, accuracy: 0.0001)
+        XCTAssertEqual(plainHC.rim.topOpacity, 0.85, accuracy: 0.0001)
+        XCTAssertEqual(plainHC.rim.bottomOpacity, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(plainHC.rim.lineWidth, 1.15, accuracy: 0.001)
     }
 
     // MARK: - Home Header, Trends Hero Card & For You Option B Style Tokens
@@ -316,8 +359,19 @@ final class LiquidGlassAndHomeTests: XCTestCase {
         XCTAssertEqual(right.opacity, 0.95, accuracy: 0.001)
 
         // Zero clipping at top & zero overlap with bottom-right 46pt Play orb (bottom padding 12 -> top at y = 146)
+        let playSpec = PrismHomeStyle.trendsPlayButton
+        XCTAssertEqual(playSpec.size, 46, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(playSpec.size, PrismMetrics.minTapTarget)
+        XCTAssertEqual(playSpec.iconOffsetX, 1, accuracy: 0.01)
+        XCTAssertEqual(playSpec.fillWhiteOpacity, 0.92, accuracy: 0.001)
+        XCTAssertEqual(playSpec.borderWhiteOpacity, 0.96, accuracy: 0.001)
+        XCTAssertEqual(playSpec.shadowBlackOpacity, 0.20, accuracy: 0.001)
+        XCTAssertEqual(playSpec.shadowRadius, 8, accuracy: 0.01)
+        XCTAssertEqual(playSpec.shadowY, 3, accuracy: 0.01)
+        XCTAssertEqual(playSpec.iconHex, 0x181922)
+
         let showcaseBottomY = PrismHomeStyle.trendsShowcaseTopPadding + center.size
-        let playOrbTopY = PrismHomeStyle.trendsHeroHeight - 12 - 46
+        let playOrbTopY = PrismHomeStyle.trendsHeroHeight - 12 - playSpec.size
         XCTAssertGreaterThan(PrismHomeStyle.trendsShowcaseTopPadding, 0)
         XCTAssertLessThan(showcaseBottomY + 18, playOrbTopY)
 

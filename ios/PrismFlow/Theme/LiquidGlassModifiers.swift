@@ -48,6 +48,15 @@ public enum PrismGlassRendererStatus: Sendable, Equatable {
 
 /// Deterministic, Sendable styling metrics shared across native iOS 26 Liquid Glass and iOS 17/18 fallbacks.
 public enum PrismLiquidGlassStyle: Sendable {
+    public enum MediaOverlaySurfaceStyle: Sendable, Equatable {
+        case nativeLiquidGlass
+        case opticalFallback
+        /// Plan A Glass-OFF surface: airy translucent white-tinted optical disc with directional white Fresnel rim (NO black fill!).
+        case planATranslucentDisc
+        /// Accessibility Reduce Transparency surface: opaque dark high-contrast surface for WCAG compliance.
+        case reducedTransparencyOpaque
+    }
+
     public struct RimSpec: Sendable, Equatable {
         public let topOpacity: Double
         public let bottomOpacity: Double
@@ -58,6 +67,45 @@ public enum PrismLiquidGlassStyle: Sendable {
             self.bottomOpacity = bottomOpacity
             self.lineWidth = lineWidth
         }
+    }
+
+    public struct MediaOverlayPlainDiscSpec: Sendable, Equatable {
+        public let fillWhiteOpacity: Double
+        public let rim: RimSpec
+
+        public init(fillWhiteOpacity: Double, rim: RimSpec) {
+            self.fillWhiteOpacity = fillWhiteOpacity
+            self.rim = rim
+        }
+    }
+
+    /// Resolves the deterministic `.mediaOverlay` rendering mode across Liquid Glass ON/OFF and Reduce Transparency.
+    public static func mediaOverlaySurfaceStyle(
+        glassEnabled: Bool,
+        reduceTransparency: Bool,
+        nativeLiquidGlassAvailable: Bool = PrismGlassRendererStatus.isNativeLiquidGlassAvailable
+    ) -> MediaOverlaySurfaceStyle {
+        if reduceTransparency {
+            return .reducedTransparencyOpaque
+        }
+        guard glassEnabled else {
+            return .planATranslucentDisc
+        }
+        return nativeLiquidGlassAvailable ? .nativeLiquidGlass : .opticalFallback
+    }
+
+    /// Plan A Glass-OFF optical disc tokens for `.mediaOverlay` buttons when `!isGlassActive && !reduceTransparency`:
+    /// airy white-tinted translucent disc (`0.14` / `0.24` HC) + crisp directional white Fresnel rim (`0.44 -> 0.16` / `0.85 -> 0.35` HC),
+    /// strictly zero black fill!
+    public static func mediaOverlayPlainDiscSpec(highContrast: Bool) -> MediaOverlayPlainDiscSpec {
+        MediaOverlayPlainDiscSpec(
+            fillWhiteOpacity: highContrast ? 0.24 : 0.14,
+            rim: RimSpec(
+                topOpacity: highContrast ? 0.85 : 0.44,
+                bottomOpacity: highContrast ? 0.35 : 0.16,
+                lineWidth: highContrast ? 1.15 : 0.75
+            )
+        )
     }
 
     /// Bright directional Fresnel specular rim for `.mediaOverlay` controls so circular buttons stay
@@ -118,12 +166,32 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
             // Native iOS 26 `.glassEffect(.clear.interactive(), in: shape)` for FullPlay media overlay buttons
             // (applied strictly inside `.background` on `Color.clear` BEHIND the crisp white SF Symbol so
             // icons stay razor-sharp!), honoring Reduce Transparency, Reduce Motion, Increase Contrast, and iOS 17/18!
-            if !isGlassActive || reduceTransparency {
-                let fillColor = Color.black.opacity(reduceTransparency ? 0.68 : 0.56)
-                let rimColor = Color.white.opacity(highContrast ? 0.55 : 0.28)
+            if reduceTransparency {
+                let fillColor = reducedTransparencyBackground(dark: true)
+                let rimColor = Color.white.opacity(highContrast ? 0.65 : 0.34)
                 content
                     .background(fillColor, in: shape)
-                    .overlay(shape.strokeBorder(rimColor, lineWidth: highContrast ? 1.1 : 0.75))
+                    .overlay(shape.strokeBorder(rimColor, lineWidth: highContrast ? 1.25 : 0.85))
+            } else if !isGlassActive {
+                // Plan A Glass-OFF surface: airy translucent white-tinted optical disc with crisp directional
+                // white Fresnel rim — strictly NO ugly solid black circle!
+                let spec = PrismLiquidGlassStyle.mediaOverlayPlainDiscSpec(highContrast: highContrast)
+                let fillColor = tint ?? Color.white.opacity(spec.fillWhiteOpacity)
+                content
+                    .background(fillColor, in: shape)
+                    .overlay(
+                        shape.strokeBorder(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(spec.rim.topOpacity),
+                                    Color.white.opacity(spec.rim.bottomOpacity),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            ),
+                            lineWidth: spec.rim.lineWidth
+                        )
+                    )
             } else {
                 #if compiler(>=6.2)
                 if #available(iOS 26.0, *) {
@@ -320,7 +388,7 @@ public struct PrismLiquidGlassModifier<S: InsettableShape>: ViewModifier {
     private func plainBackground(dark: Bool) -> Color {
         if let tint { return tint }
         if kind == .mediaOverlay {
-            return Color.black.opacity(0.62)
+            return Color.white.opacity(PrismLiquidGlassStyle.mediaOverlayPlainDiscSpec(highContrast: false).fillWhiteOpacity)
         }
         return dark ? PrismPaletteColors.dark.plainBarSurface : PrismPaletteColors.light.plainBarSurface
     }

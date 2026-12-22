@@ -74,16 +74,13 @@ internal fun HitsSchedule.upcomingPrograms(
     now: Instant,
     current: HitsProgram? = null,
     limit: Int = 24,
-    excludedSlotKeys: Set<String> = emptySet(),
 ): List<HitsProgram> = programs
     .asSequence()
     .filter { program ->
         val isCurrentSlot = current != null &&
             program.id == current.id &&
             program.window.start == current.window.start
-        val slotKey = "${program.id}:${program.window.start}"
         !isCurrentSlot &&
-            slotKey !in excludedSlotKeys &&
             (program.window.start.isAfter(now) || program.window.end.isAfter(now))
     }
     .sortedBy { it.window.start }
@@ -222,7 +219,6 @@ internal class StationController(
     private val resolveProgramCover: suspend (HitsProgram) -> String? = { program ->
         resolveRadioProgramCover(appContext, program)
     },
-    private val maxConsecutiveAutoSkips: Int = 6,
     private val radioCatalogSync: (suspend (Boolean) -> Boolean)? = appContext?.let { ctx ->
         val repo = HitsScheduleRepository.forContext(ctx)
         val sync: suspend (Boolean) -> Boolean = { force -> repo.refreshCloudCatalogIfNeeded(force = force) }
@@ -245,11 +241,12 @@ internal class StationController(
     private var activeProgram: HitsProgram? = null
     private var activeResolvedUrl: String? = null
     private var fallbackAttemptedSlot: String? = null
+    private var failedSlot: String? = null
+    private var forceFreshNextResolve = false
     private var lastPrewarmedSlot: String? = null
+    /** Used exclusively to finish an actively playing track after a mid-song cloud catalog hot-swap. */
     private var overrideProgram: HitsProgram? = null
     private var overrideStartedAt: Instant? = null
-    private var consecutiveAutoSkips = 0
-    private val failedSlotKeys = LinkedHashSet<String>()
     private val resolvedCovers = object : LinkedHashMap<String, String>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 128
     }
@@ -262,6 +259,8 @@ internal class StationController(
     private val session = newSession()
     val active: Boolean get() = session.active
     val currentChannelId: String get() = selectedChannelId
+
+    private fun slotKey(program: HitsProgram): String = "${program.id}:${program.window.start}"
 
     private fun rememberCover(programId: String, coverUrl: String?) {
         val clean = coverUrl?.trim()?.takeIf(String::isNotEmpty) ?: return
@@ -282,10 +281,6 @@ internal class StationController(
         next = position.next?.let(::decorateProgram),
     )
 
-    private fun shouldAutoSkip(item: HitsProgram): Boolean =
-        item.provider.equals(PRISM_FM_PROVIDER, ignoreCase = true) ||
-            item.audioUrl?.startsWith("online://radio/", ignoreCase = true) == true
-
     private fun nextProgramAfter(loaded: HitsSchedule, current: HitsProgram): HitsProgram? {
         if (loaded.programs.isEmpty()) return null
         val idx = loaded.programs.indexOfFirst { it.id == current.id && it.window.start == current.window.start }
@@ -293,43 +288,36 @@ internal class StationController(
         return loaded.programs.getOrNull(idx + 1) ?: loaded.programs.firstOrNull()?.takeIf { loaded.programs.size > 1 }
     }
 
-    private fun findNextAutoSkipCandidate(
-        loaded: HitsSchedule,
-        failed: HitsProgram,
-        excludedSlotKeys: Set<String>,
-    ): HitsProgram? {
-        val list = loaded.programs
-        if (list.size <= 1) return null
-        val startIdx = list.indexOfFirst { it.id == failed.id && it.window.start == failed.window.start }
-            .let { if (it >= 0) it else 0 }
-        for (step in 1 until list.size) {
-            val candidate = list[(startIdx + step) % list.size]
-            val candidateSlot = "${candidate.id}:${candidate.window.start}"
-            if (candidateSlot !in excludedSlotKeys && candidate.audioUrl != null) {
-                return candidate
-            }
-        }
-        return null
-    }
-
     private fun effectiveOverridePosition(loaded: HitsSchedule, now: Instant): HitsPosition? {
         val current = overrideProgram ?: return null
-        val startedAt = overrideStartedAt ?: now
+        if (!now.isBefore(current.window.end)) return null
+        val startedAt = overrideStartedAt ?: current.window.start
         val elapsedMs = (now.toEpochMilli() - startedAt.toEpochMilli()).coerceIn(0L, current.durationMs.coerceAtLeast(0L))
+        val status = if (slotKey(current) == failedSlot) HitsStatus.PLAYBACK_FAILED else HitsStatus.LIVE
         return HitsPosition(
-            status = HitsStatus.LIVE,
+            status = status,
             current = current,
             next = nextProgramAfter(loaded, current),
             elapsedMs = elapsedMs,
         )
     }
 
-    private fun clearAutoSkipState() {
+    private fun clearPinnedAndFailedState() {
         overrideProgram = null
         overrideStartedAt = null
-        consecutiveAutoSkips = 0
-        failedSlotKeys.clear()
+        failedSlot = null
     }
+
+    private fun stopStationAudio() {
+        cancelRadioTasks()
+        guarded {
+            player.pause()
+            if (player.currentMediaItem?.mediaId?.startsWith("hits:") == true) {
+                player.clearMediaItems()
+            }
+        }
+    }
+
     private fun newSession() = HitsSession(
         snapshot = {
             val count = player.mediaItemCount
@@ -342,28 +330,36 @@ internal class StationController(
             checkpoint
         },
         playAtOffset = { item, _ ->
-            val slot = "${item.id}:${item.window.start}"
+            val slot = slotKey(item)
+            val forceFresh = forceFreshNextResolve
+            forceFreshNextResolve = false
             resolveJob?.cancel()
             resolveJob = null
             resolvingSlot = null
             fallbackAttemptedSlot = null
+            failedSlot = null
             activeSlot = slot
             activeProgram = item
             activeResolvedUrl = null
-            // Register metadata unconditionally so MainActivity.lookup("hits:${item.id}") works even on disk-cache hit.
-            OnlineQueueCatalogRegistry.remember(radioCatalogTrack(item))
-            appContext?.let(OnlineQueueCatalogRegistry::ensureBridge)
-            startProgramResolution(item, slot, excludedUrls = emptySet(), allowCacheHit = true, evictCacheFirst = false)
-        },
-        pauseStation = {
-            cancelRadioTasks()
-            guarded {
-                player.pause()
-                if (player.currentMediaItem?.mediaId?.startsWith("hits:") == true) {
+            // Stop any prior radio item immediately so tail audio never bleeds across slot/channel switches while resolving.
+            if (player.currentMediaItem?.mediaId?.let { it.startsWith("hits:") && it != "hits:${item.id}" } == true) {
+                guarded {
+                    player.pause()
                     player.clearMediaItems()
                 }
             }
+            // Register metadata unconditionally so MainActivity.lookup("hits:${item.id}") works even on disk-cache hit.
+            OnlineQueueCatalogRegistry.remember(radioCatalogTrack(item))
+            appContext?.let(OnlineQueueCatalogRegistry::ensureBridge)
+            startProgramResolution(
+                item = item,
+                slot = slot,
+                excludedUrls = emptySet(),
+                allowCacheHit = !forceFresh,
+                evictCacheFirst = forceFresh,
+            )
         },
+        pauseStation = ::stopStationAudio,
         restorePrior = { saved ->
             cancelRadioTasks()
             // A deliberate command replacing the radio is authoritative instead of the old queue.
@@ -384,32 +380,37 @@ internal class StationController(
             prior = null
         }
     )
+
+    internal fun tickNow() {
+        val loaded = schedule ?: return
+        val previous = NativeStation.state.value
+        val now = nowProvider()
+        val position = if (active && overrideProgram != null) {
+            val overridePos = effectiveOverridePosition(loaded, now)
+            val activeOverride = overridePos?.current
+            if (overridePos == null || (activeOverride != null && overridePos.elapsedMs >= activeOverride.durationMs)) {
+                releasePinnedProgramAndTick(loaded, now)
+            } else {
+                overridePos
+            }
+        } else {
+            reconcileSessionPosition(loaded, now, session.tick(loaded, now))
+        }
+        // Do not freeze the programme clock while the schedule is being refreshed.
+        publish(position, previous.loading, previous.error)
+        if (active && position.status == HitsStatus.LIVE) prewarmNextIfNeeded(position.next)
+        if (position.status == HitsStatus.SCHEDULE_EXPIRED &&
+            (radioCatalog != null ||
+                (active && android.os.SystemClock.elapsedRealtime() - lastFetchAt >= 60_000))) {
+            refresh(forceCloudRefresh = false)
+        }
+    }
+
     private val timer: Job? = if (startTicker) {
         scope.launch {
             while (true) {
                 delay(1000)
-                val loaded = schedule ?: continue
-                val previous = NativeStation.state.value
-                val now = nowProvider()
-                val overridePos = if (active) effectiveOverridePosition(loaded, now) else null
-                val position = if (overridePos != null) {
-                    val activeOverride = overridePos.current
-                    if (activeOverride != null && overridePos.elapsedMs >= activeOverride.durationMs) {
-                        advanceAfterOverrideEnded(loaded, now)
-                    } else {
-                        overridePos
-                    }
-                } else {
-                    session.tick(loaded, now)
-                }
-                // Do not freeze the programme clock while the schedule is being refreshed.
-                publish(position, previous.loading, previous.error)
-                if (active) prewarmNextIfNeeded(position.next)
-                if (position.status == HitsStatus.SCHEDULE_EXPIRED &&
-                    (radioCatalog != null ||
-                        (active && android.os.SystemClock.elapsedRealtime() - lastFetchAt >= 60_000))) {
-                    refresh(forceCloudRefresh = false)
-                }
+                tickNow()
             }
         }
     } else null
@@ -448,205 +449,139 @@ internal class StationController(
         excludedUrls: Set<String>,
         allowCacheHit: Boolean = true,
         evictCacheFirst: Boolean = false,
-        startAtBeginning: Boolean = false,
     ) {
         resolveJob?.cancel()
         resolveJob = null
         resolvingSlot = slot
         publish(currentDisplayedPosition())
         val launched = scope.launch {
-            var currentItem = item
-            var currentSlot = slot
-            var currentExcluded = excludedUrls
-            var currentAllowCache = allowCacheHit
-            var currentEvictCache = evictCacheFirst
-            var currentStartAtBeginning = startAtBeginning
-
-            while (active && activeSlot == currentSlot) {
-                resolvingSlot = currentSlot
-                if (currentEvictCache) {
-                    try {
-                        evictProgramCache(currentItem)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Best-effort cache eviction before re-resolving.
-                    }
-                    if (!active || activeSlot != currentSlot) return@launch
-                }
-                if (currentAllowCache) {
-                    val cached = try {
-                        isProgramCached(currentItem)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        false
-                    }
-                    if (!active || activeSlot != currentSlot) return@launch
-                    if (cached) {
-                        resolvingSlot = null
-                        val now = nowProvider()
-                        val liveOffsetMs = if (currentStartAtBeginning) 0L else computeSafeRadioOffsetMs(currentItem, now)
-                        if (liveOffsetMs == null) {
-                            schedule?.let { publish(session.tick(it, now)) }
-                            return@launch
-                        }
-                        val cachedUri = virtualOnlineUri("hits:${currentItem.id}", currentItem.provider, currentItem.providerTrackId)
-                        activeResolvedUrl = cachedUri
-                        startPlayerForProgram(currentItem, cachedUri, cachedCover(currentItem), liveOffsetMs)
-                        val displayed = currentDisplayedPosition()
-                        publish(displayed)
-                        prewarmNextIfNeeded(displayed?.next)
-                        return@launch
-                    }
-                }
-                val resolved = try {
-                    resolveProgram(currentItem, currentExcluded)
+            if (!active || activeSlot != slot) return@launch
+            if (evictCacheFirst) {
+                try {
+                    evictProgramCache(item)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    null
+                    // Best-effort cache eviction before re-resolving.
                 }
-                if (!active || activeSlot != currentSlot) return@launch
-                resolvingSlot = null
-                if (resolved == null) {
-                    val next = advanceAutoSkip(currentItem, currentSlot)
-                    if (next == null) {
-                        markActiveSlotFailed()
+                if (!active || activeSlot != slot) return@launch
+            }
+            if (allowCacheHit) {
+                val cached = try {
+                    isProgramCached(item)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                if (!active || activeSlot != slot) return@launch
+                if (cached) {
+                    resolvingSlot = null
+                    val now = nowProvider()
+                    val liveOffsetMs = computeSafeRadioOffsetMs(item, now)
+                    if (liveOffsetMs == null) {
+                        rolloverAfterExpiredWindow(now)
                         return@launch
                     }
-                    currentItem = next.first
-                    currentSlot = next.second
-                    currentExcluded = emptySet()
-                    currentAllowCache = true
-                    currentEvictCache = false
-                    currentStartAtBeginning = true
-                    continue
-                }
-                val now = nowProvider()
-                val liveOffsetMs = if (currentStartAtBeginning) 0L else computeSafeRadioOffsetMs(currentItem, now)
-                if (liveOffsetMs == null) {
-                    schedule?.let { publish(session.tick(it, now)) }
+                    val cachedUri = virtualOnlineUri("hits:${item.id}", item.provider, item.providerTrackId)
+                    activeResolvedUrl = cachedUri
+                    startPlayerForProgram(item, cachedUri, cachedCover(item), liveOffsetMs)
+                    val displayed = currentDisplayedPosition()
+                    publish(displayed)
+                    prewarmNextIfNeeded(displayed?.next)
                     return@launch
                 }
-                rememberCover(currentItem.id, resolved.coverUrl)
-                OnlineMediaResolverBridge.rememberHeaders(resolved.url, resolved.headers)
-                activeResolvedUrl = resolved.url
-                startPlayerForProgram(currentItem, resolved.url, resolved.coverUrl ?: cachedCover(currentItem), liveOffsetMs)
-                val displayed = currentDisplayedPosition()
-                publish(displayed)
-                prewarmNextIfNeeded(displayed?.next)
+            }
+            val resolved = try {
+                resolveProgram(item, excludedUrls)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (!active || activeSlot != slot) return@launch
+            resolvingSlot = null
+            if (resolved == null) {
+                markActiveSlotFailed(slot)
                 return@launch
             }
+            val now = nowProvider()
+            val liveOffsetMs = computeSafeRadioOffsetMs(item, now)
+            if (liveOffsetMs == null) {
+                rolloverAfterExpiredWindow(now)
+                return@launch
+            }
+            rememberCover(item.id, resolved.coverUrl)
+            OnlineMediaResolverBridge.rememberHeaders(resolved.url, resolved.headers)
+            activeResolvedUrl = resolved.url
+            startPlayerForProgram(item, resolved.url, resolved.coverUrl ?: cachedCover(item), liveOffsetMs)
+            val displayed = currentDisplayedPosition()
+            publish(displayed)
+            prewarmNextIfNeeded(displayed?.next)
         }
         if (launched.isActive) resolveJob = launched
     }
 
-    private fun currentDisplayedPosition(): HitsPosition? {
+    private fun rolloverAfterExpiredWindow(now: Instant) {
+        val loaded = schedule ?: return
+        val nextPos = if (overrideProgram != null) {
+            releasePinnedProgramAndTick(loaded, now)
+        } else {
+            reconcileSessionPosition(loaded, now, session.tick(loaded, now))
+        }
+        publish(nextPos)
+        if (active && nextPos.status == HitsStatus.LIVE) {
+            prewarmNextIfNeeded(nextPos.next)
+        }
+    }
+
+    private fun currentDisplayedPosition(now: Instant = nowProvider()): HitsPosition? {
         val loaded = schedule ?: return NativeStation.state.value.position
-        val now = nowProvider()
         if (active) {
             effectiveOverridePosition(loaded, now)?.let { return it }
-            val latest = NativeStation.state.value.position
-            val latestSlot = latest?.current?.let { "${it.id}:${it.window.start}" }
-            if (latest?.status == HitsStatus.PLAYBACK_FAILED && latestSlot == activeSlot) {
-                return latest
+        }
+        val pos = loaded.position(now)
+        if (active) {
+            val slot = pos.current?.let(::slotKey)
+            if (slot != null && slot == failedSlot) {
+                return pos.copy(status = HitsStatus.PLAYBACK_FAILED)
             }
         }
-        return loaded.position(now)
+        return pos
     }
 
     private fun reconcileSessionPosition(loaded: HitsSchedule, now: Instant, fallback: HitsPosition): HitsPosition {
         if (!active) return fallback
         effectiveOverridePosition(loaded, now)?.let { return it }
-        val latest = NativeStation.state.value.position
-        if (latest?.status == HitsStatus.PLAYBACK_FAILED) return latest
+        val slot = fallback.current?.let(::slotKey)
+        if (slot != null && slot == failedSlot) {
+            return fallback.copy(status = HitsStatus.PLAYBACK_FAILED)
+        }
         return fallback
     }
 
-    private fun advanceAutoSkip(item: HitsProgram, slot: String): Pair<HitsProgram, String>? {
-        val loaded = schedule ?: return null
-        if (!active || !shouldAutoSkip(item) || consecutiveAutoSkips >= maxConsecutiveAutoSkips) return null
-        failedSlotKeys.add(slot)
-        while (failedSlotKeys.size > 32) {
-            failedSlotKeys.remove(failedSlotKeys.first())
-        }
-        val nextCandidate = findNextAutoSkipCandidate(loaded, item, failedSlotKeys) ?: return null
-        consecutiveAutoSkips++
-        val now = nowProvider()
-        overrideProgram = nextCandidate
-        overrideStartedAt = now
-        val nextSlot = "${nextCandidate.id}:${nextCandidate.window.start}"
-        fallbackAttemptedSlot = null
-        activeSlot = nextSlot
-        activeProgram = nextCandidate
-        activeResolvedUrl = null
-        OnlineQueueCatalogRegistry.remember(radioCatalogTrack(nextCandidate))
-        appContext?.let(OnlineQueueCatalogRegistry::ensureBridge)
-        publish(effectiveOverridePosition(loaded, now))
-        return nextCandidate to nextSlot
-    }
-
-    private fun markActiveSlotFailed() {
-        overrideProgram = null
-        overrideStartedAt = null
+    private fun markActiveSlotFailed(slot: String) {
+        failedSlot = slot
         session.playbackFailed()
+        if (activeSlot != null || resolvingSlot != null || player.currentMediaItem?.mediaId?.startsWith("hits:") == true) {
+            stopStationAudio()
+        }
         val now = nowProvider()
-        schedule?.let { publish(session.tick(it, now)) } ?: publish(NativeStation.state.value.position)
+        val displayed = if (overrideProgram != null) {
+            schedule?.let { effectiveOverridePosition(it, now) } ?: currentDisplayedPosition(now)
+        } else {
+            schedule?.let { reconcileSessionPosition(it, now, session.tick(it, now)) }
+                ?: NativeStation.state.value.position
+        }
+        publish(displayed)
     }
 
-    private fun handleUnplayableProgram(item: HitsProgram, slot: String) {
-        val next = advanceAutoSkip(item, slot)
-        if (next != null) {
-            startProgramResolution(
-                item = next.first,
-                slot = next.second,
-                excludedUrls = emptySet(),
-                allowCacheHit = true,
-                evictCacheFirst = false,
-                startAtBeginning = true,
-            )
-            return
-        }
-        markActiveSlotFailed()
-    }
-
-    private fun advanceAfterOverrideEnded(loaded: HitsSchedule, now: Instant): HitsPosition {
-        val livePos = loaded.position(now)
-        val liveCurrent = livePos.current
-        val liveSlot = liveCurrent?.let { "${it.id}:${it.window.start}" }
-        if (liveCurrent != null && liveSlot != null && liveSlot !in failedSlotKeys) {
-            overrideProgram = null
-            overrideStartedAt = null
-            session.resetActiveSlot()
-            return session.tick(loaded, now)
-        }
-        val finished = overrideProgram
-        val nextCandidate = finished?.let { findNextAutoSkipCandidate(loaded, it, failedSlotKeys) }
-        if (nextCandidate != null) {
-            overrideProgram = nextCandidate
-            overrideStartedAt = now
-            val nextSlot = "${nextCandidate.id}:${nextCandidate.window.start}"
-            fallbackAttemptedSlot = null
-            activeSlot = nextSlot
-            activeProgram = nextCandidate
-            activeResolvedUrl = null
-            OnlineQueueCatalogRegistry.remember(radioCatalogTrack(nextCandidate))
-            appContext?.let(OnlineQueueCatalogRegistry::ensureBridge)
-            startProgramResolution(
-                item = nextCandidate,
-                slot = nextSlot,
-                excludedUrls = emptySet(),
-                allowCacheHit = true,
-                evictCacheFirst = false,
-                startAtBeginning = true,
-            )
-            return effectiveOverridePosition(loaded, now) ?: livePos
-        }
+    private fun releasePinnedProgramAndTick(loaded: HitsSchedule, now: Instant): HitsPosition {
         overrideProgram = null
         overrideStartedAt = null
+        failedSlot = null
         session.resetActiveSlot()
-        return session.tick(loaded, now)
+        return reconcileSessionPosition(loaded, now, session.tick(loaded, now))
     }
 
     private fun prewarmNextIfNeeded(next: HitsProgram?) {
@@ -765,9 +700,10 @@ internal class StationController(
             return
         }
         selectedChannelId = resolvedId
-        clearAutoSkipState()
+        clearPinnedAndFailedState()
+        forceFreshNextResolve = false
         val wasActive = active
-        cancelRadioTasks()
+        if (wasActive) stopStationAudio() else cancelRadioTasks()
         if (catalog == null) {
             refresh()
             return
@@ -869,7 +805,7 @@ internal class StationController(
                 }
                 if (epoch != revision) return@launch
                 schedule = next
-                clearAutoSkipState()
+                clearPinnedAndFailedState()
                 if (pendingStart && !active) {
                     pendingStart = false
                     if (next.position(now).status == HitsStatus.LIVE) {
@@ -935,9 +871,10 @@ internal class StationController(
         pendingStart = false
         val now = nowProvider()
         if (loaded.position(now).status != HitsStatus.LIVE) return
-        clearAutoSkipState()
+        clearPinnedAndFailedState()
         beforeStart()
         val started = reconcileSessionPosition(loaded, now, session.start(loaded, now))
+        forceFreshNextResolve = false
         publish(started)
         if (started.status == HitsStatus.LIVE) prewarmNextIfNeeded(started.next)
         warmScheduleCovers(started)
@@ -945,19 +882,34 @@ internal class StationController(
 
     fun retry() {
         val state = NativeStation.state.value
-        clearAutoSkipState()
-        if (state.error || state.position?.status == HitsStatus.SCHEDULE_EXPIRED) refresh()
-        else schedule?.let {
-            val now = nowProvider()
-            val retried = reconcileSessionPosition(it, now, session.retry(it, now))
+        val now = nowProvider()
+        val targetProgram = activeProgram ?: schedule?.position(now)?.current
+        clearPinnedAndFailedState()
+        targetProgram?.let(invalidateProgram)
+        if (state.error || state.position?.status == HitsStatus.SCHEDULE_EXPIRED) {
+            forceFreshNextResolve = false
+            refresh()
+        } else schedule?.let { loaded ->
+            if (!active && loaded.position(now).status == HitsStatus.LIVE) {
+                forceFreshNextResolve = true
+                start()
+                return
+            }
+            forceFreshNextResolve = true
+            val retried = reconcileSessionPosition(loaded, now, session.retry(loaded, now))
+            forceFreshNextResolve = false
             publish(retried)
             if (active && retried.status == HitsStatus.LIVE) prewarmNextIfNeeded(retried.next)
-        } ?: refresh()
+        } ?: run {
+            forceFreshNextResolve = false
+            refresh()
+        }
     }
 
     fun stop() {
         pendingStart = false
-        clearAutoSkipState()
+        forceFreshNextResolve = false
+        clearPinnedAndFailedState()
         cancelRadioTasks()
         session.stop()
         publish(schedule?.position(nowProvider()))
@@ -1014,15 +966,14 @@ internal class StationController(
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         if (!active) return
-        if (playbackState == Player.STATE_READY && player.playWhenReady &&
-            player.currentMediaItem?.mediaId?.startsWith("hits:") == true) {
-            consecutiveAutoSkips = 0
-        } else if (playbackState == Player.STATE_ENDED && overrideProgram != null) {
+        if (playbackState == Player.STATE_ENDED && overrideProgram != null) {
             val loaded = schedule
             if (loaded != null) {
-                val nextPos = advanceAfterOverrideEnded(loaded, nowProvider())
+                val nextPos = releasePinnedProgramAndTick(loaded, nowProvider())
                 publish(nextPos)
-                prewarmNextIfNeeded(nextPos.next)
+                if (nextPos.status == HitsStatus.LIVE) {
+                    prewarmNextIfNeeded(nextPos.next)
+                }
                 return
             }
         }
@@ -1041,38 +992,41 @@ internal class StationController(
     override fun onPlayerError(error: PlaybackException) = handleActivePlaybackError()
 
     internal fun handleActivePlaybackError() {
-        if (active && player.currentMediaItem?.mediaId?.startsWith("hits:") == true) {
-            val slot = activeSlot
-            val item = activeProgram
-            if (slot != null && item != null && fallbackAttemptedSlot != slot) {
-                fallbackAttemptedSlot = slot
-                val failedUrl = activeResolvedUrl ?: player.currentMediaItem?.localConfiguration?.uri?.toString()
-                invalidateProgram(item)
-                val excluded = if (!failedUrl.isNullOrBlank() && failedUrl.startsWith("https://", ignoreCase = true)) {
-                    setOf(failedUrl)
-                } else emptySet()
-                startProgramResolution(
-                    item = item,
-                    slot = slot,
-                    excludedUrls = excluded,
-                    allowCacheHit = false,
-                    evictCacheFirst = true,
-                    startAtBeginning = overrideProgram != null,
-                )
-                return
-            }
-            if (slot != null && item != null) {
-                handleUnplayableProgram(item, slot)
-            } else {
-                session.playbackFailed()
-                schedule?.let { publish(session.tick(it, nowProvider())) }
-            }
+        if (!active) return
+        val mediaId = player.currentMediaItem?.mediaId ?: return
+        if (!mediaId.startsWith("hits:")) return
+        val slot = activeSlot
+        val item = activeProgram
+        if (item != null && mediaId != "hits:${item.id}") return
+        if (slot != null && item != null && fallbackAttemptedSlot != slot) {
+            fallbackAttemptedSlot = slot
+            val failedUrl = activeResolvedUrl ?: player.currentMediaItem?.localConfiguration?.uri?.toString()
+            invalidateProgram(item)
+            val excluded = if (!failedUrl.isNullOrBlank() && failedUrl.startsWith("https://", ignoreCase = true)) {
+                setOf(failedUrl)
+            } else emptySet()
+            startProgramResolution(
+                item = item,
+                slot = slot,
+                excludedUrls = excluded,
+                allowCacheHit = false,
+                evictCacheFirst = true,
+            )
+            return
+        }
+        item?.let(invalidateProgram)
+        if (slot != null) {
+            markActiveSlotFailed(slot)
+        } else {
+            session.playbackFailed()
+            schedule?.let { publish(session.tick(it, nowProvider())) }
         }
     }
 
     fun close() {
         pendingStart = false
-        clearAutoSkipState()
+        forceFreshNextResolve = false
+        clearPinnedAndFailedState()
         revision++
         load?.cancel()
         cloudSyncJob?.cancel()
@@ -1096,7 +1050,6 @@ internal class StationController(
             now = now,
             current = decorated?.current,
             limit = 24,
-            excludedSlotKeys = failedSlotKeys,
         )
             ?.map(::decorateProgram)
             .orEmpty()

@@ -889,10 +889,16 @@ public struct FullPlayArtworkView: View {
         Color.clear
             .aspectRatio(1, contentMode: .fit)
             .background {
-                // Fast CoreAnimation analytic rounded-rect shadow path (avoids offscreen 1024px alpha blur!).
+                // Fast CoreAnimation analytic rounded-rect shadow path (avoids offscreen 1024px alpha blur!)
+                // matching FullPlayHeroCoverMetrics' fixed shadow so settle handoff is 100% pixel-seamless.
                 shape
                     .fill(Color(prismHex: 0x10131C))
-                    .shadow(color: Color.black.opacity(0.36), radius: 16, x: 0, y: 8)
+                    .shadow(
+                        color: Color.black.opacity(FullPlayHeroCoverMetrics.fixedShadowColorOpacity),
+                        radius: FullPlayHeroCoverMetrics.fixedShadowRadius,
+                        x: 0,
+                        y: FullPlayHeroCoverMetrics.fixedShadowY
+                    )
             }
             .overlay {
                 if let image {

@@ -96,7 +96,10 @@ internal fun HomeRadioCard(state: PrismRadioState, action: (PrismAction) -> Unit
     val description = if (controls.showSchedule) {
         val trackTitle = state.title?.takeIf(String::isNotBlank)
         val artist = state.subtitle?.takeIf(String::isNotBlank)
-        when {
+        if (controls.phase == RadioPhase.PlaybackFailed) {
+            val unavailable = tr("暂无可用音源", "暫無可用音源", "Track unavailable")
+            if (trackTitle != null) "$trackTitle · $unavailable" else unavailable
+        } else when {
             trackTitle != null && artist != null -> "$trackTitle · $artist"
             trackTitle != null -> trackTitle
             else -> null
@@ -111,8 +114,29 @@ internal fun HomeRadioCard(state: PrismRadioState, action: (PrismAction) -> Unit
     ) {
         Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp).heightIn(min = 56.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (description != null && state.artworkUri != null) {
-                PrismArtwork(state.artworkUri, Modifier.size(48.dp), radius = 11.dp)
+            val cleanRadioArt = state.artworkUri?.takeIf(String::isNotBlank)
+            val radioRescueTitle = state.title?.takeIf(String::isNotBlank)
+            if (description != null && (cleanRadioArt != null || radioRescueTitle != null)) {
+                if (cleanRadioArt != null && !isRemoteArtworkUri(cleanRadioArt)) {
+                    PrismArtwork(cleanRadioArt, Modifier.size(48.dp), radius = 11.dp)
+                } else {
+                    Box(Modifier.size(48.dp).clip(RoundedCornerShape(11.dp))) {
+                        RemoteArtwork(
+                            urls = listOfNotNull(cleanRadioArt?.let(::normalizeRemoteCoverUrl)),
+                            modifier = Modifier.matchParentSize(),
+                            rescueTitle = radioRescueTitle,
+                            rescueArtist = state.subtitle?.takeIf(String::isNotBlank),
+                            rescueDurationMs = state.durationMs,
+                        ) {
+                            Box(
+                                Modifier.matchParentSize().background(MaterialTheme.colorScheme.secondaryContainer),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                PrismGlyph(Glyph.Radio, Modifier.size(23.dp), MaterialTheme.colorScheme.onSecondaryContainer)
+                            }
+                        }
+                    }
+                }
             } else {
                 Box(Modifier.size(48.dp).background(MaterialTheme.colorScheme.secondaryContainer,
                     RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
@@ -194,10 +218,12 @@ internal fun PrismRadioPage(
         item("radio-editorial") {
             BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
                 StationArtwork(
-                    state.artworkUri.takeIf { controls.showSchedule && !state.title.isNullOrBlank() },
-                    Modifier.fillMaxWidth().height(if (maxWidth >= 520.dp) 238.dp else 205.dp),
+                    uri = state.artworkUri.takeIf { controls.showSchedule && !state.title.isNullOrBlank() },
+                    modifier = Modifier.fillMaxWidth().height(if (maxWidth >= 520.dp) 238.dp else 205.dp),
                     showProgram = controls.showSchedule && !state.title.isNullOrBlank(),
                     program = state.title.orEmpty(),
+                    artist = state.subtitle.orEmpty(),
+                    durationMs = state.durationMs,
                     channelBadge = title,
                 )
             }
@@ -230,24 +256,69 @@ internal fun PrismRadioPage(
                 )
                 val detail = when (phase) {
                     RadioPhase.Live -> if (state.buffering) tr("正在连接音源…", "Connecting to audio…") else
-                        state.subtitle?.takeIf(String::isNotBlank) ?: tr("按节目表实时收听。","Listen live on the station schedule.")
-                    RadioPhase.Unavailable -> tr("该节目已排播，暂没有可播放的音源。","This program is scheduled, but it has no playable source.")
-                    RadioPhase.OffAir -> tr("当前时段未开播。","There’s no broadcast in this time slot.")
-                    RadioPhase.Standby -> tr("开播后可加入直播。","Join the station when the next program begins.")
-                    RadioPhase.Expired -> tr("刷新节目表后再试。","Refresh the schedule and try again.")
-                    RadioPhase.Offline -> tr("连接网络后可刷新节目表。","Connect to the internet and refresh the schedule.")
-                    RadioPhase.Error -> tr("稍后可重试获取节目表。","Try loading the schedule again in a moment.")
-                    RadioPhase.PlaybackFailed -> tr("可以重试当前节目，也可以退出电台。","Retry the current program or leave the station.")
-                    RadioPhase.Loading -> tr("正在确认当前节目与音源。","Checking the current program and its audio source.")
-                    RadioPhase.Idle -> tr("节目更新后即可查看当前播出内容。","Current programming appears once the schedule loads.")
+                        state.subtitle?.takeIf(String::isNotBlank) ?: tr("按节目表实时收听。", "Listen live on the station schedule.")
+                    RadioPhase.Unavailable -> tr(
+                        "当前曲目暂无可用音源，可点击重试或等待下一首节目",
+                        "當前曲目暫無可用音源，可點擊重試或等待下一首節目",
+                        "Track unavailable — tap Retry or wait for the next program",
+                    )
+                    RadioPhase.OffAir -> tr("当前时段未开播。", "There’s no broadcast in this time slot.")
+                    RadioPhase.Standby -> tr("开播后可加入直播。", "Join the station when the next program begins.")
+                    RadioPhase.Expired -> tr("刷新节目表后再试。", "Refresh the schedule and try again.")
+                    RadioPhase.Offline -> tr("连接网络后可刷新节目表。", "Connect to the internet and refresh the schedule.")
+                    RadioPhase.Error -> tr("稍后可重试获取节目表。", "Try loading the schedule again in a moment.")
+                    RadioPhase.PlaybackFailed -> tr(
+                        "当前曲目暂无可用音源，可点击重试或等待下一首节目",
+                        "當前曲目暫無可用音源，可點擊重試或等待下一首節目",
+                        "Track unavailable — tap Retry or wait for the next program",
+                    )
+                    RadioPhase.Loading -> tr("正在确认当前节目与音源。", "Checking the current program and its audio source.")
+                    RadioPhase.Idle -> tr("节目更新后即可查看当前播出内容。", "Current programming appears once the schedule loads.")
                 }
-                Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 21.sp)
+                if ((phase == RadioPhase.PlaybackFailed || phase == RadioPhase.Unavailable) && !state.subtitle.isNullOrBlank()) {
+                    Text(
+                        state.subtitle,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(
+                    detail,
+                    color = if (phase == RadioPhase.PlaybackFailed) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp,
+                    lineHeight = 21.sp,
+                )
                 RadioProgramProgress(state, phase, clockState)
             }
         }
         item("radio-controls") {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                if (controls.canStart || controls.canStop) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 22.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (controls.canStop && controls.canRetry) {
+                    Button(
+                        onClick = { action(PrismAction.RadioRetry) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .testTag("prism_radio_retry_button"),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        PrismGlyph(Glyph.Refresh, Modifier.size(16.dp), MaterialTheme.colorScheme.onPrimary)
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr("重试", "重試", "Retry"), fontWeight = FontWeight.SemiBold)
+                    }
+                    FilledTonalButton(
+                        onClick = { action(PrismAction.RadioStop) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        PrismGlyph(Glyph.Close, Modifier.size(16.dp), MaterialTheme.colorScheme.onSecondaryContainer)
+                        Spacer(Modifier.width(8.dp))
+                        Text(tr("退出电台", "退出電台", "Leave station"), fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (controls.canStart || controls.canStop) {
                     Button(
                         onClick = { action(if (controls.canStop) PrismAction.RadioStop else PrismAction.RadioStart) },
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -259,18 +330,20 @@ internal fun PrismRadioPage(
                         PrismGlyph(if (controls.canStop) Glyph.Close else Glyph.Play, Modifier.size(16.dp),
                             if (controls.canStop) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onPrimary)
                         Spacer(Modifier.width(8.dp))
-                        Text(if (controls.canStop) tr("退出电台","Leave station") else tr("收听直播","Listen live"), fontWeight = FontWeight.SemiBold)
-                    }
-                    if (controls.canRetry) TextButton(onClick={action(PrismAction.RadioRetry)}, modifier=Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                        Text(tr("重试","Retry"))
+                        Text(if (controls.canStop) tr("退出电台", "退出電台", "Leave station") else tr("收听直播", "收聽直播", "Listen live"), fontWeight = FontWeight.SemiBold)
                     }
                 } else if (controls.canRetry || phase == RadioPhase.Offline || phase == RadioPhase.Idle) {
-                    FilledTonalButton(onClick={action(if(controls.canRetry)PrismAction.RadioRetry else PrismAction.RadioRefresh)},
-                        modifier=Modifier.fillMaxWidth().heightIn(min=48.dp), shape=RoundedCornerShape(16.dp)) {
-                        Text(if(controls.canRetry)tr("重试","Retry") else tr("刷新节目表","Refresh schedule"))
+                    FilledTonalButton(
+                        onClick = { action(if (controls.canRetry) PrismAction.RadioRetry else PrismAction.RadioRefresh) },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(16.dp),
+                    ) {
+                        Text(if (controls.canRetry) tr("重试", "重試", "Retry") else tr("刷新节目表", "重新整理節目表", "Refresh schedule"))
                     }
-                } else if(phase == RadioPhase.Loading) {
-                    Box(Modifier.fillMaxWidth().height(48.dp),contentAlignment=Alignment.Center){ CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp) }
+                } else if (phase == RadioPhase.Loading) {
+                    Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                    }
                 }
             }
         }
@@ -292,10 +365,12 @@ internal fun PrismRadioPage(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         PrismArtwork(
-                            program.artworkUri,
-                            Modifier.size(42.dp),
+                            uri = program.artworkUri,
+                            modifier = Modifier.size(42.dp),
                             radius = 10.dp,
                             variant = program.title.hashCode(),
+                            rescueTitle = program.title.takeIf(String::isNotBlank),
+                            rescueArtist = program.artist.takeIf(String::isNotBlank),
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
@@ -385,7 +460,7 @@ private fun StatusPill(phase: RadioPhase) {
         RadioPhase.Live -> tr("直播时段", "ON AIR") to MaterialTheme.colorScheme.primary
         RadioPhase.OffAir -> tr("停播", "OFF AIR") to MaterialTheme.colorScheme.onSurfaceVariant
         RadioPhase.Expired -> tr("节目表过期", "OUTDATED SCHEDULE") to MaterialTheme.colorScheme.error
-        RadioPhase.PlaybackFailed -> tr("播放失败", "PLAYBACK ERROR") to MaterialTheme.colorScheme.error
+        RadioPhase.PlaybackFailed -> tr("暂无可用音源", "暫無可用音源", "TRACK UNAVAILABLE") to MaterialTheme.colorScheme.error
         RadioPhase.Error -> tr("节目表不可用", "SCHEDULE UNAVAILABLE") to MaterialTheme.colorScheme.error
         RadioPhase.Unavailable -> tr("音源不可用", "SOURCE UNAVAILABLE") to MaterialTheme.colorScheme.onSurfaceVariant
         RadioPhase.Loading -> tr("加载中", "LOADING") to MaterialTheme.colorScheme.onSurfaceVariant
@@ -421,25 +496,44 @@ private fun StationArtwork(
     modifier: Modifier,
     showProgram: Boolean,
     program: String,
+    artist: String = "",
+    durationMs: Long = 0L,
     channelBadge: String = "FM",
 ) {
+    val cleanUri = uri?.takeIf(String::isNotBlank)
+    val canRescue = showProgram && program.isNotBlank()
     Box(modifier.clip(RoundedCornerShape(20.dp))) {
-        if (!uri.isNullOrBlank()) PrismArtwork(uri,Modifier.matchParentSize(),radius=20.dp,variant=1)
-        else Canvas(Modifier.matchParentSize()) {
-            drawRect(Brush.linearGradient(listOf(Color(0xFF272952),Color(0xFF141B37),Color(0xFF11131F))))
-            val origin=Offset(size.width*.78f,size.height*.32f)
-            val radius=size.minDimension*.68f
-            drawCircle(Brush.radialGradient(listOf(Color(0x805259C8),Color.Transparent),origin,radius),radius,origin)
-            for(i in 1..9)drawCircle(Color(0xFFB4B1FF).copy(alpha=.37f-i*.028f),radius*(.18f+i*.105f),origin,style=Stroke(1.dp.toPx()))
-            drawCircle(Color(0xD8C8C8FF),size.minDimension*.03f,origin)
+        val fallbackBackdrop: @Composable () -> Unit = {
+            Canvas(Modifier.matchParentSize()) {
+                drawRect(Brush.linearGradient(listOf(Color(0xFF272952), Color(0xFF141B37), Color(0xFF11131F))))
+                val origin = Offset(size.width * .78f, size.height * .32f)
+                val radius = size.minDimension * .68f
+                drawCircle(Brush.radialGradient(listOf(Color(0x805259C8), Color.Transparent), origin, radius), radius, origin)
+                for (i in 1..9) drawCircle(Color(0xFFB4B1FF).copy(alpha = .37f - i * .028f), radius * (.18f + i * .105f), origin, style = Stroke(1.dp.toPx()))
+                drawCircle(Color(0xD8C8C8FF), size.minDimension * .03f, origin)
+            }
+        }
+        when {
+            cleanUri != null && !isRemoteArtworkUri(cleanUri) ->
+                PrismArtwork(cleanUri, Modifier.matchParentSize(), radius = 20.dp, variant = 1)
+            cleanUri != null || canRescue ->
+                RemoteArtwork(
+                    urls = listOfNotNull(cleanUri?.let(::normalizeRemoteCoverUrl)),
+                    modifier = Modifier.matchParentSize(),
+                    rescueTitle = program.takeIf { canRescue },
+                    rescueArtist = artist.takeIf { canRescue && it.isNotBlank() },
+                    rescueDurationMs = if (canRescue) durationMs else 0L,
+                    fallback = fallbackBackdrop,
+                )
+            else -> fallbackBackdrop()
         }
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(Color.Transparent,Color(0x170A0D1D),Color(0xE4060812)))))
         Column(Modifier.align(Alignment.BottomStart).padding(horizontal=17.dp,vertical=15.dp)) {
             Text(
-                if (showProgram && uri != null) program else channelBadge,
+                if (showProgram && program.isNotBlank()) program else channelBadge,
                 color = Color.White,
-                fontSize = if (showProgram && uri != null) 25.sp else 30.sp,
-                lineHeight = if (showProgram && uri != null) 29.sp else 34.sp,
+                fontSize = if (showProgram && program.isNotBlank()) 25.sp else 30.sp,
+                lineHeight = if (showProgram && program.isNotBlank()) 29.sp else 34.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

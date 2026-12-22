@@ -18,6 +18,7 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import io.github.shanbei2033.prismwave.nativeapp.catalog.*
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
@@ -186,6 +187,17 @@ internal object RemoteCoverDiskCache {
         // Pass 2: Disk hit (strictly Hero Frame-0 or IO thread) with optional minEdge resolution gate
         val dir = directory(app)
         for (url in ranked) {
+            if (url.startsWith("file://", ignoreCase = true)) {
+                val localFile = Uri.parse(url).path?.let(::File)
+                    ?.takeIf { it.isFile && it.length() in MIN_FILE_BYTES..MAX_FILE_BYTES }
+                if (localFile != null) {
+                    decodeFileSync(localFile, maxEdge, minEdge = 0)?.let { bmp ->
+                        putMemory(url, bmp)
+                        return bmp
+                    }
+                }
+                continue
+            }
             val full = fullQualityArtwork(url)
             val effectiveMinEdge = if (minEdge > 0 && !isHdAttempted(full) && !isHdAttempted(url)) minEdge else 0
             val file = cachedFile(dir, full)
@@ -335,20 +347,39 @@ internal fun RemoteArtwork(
     modifier: Modifier,
     section: String? = null,
     allowSyncDiskLookup: Boolean = false,
+    rescueTitle: String? = null,
+    rescueArtist: String? = null,
+    rescueAlbum: String? = null,
+    rescueDurationMs: Long = 0L,
     fallback: @Composable () -> Unit = {},
 ) {
-    if (urls.isEmpty()) {
+    val rescueHint = remember(rescueTitle, rescueArtist, rescueAlbum, rescueDurationMs) {
+        val safeTitle = rescueTitle?.let(::networkTitle) ?: return@remember null
+        PublicArtworkHint(
+            title = safeTitle,
+            artist = networkHint(rescueArtist).orEmpty(),
+            album = networkHint(rescueAlbum).orEmpty(),
+            durationMs = rescueDurationMs.coerceAtLeast(0L),
+        )
+    }
+    if (urls.isEmpty() && rescueHint == null) {
         fallback()
         return
     }
     val app = LocalContext.current.applicationContext
     val online = LocalArtworkOnline.current
     val cacheRevision by ArtworkCache.revision.collectAsState()
-    key(urls, section, cacheRevision) {
-        val initialBitmap = remember(app, urls, section, allowSyncDiskLookup, cacheRevision) {
+    val rescueSyntheticKey = remember(rescueHint) {
+        rescueHint?.let { ArtworkLookup.rescueMemoryKey(it) }
+    }
+    val syncChoices = remember(urls, rescueSyntheticKey) {
+        if (urls.isNotEmpty()) urls else listOfNotNull(rescueSyntheticKey)
+    }
+    key(urls, section, rescueHint, cacheRevision) {
+        val initialBitmap = remember(app, syncChoices, section, allowSyncDiskLookup, cacheRevision) {
             RemoteCoverDiskCache.getCachedBitmapSync(
                 app = app,
-                choices = urls,
+                choices = syncChoices,
                 section = section,
                 allowDiskDecode = allowSyncDiskLookup,
                 maxEdge = if (allowSyncDiskLookup) 512 else 384,
@@ -356,10 +387,10 @@ internal fun RemoteArtwork(
         }
         val art by produceState<Bitmap?>(initialBitmap, online, cacheRevision) {
             if (value != null && !value!!.isRecycled) return@produceState
-            var loaded = ArtworkLookup.load(app, urls, section, online)
+            var loaded = ArtworkLookup.load(app, urls, section, online, rescueHint = rescueHint)
             if (loaded == null && online) {
                 kotlinx.coroutines.delay(1_500L)
-                loaded = ArtworkLookup.load(app, urls, section, online)
+                loaded = ArtworkLookup.load(app, urls, section, online, rescueHint = rescueHint)
             }
             if (loaded != null || value == null) value = loaded
         }
@@ -380,7 +411,7 @@ internal fun RemoteArtwork(
  */
 internal object ArtworkLookup {
     private val locks = Array(43) { Mutex() }
-    private val maySearch = Semaphore(2)
+    private val maySearch = Semaphore(3)
     private val retryAfter = object : LinkedHashMap<String,Long>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String,Long>?) = size > 128
     }
@@ -390,6 +421,12 @@ internal object ArtworkLookup {
         .digest(value.encodeToByteArray()).take(16).joinToString("") { "%02x".format(Locale.ROOT, it) }
     private fun hash(value: String) = shortHash(value)
 
+    internal fun rescueMemoryKey(hint: PublicArtworkHint): String {
+        val baseTitle = normalizeTrackTag(stripTitleBracketsAndSuffixes(hint.title).ifBlank { hint.title })
+        val artistKey = primaryArtistHint(hint.artist)?.let(::normalizeTrackTag).orEmpty()
+        return "https://prismwave.rescue.invalid/${shortHash("$baseTitle|$artistKey")}"
+    }
+
     private fun remember(prefs: SharedPreferences, key: String, value: String) {
         if (prefs.getString(key, null) == value) return
         val edit = prefs.edit()
@@ -398,10 +435,21 @@ internal object ArtworkLookup {
         edit.putString(key, value).apply()
     }
 
+    private fun chinaReferer(uri: String): String? {
+        val host = runCatching { URI(uri).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return null
+        return when {
+            host == "music.126.net" || host.endsWith(".126.net") -> "https://music.163.com/"
+            host == "y.gtimg.cn" || host.endsWith(".gtimg.cn") -> "https://y.qq.com/"
+            host == "kuwo.cn" || host.endsWith(".kuwo.cn") -> "https://www.kuwo.cn/"
+            else -> null
+        }
+    }
+
     private suspend fun image(app: Context, uri: String, edge: Int, network: Boolean, software: Boolean): Bitmap? = try {
         val request = ImageRequest.Builder(app).data(uri).size(edge)
             .networkCachePolicy(if (network) CachePolicy.ENABLED else CachePolicy.DISABLED)
             .apply {
+                chinaReferer(uri)?.let { addHeader("Referer", it) }
                 // Full Play needs CPU pixels for palette sampling; retain a distinct memory
                 // key while sharing the encoded source on disk with the Dock and cards.
                 if (software) allowHardware(false).memoryCacheKey("cover-pixels:" + hash(uri) + ":$edge")
@@ -411,35 +459,78 @@ internal object ArtworkLookup {
     } catch (cancelled: CancellationException) { throw cancelled }
       catch (_: Exception) { null }
 
-    private suspend fun alternate(app: Context, url: String, already: String?, fetch: suspend (String)->Bitmap?): Pair<String,Bitmap>? {
-        if (!SupplementalArt.enabled(app)) return null
-        val hint = PublicArtworkSeeds[url] ?: return null
-        return maySearch.withPermit {
-            if (!SupplementalArt.enabled(app)) return@withPermit null
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (synchronized(retryAfter) { (retryAfter[url] ?: 0L) > now }) return@withPermit null
-            val matched = try {
-                withTimeoutOrNull(3_200) {
-                    if (SupplementalArt.enabled(app)) matchingPublicArtwork(hint, netEaseArtRows(hint.title,hint.artist))
-                    else null
+    private fun persistBitmapToFallbackDisk(app: Context, hint: PublicArtworkHint, bitmap: Bitmap) {
+        if (bitmap.isRecycled || minOf(bitmap.width, bitmap.height) < 32) return
+        runCatching {
+            val source = if (bitmap.config == Bitmap.Config.HARDWARE) {
+                bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            } else {
+                bitmap
+            }
+            try {
+                val out = ByteArrayOutputStream()
+                if (source.compress(Bitmap.CompressFormat.JPEG, 90, out)) {
+                    OnlineCoverFallback.persistNormalizedBytes(app, hint.title, hint.artist, out.toByteArray())
                 }
-            } catch (cancelled: CancellationException) { throw cancelled }
-              catch (_: Exception) { null }
-            if (!SupplementalArt.enabled(app)) return@withPermit null
-            if (matched != null && matched != already) fetch(matched)?.let {
-                return@withPermit if (SupplementalArt.enabled(app)) matched to it else null
+            } finally {
+                if (source !== bitmap && !source.isRecycled) source.recycle()
+            }
+        }
+    }
+
+    private suspend fun rescueChinaHdCover(
+        app: Context,
+        backoffKey: String,
+        hint: PublicArtworkHint,
+        already: String?,
+        fetch: suspend (String) -> Bitmap?,
+    ): Pair<String, Bitmap>? {
+        if (!OnlineMaterials.enabled(app)) return null
+        return maySearch.withPermit {
+            if (!OnlineMaterials.enabled(app)) return@withPermit null
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (synchronized(retryAfter) { (retryAfter[backoffKey] ?: 0L) > now }) return@withPermit null
+            // Single-flight deduplicated per (title, artist) across iTunes (mzstatic) + NetEase (music.126.net) + QQ (y.gtimg.cn)
+            val hdUrl = try {
+                OnlineCoverFallback.resolveHighResCover(
+                    title = hint.title,
+                    artist = hint.artist.takeIf(String::isNotBlank),
+                    album = hint.album.takeIf(String::isNotBlank),
+                    durationMs = hint.durationMs,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            if (hdUrl != null && hdUrl != already) {
+                fetch(hdUrl)?.let { art ->
+                    persistBitmapToFallbackDisk(app, hint, art)
+                    return@withPermit hdUrl to art
+                }
             }
             if (hint.album.isNotBlank() && SupplementalArt.enabled(app)) {
-                val extra = SupplementalArt.image(app,hint.artist,hint.album).urlOrNull()
-                if (extra != null && extra != already && SupplementalArt.enabled(app))
-                    fetch(extra)?.let { return@withPermit if (SupplementalArt.enabled(app)) extra to it else null }
+                val extra = SupplementalArt.image(app, hint.artist, hint.album).urlOrNull()
+                if (extra != null && extra != already && SupplementalArt.enabled(app)) {
+                    fetch(extra)?.let { art ->
+                        persistBitmapToFallbackDisk(app, hint, art)
+                        return@withPermit extra to art
+                    }
+                }
             }
-            synchronized(retryAfter) { retryAfter[url] = now + 60_000L }
+            synchronized(retryAfter) { retryAfter[backoffKey] = now + 60_000L }
             null
         }
     }
 
-    suspend fun load(app: Context, choices: List<String>, section: String?, online: Boolean, edgeOverride: Int? = null): Bitmap? =
+    suspend fun load(
+        app: Context,
+        choices: List<String>,
+        section: String?,
+        online: Boolean,
+        edgeOverride: Int? = null,
+        rescueHint: PublicArtworkHint? = null,
+    ): Bitmap? =
         withContext(Dispatchers.IO) {
             try {
                 val prefs = app.getSharedPreferences(STORE, Context.MODE_PRIVATE)
@@ -453,14 +544,23 @@ internal object ArtworkLookup {
                     remoteCoverMeetsMinEdge(bitmap.width, bitmap.height, minEdge, RemoteCoverDiskCache.isHdAttempted(url))
                 fun aliasKey(url: String) = "alt:" + hash(url)
                 fun alias(url: String): String? {
-                    if (!SupplementalArt.enabled(app)) return null
+                    if (!OnlineMaterials.enabled(app)) return null
                     val saved = prefs.getString(aliasKey(url), null) ?: return null
-                    return publicImageUrl(saved) ?: publicImageUrl(saved, true)
+                    if (isChinaFastHdCoverUrl(saved) || publicImageUrl(saved) != null) return saved
+                    return if (SupplementalArt.enabled(app)) publicImageUrl(saved, true) else null
                 }
-                fun routes(url: String) = listOfNotNull(alias(url), fullQualityArtwork(url),
-                    url.takeUnless { software && online }).distinct()
+                fun routes(url: String) = if (url.startsWith("file://", ignoreCase = true)) {
+                    listOf(url)
+                } else {
+                    listOfNotNull(alias(url), fullQualityArtwork(url),
+                        url.takeUnless { software && online }).distinct()
+                }
                 fun selected(url: String, bitmap: Bitmap, markHdIfSmall: Boolean = false): Bitmap {
                     if (sectionKey != null) remember(prefs, sectionKey, hash(url))
+                    if (url.startsWith("file://", ignoreCase = true)) {
+                        RemoteCoverDiskCache.putMemory(url, bitmap)
+                        return bitmap
+                    }
                     if (markHdIfSmall && edge >= 640 && maxOf(bitmap.width, bitmap.height) < 640) {
                         RemoteCoverDiskCache.markHdAttempted(url)
                     }
@@ -481,10 +581,11 @@ internal object ArtworkLookup {
                 for (url in ranked) {
                     for (candidate in routes(url)) {
                         image(app, candidate, edge, false, software)
-                            ?.takeIf { meetsMin(url, it) }
+                            ?.takeIf { url.startsWith("file://", ignoreCase = true) || meetsMin(url, it) }
                             ?.let { return@withContext selected(url, it) }
                     }
-                    PublicArtworkSeeds[url]?.let { hint ->
+                    val seedHint = rescueHint ?: PublicArtworkSeeds[url]
+                    seedHint?.let { hint ->
                         OnlineCoverFallback.cachedFileUri(app, hint.title, hint.artist)?.let { localUri ->
                             image(app, localUri, edge, false, software)
                                 ?.takeIf { meetsMin(url, it) }
@@ -492,9 +593,50 @@ internal object ArtworkLookup {
                         }
                     }
                 }
+                // Handle empty remote URL list when a track hint is available (cached disk hit first, then online China HD rescue).
+                if (ranked.isEmpty() && rescueHint != null) {
+                    val syntheticKey = rescueMemoryKey(rescueHint)
+                    RemoteCoverDiskCache.getCachedBitmapSync(
+                        app = app,
+                        choices = listOf(syntheticKey),
+                        section = section,
+                        allowDiskDecode = true,
+                        maxEdge = edge,
+                        requireSoftware = software,
+                        minEdge = minEdge,
+                    )?.let { return@withContext it }
+                    OnlineCoverFallback.cachedFileUri(app, rescueHint.title, rescueHint.artist)?.let { localUri ->
+                        image(app, localUri, edge, false, software)?.let { bmp ->
+                            return@withContext selected(syntheticKey, bmp)
+                        }
+                    }
+                    if (!online) return@withContext null
+                    val rescued = locks[Math.floorMod(syntheticKey.hashCode(), locks.size)].withLock {
+                        OnlineCoverFallback.cachedFileUri(app, rescueHint.title, rescueHint.artist)?.let { localUri ->
+                            image(app, localUri, edge, false, software)?.let { return@withLock it }
+                        }
+                        suspend fun fetch(candidate: String): Bitmap? =
+                            withTimeoutOrNull(if (edge > 512) 4_000L else 3_000L) {
+                                image(app, candidate, edge, true, software)
+                            }
+                        val saved = alias(syntheticKey)?.let(::fullQualityArtwork)
+                        if (saved != null) {
+                            fetch(saved)?.let { return@withLock it }
+                        }
+                        rescueChinaHdCover(app, syntheticKey, rescueHint, saved, ::fetch)?.let { (alternative, art) ->
+                            remember(prefs, aliasKey(syntheticKey), alternative)
+                            RemoteCoverDiskCache.persist(app, alternative, art)
+                            return@withLock art
+                        }
+                        null
+                    }
+                    if (rescued != null) return@withContext selected(syntheticKey, rescued, markHdIfSmall = true)
+                    return@withContext null
+                }
                 if (!online) return@withContext null
-                val origins = ranked.distinctBy { runCatching { URI(it).host }.getOrNull() }.take(3)
-                val plan = (origins + ranked).distinct()
+                val remoteOnly = ranked.filterNot { it.startsWith("file://", ignoreCase = true) }
+                val origins = remoteOnly.distinctBy { runCatching { URI(it).host }.getOrNull() }.take(3)
+                val plan = (origins + remoteOnly).distinct()
                 for ((index,url) in plan.withIndex()) {
                     var fetchedPrimaryHd = false
                     val bitmap = locks[Math.floorMod(url.hashCode(),locks.size)].withLock {
@@ -503,31 +645,41 @@ internal object ArtworkLookup {
                                 ?.takeIf { meetsMin(url, it) }
                                 ?.let { return@withLock it }
                         }
-                        suspend fun fetch(candidate: String): Bitmap? =
-                            withTimeoutOrNull(if (edge > 512) 4_500L else 3_500L) {
+                        val slowOverseas = isOverseasCoverUrl(url)
+                        suspend fun fetch(candidate: String, overseasTight: Boolean = false): Bitmap? {
+                            val timeoutMs = when {
+                                overseasTight -> 1_800L
+                                edge > 512 -> 4_500L
+                                else -> 3_500L
+                            }
+                            return withTimeoutOrNull(timeoutMs) {
                                 image(app, candidate, edge, true, software)
                             }
+                        }
                         val primary = fullQualityArtwork(url)
                         val saved = alias(url)?.let(::fullQualityArtwork)
-                        if (saved != null && SupplementalArt.enabled(app)) {
-                            fetch(saved)?.takeIf { SupplementalArt.enabled(app) }?.let {
+                        if (saved != null && OnlineMaterials.enabled(app)) {
+                            fetch(saved)?.let {
                                 fetchedPrimaryHd = true
                                 return@withLock it
                             }
                         }
-                        fetch(primary)?.let {
+                        fetch(primary, overseasTight = slowOverseas)?.let {
                             fetchedPrimaryHd = true
                             return@withLock it
                         }
-                        if (index < 3 && SupplementalArt.enabled(app)) {
-                            alternate(app,url,saved,::fetch)?.let { (alternative, art) ->
-                                remember(prefs,aliasKey(url),alternative)
+                        val hint = rescueHint ?: PublicArtworkSeeds[url]
+                        if (hint != null && index < 3 && OnlineMaterials.enabled(app)) {
+                            rescueChinaHdCover(app, url, hint, saved) { candidate ->
+                                fetch(candidate, overseasTight = false)
+                            }?.let { (alternative, art) ->
+                                remember(prefs, aliasKey(url), alternative)
+                                RemoteCoverDiskCache.persist(app, alternative, art)
                                 return@withLock art
                             }
                         }
                         // Never mark hdAttempted on downgraded raw-URL fallback after primary HD failed/timed out.
-                        if (primary != url) fetch(url)?.let { return@withLock it }
-                        val hint = PublicArtworkSeeds[url]
+                        if (primary != url) fetch(url, overseasTight = slowOverseas)?.let { return@withLock it }
                         if (hint != null && index < 3) {
                             val fallbackFile = OnlineCoverFallback.resolve(app, hint.title, hint.artist, hint.album, hint.durationMs)
                             if (fallbackFile != null) {

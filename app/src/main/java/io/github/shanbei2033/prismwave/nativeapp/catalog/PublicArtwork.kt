@@ -334,7 +334,13 @@ internal object OnlineCoverFallback {
         if (synchronized(negativeCache) { (negativeCache[key] ?: 0L) > now }) return@withContext null
 
         val hint = PublicArtworkHint(safeTitle, safeArtist.orEmpty(), networkHint(album).orEmpty(), durationMs)
-        val imageUrl = withTimeoutOrNull(4_500L) {
+        // Prefer fast concurrent China-first HD race (iTunes 1200 + NetEase + QQ 800) before GDStudio fallback.
+        val imageUrl = resolveHighResCover(
+            title = hint.title,
+            artist = hint.artist.takeIf(String::isNotBlank),
+            album = hint.album.takeIf(String::isNotBlank),
+            durationMs = hint.durationMs,
+        ) ?: withTimeoutOrNull(3_200L) {
             findOnlineCoverUrl(hint)
         }
         if (imageUrl == null) {
@@ -349,12 +355,23 @@ internal object OnlineCoverFallback {
             // Even if disk normalization fails, return the verified HTTPS cover URL so Coil can try it.
             return@withContext imageUrl
         }
+        persistNormalizedBytes(app, safeTitle, safeArtist, normalized)
+        if (file.isFile && file.length() > 10L) Uri.fromFile(file).toString() else imageUrl
+    }
+
+    internal fun persistNormalizedBytes(app: Context, title: String, artist: String?, normalizedJpeg: ByteArray): String? {
+        if (normalizedJpeg.size !in 10..4_194_304) return null
+        val safeTitle = networkTitle(title) ?: return null
+        val safeArtist = networkHint(artist)
+        val key = cacheKey(safeTitle, safeArtist)
+        val dir = File(app.cacheDir, DIR_NAME)
+        val file = File(dir, "$key.jpg")
         runCatching {
             dir.mkdirs()
             val atomic = AtomicFile(file)
             val out = atomic.startWrite()
             try {
-                out.write(normalized)
+                out.write(normalizedJpeg)
                 atomic.finishWrite(out)
             } catch (e: Throwable) {
                 atomic.failWrite(out)
@@ -372,7 +389,7 @@ internal object OnlineCoverFallback {
                 }
             }
         }
-        if (file.isFile && file.length() > 10L) Uri.fromFile(file).toString() else imageUrl
+        return if (file.isFile && file.length() > 10L) Uri.fromFile(file).toString() else null
     }
 
     internal suspend fun findOnlineCoverUrl(
@@ -402,10 +419,10 @@ internal object OnlineCoverFallback {
         }
         if (neHit != null) return neHit
 
-        // 2. GDStudio search + pic
+        // 2. Bounded GDStudio search + pic (skipped immediately in 0ms when GDStudio is rate-limited)
         val query = listOf(stripTitleBracketsAndSuffixes(hint.title), primaryArtistHint(hint.artist).orEmpty())
             .filter(String::isNotBlank).joinToString(" ").trim()
-        if (query.isNotEmpty()) {
+        if (query.isNotEmpty() && !gdStudio.isRateLimitedNow()) {
             val gdHit = try {
                 val rows = gdStudio.search("netease", query, count = 6)
                 val best = rows.firstOrNull { row ->
@@ -447,6 +464,15 @@ internal object OnlineCoverFallback {
             conn.readTimeout = 3_500
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
+            val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull().orEmpty()
+            when {
+                host == "music.126.net" || host.endsWith(".126.net") ->
+                    conn.setRequestProperty("Referer", "https://music.163.com/")
+                host == "y.gtimg.cn" || host.endsWith(".gtimg.cn") ->
+                    conn.setRequestProperty("Referer", "https://y.qq.com/")
+                host == "kuwo.cn" || host.endsWith(".kuwo.cn") ->
+                    conn.setRequestProperty("Referer", "https://www.kuwo.cn/")
+            }
             if (conn.responseCode != 200 || conn.contentLengthLong > 3 * 1024 * 1024L) return null
             conn.inputStream.use { input ->
                 val out = ByteArrayOutputStream()
@@ -569,9 +595,13 @@ internal fun isChinaFastHdCoverUrl(url: String): Boolean {
 internal fun isOverseasCoverUrl(url: String?): Boolean {
     val trimmed = url?.trim()?.takeIf(String::isNotBlank) ?: return false
     val host = runCatching { URI(trimmed).host?.lowercase(Locale.ROOT) }.getOrNull() ?: return false
-    return host == "api.deezer.com" || host.endsWith(".dzcdn.net") || host == "dzcdn.net" ||
+    return host == "api.deezer.com" || host == "deezer.com" || host.endsWith(".deezer.com") ||
+        host.endsWith(".dzcdn.net") || host == "dzcdn.net" ||
         host.endsWith(".coverartarchive.org") || host == "coverartarchive.org" ||
-        host.endsWith(".theaudiodb.com") || host == "theaudiodb.com"
+        host.endsWith(".theaudiodb.com") || host == "theaudiodb.com" ||
+        host.endsWith(".scdn.co") || host == "scdn.co" ||
+        host.endsWith(".spotify.com") || host == "spotify.com" ||
+        host.endsWith(".audius.co") || host == "audius.co"
 }
 
 internal fun matchingQqArtwork(hint: PublicArtworkHint, rows: List<CatalogTrack>): String? {
@@ -611,15 +641,16 @@ internal suspend fun qqArtRows(title: String, artist: String?): List<CatalogTrac
     val endpoints = listOf(
         "https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=8&format=json&new_json=1",
         "https://shc.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=8&format=json&new_json=1",
+        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=8&format=json&new_json=1",
     )
     for (endpoint in endpoints) {
         val reply = try {
-            requestPublicSearchQuietly(endpoint)
+            withTimeoutOrNull(2_400L) { requestPublicSearchQuietly(endpoint) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            continue
-        }
+            null
+        } ?: continue
         if (reply.status !in 200..299) continue
         val parsed = runCatching { parsePublicSearch(PublicSource.QQ, reply) }.getOrNull() ?: continue
         if (parsed.items.isNotEmpty()) return parsed.items.map { it.track }

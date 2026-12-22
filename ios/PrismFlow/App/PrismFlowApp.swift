@@ -901,7 +901,7 @@ public struct PrismRootShellView: View {
                 fullPlayPresentation.isOpen = true
                 appActions?.isFullPlayPresented = true
             }
-            withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: 0)) {
+            withAnimation(FullPlayPagerMetrics.openSpring(initialVelocity: 0)) {
                 fullPlayPresentation.progress = 1.0
             } completion: {
                 guard fullPlayPresentation.transitionEpoch == epoch,
@@ -942,7 +942,7 @@ public struct PrismRootShellView: View {
                   fullPlayPresentation.isOpen,
                   !fullPlayPresentation.isPulling,
                   !fullPlayPresentation.hasTriggeredDismiss else { return }
-            withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: 0)) {
+            withAnimation(FullPlayPagerMetrics.openSpring(initialVelocity: 0)) {
                 fullPlayPresentation.progress = 1.0
             } completion: {
                 guard fullPlayPresentation.transitionEpoch == epoch,
@@ -1045,7 +1045,7 @@ public struct PrismRootShellView: View {
             }
             return
         }
-        withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: springVelocity)) {
+        withAnimation(FullPlayPagerMetrics.dismissSpring(initialVelocity: springVelocity)) {
             fullPlayPresentation.progress = 0.0
         } completion: {
             guard fullPlayPresentation.transitionEpoch == epoch, !fullPlayPresentation.isOpen else { return }

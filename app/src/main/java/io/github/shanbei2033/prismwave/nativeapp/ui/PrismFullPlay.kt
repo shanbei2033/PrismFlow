@@ -1219,7 +1219,17 @@ private fun QueuePage(
                             .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        PrismArtwork(track.artworkUri, Modifier.size(43.dp), radius = 8.dp, variant = track.title.hashCode())
+                        val onlineQueueTrack = track.takeUnless { it.isLocal }
+                        PrismArtwork(
+                            uri = track.artworkUri,
+                            modifier = Modifier.size(43.dp),
+                            radius = 8.dp,
+                            variant = track.title.hashCode(),
+                            rescueTitle = onlineQueueTrack?.title,
+                            rescueArtist = onlineQueueTrack?.artist,
+                            rescueAlbum = onlineQueueTrack?.album,
+                            rescueDurationMs = onlineQueueTrack?.durationMs ?: 0L,
+                        )
                         Column(Modifier.weight(1f).padding(start = 11.dp)) {
                             Text(
                                 track.title.ifBlank { tr("未知曲目", "Unknown track") },
@@ -1302,7 +1312,15 @@ private fun RadioScheduleQueue(
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PrismArtwork(liveCover, Modifier.size(43.dp), radius = 8.dp, variant = liveTitle.hashCode())
+                    PrismArtwork(
+                        uri = liveCover,
+                        modifier = Modifier.size(43.dp),
+                        radius = 8.dp,
+                        variant = liveTitle.hashCode(),
+                        rescueTitle = liveTitle,
+                        rescueArtist = liveArtist,
+                        rescueDurationMs = state.radio.durationMs,
+                    )
                     Column(Modifier.weight(1f).padding(start = 11.dp, end = 8.dp)) {
                         Text(
                             liveTitle,
@@ -1372,7 +1390,14 @@ private fun RadioScheduleQueue(
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    PrismArtwork(program.artworkUri, Modifier.size(43.dp), radius = 8.dp, variant = program.title.hashCode())
+                    PrismArtwork(
+                        uri = program.artworkUri,
+                        modifier = Modifier.size(43.dp),
+                        radius = 8.dp,
+                        variant = program.title.hashCode(),
+                        rescueTitle = program.title.takeIf(String::isNotBlank),
+                        rescueArtist = program.artist.takeIf(String::isNotBlank),
+                    )
                     Column(Modifier.weight(1f).padding(start = 11.dp, end = 8.dp)) {
                         Text(
                             program.title.ifBlank { tr("未知节目", "Unknown program") },
@@ -1467,7 +1492,17 @@ private fun MiniPlayerFooter(state: PrismUiState, action: (PrismAction) -> Unit,
         Shadow(Color.Black.copy(alpha = .40f), Offset(0f, 1f), shadowRadius)
     }
     Row(Modifier.fillMaxWidth().padding(start=20.dp,end=15.dp,bottom=8.dp,top=3.dp).heightIn(min=49.dp),verticalAlignment=Alignment.CenterVertically) {
-        PrismArtwork(track.artworkUri,Modifier.size(39.dp),radius=8.dp)
+        val onlineFooterTrack = track.takeUnless { it.isLocal }
+        PrismArtwork(
+            uri = track.artworkUri,
+            modifier = Modifier.size(39.dp),
+            radius = 8.dp,
+            variant = track.title.hashCode(),
+            rescueTitle = onlineFooterTrack?.title,
+            rescueArtist = onlineFooterTrack?.artist,
+            rescueAlbum = onlineFooterTrack?.album,
+            rescueDurationMs = onlineFooterTrack?.durationMs ?: 0L,
+        )
         Column(Modifier.weight(1f).padding(start=10.dp)) {
             Text(track.title,fontSize=13.sp,fontWeight=FontWeight.SemiBold,color=Color.White,maxLines=1,overflow=TextOverflow.Ellipsis,
                 style = TextStyle(shadow = footerShadow))

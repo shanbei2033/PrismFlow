@@ -266,7 +266,11 @@ public struct RadioView: View {
 
                         if radio.canRetry {
                             Button(PrismL10n.tr("重试", "Retry")) {
-                                Task { await appState.refreshRadioSchedule(forceRefresh: true) }
+                                if radio.phase == .playbackFailed && radio.active {
+                                    appState.retryRadio()
+                                } else {
+                                    Task { await appState.refreshRadioSchedule(forceRefresh: true) }
+                                }
                             }
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(colors.primary)
@@ -413,7 +417,11 @@ public struct RadioView: View {
         case .expired: return PrismL10n.tr("刷新节目表后再试。", "Refresh the schedule and try again.")
         case .offline: return PrismL10n.tr("连接网络后可刷新节目表。", "Connect to the internet and refresh the schedule.")
         case .error: return PrismL10n.tr("弱网或服务繁忙，稍后可重试获取节目表。", "Weak network or busy service. Try again shortly.")
-        case .playbackFailed: return PrismL10n.tr("可以重试当前节目，也可以退出电台。", "Retry the current program or leave the station.")
+        case .playbackFailed:
+            if let errorMessage = radio.errorMessage, !errorMessage.isEmpty {
+                return errorMessage
+            }
+            return PrismRadioSkipPolicy.trackUnavailableErrorMessage
         case .loading: return PrismL10n.tr("正在确认当前节目与音源。", "Checking the current program and audio source.")
         case .idle: return PrismL10n.tr("节目更新后即可查看当前播出内容。", "Current programming appears once the schedule loads.")
         }

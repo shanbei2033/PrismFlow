@@ -4,6 +4,7 @@ import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
+import java.net.URLEncoder
 
 /**
  * Pure adapter around the explicitly authorized provider client. No fallback mirror or
@@ -82,6 +83,11 @@ class NetEaseCatalogProvider(private val client: AuthorizedNetEaseClient) : Cata
                     in 500..599 -> return fail(ProviderPlaybackFailure.NETWORK)
                 }
                 if (row.optJSONObject("freeTrialInfo") != null) return fail(ProviderPlaybackFailure.PREVIEW_ONLY)
+                val returnedTimeMs = row.optLong("time", 0L)
+                val fee = row.optInt("fee", 0)
+                if (returnedTimeMs in 1L..45_000L && (fee == 1 || fee == 4 || row.optJSONObject("freeTrialPrivilege") != null)) {
+                    return fail(ProviderPlaybackFailure.PREVIEW_ONLY)
+                }
                 val value = row.optNonNullString("url")
                 if (value.isBlank()) continue
                 val normalized = when {
@@ -101,5 +107,31 @@ class NetEaseCatalogProvider(private val client: AuthorizedNetEaseClient) : Cata
         }
 
         private fun isProviderTrackId(id: String?) = id != null && id.length in 1..20 && id.all { it in '0'..'9' }
+
+        /** Direct China-fast NetEase public cloudsearch (~110–300ms) for cross-source playback & cover lookup. */
+        internal suspend fun searchPublicDirect(
+            query: String,
+            limit: Int = 10,
+            transport: suspend (String) -> PublicSearchResponse = ::requestPublicSearch,
+        ): List<CatalogTrack> {
+            val clean = query.trim().take(100)
+            if (clean.isEmpty()) return emptyList()
+            val encoded = URLEncoder.encode(clean, Charsets.UTF_8.name())
+            val url = "https://music.163.com/api/cloudsearch/pc?s=$encoded&type=1&limit=${limit.coerceIn(1, 20)}"
+            val reply = try {
+                transport(url)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return emptyList()
+            }
+            if (reply.status !in 200..299) return emptyList()
+            return runCatching {
+                parsePublicSearch(PublicSource.NETEASE, reply).items
+                    .map { it.track }
+                    .filter { it.provider == "netease" && isProviderTrackId(it.providerTrackId) }
+                    .distinctBy(CatalogTrack::providerTrackId)
+            }.getOrDefault(emptyList())
+        }
     }
 }

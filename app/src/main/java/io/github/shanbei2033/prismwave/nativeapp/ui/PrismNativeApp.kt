@@ -453,11 +453,16 @@ private fun PrismDock(state: PrismUiState, action: (PrismAction) -> Unit, onArtw
                     },
                     label = "prism_dock_cover_switch",
                 ) { slotTrack ->
+                    val onlineSlot = slotTrack?.takeUnless { it.isLocal }
                     PrismArtwork(
                         uri = slotTrack?.artworkUri,
                         modifier = Modifier.fillMaxSize(),
                         radius = 10.dp,
                         variant = slotTrack?.title?.hashCode() ?: 0,
+                        rescueTitle = onlineSlot?.title,
+                        rescueArtist = onlineSlot?.artist,
+                        rescueAlbum = onlineSlot?.album,
+                        rescueDurationMs = onlineSlot?.durationMs ?: 0L,
                     )
                 }
             }
@@ -559,14 +564,24 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
 }
 
 @Composable
-internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: Dp = 14.dp, variant: Int = 0) {
+internal fun PrismArtwork(
+    uri: String?,
+    modifier: Modifier = Modifier,
+    radius: Dp = 14.dp,
+    variant: Int = 0,
+    rescueTitle: String? = null,
+    rescueArtist: String? = null,
+    rescueAlbum: String? = null,
+    rescueDurationMs: Long = 0L,
+) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val cacheRevision by ArtworkCache.revision.collectAsState()
     val cleanUri = uri?.takeIf(String::isNotBlank)
     val remoteUrl = remember(cleanUri) {
         cleanUri?.takeIf(::isRemoteArtworkUri)?.let(::normalizeRemoteCoverUrl)
     }
-    val isRemote = remoteUrl != null
+    val canRescue = !rescueTitle.isNullOrBlank()
+    val isRemote = remoteUrl != null || (cleanUri == null && canRescue)
     val localRequest = remember(context, cleanUri, isRemote, cacheRevision) {
         if (cleanUri == null || isRemote) null
         else {
@@ -585,10 +600,17 @@ internal fun PrismArtwork(uri: String?, modifier: Modifier = Modifier, radius: D
     }
     Box(modifier.clip(RoundedCornerShape(radius))) {
         when {
-            cleanUri == null -> AbstractCover(Modifier.matchParentSize(), variant)
-            remoteUrl != null -> RemoteArtwork(listOf(remoteUrl), Modifier.matchParentSize()) {
+            isRemote -> RemoteArtwork(
+                urls = listOfNotNull(remoteUrl),
+                modifier = Modifier.matchParentSize(),
+                rescueTitle = rescueTitle,
+                rescueArtist = rescueArtist,
+                rescueAlbum = rescueAlbum,
+                rescueDurationMs = rescueDurationMs,
+            ) {
                 AbstractCover(Modifier.matchParentSize(), variant)
             }
+            cleanUri == null -> AbstractCover(Modifier.matchParentSize(), variant)
             else -> {
                 if (!loaded) AbstractCover(Modifier.matchParentSize(), variant)
                 AsyncImage(

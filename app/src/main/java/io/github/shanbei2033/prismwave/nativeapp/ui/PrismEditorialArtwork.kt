@@ -9,32 +9,105 @@ import androidx.compose.ui.unit.dp
 import java.net.URI
 import java.util.Locale
 
+private data class ArtworkHostTier(val tier: Int, val provider: String)
+
+private fun artworkHostTier(host: String): ArtworkHostTier = when {
+    host == "music.126.net" || host.endsWith(".126.net") -> ArtworkHostTier(0, "netease")
+    host == "y.gtimg.cn" || host.endsWith(".gtimg.cn") -> ArtworkHostTier(0, "qq")
+    host == "mzstatic.com" || host.endsWith(".mzstatic.com") -> ArtworkHostTier(0, "itunes")
+    host == "kuwo.cn" || host.endsWith(".kuwo.cn") -> ArtworkHostTier(0, "kuwo")
+    host == "kugou.com" || host.endsWith(".kugou.com") -> ArtworkHostTier(0, "kugou")
+    host == "migu.cn" || host.endsWith(".migu.cn") -> ArtworkHostTier(0, "migu")
+    host == "joox.com" || host.endsWith(".joox.com") -> ArtworkHostTier(0, "joox")
+    host == "gdstudio.xyz" || host.endsWith(".gdstudio.xyz") ||
+        host == "gdstudio.org" || host.endsWith(".gdstudio.org") -> ArtworkHostTier(0, "gdstudio")
+    host == "deezer.com" || host.endsWith(".deezer.com") ||
+        host == "dzcdn.net" || host.endsWith(".dzcdn.net") -> ArtworkHostTier(2, "deezer")
+    host == "audius.co" || host.endsWith(".audius.co") || host.contains("audius") -> ArtworkHostTier(2, "audius")
+    host == "scdn.co" || host.endsWith(".scdn.co") ||
+        host == "spotify.com" || host.endsWith(".spotify.com") -> ArtworkHostTier(2, "spotify")
+    else -> ArtworkHostTier(1, host)
+}
+
+private fun isSafeLocalFileArtworkUri(raw: String): Boolean {
+    if (!raw.startsWith("file://", ignoreCase = true)) return false
+    val parsed = runCatching { URI(raw) }.getOrNull() ?: return false
+    if (!parsed.scheme.equals("file", ignoreCase = true)) return false
+    if (!parsed.rawAuthority.isNullOrEmpty() || parsed.rawQuery != null || parsed.rawFragment != null) return false
+    val path = parsed.path ?: return false
+    return path.startsWith("/") && path.length > 1 && !path.split('/').any { it == ".." }
+}
+
 private fun editorialHost(uri: String): String? = runCatching {
     val parsed = URI(uri)
     if (!parsed.scheme.equals("https", ignoreCase = true) || parsed.rawUserInfo != null) null
     else parsed.host?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() }
 }.getOrNull()
 
-private fun editorialProvider(host: String): String = when {
-    host == "deezer.com" || host.endsWith(".deezer.com") || host == "dzcdn.net" || host.endsWith(".dzcdn.net") -> "deezer"
-    host == "audius.co" || host.endsWith(".audius.co") -> "audius"
-    host == "mzstatic.com" || host.endsWith(".mzstatic.com") -> "itunes"
-    else -> host
+/** Returns true for safe local `file://` covers and Tier-0 China-fast CDN hosts. */
+internal fun isChinaFastArtworkUrl(raw: String?): Boolean {
+    val trimmed = raw?.trim()?.takeIf(String::isNotEmpty) ?: return false
+    if (isSafeLocalFileArtworkUri(trimmed)) return true
+    val normalized = if (trimmed.startsWith("http://", ignoreCase = true)) {
+        "https://" + trimmed.substring(7)
+    } else trimmed
+    val host = editorialHost(normalized) ?: return false
+    return artworkHostTier(host).tier == 0
 }
 
-/** Explicit art wins initially; then alternate origins before repeating any one service. */
+/**
+ * China-first multi-origin editorial candidate ordering matching iOS `prismVariedArtworkCandidates`:
+ * local `file://` FIRST -> Tier-0 China-fast CDN (`music.126.net`, `y.gtimg.cn`, `mzstatic.com`,
+ * `kuwo.cn`, `kugou.com`, `migu.cn`, `joox.com`) -> Tier-1 general -> Tier-2 slow overseas
+ * (`deezer.com`, `dzcdn.net`, `audius.co`, `scdn.co`). Round-robins providers within each tier.
+ */
 internal fun variedArtworkCandidates(primary: String?, candidates: List<String>, limit: Int = 6): List<String> {
     val cap = limit.coerceIn(0, 8)
     if (cap == 0) return emptyList()
-    val series = (listOfNotNull(primary) + candidates).map(String::trim).distinct().asSequence()
-        .mapNotNull { cover -> editorialHost(cover)?.let { cover to editorialProvider(it) } }.take(96).toList()
-    val bySource = series.groupBy({ it.second }, { it.first }).values
+
+    val orderedInput = (listOfNotNull(primary) + candidates).take(96)
+    val seen = LinkedHashSet<String>()
+    val localCandidates = ArrayList<String>()
+    val tierGrouped = arrayOf(
+        LinkedHashMap<String, MutableList<String>>(),
+        LinkedHashMap<String, MutableList<String>>(),
+        LinkedHashMap<String, MutableList<String>>(),
+    )
+
+    for (raw in orderedInput) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) continue
+        if (isSafeLocalFileArtworkUri(trimmed)) {
+            if (seen.add(trimmed)) localCandidates.add(trimmed)
+            continue
+        }
+        val normalized = if (trimmed.startsWith("http://", ignoreCase = true)) {
+            val upgraded = "https://" + trimmed.substring(7)
+            val host = editorialHost(upgraded)
+            if (host != null && artworkHostTier(host).tier == 0) upgraded else continue
+        } else {
+            trimmed
+        }
+        val host = editorialHost(normalized) ?: continue
+        if (!seen.add(normalized)) continue
+        val info = artworkHostTier(host)
+        tierGrouped[info.tier].getOrPut(info.provider) { ArrayList() }.add(normalized)
+    }
+
     val result = ArrayList<String>(cap)
-    for (i in 0 until cap) {
-        for (group in bySource) {
-            val url = group.getOrNull(i) ?: continue
-            result.add(url)
-            if (result.size == cap) return result
+    for (local in localCandidates) {
+        result.add(local)
+        if (result.size == cap) return result
+    }
+    for (grouped in tierGrouped) {
+        if (grouped.isEmpty()) continue
+        val groups = grouped.values
+        for (i in 0 until cap) {
+            for (group in groups) {
+                val url = group.getOrNull(i) ?: continue
+                result.add(url)
+                if (result.size == cap) return result
+            }
         }
     }
     return result
@@ -47,6 +120,10 @@ internal fun PrismEditorialArtwork(
     modifier: Modifier,
     variant: Int,
     allowSyncDiskLookup: Boolean = false,
+    rescueTitle: String? = null,
+    rescueArtist: String? = null,
+    rescueAlbum: String? = null,
+    rescueDurationMs: Long = 0L,
 ) {
     Box(modifier.clip(RoundedCornerShape(18.dp))) {
         RemoteArtwork(
@@ -54,6 +131,10 @@ internal fun PrismEditorialArtwork(
             modifier = Modifier.matchParentSize(),
             section = id,
             allowSyncDiskLookup = allowSyncDiskLookup,
+            rescueTitle = rescueTitle,
+            rescueArtist = rescueArtist,
+            rescueAlbum = rescueAlbum,
+            rescueDurationMs = rescueDurationMs,
         ) {
             AbstractCover(Modifier.matchParentSize(), variant)
         }

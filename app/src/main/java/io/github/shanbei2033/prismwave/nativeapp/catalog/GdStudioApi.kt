@@ -12,6 +12,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -163,27 +165,105 @@ internal fun parseGdStudioLyric(body: String, maxDurationMs: Long = 3_602_000L):
 
 internal class GdStudioApi(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
     private val transport: suspend (String) -> PublicSearchResponse = ::requestGdStudio,
 ) {
+    private val rateLimitLock = Any()
+    private val requestSemaphore = Semaphore(maxConcurrent.coerceAtLeast(1))
+
+    @Volatile
+    private var rateLimitedUntilMs: Long = 0L
+
+    private var consecutiveRateLimits: Int = 0
+
     @Volatile
     private var lyricsBlockedUntilMs: Long = 0L
 
-    private fun isLyricsThrottled(): Boolean = nowMs() < lyricsBlockedUntilMs
+    /** Returns true while GDStudio is inside a 429 circuit-breaker cooldown so callers can short-circuit in 0ms. */
+    fun isRateLimitedNow(): Boolean = nowMs() < rateLimitedUntilMs
+
+    internal fun resetRateLimitState() {
+        synchronized(rateLimitLock) {
+            rateLimitedUntilMs = 0L
+            consecutiveRateLimits = 0
+            lyricsBlockedUntilMs = 0L
+        }
+    }
+
+    private fun recordRateLimit(retryAfter: String?) {
+        synchronized(rateLimitLock) {
+            val now = nowMs()
+            if (now < rateLimitedUntilMs) {
+                val headerMs = parseRetryAfterMilliseconds(retryAfter, now)
+                    ?.coerceIn(BASE_RATE_LIMIT_COOLDOWN_MS, MAX_RATE_LIMIT_COOLDOWN_MS)
+                if (headerMs != null) {
+                    val nextUntil = if (now > Long.MAX_VALUE - headerMs) Long.MAX_VALUE else now + headerMs
+                    if (nextUntil > rateLimitedUntilMs) rateLimitedUntilMs = nextUntil
+                }
+                return
+            }
+            consecutiveRateLimits = (consecutiveRateLimits + 1).coerceAtMost(3)
+            val baseCooldown = when (consecutiveRateLimits) {
+                1 -> BASE_RATE_LIMIT_COOLDOWN_MS
+                2 -> 30_000L
+                else -> MAX_RATE_LIMIT_COOLDOWN_MS
+            }
+            val headerMs = parseRetryAfterMilliseconds(retryAfter, now)
+            val cooldownMs = headerMs?.coerceIn(baseCooldown, MAX_RATE_LIMIT_COOLDOWN_MS) ?: baseCooldown
+            val nextUntil = if (now > Long.MAX_VALUE - cooldownMs) Long.MAX_VALUE else now + cooldownMs
+            if (nextUntil > rateLimitedUntilMs) rateLimitedUntilMs = nextUntil
+        }
+    }
+
+    private fun recordSuccess() {
+        synchronized(rateLimitLock) {
+            consecutiveRateLimits = 0
+            rateLimitedUntilMs = 0L
+        }
+    }
+
+    private suspend fun executeGuarded(
+        url: String,
+        affectsGlobalRateLimit: Boolean = true,
+    ): PublicSearchResponse? {
+        if (isRateLimitedNow()) return null
+        return requestSemaphore.withPermit {
+            currentCoroutineContext().ensureActive()
+            if (isRateLimitedNow()) return@withPermit null
+            val reply = transport(url)
+            when {
+                reply.status == 429 -> {
+                    if (affectsGlobalRateLimit) recordRateLimit(reply.retryAfter)
+                    reply
+                }
+                reply.status in 200..299 -> {
+                    if (affectsGlobalRateLimit) recordSuccess()
+                    reply
+                }
+                else -> reply
+            }
+        }
+    }
+
+    private fun isLyricsThrottled(): Boolean = nowMs() < lyricsBlockedUntilMs || isRateLimitedNow()
 
     private fun recordLyricsThrottle(retryAfter: String?) {
         val now = nowMs()
         val wait = (parseRetryAfterMilliseconds(retryAfter, now) ?: 60_000L).coerceIn(60_000L, 15 * 60_000L)
         val nextUntil = if (now > Long.MAX_VALUE - wait) Long.MAX_VALUE else now + wait
-        if (nextUntil > lyricsBlockedUntilMs) lyricsBlockedUntilMs = nextUntil
+        synchronized(rateLimitLock) {
+            if (nextUntil > lyricsBlockedUntilMs) lyricsBlockedUntilMs = nextUntil
+        }
     }
 
     suspend fun search(source: String, query: String, count: Int = 10): List<GdStudioTrack> {
+        if (isRateLimitedNow()) return emptyList()
         val cleanQuery = query.trim().take(100)
         if (cleanQuery.isEmpty()) return emptyList()
         val encodedSource = URLEncoder.encode(source, "UTF-8")
         val encodedQuery = URLEncoder.encode(cleanQuery, "UTF-8")
         val url = "$API_BASE?types=search&source=$encodedSource&name=$encodedQuery&count=${count.coerceIn(1, 20)}&pages=1"
-        val reply = transport(url)
+        val reply = executeGuarded(url) ?: return emptyList()
         if (reply.status !in 200..299) return emptyList()
         return parseGdStudioSearch(reply.body, source)
     }
@@ -193,20 +273,23 @@ internal class GdStudioApi(
         trackId: String,
         quality: OnlineQualityPreference = OnlineQualityPreference.HIGH_320,
     ): String? {
+        if (isRateLimitedNow()) return null
         val cleanId = trackId.trim()
         if (cleanId.isEmpty()) return null
         val encodedSource = URLEncoder.encode(source, "UTF-8")
         val encodedId = URLEncoder.encode(cleanId, "UTF-8")
         for (bitrate in quality.fallbackBitrates) {
             currentCoroutineContext().ensureActive()
+            if (isRateLimitedNow()) return null
             val url = "$API_BASE?types=url&source=$encodedSource&id=$encodedId&br=$bitrate"
             val reply = try {
-                transport(url)
+                executeGuarded(url)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 continue
-            }
+            } ?: return null
+            if (reply.status == 429) return null
             if (reply.status !in 200..299) continue
             val resolved = parseGdStudioUrl(reply.body)
             if (resolved != null) return resolved
@@ -215,12 +298,13 @@ internal class GdStudioApi(
     }
 
     suspend fun resolvePic(source: String, picId: String, size: Int = 500): String? {
+        if (isRateLimitedNow()) return null
         val cleanId = picId.trim()
         if (cleanId.isEmpty()) return null
         val encodedSource = URLEncoder.encode(source, "UTF-8")
         val encodedId = URLEncoder.encode(cleanId, "UTF-8")
         val url = "$API_BASE?types=pic&source=$encodedSource&id=$encodedId&size=$size"
-        val reply = transport(url)
+        val reply = executeGuarded(url) ?: return null
         if (reply.status !in 200..299) return null
         return parseGdStudioPic(reply.body)
     }
@@ -232,7 +316,8 @@ internal class GdStudioApi(
         val encodedSource = URLEncoder.encode(source, "UTF-8")
         val encodedId = URLEncoder.encode(cleanId, "UTF-8")
         val url = "$API_BASE?types=lyric&source=$encodedSource&id=$encodedId"
-        val reply = transport(url)
+        val reply = executeGuarded(url, affectsGlobalRateLimit = false)
+            ?: return OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
         return when (reply.status) {
             404 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
             401, 403 -> OnlineLyricResult.Unavailable(OnlineLyricIssue.ACCESS_DENIED)
@@ -259,7 +344,8 @@ internal class GdStudioApi(
             val encodedQuery = URLEncoder.encode(query.take(100), "UTF-8")
             val searchUrl = "$API_BASE?types=search&source=$encodedSource&name=$encodedQuery&count=8&pages=1"
             val searchReply = try {
-                transport(searchUrl)
+                executeGuarded(searchUrl, affectsGlobalRateLimit = false)
+                    ?: return OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: SocketTimeoutException) {
@@ -325,6 +411,9 @@ internal class GdStudioApi(
     companion object {
         const val API_BASE = "https://music-api.gdstudio.xyz/api.php"
         const val REFERER = "https://music.gdstudio.xyz/"
+        internal const val DEFAULT_MAX_CONCURRENT = 3
+        internal const val BASE_RATE_LIMIT_COOLDOWN_MS = 15_000L
+        internal const val MAX_RATE_LIMIT_COOLDOWN_MS = 45_000L
         val shared by lazy { GdStudioApi() }
     }
 }
@@ -335,8 +424,8 @@ internal suspend fun requestGdStudio(endpoint: String): PublicSearchResponse = w
     val startedAt = System.nanoTime()
     val conn = URL(endpoint).openConnection() as HttpsURLConnection
     try {
-        conn.connectTimeout = 4_000
-        conn.readTimeout = 5_500
+        conn.connectTimeout = 3_500
+        conn.readTimeout = 4_500
         conn.instanceFollowRedirects = false
         conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
         conn.setRequestProperty("Referer", GdStudioApi.REFERER)

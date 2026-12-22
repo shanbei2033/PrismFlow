@@ -195,12 +195,22 @@ public struct PrismRadioSplitMix64: Sendable {
     }
 }
 
-/// Pure, `Sendable` auto-skip policy preventing infinite loops when offline or providers are blocked.
+/// Pure, `Sendable` Radio failure policy: failure auto-skip is explicitly disabled so Radio stays on the
+/// scheduled live slot, surfaces a clear error with manual Retry, and advances strictly on natural rollover.
 public enum PrismRadioSkipPolicy: Sendable {
-    public static let maxConsecutiveSkips: Int = 6
+    public static let autoSkipOnFailureEnabled: Bool = false
+    public static let maxConsecutiveSkips: Int = 0
 
-    /// Returns the next candidate program in `programs` after `current` that has not already failed,
-    /// or `nil` once `consecutiveSkips >= maxSkips` or no playable fallback remains.
+    /// Concise localized error surfaced when the current scheduled live Radio track cannot resolve or play.
+    public static var trackUnavailableErrorMessage: String {
+        PrismL10n.tr(
+            "当前曲目暂无可用音源，可点击重试或等待下一首节目",
+            "Track unavailable — tap Retry or wait for the next program"
+        )
+    }
+
+    /// Always returns `nil` while `autoSkipOnFailureEnabled == false` so failed live Radio slots NEVER
+    /// auto-jump to subsequent tracks in the schedule.
     public static func nextPlayableProgram(
         after current: HitsProgram,
         in programs: [HitsProgram],
@@ -208,7 +218,9 @@ public enum PrismRadioSkipPolicy: Sendable {
         consecutiveSkips: Int,
         maxSkips: Int = maxConsecutiveSkips
     ) -> HitsProgram? {
-        guard consecutiveSkips < maxSkips, programs.count > 1 else { return nil }
+        guard autoSkipOnFailureEnabled, consecutiveSkips < maxSkips, programs.count > 1 else {
+            return nil
+        }
         let startIdx = programs.firstIndex(where: { $0.id == current.id }) ?? 0
         for offset in 1..<programs.count {
             let idx = (startIdx + offset) % programs.count
@@ -1248,6 +1260,14 @@ public final class HitsSession<PriorState> {
             if playingSlot != slot {
                 playingSlot = slot
                 playAtOffset(program, position.elapsedMs)
+                if slot == failedSlot {
+                    return HitsPosition(
+                        status: .playbackFailed,
+                        current: position.current,
+                        next: position.next,
+                        elapsedMs: position.elapsedMs
+                    )
+                }
             }
         } else if playingSlot != nil {
             playingSlot = nil
@@ -1266,6 +1286,7 @@ public final class HitsSession<PriorState> {
     @discardableResult
     public func retry(schedule: HitsSchedule, now: Date) -> HitsPosition {
         failedSlot = nil
+        playingSlot = nil
         return tick(schedule: schedule, now: now)
     }
 

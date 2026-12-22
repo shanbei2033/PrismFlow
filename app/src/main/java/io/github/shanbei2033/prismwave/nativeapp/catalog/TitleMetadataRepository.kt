@@ -8,7 +8,6 @@ import android.os.SystemClock
 import android.util.AtomicFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -54,6 +53,217 @@ internal class MetadataHttpFailure(
     val failure: OnlineLookupFailure,
     val retryAfterMillis: Long? = null,
 ) : IOException()
+
+internal enum class MetadataLookupChannel {
+    ITunes,
+    NetEase,
+    QqMusic,
+    GdStudio,
+    Deezer,
+    MusicBrainz,
+    TheAudioDB,
+}
+
+/**
+ * Thread-safe transient-failure circuit breaker for slow overseas providers (Deezer, MusicBrainz)
+ * and cover hosts. After [failureThreshold] consecutive timeouts/transient errors, cools down for [cooldownMs] (60s).
+ */
+internal class MetadataProviderHealth(
+    private val cooldownMs: Long = OVERSEAS_PROVIDER_COOLDOWN_MS,
+    private val failureThreshold: Int = 2,
+) {
+    private val lock = Any()
+    private val consecutiveFailures = HashMap<MetadataLookupChannel, Int>()
+    private val cooledDownUntil = HashMap<MetadataLookupChannel, Long>()
+
+    fun isInCooldown(channel: MetadataLookupChannel, nowMs: Long): Boolean = synchronized(lock) {
+        (cooledDownUntil[channel] ?: 0L) > nowMs
+    }
+
+    fun recordSuccess(channel: MetadataLookupChannel) = synchronized(lock) {
+        consecutiveFailures.remove(channel)
+        cooledDownUntil.remove(channel)
+    }
+
+    fun recordTransientFailure(channel: MetadataLookupChannel, nowMs: Long) = synchronized(lock) {
+        val count = (consecutiveFailures[channel] ?: 0) + 1
+        consecutiveFailures[channel] = count
+        if (count >= failureThreshold) {
+            val nextUntil = if (nowMs > Long.MAX_VALUE - cooldownMs) Long.MAX_VALUE else nowMs + cooldownMs
+            cooledDownUntil[channel] = nextUntil
+        }
+    }
+
+    fun reset() = synchronized(lock) {
+        consecutiveFailures.clear()
+        cooledDownUntil.clear()
+    }
+
+    internal companion object {
+        const val OVERSEAS_PROVIDER_COOLDOWN_MS = 60_000L
+    }
+}
+
+/**
+ * Two-wave China-first metadata & cover lookup engine:
+ * - Wave 1 (concurrent, 2.8s): iTunes (HK/TW/US) + NetEase + QQ Music
+ * - Bounded GDStudio fallback (2.2s): ONLY if Wave 1 misses AND GDStudio is not rate-limited
+ * - Wave 2 (concurrent, 1.8s): Deezer + MusicBrainz (+ TheAudioDB if personal artwork enabled)
+ *   ONLY if Wave 1 + optional GDStudio returned zero complete matches, skipping cooled-down overseas providers in 0ms.
+ */
+internal suspend fun executeMetadataLookupWaves(
+    queryTitle: String,
+    queryArtist: String?,
+    queryAlbum: String?,
+    durationMs: Long,
+    needCover: Boolean,
+    supplementalAudioDbEnabled: Boolean,
+    providerHealth: MetadataProviderHealth,
+    clockMs: () -> Long,
+    isAllowed: () -> Boolean = { true },
+    isGdStudioRateLimited: () -> Boolean = { GdStudioApi.shared.isRateLimitedNow() },
+    wave1TimeoutMs: Long = METADATA_WAVE1_TIMEOUT_MS,
+    gdStudioTimeoutMs: Long = METADATA_GDSTUDIO_TIMEOUT_MS,
+    wave2TimeoutMs: Long = METADATA_WAVE2_OVERSEAS_TIMEOUT_MS,
+    graceMs: Long = METADATA_EARLY_RETURN_GRACE_MS,
+    queryChannel: suspend (MetadataLookupChannel, Long) -> MetadataSourceOutcome,
+): TrackMetadataLookup {
+    val outcomes = mutableListOf<MetadataSourceOutcome>()
+    val allRows = mutableListOf<TrackMetadataCandidate>()
+    var earlyMatched = false
+
+    fun hasCompleteMatch(): Boolean {
+        val best = bestAutomaticMatch(queryTitle, queryArtist, queryAlbum, durationMs, allRows) ?: return false
+        if (!needCover) return true
+        val matching = listOf(best) + matchingTracks(queryTitle, queryArtist, queryAlbum, durationMs, allRows)
+            .filter { sameArtistEntity(it.artist, best.artist) }
+        return safeCoverCandidates(matching).isNotEmpty()
+    }
+
+    suspend fun runWave(channels: List<MetadataLookupChannel>, timeoutMs: Long, skipCooledDown: Boolean) {
+        if (channels.isEmpty() || earlyMatched || !isAllowed()) return
+        val now = clockMs()
+        val activeChannels = if (skipCooledDown) {
+            channels.filterNot { providerHealth.isInCooldown(it, now) }
+        } else {
+            channels
+        }
+        if (activeChannels.isEmpty()) return
+
+        coroutineScope {
+            val channel = Channel<Pair<MetadataLookupChannel, MetadataSourceOutcome>>(activeChannels.size)
+            val jobs = activeChannels.map { provider ->
+                launch {
+                    val outcome = try {
+                        withTimeoutOrNull(timeoutMs) {
+                            queryChannel(provider, timeoutMs)
+                        } ?: MetadataSourceOutcome(
+                            attempted = true,
+                            retryableFailure = true,
+                            failure = OnlineLookupFailure.TRANSIENT,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        MetadataSourceOutcome(
+                            attempted = true,
+                            retryableFailure = true,
+                            failure = OnlineLookupFailure.TRANSIENT,
+                        )
+                    }
+                    if (outcome.attempted) {
+                        if (outcome.available && outcome.failure != OnlineLookupFailure.TRANSIENT) {
+                            providerHealth.recordSuccess(provider)
+                        } else if (outcome.failure == OnlineLookupFailure.TRANSIENT) {
+                            providerHealth.recordTransientFailure(provider, clockMs())
+                        }
+                    }
+                    channel.trySend(provider to outcome)
+                }
+            }
+            var received = 0
+            val total = jobs.size
+            try {
+                while (received < total) {
+                    val (_, next) = if (earlyMatched) {
+                        if (graceMs <= 0L) break
+                        withTimeoutOrNull(graceMs) { channel.receive() } ?: break
+                    } else {
+                        channel.receive()
+                    }
+                    received++
+                    outcomes += next
+                    if (next.rows.isNotEmpty()) {
+                        allRows += next.rows
+                        if (!earlyMatched && hasCompleteMatch()) {
+                            earlyMatched = true
+                        }
+                    }
+                }
+            } finally {
+                jobs.forEach { if (it.isActive) it.cancel() }
+                channel.close()
+            }
+        }
+    }
+
+    // Wave 1: concurrent China-fast direct providers (iTunes HK/TW/US + NetEase + QQ Music).
+    runWave(
+        channels = listOf(MetadataLookupChannel.ITunes, MetadataLookupChannel.NetEase, MetadataLookupChannel.QqMusic),
+        timeoutMs = wave1TimeoutMs,
+        skipCooledDown = false,
+    )
+
+    // Bounded GDStudio fallback ONLY if Wave 1 missed AND GDStudio is not rate-limited.
+    if (!earlyMatched && isAllowed() && !isGdStudioRateLimited()) {
+        runWave(
+            channels = listOf(MetadataLookupChannel.GdStudio),
+            timeoutMs = gdStudioTimeoutMs,
+            skipCooledDown = false,
+        )
+    }
+
+    // Wave 2: overseas fallback (Deezer + MusicBrainz, tight 1.8s + 60s circuit breaker) ONLY when Wave 1 missed.
+    if (!earlyMatched && isAllowed()) {
+        val wave2 = buildList {
+            add(MetadataLookupChannel.Deezer)
+            add(MetadataLookupChannel.MusicBrainz)
+            if (supplementalAudioDbEnabled) add(MetadataLookupChannel.TheAudioDB)
+        }
+        runWave(channels = wave2, timeoutMs = wave2TimeoutMs, skipCooledDown = true)
+    }
+
+    if (!isAllowed()) {
+        return TrackMetadataLookup(emptyList(), false, failure = OnlineLookupFailure.PERMISSION)
+    }
+
+    val permitted = outcomes.flatMap(MetadataSourceOutcome::rows).filter {
+        isStandardOnlineArtworkSourceAllowed(
+            source = it.source,
+            onlineMaterialsEnabled = true,
+            personalArtworkEnabled = supplementalAudioDbEnabled,
+        )
+    }
+    val failure = strongestMetadataFailure(outcomes.map {
+        MetadataFailureSignal(it.failure, it.status)
+    })
+    return TrackMetadataLookup(
+        rows = permitted,
+        providerAvailable = outcomes.any { it.attempted && it.available },
+        retryableFailure = if (earlyMatched) false else metadataHasRetryableFailure(outcomes),
+        retryAfterMillis = outcomes.mapNotNull(MetadataSourceOutcome::retryAfterMillis).maxOrNull(),
+        failure = if (earlyMatched) OnlineLookupFailure.NONE
+            else failure.failure.takeIf { it != OnlineLookupFailure.NONE }
+                ?: if (permitted.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE,
+        status = if (earlyMatched) 200 else failure.status,
+    )
+}
+
+internal const val METADATA_EARLY_RETURN_GRACE_MS = 100L
+internal const val METADATA_WAVE1_TIMEOUT_MS = 2_800L
+internal const val METADATA_GDSTUDIO_TIMEOUT_MS = 2_200L
+internal const val METADATA_WAVE2_OVERSEAS_TIMEOUT_MS = 1_800L
+internal const val METADATA_OVERSEAS_IMAGE_TIMEOUT_MS = 2_500L
 
 internal class TitleMetadataRepository(context: Context) {
     private val app = context.applicationContext
@@ -104,9 +314,10 @@ internal class TitleMetadataRepository(context: Context) {
     }
 
     fun resetProviderHealth() {
-        synchronized(providerFailures) {
-            providerFailures.clear()
-            providerDegradedUntil.clear()
+        providerHealth.reset()
+        synchronized(overseasHostFailures) {
+            overseasHostFailures.clear()
+            overseasHostCooledUntil.clear()
         }
     }
 
@@ -152,23 +363,6 @@ internal class TitleMetadataRepository(context: Context) {
         catch (failure: Throwable) { dataFile.failWrite(stream); throw failure }
     } }
 
-    private fun isProviderDegraded(provider: MetadataSource, now: Long): Boolean = synchronized(providerFailures) {
-        (providerDegradedUntil[provider] ?: 0L) > now
-    }
-
-    private fun recordProviderSuccess(provider: MetadataSource) = synchronized(providerFailures) {
-        providerFailures.remove(provider)
-        providerDegradedUntil.remove(provider)
-    }
-
-    private fun recordProviderTransientFailure(provider: MetadataSource, now: Long) = synchronized(providerFailures) {
-        val count = (providerFailures[provider] ?: 0) + 1
-        providerFailures[provider] = count
-        if (count >= 2) {
-            providerDegradedUntil[provider] = now + PROVIDER_DEGRADED_COOLDOWN_MS
-        }
-    }
-
     suspend fun lookup(
         title: String,
         artist: String?,
@@ -183,117 +377,52 @@ internal class TitleMetadataRepository(context: Context) {
         val queryAlbum = networkHint(album)
         val baseTitle = stripTitleBracketsAndSuffixes(queryTitle).ifBlank { queryTitle }
         val primaryArtist = primaryArtistHint(queryArtist)
-        val supplementalEnabled = SupplementalArt.enabled(app)
-        val nowStart = SystemClock.elapsedRealtime()
-        val cnPreferred = Locale.getDefault().country.equals("CN", true) ||
-            containsCjk(queryTitle) || containsCjk(queryArtist)
-
-        val fastWave = buildList {
-            if (supplementalEnabled) add(MetadataSource.NetEase)
-            add(MetadataSource.ITunes)
-            add(MetadataSource.GdStudio)
-            if (!cnPreferred) add(MetadataSource.Deezer)
-        }
-        val slowWave = MetadataSource.entries.filterNot { it in fastWave }
-
-        val outcomes = mutableListOf<MetadataSourceOutcome>()
-        val allRows = mutableListOf<TrackMetadataCandidate>()
-        var earlyMatched = false
-
-        suspend fun runWave(providers: List<MetadataSource>, graceMs: Long) {
-            if (providers.isEmpty() || earlyMatched) return
-            val hasHealthy = providers.any { !isProviderDegraded(it, SystemClock.elapsedRealtime()) }
-            coroutineScope {
-                val channel = Channel<MetadataSourceOutcome>(providers.size)
-                val jobs = providers.map { provider ->
-                    launch {
-                        val outcome = queryProvider(
-                            provider = provider,
-                            queryTitle = queryTitle,
-                            baseTitle = baseTitle,
-                            queryArtist = queryArtist,
-                            primaryArtist = primaryArtist,
-                            queryAlbum = queryAlbum,
-                            tightTimeout = hasHealthy && isProviderDegraded(provider, nowStart),
-                        )
-                        channel.trySend(outcome)
-                    }
-                }
-                var received = 0
-                val total = jobs.size
-                while (received < total) {
-                    val next = if (earlyMatched) {
-                        if (graceMs <= 0L) break
-                        withTimeoutOrNull(graceMs) { channel.receive() } ?: break
-                    } else {
-                        channel.receive()
-                    }
-                    received++
-                    outcomes += next
-                    if (next.rows.isNotEmpty()) {
-                        allRows += next.rows
-                        if (!earlyMatched) {
-                            val best = bestAutomaticMatch(queryTitle, queryArtist, queryAlbum, durationMs, allRows)
-                            if (best != null) {
-                                val coverReady = !needCover || safeCoverCandidates(
-                                    listOf(best) + matchingTracks(queryTitle, queryArtist, queryAlbum, durationMs, allRows)
-                                        .filter { sameArtistEntity(it.artist, best.artist) }
-                                ).isNotEmpty()
-                                if (coverReady) earlyMatched = true
-                            }
-                        }
-                    }
-                }
-                jobs.forEach { if (it.isActive) it.cancel() }
-                channel.close()
-            }
-        }
-
-        // Wave 1: fastest CN-friendly / global official sources (NetEase + iTunes).
-        runWave(fastWave, EARLY_RETURN_GRACE_MS)
-        // Wave 2: fallback sources (MusicBrainz, Deezer, TheAudioDB) ONLY if Wave 1 didn't complete the match + cover.
-        if (!earlyMatched && allowed()) {
-            runWave(slowWave, EARLY_RETURN_GRACE_MS)
-        }
-        if (!allowed()) return@withContext TrackMetadataLookup(
-            emptyList(), false, failure = OnlineLookupFailure.PERMISSION,
-        )
-        val extraAllowed = SupplementalArt.enabled(app)
-        val permitted = outcomes.flatMap(MetadataSourceOutcome::rows).filter {
-            extraAllowed || (it.source != MetadataSource.NetEase && it.source != MetadataSource.TheAudioDB)
-        }
-        val failure = strongestMetadataFailure(outcomes.map {
-            MetadataFailureSignal(it.failure, it.status)
-        })
-        TrackMetadataLookup(
-            permitted,
-            providerAvailable = outcomes.any { it.attempted && it.available },
-            retryableFailure = if (earlyMatched) false else metadataHasRetryableFailure(outcomes),
-            retryAfterMillis = outcomes.mapNotNull(MetadataSourceOutcome::retryAfterMillis).maxOrNull(),
-            failure = if (earlyMatched) OnlineLookupFailure.NONE
-                else failure.failure.takeIf { it != OnlineLookupFailure.NONE }
-                    ?: if (permitted.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE,
-            status = if (earlyMatched) 200 else failure.status,
+        executeMetadataLookupWaves(
+            queryTitle = queryTitle,
+            queryArtist = queryArtist,
+            queryAlbum = queryAlbum,
+            durationMs = durationMs,
+            needCover = needCover,
+            supplementalAudioDbEnabled = SupplementalArt.enabled(app),
+            providerHealth = providerHealth,
+            clockMs = { SystemClock.elapsedRealtime() },
+            isAllowed = { allowed() },
+            isGdStudioRateLimited = { GdStudioApi.shared.isRateLimitedNow() },
+            queryChannel = { channel, budgetMs ->
+                queryChannel(
+                    channel = channel,
+                    queryTitle = queryTitle,
+                    baseTitle = baseTitle,
+                    queryArtist = queryArtist,
+                    primaryArtist = primaryArtist,
+                    queryAlbum = queryAlbum,
+                    budgetMs = budgetMs,
+                )
+            },
         )
     }
 
-    private suspend fun queryProvider(
-        provider: MetadataSource,
+    private suspend fun queryChannel(
+        channel: MetadataLookupChannel,
         queryTitle: String,
         baseTitle: String,
         queryArtist: String?,
         primaryArtist: String?,
         queryAlbum: String?,
-        tightTimeout: Boolean,
+        budgetMs: Long,
     ): MetadataSourceOutcome {
         val startedAt = SystemClock.elapsedRealtime()
+        val diagnosticProvider = when (channel) {
+            MetadataLookupChannel.QqMusic -> "qq"
+            else -> channel.name.lowercase(Locale.ROOT)
+        }
         fun report(
             status: Int? = null,
             parse: String = "n/a",
             failure: OnlineLookupFailure = OnlineLookupFailure.NONE,
         ) {
             OnlineLookupDiagnostics.record(OnlineLookupDiagnostic(
-                provider.name.lowercase(), status,
+                diagnosticProvider, status,
                 parse = parse, cache = "bypass",
                 elapsedMs = SystemClock.elapsedRealtime() - startedAt, failure = failure,
             ))
@@ -303,20 +432,15 @@ internal class TitleMetadataRepository(context: Context) {
             report(failure = OnlineLookupFailure.PERMISSION)
             return MetadataSourceOutcome(failure = OnlineLookupFailure.PERMISSION)
         }
-        return when (provider) {
-            MetadataSource.NetEase -> {
-                if (!SupplementalArt.enabled(app)) {
-                    report(failure = OnlineLookupFailure.PERMISSION)
-                    return MetadataSourceOutcome(failure = OnlineLookupFailure.PERMISSION)
-                }
+        return when (channel) {
+            MetadataLookupChannel.NetEase -> {
                 try {
                     val rows = netEaseArtRows(queryTitle, queryArtist)
-                    if (!allowed() || !SupplementalArt.enabled(app)) return MetadataSourceOutcome()
+                    if (!allowed()) return MetadataSourceOutcome()
                     val candidates = rows.map { row ->
-                        val art = row.artworkUri?.let { publicImageUrl(it) }
-                        TrackMetadataCandidate(row.id, row.title, row.artist, row.album, row.durationMs, provider, art)
+                        val art = row.artworkUri?.let(::upgradeHdArtworkUrl)?.let { publicImageUrl(it) }
+                        TrackMetadataCandidate(row.id, row.title, row.artist, row.album, row.durationMs, MetadataSource.NetEase, art)
                     }
-                    recordProviderSuccess(provider)
                     report(200, "valid", failure = if (candidates.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                     MetadataSourceOutcome(
                         candidates, attempted = true, available = true,
@@ -326,9 +450,6 @@ internal class TitleMetadataRepository(context: Context) {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: MetadataHttpFailure) {
-                    if (failure.failure == OnlineLookupFailure.TRANSIENT) {
-                        recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
-                    }
                     report(failure.status, if (failure.failure == OnlineLookupFailure.PARSE) "invalid" else "n/a", failure = failure.failure)
                     MetadataSourceOutcome(
                         attempted = true,
@@ -344,44 +465,26 @@ internal class TitleMetadataRepository(context: Context) {
                         failure = OnlineLookupFailure.PARSE, status = 200,
                     )
                 } catch (_: Exception) {
-                    recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
                     report(failure = OnlineLookupFailure.TRANSIENT)
                     MetadataSourceOutcome(attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT)
                 }
             }
-            MetadataSource.GdStudio -> {
-                val budgetMs = if (tightTimeout) DEGRADED_PROVIDER_TIMEOUT_MS else ITUNES_TIMEOUT_MS
-                val dashPair = if (queryArtist == null) splitDashArtistTitle(queryTitle) else null
-                val cleanTerm = when {
-                    dashPair != null -> "${stripTitleBracketsAndSuffixes(dashPair.first)} ${stripTitleBracketsAndSuffixes(dashPair.second)}"
-                    else -> listOfNotNull(baseTitle, primaryArtist).joinToString(" ")
-                }.replace(Regex("\\s+"), " ").trim().take(100)
+            MetadataLookupChannel.QqMusic -> {
                 try {
-                    val candidates = withTimeoutOrNull(budgetMs) {
-                        val hits = GdStudioApi.shared.search("netease", cleanTerm, count = 8)
-                        var picBudgetLeft = 3
-                        val targetNorm = normalizeTrackTag(baseTitle)
-                        hits.map { hit ->
-                            val titleMatches = targetNorm.isNotBlank() &&
-                                normalizeTrackTag(stripTitleBracketsAndSuffixes(hit.title)) == targetNorm
-                            val resolvedCover = hit.coverUrl ?: if (titleMatches && picBudgetLeft > 0 && hit.picId != null) {
-                                picBudgetLeft--
-                                withTimeoutOrNull(1_500L) { GdStudioApi.shared.resolvePic("netease", hit.picId, 500) }
-                            } else null
-                            TrackMetadataCandidate(
-                                id = hit.urlId,
-                                title = hit.title,
-                                artist = hit.artist,
-                                album = hit.album,
-                                durationMs = 0L,
-                                source = provider,
-                                coverRef = resolvedCover?.let { publicImageUrl(it) ?: it.takeIf { u -> allowedMetadataUrl(u, true) != null } },
-                            )
-                        }
-                    } ?: return MetadataSourceOutcome(
-                        attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT,
-                    )
-                    recordProviderSuccess(provider)
+                    val rows = qqArtRows(queryTitle, queryArtist)
+                    if (!allowed()) return MetadataSourceOutcome()
+                    val candidates = rows.map { row ->
+                        val art = row.artworkUri?.let(::upgradeHdArtworkUrl)?.takeIf { allowedMetadataUrl(it, true) != null }
+                        TrackMetadataCandidate(
+                            id = "qq:${row.providerTrackId ?: row.id}",
+                            title = row.title,
+                            artist = row.artist,
+                            album = row.album,
+                            durationMs = row.durationMs,
+                            source = MetadataSource.GdStudio,
+                            coverRef = art,
+                        )
+                    }
                     report(200, "valid", failure = if (candidates.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                     MetadataSourceOutcome(
                         candidates, attempted = true, available = true,
@@ -391,12 +494,58 @@ internal class TitleMetadataRepository(context: Context) {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
-                    recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
                     report(failure = OnlineLookupFailure.TRANSIENT)
                     MetadataSourceOutcome(attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT)
                 }
             }
-            MetadataSource.TheAudioDB -> {
+            MetadataLookupChannel.GdStudio -> {
+                if (GdStudioApi.shared.isRateLimitedNow()) {
+                    return MetadataSourceOutcome(attempted = false)
+                }
+                val dashPair = if (queryArtist == null) splitDashArtistTitle(queryTitle) else null
+                val cleanTerm = when {
+                    dashPair != null -> "${stripTitleBracketsAndSuffixes(dashPair.first)} ${stripTitleBracketsAndSuffixes(dashPair.second)}"
+                    else -> listOfNotNull(baseTitle, primaryArtist).joinToString(" ")
+                }.replace(Regex("\\s+"), " ").trim().take(100)
+                try {
+                    val candidates = withTimeoutOrNull(budgetMs) {
+                        val hits = GdStudioApi.shared.search("netease", cleanTerm, count = 6)
+                        var picBudgetLeft = 1
+                        val targetNorm = normalizeTrackTag(baseTitle)
+                        hits.map { hit ->
+                            val titleMatches = targetNorm.isNotBlank() &&
+                                normalizeTrackTag(stripTitleBracketsAndSuffixes(hit.title)) == targetNorm
+                            val resolvedCover = hit.coverUrl ?: if (titleMatches && picBudgetLeft > 0 && hit.picId != null && !GdStudioApi.shared.isRateLimitedNow()) {
+                                picBudgetLeft--
+                                withTimeoutOrNull(1_000L) { GdStudioApi.shared.resolvePic("netease", hit.picId, 500) }
+                            } else null
+                            TrackMetadataCandidate(
+                                id = hit.urlId,
+                                title = hit.title,
+                                artist = hit.artist,
+                                album = hit.album,
+                                durationMs = 0L,
+                                source = MetadataSource.GdStudio,
+                                coverRef = resolvedCover?.let { publicImageUrl(it) ?: it.takeIf { u -> allowedMetadataUrl(u, true) != null } },
+                            )
+                        }
+                    } ?: return MetadataSourceOutcome(
+                        attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT,
+                    )
+                    report(200, "valid", failure = if (candidates.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
+                    MetadataSourceOutcome(
+                        candidates, attempted = true, available = true,
+                        failure = if (candidates.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE,
+                        status = 200,
+                    )
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    report(failure = OnlineLookupFailure.TRANSIENT)
+                    MetadataSourceOutcome(attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT)
+                }
+            }
+            MetadataLookupChannel.TheAudioDB -> {
                 // Only supplement an already identified artist + album. Never use an album
                 // match to assign a missing artist or invent a track on that album.
                 if (queryArtist == null || queryAlbum == null || !SupplementalArt.enabled(app))
@@ -405,12 +554,7 @@ internal class TitleMetadataRepository(context: Context) {
                     val image = SupplementalArt.image(app, primaryArtist ?: queryArtist, queryAlbum)
                     if (!allowed() || !SupplementalArt.enabled(app)) return MetadataSourceOutcome()
                     val candidate = (image as? SupplementalArtImageResult.Found)?.let {
-                        TrackMetadataCandidate("album-art", queryTitle, queryArtist, queryAlbum, 0, provider, it.url)
-                    }
-                    if (image is SupplementalArtImageResult.Found || image is SupplementalArtImageResult.NoMatch) {
-                        recordProviderSuccess(provider)
-                    } else if (image is SupplementalArtImageResult.Unavailable) {
-                        recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
+                        TrackMetadataCandidate("album-art", queryTitle, queryArtist, queryAlbum, 0, MetadataSource.TheAudioDB, it.url)
                     }
                     metadataArtworkOutcome(image, candidate)
                 } catch (cancelled: CancellationException) {
@@ -428,13 +572,11 @@ internal class TitleMetadataRepository(context: Context) {
                     report(200, "invalid", failure = OnlineLookupFailure.PARSE)
                     MetadataSourceOutcome(attempted = true, retryableFailure = true, failure = OnlineLookupFailure.PARSE, status = 200)
                 } catch (_: Exception) {
-                    recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
                     report(failure = OnlineLookupFailure.TRANSIENT)
                     MetadataSourceOutcome(attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT)
                 }
             }
-            MetadataSource.ITunes -> {
-                val budgetMs = if (tightTimeout) DEGRADED_PROVIDER_TIMEOUT_MS else ITUNES_TIMEOUT_MS
+            MetadataLookupChannel.ITunes -> {
                 val deadline = SystemClock.elapsedRealtime() + budgetMs
                 val dashPair = if (queryArtist == null) splitDashArtistTitle(queryTitle) else null
                 val cleanTerm = when {
@@ -450,15 +592,14 @@ internal class TitleMetadataRepository(context: Context) {
                     var invalid = false
                     var lastHttpFailure: MetadataHttpFailure? = null
                     var lastTransientFailure = false
-                    val maxStores = if (tightTimeout) 1 else 2
-                    for (country in storefronts.take(maxStores)) {
+                    for (country in storefronts.take(2)) {
                         currentCoroutineContext().ensureActive()
                         if (remainingTimeoutBudget(METADATA_JSON_TIMEOUT, deadline, SystemClock.elapsedRealtime()) == null) break
                         val url = "https://itunes.apple.com/search?term=${escaped(cleanTerm)}&country=$country&media=music&entity=song&limit=12"
                         val parsed = try {
                             titleMetadataRows(
                                 JSONObject(fetchMetadataHttps(url, 640 * 1024, false, deadlineElapsedMs = deadline).decodeToString()),
-                                provider,
+                                MetadataSource.ITunes,
                             )
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -495,7 +636,6 @@ internal class TitleMetadataRepository(context: Context) {
                         )
                     } else {
                         val rows = found.distinctBy(TrackMetadataCandidate::id)
-                        recordProviderSuccess(provider)
                         report(200, "valid", failure = if (rows.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                         MetadataSourceOutcome(
                             rows, attempted = true, available = true,
@@ -506,9 +646,6 @@ internal class TitleMetadataRepository(context: Context) {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: MetadataHttpFailure) {
-                    if (failure.failure == OnlineLookupFailure.TRANSIENT) {
-                        recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
-                    }
                     report(failure.status, failure = failure.failure)
                     MetadataSourceOutcome(
                         attempted = true,
@@ -524,7 +661,6 @@ internal class TitleMetadataRepository(context: Context) {
                         failure = OnlineLookupFailure.PARSE, status = 200,
                     )
                 } catch (_: Exception) {
-                    recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
                     report(failure = OnlineLookupFailure.TRANSIENT)
                     MetadataSourceOutcome(
                         attempted = true, retryableFailure = true,
@@ -532,11 +668,11 @@ internal class TitleMetadataRepository(context: Context) {
                     )
                 }
             }
-            MetadataSource.MusicBrainz, MetadataSource.Deezer -> {
-                val budgetMs = if (tightTimeout) DEGRADED_PROVIDER_TIMEOUT_MS else METADATA_JSON_TIMEOUT.totalMillis.toLong()
+            MetadataLookupChannel.MusicBrainz, MetadataLookupChannel.Deezer -> {
+                val source = if (channel == MetadataLookupChannel.MusicBrainz) MetadataSource.MusicBrainz else MetadataSource.Deezer
                 val deadline = SystemClock.elapsedRealtime() + budgetMs
-                val urls = when (provider) {
-                    MetadataSource.MusicBrainz -> {
+                val urls = when (channel) {
+                    MetadataLookupChannel.MusicBrainz -> {
                         val dashPair = if (queryArtist == null) splitDashArtistTitle(queryTitle) else null
                         val mbTitle = dashPair?.second?.let(::stripTitleBracketsAndSuffixes)?.ifBlank { baseTitle } ?: baseTitle
                         val mbArtist = primaryArtist ?: dashPair?.first?.let(::primaryArtistHint)
@@ -544,13 +680,12 @@ internal class TitleMetadataRepository(context: Context) {
                             mbArtist?.let { " AND artist:${literal(it)}" }.orEmpty()
                         listOf("https://musicbrainz.org/ws/2/recording/?query=${escaped(expr)}&fmt=json&limit=18")
                     }
-                    MetadataSource.Deezer -> metadataSearchTerms(queryTitle, queryArtist, queryAlbum).map {
+                    MetadataLookupChannel.Deezer -> metadataSearchTerms(queryTitle, queryArtist, queryAlbum).map {
                         "https://api.deezer.com/search?q=${escaped(it)}&limit=18"
                     }
                 }
                 try {
-                    val rows = if (provider == MetadataSource.MusicBrainz) {
-                        // Reserve the 1.05s rate-limit slot under the mutex, NEVER hold the mutex across network I/O.
+                    val rows = if (channel == MetadataLookupChannel.MusicBrainz) {
                         val waitMs = mbGate.withLock {
                             val now = SystemClock.elapsedRealtime()
                             val slot = maxOf(now, lastMb + 1050L)
@@ -559,19 +694,18 @@ internal class TitleMetadataRepository(context: Context) {
                         }
                         if (waitMs > 0L) delay(waitMs)
                         currentCoroutineContext().ensureActive()
-                        if (!allowed()) null
+                        if (!allowed() || remainingTimeoutBudget(METADATA_JSON_TIMEOUT, deadline, SystemClock.elapsedRealtime()) == null) null
                         else {
-                            val mbDeadline = SystemClock.elapsedRealtime() + budgetMs
                             titleMetadataRows(
-                                JSONObject(fetchMetadataHttps(urls.first(), 640 * 1024, false, deadlineElapsedMs = mbDeadline).decodeToString()),
-                                provider,
+                                JSONObject(fetchMetadataHttps(urls.first(), 640 * 1024, false, deadlineElapsedMs = deadline).decodeToString()),
+                                source,
                             )
                         }
                     } else {
                         val found = mutableListOf<TrackMetadataCandidate>()
                         var invalid = false
-                        val maxUrls = if (tightTimeout) 1 else minOf(urls.size, 3)
-                        for (url in urls.take(maxUrls)) {
+                        // Under tight 1.8s Wave-2 budget, probe at most the top search query for Deezer.
+                        for (url in urls.take(1)) {
                             currentCoroutineContext().ensureActive()
                             if (remainingTimeoutBudget(
                                     METADATA_JSON_TIMEOUT,
@@ -587,7 +721,7 @@ internal class TitleMetadataRepository(context: Context) {
                                         false,
                                         deadlineElapsedMs = deadline,
                                     ).decodeToString()),
-                                    provider,
+                                    source,
                                 )
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
@@ -603,8 +737,6 @@ internal class TitleMetadataRepository(context: Context) {
                             }
                             if (parsed == null) {
                                 invalid = true
-                                // Deezer geo-blocked empty data array with total>0: degrade quickly instead of repeating 3x.
-                                recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
                                 break
                             }
                             found += parsed
@@ -619,7 +751,6 @@ internal class TitleMetadataRepository(context: Context) {
                             failure = OnlineLookupFailure.PARSE, status = 200,
                         )
                     } else {
-                        recordProviderSuccess(provider)
                         report(200, "valid", failure = if (rows.isEmpty()) OnlineLookupFailure.NO_MATCH else OnlineLookupFailure.NONE)
                         MetadataSourceOutcome(
                             rows, attempted = true, available = true,
@@ -630,9 +761,6 @@ internal class TitleMetadataRepository(context: Context) {
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: MetadataHttpFailure) {
-                    if (failure.failure == OnlineLookupFailure.TRANSIENT) {
-                        recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
-                    }
                     report(failure.status, failure = failure.failure)
                     MetadataSourceOutcome(
                         attempted = true,
@@ -648,7 +776,6 @@ internal class TitleMetadataRepository(context: Context) {
                         failure = OnlineLookupFailure.PARSE, status = 200,
                     )
                 } catch (_: Exception) {
-                    recordProviderTransientFailure(provider, SystemClock.elapsedRealtime())
                     report(failure = OnlineLookupFailure.TRANSIENT)
                     MetadataSourceOutcome(
                         attempted = true, retryableFailure = true,
@@ -659,9 +786,25 @@ internal class TitleMetadataRepository(context: Context) {
         }
     }
 
+    private fun isOverseasHostCooledDown(host: String, now: Long): Boolean = synchronized(overseasHostFailures) {
+        (overseasHostCooledUntil[host] ?: 0L) > now
+    }
+
+    private fun recordOverseasHostSuccess(host: String) = synchronized(overseasHostFailures) {
+        overseasHostFailures.remove(host)
+        overseasHostCooledUntil.remove(host)
+    }
+
+    private fun recordOverseasHostFailure(host: String, now: Long) = synchronized(overseasHostFailures) {
+        val count = (overseasHostFailures[host] ?: 0) + 1
+        overseasHostFailures[host] = count
+        if (count >= 2) {
+            overseasHostCooledUntil[host] = now + MetadataProviderHealth.OVERSEAS_PROVIDER_COOLDOWN_MS
+        }
+    }
+
     suspend fun cover(options: List<TrackMetadataCandidate>): TrackMetadataCoverLookup = withContext(Dispatchers.IO) {
-        fun permitted(url: String) = allowed() &&
-            ((publicImageUrl(url) == null && publicImageUrl(url,true) == null) || SupplementalArt.enabled(app))
+        fun permitted(url: String) = isMetadataCoverUrlPermitted(url, allowed(), SupplementalArt.enabled(app))
         val deadline = SystemClock.elapsedRealtime() + METADATA_COVER_LOOKUP_TIMEOUT_MS
         val routes = safeCoverCandidates(options).filter(::permitted).associateWith { url ->
             val key = MessageDigest.getInstance("SHA-256").digest(url.encodeToByteArray()).joinToString("") {
@@ -685,20 +828,32 @@ internal class TitleMetadataRepository(context: Context) {
             if (!permitted(url)) continue
             val host = runCatching { URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()
             if (host != null && host in failedHosts) continue
-            if (remainingOperationTimeout(deadline, SystemClock.elapsedRealtime()) == null) break
+            val overseas = isOverseasCoverUrl(url)
+            val nowMs = SystemClock.elapsedRealtime()
+            if (overseas && host != null && isOverseasHostCooledDown(host, nowMs)) continue
+            if (remainingOperationTimeout(deadline, nowMs) == null) break
+            val attemptDeadline = if (overseas) minOf(deadline, nowMs + METADATA_OVERSEAS_IMAGE_TIMEOUT_MS) else deadline
             val body = try {
-                fetchMetadataHttps(url, 3 * 1024 * 1024, true, deadlineElapsedMs = deadline)
+                fetchMetadataHttps(url, 3 * 1024 * 1024, true, deadlineElapsedMs = attemptDeadline).also {
+                    if (overseas && host != null) recordOverseasHostSuccess(host)
+                }
             }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (failure: MetadataHttpFailure) {
                     retryableFailure = retryableFailure || metadataFailureRetryable(failure.failure)
                     retryAfterMillis = listOfNotNull(retryAfterMillis, failure.retryAfterMillis).maxOrNull()
+                    if (overseas && host != null && failure.failure == OnlineLookupFailure.TRANSIENT) {
+                        recordOverseasHostFailure(host, SystemClock.elapsedRealtime())
+                    }
                     failures += MetadataFailureSignal(failure.failure, failure.status)
                     null
                 }
                 catch (_: Exception) {
                     retryableFailure = true
-                    if (host != null) failedHosts += host
+                    if (host != null) {
+                        failedHosts += host
+                        if (overseas) recordOverseasHostFailure(host, SystemClock.elapsedRealtime())
+                    }
                     failures += MetadataFailureSignal(OnlineLookupFailure.TRANSIENT)
                     null
                 } ?: continue
@@ -740,21 +895,34 @@ internal class TitleMetadataRepository(context: Context) {
         )
     }
     private companion object {
-        const val EARLY_RETURN_GRACE_MS = 100L
-        const val ITUNES_TIMEOUT_MS = 5_500L
-        const val DEGRADED_PROVIDER_TIMEOUT_MS = 2_200L
-        const val PROVIDER_DEGRADED_COOLDOWN_MS = 120_000L
         val mbGate = Mutex()
         var lastMb = 0L
-        val providerFailures = HashMap<MetadataSource, Int>()
-        val providerDegradedUntil = HashMap<MetadataSource, Long>()
+        val providerHealth = MetadataProviderHealth()
+        val overseasHostFailures = HashMap<String, Int>()
+        val overseasHostCooledUntil = HashMap<String, Long>()
     }
 }
 
 internal fun safeCoverCandidates(options: List<TrackMetadataCandidate>): List<String> {
-    val providers = if (Locale.getDefault().country.equals("CN",true))
-        listOf(MetadataSource.NetEase, MetadataSource.GdStudio, MetadataSource.ITunes, MetadataSource.MusicBrainz, MetadataSource.Deezer, MetadataSource.TheAudioDB)
-        else listOf(MetadataSource.MusicBrainz, MetadataSource.Deezer, MetadataSource.ITunes, MetadataSource.NetEase, MetadataSource.GdStudio, MetadataSource.TheAudioDB)
+    val providers = if (Locale.getDefault().country.equals("CN", true)) {
+        listOf(
+            MetadataSource.NetEase,
+            MetadataSource.ITunes,
+            MetadataSource.GdStudio,
+            MetadataSource.MusicBrainz,
+            MetadataSource.Deezer,
+            MetadataSource.TheAudioDB,
+        )
+    } else {
+        listOf(
+            MetadataSource.ITunes,
+            MetadataSource.NetEase,
+            MetadataSource.GdStudio,
+            MetadataSource.MusicBrainz,
+            MetadataSource.Deezer,
+            MetadataSource.TheAudioDB,
+        )
+    }
     val perSource = providers.map { source -> options.filter { it.source == source }.flatMap(::coverUrls).distinct() }
     return (0..2).flatMap { index -> perSource.mapNotNull { it.getOrNull(index) } }
         .distinct().filter { allowedMetadataUrl(it, true) != null }.take(8)
@@ -770,7 +938,7 @@ internal fun allowedMetadataUrl(value: String, image: Boolean): URI? {
     fun below(domain: String) = host == domain || host.endsWith(".$domain")
     return uri.takeIf { if (image) below("coverartarchive.org") || below("archive.org") || below("dzcdn.net") ||
         (below("mzstatic.com") && rawPath.startsWith("/image/thumb/")) ||
-        below("music.126.net") || below("kuwo.cn") || below("y.gtimg.cn") ||
+        below("music.126.net") || below("kuwo.cn") || below("y.gtimg.cn") || below("gtimg.cn") ||
         publicImageUrl(value) != null || publicImageUrl(value,true) != null
       else host == "musicbrainz.org" || host == "api.deezer.com" || host == "itunes.apple.com" }
 }
@@ -778,6 +946,8 @@ private fun imageOrigin(uri: URI) = when {
     publicImageUrl(uri.toString()) != null -> "netease"
     publicImageUrl(uri.toString(),true) != null -> "audiodb"
     uri.host.endsWith("mzstatic.com",true) -> "itunes"
+    uri.host.endsWith("gtimg.cn",true) -> "qq"
+    uri.host.endsWith("kuwo.cn",true) -> "kuwo"
     uri.host.endsWith("dzcdn.net",true) -> "deezer"
     else -> "archive"
 }
@@ -809,6 +979,8 @@ private suspend fun fetchMetadataHttps(
             uri.host.equals("api.deezer.com", true) || uri.host.endsWith("dzcdn.net", true) -> "deezer"
             uri.host.equals("itunes.apple.com", true) || uri.host.endsWith("mzstatic.com", true) -> "itunes"
             uri.host.equals("music.163.com", true) || uri.host.endsWith("music.126.net", true) -> "netease"
+            uri.host.endsWith("gtimg.cn", true) -> "qq"
+            uri.host.endsWith("kuwo.cn", true) -> "kuwo"
             uri.host.equals("www.theaudiodb.com", true) -> "audiodb"
             uri.host.equals("coverartarchive.org", true) || uri.host.endsWith("archive.org", true) -> "coverartarchive"
             else -> "metadata"
@@ -824,6 +996,17 @@ private suspend fun fetchMetadataHttps(
             request.readTimeout = budget.readMillis
             request.setRequestProperty("Accept", if (image) "image/*" else "application/json")
             request.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android music player; https://github.com/shanbei2033/PrismWave)")
+            if (image) {
+                val h = uri.host?.lowercase(Locale.ROOT).orEmpty()
+                when {
+                    h == "music.126.net" || h.endsWith(".126.net") ->
+                        request.setRequestProperty("Referer", "https://music.163.com/")
+                    h == "y.gtimg.cn" || h.endsWith(".gtimg.cn") ->
+                        request.setRequestProperty("Referer", "https://y.qq.com/")
+                    h == "kuwo.cn" || h.endsWith(".kuwo.cn") ->
+                        request.setRequestProperty("Referer", "https://www.kuwo.cn/")
+                }
+            }
             status = request.responseCode
             redirectHost = request.getHeaderField("Location")?.let { location ->
                 runCatching { uri.resolve(location).host }.getOrNull()

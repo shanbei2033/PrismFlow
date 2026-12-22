@@ -1,5 +1,8 @@
 package io.github.shanbei2033.prismwave.nativeapp.catalog
 
+import java.util.Collections
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -164,5 +167,99 @@ class TitleMetadataPolicyTest {
         assertNull(splitDashArtistTitle("Levels - Original Version"))
         assertEquals("Avicii", bestAutomaticMatch("Avicii - Levels - Radio Edit", null, null, 201_000L, listOf(itAvicii))?.artist)
         assertEquals("Avicii", bestAutomaticMatch("Avicii-Levels", null, null, 201_000L, listOf(itAvicii))?.artist)
+    }
+
+    @Test fun titleMetadataWave1ChinaFastHitSkipsOverseasAndWave2ProtectsWith60sCooldown() = runBlocking {
+        var now = 1_000L
+        val health = MetadataProviderHealth(cooldownMs = 60_000L, failureThreshold = 2)
+
+        // 1. Wave-1 China-fast hit (iTunes + NetEase + QQ): returns cleanly, never touches GDStudio, Deezer, or MusicBrainz!
+        val wave1Seen = Collections.synchronizedSet(mutableSetOf<MetadataLookupChannel>())
+        val wave1Result = executeMetadataLookupWaves(
+            queryTitle = "晴天",
+            queryArtist = "周杰伦",
+            queryAlbum = "叶惠美",
+            durationMs = 269_000L,
+            needCover = true,
+            supplementalAudioDbEnabled = false,
+            providerHealth = health,
+            clockMs = { now },
+            isGdStudioRateLimited = { false },
+            graceMs = 30L,
+        ) { channel, _ ->
+            wave1Seen += channel
+            when (channel) {
+                MetadataLookupChannel.NetEase -> MetadataSourceOutcome(
+                    rows = listOf(
+                        TrackMetadataCandidate(
+                            "186016", "晴天", "周杰伦", "叶惠美", 269_000L,
+                            MetadataSource.NetEase, "https://p1.music.126.net/abc/qingtian.jpg",
+                        ),
+                    ),
+                    attempted = true,
+                    available = true,
+                    status = 200,
+                )
+                MetadataLookupChannel.ITunes, MetadataLookupChannel.QqMusic ->
+                    MetadataSourceOutcome(attempted = true, available = true, failure = OnlineLookupFailure.NO_MATCH, status = 200)
+                else -> error("Wave-2 / GDStudio channel $channel must NOT run when Wave-1 hits with cover!")
+            }
+        }
+        assertEquals(OnlineLookupFailure.NONE, wave1Result.failure)
+        assertEquals(1, wave1Result.rows.size)
+        assertEquals(MetadataSource.NetEase, wave1Result.rows.single().source)
+        assertFalse(MetadataLookupChannel.GdStudio in wave1Seen)
+        assertFalse(MetadataLookupChannel.Deezer in wave1Seen)
+        assertFalse(MetadataLookupChannel.MusicBrainz in wave1Seen)
+
+        // 2. Wave-1 miss + GDStudio rate-limited -> skips GDStudio, tries Deezer + MusicBrainz under tight 1.8s timeout,
+        // and after 2 consecutive transient timeouts cools both down for 60s (0ms skip on 3rd track!).
+        val wave2Calls = Collections.synchronizedList(mutableListOf<MetadataLookupChannel>())
+        suspend fun runMissLookup() = executeMetadataLookupWaves(
+            queryTitle = "Rare Track",
+            queryArtist = "Rare Artist",
+            queryAlbum = null,
+            durationMs = 200_000L,
+            needCover = true,
+            supplementalAudioDbEnabled = false,
+            providerHealth = health,
+            clockMs = { now },
+            isGdStudioRateLimited = { true },
+            wave1TimeoutMs = 500L,
+            wave2TimeoutMs = 80L,
+            graceMs = 0L,
+        ) { channel, budgetMs ->
+            wave2Calls += channel
+            when (channel) {
+                MetadataLookupChannel.ITunes, MetadataLookupChannel.NetEase, MetadataLookupChannel.QqMusic ->
+                    MetadataSourceOutcome(attempted = true, available = true, failure = OnlineLookupFailure.NO_MATCH, status = 200)
+                MetadataLookupChannel.GdStudio -> error("Rate-limited GDStudio must be skipped!")
+                MetadataLookupChannel.Deezer, MetadataLookupChannel.MusicBrainz -> {
+                    assertTrue(budgetMs <= 80L)
+                    delay(250L) // Exceeds tight timeout -> recorded as transient failure
+                    MetadataSourceOutcome(attempted = true, retryableFailure = true, failure = OnlineLookupFailure.TRANSIENT)
+                }
+                MetadataLookupChannel.TheAudioDB -> error("TheAudioDB disabled when supplementalAudioDbEnabled == false")
+            }
+        }
+
+        // First two tracks time out on Deezer & MusicBrainz -> trips 60s cooldown.
+        runMissLookup()
+        assertFalse(health.isInCooldown(MetadataLookupChannel.Deezer, now))
+        runMissLookup()
+        assertTrue(health.isInCooldown(MetadataLookupChannel.Deezer, now))
+        assertTrue(health.isInCooldown(MetadataLookupChannel.MusicBrainz, now))
+
+        // Third track within 60s skips Deezer & MusicBrainz in 0ms!
+        val beforeThird = wave2Calls.count { it == MetadataLookupChannel.Deezer || it == MetadataLookupChannel.MusicBrainz }
+        now += 30_000L
+        runMissLookup()
+        val afterThird = wave2Calls.count { it == MetadataLookupChannel.Deezer || it == MetadataLookupChannel.MusicBrainz }
+        assertEquals(beforeThird, afterThird)
+
+        // After 60s expires, overseas providers are eligible again.
+        now += 30_001L
+        assertFalse(health.isInCooldown(MetadataLookupChannel.Deezer, now))
+        assertFalse(health.isInCooldown(MetadataLookupChannel.MusicBrainz, now))
     }
 }

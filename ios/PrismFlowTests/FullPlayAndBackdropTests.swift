@@ -377,7 +377,12 @@ final class FullPlayAndBackdropTests: XCTestCase {
         let dockRect = CGRect(x: 26, y: 724, width: 44, height: 44)
         let fullRect = CGRect(x: 31, y: 86.46, width: 368, height: 368)
 
-        // p = 0.0: pixel-locked to Dock 44x44 r=10 with 0 shadow
+        // Fixed-radius analytic shadow constants eliminate per-frame 120Hz Gaussian blur kernel recalculation
+        XCTAssertEqual(FullPlayHeroCoverMetrics.fixedShadowColorOpacity, 0.34, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayHeroCoverMetrics.fixedShadowRadius, 14.0, accuracy: 0.001)
+        XCTAssertEqual(FullPlayHeroCoverMetrics.fixedShadowY, 7.0, accuracy: 0.001)
+
+        // p = 0.0: pixel-locked to Dock 44x44 r=10 with 0.0 GPU shadow alpha and constant 14pt/7pt analytic shadow
         let s0 = FullPlayHeroCoverMetrics.interpolate(progress: 0.0, dockRect: dockRect, fullRect: fullRect)
         XCTAssertEqual(s0.centerX, dockRect.midX, accuracy: 0.001)
         XCTAssertEqual(s0.centerY, dockRect.midY, accuracy: 0.001)
@@ -385,22 +390,24 @@ final class FullPlayAndBackdropTests: XCTestCase {
         XCTAssertEqual(s0.scale, 44.0 / 368.0, accuracy: 0.0001)
         XCTAssertEqual(s0.visualCornerRadius, 10.0, accuracy: 0.001)
         XCTAssertEqual(s0.unscaledCornerRadius * s0.scale, 10.0, accuracy: 0.001)
+        XCTAssertEqual(s0.shadowOpacityFactor, 0.0, accuracy: 0.0001)
         XCTAssertEqual(s0.shadowOpacity, 0.0, accuracy: 0.0001)
-        XCTAssertEqual(s0.shadowRadius, 0.0, accuracy: 0.0001)
-        XCTAssertEqual(s0.shadowY, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(s0.shadowRadius, 14.0, accuracy: 0.0001)
+        XCTAssertEqual(s0.shadowY, 7.0, accuracy: 0.0001)
 
-        // p = 0.5: exact midpoint, exact visual corner radius 14pt (unscaled * scale == 14pt)
+        // p = 0.5: exact midpoint, exact visual corner radius 14pt, 0.5 GPU shadow alpha ramp, constant 14pt/7pt shadow
         let sMid = FullPlayHeroCoverMetrics.interpolate(progress: 0.5, dockRect: dockRect, fullRect: fullRect)
         XCTAssertEqual(sMid.centerX, (dockRect.midX + fullRect.midX) * 0.5, accuracy: 0.001)
         XCTAssertEqual(sMid.centerY, (dockRect.midY + fullRect.midY) * 0.5, accuracy: 0.001)
         XCTAssertEqual(sMid.size, (44.0 + 368.0) * 0.5, accuracy: 0.001)
         XCTAssertEqual(sMid.visualCornerRadius, 14.0, accuracy: 0.001)
         XCTAssertEqual(sMid.unscaledCornerRadius * sMid.scale, 14.0, accuracy: 0.001)
-        XCTAssertEqual(sMid.shadowOpacity, 0.18, accuracy: 0.0001)
-        XCTAssertEqual(sMid.shadowRadius, 8.0, accuracy: 0.001)
-        XCTAssertEqual(sMid.shadowY, 4.0, accuracy: 0.001)
+        XCTAssertEqual(sMid.shadowOpacityFactor, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(sMid.shadowOpacity, 0.17, accuracy: 0.0001)
+        XCTAssertEqual(sMid.shadowRadius, 14.0, accuracy: 0.001)
+        XCTAssertEqual(sMid.shadowY, 7.0, accuracy: 0.001)
 
-        // p = 1.0: 100% pixel-identical to FullPlayArtworkView (r=18, scale=1, shadow 0.36/16/8)
+        // p = 1.0: 100% pixel-identical to FullPlayArtworkView (r=18, scale=1, fixed shadow 0.34/14/7, alphaFactor=1.0)
         let s1 = FullPlayHeroCoverMetrics.interpolate(progress: 1.0, dockRect: dockRect, fullRect: fullRect)
         XCTAssertEqual(s1.centerX, fullRect.midX, accuracy: 0.001)
         XCTAssertEqual(s1.centerY, fullRect.midY, accuracy: 0.001)
@@ -408,9 +415,23 @@ final class FullPlayAndBackdropTests: XCTestCase {
         XCTAssertEqual(s1.scale, 1.0, accuracy: 0.0001)
         XCTAssertEqual(s1.visualCornerRadius, 18.0, accuracy: 0.001)
         XCTAssertEqual(s1.unscaledCornerRadius, 18.0, accuracy: 0.001)
-        XCTAssertEqual(s1.shadowOpacity, 0.36, accuracy: 0.0001)
-        XCTAssertEqual(s1.shadowRadius, 16.0, accuracy: 0.001)
-        XCTAssertEqual(s1.shadowY, 8.0, accuracy: 0.001)
+        XCTAssertEqual(s1.shadowOpacityFactor, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(s1.shadowOpacity, 0.34, accuracy: 0.0001)
+        XCTAssertEqual(s1.shadowRadius, 14.0, accuracy: 0.001)
+        XCTAssertEqual(s1.shadowY, 7.0, accuracy: 0.001)
+
+        // Across EVERY frame in 0.0...1.04: shadowRadius (14) & shadowY (7) stay invariant while shadowOpacityFactor ramps monotonically 0...1
+        var prevAlphaFactor = -1.0
+        for step in 0...104 {
+            let p = CGFloat(step) / 100.0
+            let st = FullPlayHeroCoverMetrics.interpolate(progress: p, dockRect: dockRect, fullRect: fullRect)
+            XCTAssertEqual(st.shadowRadius, 14.0, accuracy: 0.0001)
+            XCTAssertEqual(st.shadowY, 7.0, accuracy: 0.0001)
+            XCTAssertGreaterThanOrEqual(st.shadowOpacityFactor, prevAlphaFactor - 0.0001)
+            XCTAssertGreaterThanOrEqual(st.shadowOpacityFactor, 0.0)
+            XCTAssertLessThanOrEqual(st.shadowOpacityFactor, 1.0)
+            prevAlphaFactor = st.shadowOpacityFactor
+        }
 
         // p = 1.04: slight gentle upward rubber-band overscale clamped cleanly (and 2.0 clamps to 1.04)
         let sRubber = FullPlayHeroCoverMetrics.interpolate(progress: 1.04, dockRect: dockRect, fullRect: fullRect)
@@ -545,7 +566,16 @@ final class FullPlayAndBackdropTests: XCTestCase {
             accuracy: 0.01
         )
 
-        // Single-scalar veil opacity & PrismFullPlayVeilOverlay initialization
+        // Single-scalar veil opacity, crisp ProMotion Open/Dismiss springs & PrismFullPlayVeilOverlay initialization
+        XCTAssertEqual(FullPlayPagerMetrics.openSpringMass, 0.9, accuracy: 0.001)
+        XCTAssertEqual(FullPlayPagerMetrics.openSpringStiffness, 380, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.openSpringDamping, 32, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.dismissSpringMass, 0.85, accuracy: 0.001)
+        XCTAssertEqual(FullPlayPagerMetrics.dismissSpringStiffness, 420, accuracy: 0.01)
+        XCTAssertEqual(FullPlayPagerMetrics.dismissSpringDamping, 33, accuracy: 0.01)
+        _ = FullPlayPagerMetrics.openSpring(initialVelocity: 0)
+        _ = FullPlayPagerMetrics.dismissSpring(initialVelocity: 1.2)
+
         XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: 0.0), 0.0, accuracy: 0.0001)
         XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: 0.5), 0.11, accuracy: 0.0001)
         XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: 1.0), 0.22, accuracy: 0.0001)

@@ -97,16 +97,44 @@ internal fun SectionTitle(
     title: String,
     actionText: String? = null,
     action: (() -> Unit)? = null,
-    trailing: (@Composable RowScope.() -> Unit)? = null,
 ) {
-    Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 17.dp, top = 9.dp, bottom = 5.dp),
-        verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), fontSize = 20.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-        if (trailing != null) {
-            trailing()
-        } else if (actionText != null && action != null) {
-            TextButton(onClick = action) { Text(actionText, maxLines = 1) }
-        }
+    SectionTitleRow(
+        title = title,
+        end = if (actionText != null && action != null) {
+            { TextButton(onClick = action) { Text(actionText, maxLines = 1) } }
+        } else {
+            null
+        },
+    )
+}
+
+@Composable
+internal fun SectionTitle(
+    title: String,
+    trailing: @Composable RowScope.() -> Unit,
+) {
+    SectionTitleRow(title = title, end = trailing)
+}
+
+@Composable
+private fun SectionTitleRow(
+    title: String,
+    end: (@Composable RowScope.() -> Unit)? = null,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 22.dp, end = 17.dp, top = 9.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            Modifier.weight(1f),
+            fontSize = 20.sp,
+            lineHeight = 24.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (end != null) end()
     }
 }
 
@@ -468,6 +496,19 @@ private fun TrendsHeroCard(
     val shape = RoundedCornerShape(PrismTrendsHeroMetrics.CardCornerRadius)
     val fanUrls = remember(feature.artworkUri, feature.tracks) { prismTrendsHeroFanUrls(feature, maxCount = 3) }
     val galleryUrls = remember(feature.artworkUri, feature.tracks) { prismTrendsHeroGalleryUrls(feature) }
+    val galleryTracks = remember(feature.tracks, galleryUrls) {
+        val onlineTracks = feature.tracks.filterNot { it.isLocal }
+        galleryUrls.mapIndexed { idx, slotUrl ->
+            if (!slotUrl.isNullOrBlank()) {
+                onlineTracks.firstOrNull { track ->
+                    val raw = track.artworkUri?.trim()
+                    !raw.isNullOrEmpty() && (raw == slotUrl || (isRemoteArtworkUri(raw) && normalizeRemoteCoverUrl(raw) == slotUrl))
+                } ?: onlineTracks.getOrNull(idx) ?: onlineTracks.firstOrNull()
+            } else {
+                onlineTracks.getOrNull(idx) ?: onlineTracks.firstOrNull()
+            }
+        }
+    }
     val leadCover = fanUrls.firstOrNull() ?: feature.artworkUri
     val palette by rememberPrismPalette(leadCover, feature.id)
     val glowColors = remember(palette) {
@@ -521,7 +562,8 @@ private fun TrendsHeroCard(
         val glowRemoteUrls = remember(fanUrls, leadCover) {
             (fanUrls.ifEmpty { listOfNotNull(leadCover) }).filter(::isRemoteArtworkUri)
         }
-        if (glowRemoteUrls.isNotEmpty()) {
+        val leadTrack = galleryTracks.firstOrNull()
+        if (glowRemoteUrls.isNotEmpty() || leadTrack != null) {
             Box(
                 Modifier
                     .matchParentSize()
@@ -544,6 +586,10 @@ private fun TrendsHeroCard(
                     modifier = Modifier.matchParentSize(),
                     section = null,
                     allowSyncDiskLookup = false,
+                    rescueTitle = leadTrack?.title,
+                    rescueArtist = leadTrack?.artist,
+                    rescueAlbum = leadTrack?.album,
+                    rescueDurationMs = leadTrack?.durationMs ?: 0L,
                 )
             }
         }
@@ -561,18 +607,21 @@ private fun TrendsHeroCard(
         ) {
             TrendsShowcaseCoverTile(
                 url = galleryUrls[PrismTrendsHeroMetrics.LeftWing.trackIndex],
+                rescueTrack = galleryTracks.getOrNull(PrismTrendsHeroMetrics.LeftWing.trackIndex),
                 variant = 1,
                 spec = PrismTrendsHeroMetrics.LeftWing,
                 allowSyncDiskLookup = false,
             )
             TrendsShowcaseCoverTile(
                 url = galleryUrls[PrismTrendsHeroMetrics.RightWing.trackIndex],
+                rescueTrack = galleryTracks.getOrNull(PrismTrendsHeroMetrics.RightWing.trackIndex),
                 variant = 2,
                 spec = PrismTrendsHeroMetrics.RightWing,
                 allowSyncDiskLookup = false,
             )
             TrendsShowcaseCoverTile(
                 url = galleryUrls[PrismTrendsHeroMetrics.CenterHero.trackIndex],
+                rescueTrack = galleryTracks.getOrNull(PrismTrendsHeroMetrics.CenterHero.trackIndex),
                 variant = 0,
                 spec = PrismTrendsHeroMetrics.CenterHero,
                 allowSyncDiskLookup = true,
@@ -661,6 +710,7 @@ private fun TrendsHeroCard(
 @Composable
 private fun TrendsShowcaseCoverTile(
     url: String?,
+    rescueTrack: PrismTrack?,
     variant: Int,
     spec: PrismTrendsCoverSpec,
     allowSyncDiskLookup: Boolean,
@@ -668,6 +718,7 @@ private fun TrendsShowcaseCoverTile(
     val tileShape = RoundedCornerShape(spec.cornerRadius)
     val density = LocalDensity.current
     val elevationPx = with(density) { spec.shadowElevation.toPx() }
+    val onlineRescue = rescueTrack?.takeUnless { it.isLocal }
     Box(
         Modifier
             .offset(x = spec.offsetX, y = spec.offsetY)
@@ -684,12 +735,16 @@ private fun TrendsShowcaseCoverTile(
             .background(Color(0xFF161824)),
     ) {
         when {
-            url == null -> AbstractCover(Modifier.matchParentSize(), variant)
-            isRemoteArtworkUri(url) -> RemoteArtwork(
-                urls = listOf(url),
+            url == null && onlineRescue == null -> AbstractCover(Modifier.matchParentSize(), variant)
+            url == null || isRemoteArtworkUri(url) -> RemoteArtwork(
+                urls = listOfNotNull(url),
                 modifier = Modifier.matchParentSize(),
                 section = null,
                 allowSyncDiskLookup = allowSyncDiskLookup,
+                rescueTitle = onlineRescue?.title,
+                rescueArtist = onlineRescue?.artist,
+                rescueAlbum = onlineRescue?.album,
+                rescueDurationMs = onlineRescue?.durationMs ?: 0L,
             ) {
                 AbstractCover(Modifier.matchParentSize(), variant)
             }
@@ -715,8 +770,19 @@ private fun EditorialCard(feature: PrismFeature, modifier: Modifier, variant: In
     val candidates = remember(feature.artworkUri, feature.tracks) {
         variedArtworkCandidates(feature.artworkUri, feature.tracks.mapNotNull { it.artworkUri })
     }
+    val leadOnline = remember(feature.tracks) { feature.tracks.firstOrNull { !it.isLocal } }
     Box(modifier.clip(shape).clickable(role = Role.Button, onClick = onOpen)) {
-        PrismEditorialArtwork(feature.id, candidates, Modifier.matchParentSize(), variant, allowSyncDiskLookup = allowSyncDiskLookup)
+        PrismEditorialArtwork(
+            id = feature.id,
+            choices = candidates,
+            modifier = Modifier.matchParentSize(),
+            variant = variant,
+            allowSyncDiskLookup = allowSyncDiskLookup,
+            rescueTitle = leadOnline?.title,
+            rescueArtist = leadOnline?.artist,
+            rescueAlbum = leadOnline?.album,
+            rescueDurationMs = leadOnline?.durationMs ?: 0L,
+        )
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(
             Color.Transparent, Color.Transparent, Color(0xBB080B13), Color(0xF8060810)
         ))))
@@ -792,9 +858,21 @@ internal fun PrismTrackRow(track: PrismTrack, selected: Boolean, action: (PrismA
             }.padding(start=4.dp,end=8.dp,top=5.dp,bottom=5.dp),
         verticalAlignment=Alignment.CenterVertically
     ) {
-        if(track.artworkUri.isNullOrBlank() && !relatedCover.isNullOrBlank()) {
-            PrismGeneratedCover(Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)),track.id,relatedCover,subdued=true)
-        } else PrismArtwork(track.artworkUri,Modifier.size(48.dp),radius=10.dp,variant=track.title.hashCode())
+        if (track.isLocal && track.artworkUri.isNullOrBlank() && !relatedCover.isNullOrBlank()) {
+            PrismGeneratedCover(Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)), track.id, relatedCover, subdued = true)
+        } else {
+            val onlineTrack = track.takeUnless { it.isLocal }
+            PrismArtwork(
+                uri = track.artworkUri,
+                modifier = Modifier.size(48.dp),
+                radius = 10.dp,
+                variant = track.title.hashCode(),
+                rescueTitle = onlineTrack?.title,
+                rescueArtist = onlineTrack?.artist,
+                rescueAlbum = onlineTrack?.album,
+                rescueDurationMs = onlineTrack?.durationMs ?: 0L,
+            )
+        }
         Spacer(Modifier.width(13.dp))
         Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(2.dp)) {
             Text(safeTitle,fontSize=15.sp,lineHeight=18.sp,fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis,
@@ -987,37 +1065,90 @@ internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction)
     if (enrichThisViewport) PrismVisibleEnrichment(visibleIds, action)
 }
 
+internal const val PRISM_SEARCH_AUTO_COLLAPSE_THRESHOLD = 3
+
+internal fun prismSearchShouldAutoCollapseLocal(
+    localCount: Int,
+    showingOnline: Boolean,
+    onlineCount: Int,
+    isSearching: Boolean,
+): Boolean = localCount >= PRISM_SEARCH_AUTO_COLLAPSE_THRESHOLD &&
+    showingOnline &&
+    (onlineCount > 0 || isSearching)
+
+internal fun prismSearchIsLocalCollapsed(
+    userLocalExpanded: Boolean?,
+    localCount: Int,
+    showingOnline: Boolean,
+    onlineCount: Int,
+    isSearching: Boolean,
+): Boolean {
+    val autoCollapse = prismSearchShouldAutoCollapseLocal(
+        localCount = localCount,
+        showingOnline = showingOnline,
+        onlineCount = onlineCount,
+        isSearching = isSearching,
+    )
+    return userLocalExpanded?.let { !it } ?: autoCollapse
+}
+
+internal fun prismSearchToggleUserLocalExpanded(currentlyCollapsed: Boolean): Boolean = currentlyCollapsed
+
+internal fun prismSearchDeduplicateTracks(tracks: List<PrismTrack>): List<PrismTrack> =
+    tracks.distinctBy(PrismTrack::id)
+
 @Composable
 internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit) {
     var query by rememberSaveable { mutableStateOf("") }
     var submitted by rememberSaveable { mutableStateOf("") }
-    var userLocalExpanded by rememberSaveable(query.trim()) { mutableStateOf<Boolean?>(null) }
-    val local = remember(state.library,query) { if (query.isBlank()) emptyList() else state.library.filter { it.matches(query.trim()) } }
-    val showingOnline = state.onlineEnabled && submitted.isNotBlank() && submitted == query.trim()
-    val online = if (showingOnline) state.onlineSearch else emptyList()
-    val localOrder=remember(local){local.playContextIds()}; val onlineOrder=remember(online){online.playContextIds()}
-    val autoCollapseLocal = local.size > 3 && showingOnline && (online.isNotEmpty() || state.isSearching)
-    val localCollapsed = userLocalExpanded?.let { !it } ?: autoCollapseLocal
+    val trimmedQuery = query.trim()
+    var userLocalExpanded by rememberSaveable(trimmedQuery) { mutableStateOf<Boolean?>(null) }
+    val listState = rememberLazyListState()
+    val local = remember(state.library, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) emptyList()
+        else prismSearchDeduplicateTracks(state.library.filter { it.matches(trimmedQuery) })
+    }
+    val showingOnline = state.onlineEnabled && submitted.isNotBlank() && submitted == trimmedQuery
+    val online = remember(showingOnline, state.onlineSearch) {
+        if (showingOnline) prismSearchDeduplicateTracks(state.onlineSearch) else emptyList()
+    }
+    val localOrder = remember(local) { local.playContextIds() }
+    val onlineOrder = remember(online) { online.playContextIds() }
+    val localCollapsed = prismSearchIsLocalCollapsed(
+        userLocalExpanded = userLocalExpanded,
+        localCount = local.size,
+        showingOnline = showingOnline,
+        onlineCount = online.size,
+        isSearching = state.isSearching,
+    )
     val hasOnlineInLibraryMatches = remember(local) { local.any { !it.isLocal } }
     PrismVisibleEnrichment(remember(local, localCollapsed) {
         if (localCollapsed) emptyList() else local.asSequence().filter { it.isLocal }.take(12).map(PrismTrack::id).toList()
     }, action)
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottom), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        item("search-title") { PageTitle(tr("搜索","Search"),back=back) }
-        item("search-field") { PrismSearchField(query, { query = it; submitted = "" }, tr("歌曲、艺人或专辑", "Songs, artists, or albums")) {
-            submitted = query.trim()
-            if (submitted.isNotBlank()) action(PrismAction.Search(submitted))
-        } }
-        if (query.isBlank()) item("search-guide") {
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        state = listState,
+        contentPadding = PaddingValues(bottom = bottom),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        item("search-title") { PageTitle(tr("搜索", "Search"), back = back) }
+        item("search-field") {
+            PrismSearchField(query, { query = it; submitted = "" }, tr("歌曲、艺人或专辑", "Songs, artists, or albums")) {
+                submitted = query.trim()
+                if (submitted.isNotBlank()) action(PrismAction.Search(submitted))
+            }
+        }
+        if (trimmedQuery.isEmpty()) item("search-guide") {
             InlineState(tr("从一首歌开始", "Find a song"), tr("查找歌曲、艺人和专辑。", "Search songs, artists, and albums."), Glyph.Search)
         }
         if (local.isNotEmpty()) {
             item("search-local-label") {
                 SectionTitle(
-                    if (hasOnlineInLibraryMatches) tr("曲库歌曲 (${local.size})", "In your library (${local.size})")
+                    title = if (hasOnlineInLibraryMatches) tr("曲库歌曲 (${local.size})", "In your library (${local.size})")
                     else tr("本地歌曲 (${local.size})", "On this device (${local.size})"),
-                    if (localCollapsed) tr("展开 ▾", "Expand ▾") else tr("收起 ▴", "Collapse ▴"),
-                ) { userLocalExpanded = localCollapsed }
+                    actionText = if (localCollapsed) tr("展开 ▾", "Expand ▾") else tr("收起 ▴", "Collapse ▴"),
+                    action = { userLocalExpanded = prismSearchToggleUserLocalExpanded(localCollapsed) },
+                )
             }
             if (localCollapsed) {
                 item("search-local-collapsed") {
@@ -1067,9 +1198,9 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
             } else if (online.isEmpty()) item("search-empty-online") {
                 Text(tr("没有找到在线歌曲", "No online tracks found"), Modifier.padding(horizontal = 22.dp, vertical = 10.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else items(online, key = { "online:" + it.id }, contentType = { "online_track" }) {
-                PrismTrackRow(it, state.current?.id == it.id, action, menu, order=onlineOrder, resolving = state.resolvingTrackId == it.id)
+                PrismTrackRow(it, state.current?.id == it.id, action, menu, order = onlineOrder, resolving = state.resolvingTrackId == it.id)
             }
-        } else if (query.isNotBlank() && local.isEmpty()) item("search-empty-local") {
+        } else if (trimmedQuery.isNotEmpty() && local.isEmpty()) item("search-empty-local") {
             Text(tr("没有匹配的本地歌曲", "No local tracks found"), Modifier.padding(horizontal = 22.dp, vertical = 14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }

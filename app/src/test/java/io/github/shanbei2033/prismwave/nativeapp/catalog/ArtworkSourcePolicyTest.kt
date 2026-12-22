@@ -69,4 +69,20 @@ class ArtworkSourcePolicyTest {
         assertNull(publicImageUrl(cover+"?auth=token",true))
         assertEquals(PortraitSource.NetEase,orderedPortraitSources("Miles Davis","CN").first())
     }
+
+    @Test fun standardOnlineSourcesAllowItunesNetEaseAndQqWithoutPersonalArtworkFlag() {
+        // When onlineMaterialsEnabled == true, iTunes + NetEase + QQ/GdStudio are standard sources even if PERSONAL_ARTWORK == false!
+        assertTrue(isStandardOnlineArtworkSourceAllowed(MetadataSource.ITunes, onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertTrue(isStandardOnlineArtworkSourceAllowed(MetadataSource.NetEase, onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertTrue(isStandardOnlineArtworkSourceAllowed(MetadataSource.GdStudio, onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertFalse(isStandardOnlineArtworkSourceAllowed(MetadataSource.TheAudioDB, onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertTrue(isStandardOnlineArtworkSourceAllowed(MetadataSource.TheAudioDB, onlineMaterialsEnabled = true, personalArtworkEnabled = true))
+        assertFalse(isStandardOnlineArtworkSourceAllowed(MetadataSource.NetEase, onlineMaterialsEnabled = false, personalArtworkEnabled = true))
+
+        assertTrue(isMetadataCoverUrlPermitted("https://p1.music.126.net/abc/cover.jpg", onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertTrue(isMetadataCoverUrlPermitted("https://y.gtimg.cn/music/photo_new/T002R800x800M000abc.jpg", onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertTrue(isMetadataCoverUrlPermitted("https://is1-ssl.mzstatic.com/image/thumb/1/600x600bb.jpg", onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertFalse(isMetadataCoverUrlPermitted("https://r2.theaudiodb.com/images/media/album/thumb/a.jpg", onlineMaterialsEnabled = true, personalArtworkEnabled = false))
+        assertTrue(isMetadataCoverUrlPermitted("https://r2.theaudiodb.com/images/media/album/thumb/a.jpg", onlineMaterialsEnabled = true, personalArtworkEnabled = true))
+    }
 }

@@ -109,41 +109,78 @@ class PublicHomeRepository(context: Context) {
         }.getOrNull()
     }
 
-    private suspend fun firstOfficialFeed(language: String): Pair<ByteArray, PublicHomeFeed> = coroutineScope {
-        val results = Channel<Result<Pair<ByteArray, PublicHomeFeed>>>(2)
-        val primaryFailed = CompletableDeferred<Unit>()
-        val requests = listOf(FEED, API_FEED).mapIndexed { index, url -> launch {
-            if (index != 0) withTimeoutOrNull(1500) { primaryFailed.await() }
-            try {
-                val bytes = requestOfficialFeed(url)
-                results.send(Result.success(bytes to parsePublicHome(bytes.decodeToString(throwOnInvalidSequence = true), language)))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (index == 0) primaryFailed.complete(Unit)
-                results.send(Result.failure(error))
-            }
-        } }
-        try {
-            withTimeoutOrNull(20000) {
-                val first = results.receive()
-                first.getOrNull() ?: results.receive().getOrElse { throw first.exceptionOrNull() ?: it }
-            } ?: throw HomeFeedFailure(PublicHomeIssue.TIMEOUT)
-        } finally {
-            requests.forEach { it.cancel() }
-            results.cancel()
-        }
-    }
+    private suspend fun firstOfficialFeed(language: String): Pair<ByteArray, PublicHomeFeed> =
+        raceOfficialHomeFeeds(language = language)
 
     companion object {
         private val CacheGate = Any()
+        const val CDN_FEED = "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/home/latest_home.json"
+        const val FASTLY_CDN_FEED = "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/home/latest_home.json"
         const val FEED = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/home/latest_home.json"
         const val API_FEED = "https://api.github.com/repos/shanbei2033/prismwave-hits/contents/home/latest_home.json?ref=main"
+        internal val MIRROR_FEEDS: List<String> = listOf(CDN_FEED, FASTLY_CDN_FEED, FEED, API_FEED)
+        internal const val MIRROR_STAGGER_MS = 650L
+        internal const val OVERALL_TIMEOUT_MS = 12_000L
         const val MAX_BYTES = 2 * 1024 * 1024
     }
 }
 
-private val HomeRequests = Executors.newFixedThreadPool(4) { task ->
+internal suspend fun raceOfficialHomeFeeds(
+    language: String,
+    urls: List<String> = PublicHomeRepository.MIRROR_FEEDS,
+    staggerMs: Long = PublicHomeRepository.MIRROR_STAGGER_MS,
+    overallTimeoutMs: Long = PublicHomeRepository.OVERALL_TIMEOUT_MS,
+    fetcher: suspend (String) -> ByteArray = ::requestOfficialFeed,
+): Pair<ByteArray, PublicHomeFeed> = coroutineScope {
+    if (urls.isEmpty()) throw HomeFeedFailure(PublicHomeIssue.NETWORK)
+    val results = Channel<Result<Pair<ByteArray, PublicHomeFeed>>>(urls.size)
+    val started = List(urls.size) { CompletableDeferred<Unit>() }
+    val failed = List(urls.size) { CompletableDeferred<Unit>() }
+    val requests = urls.mapIndexed { index, url ->
+        launch {
+            if (index > 0) {
+                started[index - 1].await()
+                if (staggerMs > 0L) {
+                    withTimeoutOrNull(staggerMs) { failed[index - 1].await() }
+                } else {
+                    failed[index - 1].await()
+                }
+            }
+            started[index].complete(Unit)
+            try {
+                val bytes = fetcher(url)
+                if (bytes.size > PublicHomeRepository.MAX_BYTES) {
+                    throw HomeFeedFailure(PublicHomeIssue.SIZE)
+                }
+                val text = bytes.decodeToString(throwOnInvalidSequence = true).trimStart('\uFEFF')
+                results.send(Result.success(bytes to parsePublicHome(text, language)))
+            } catch (cancelled: CancellationException) {
+                failed[index].complete(Unit)
+                throw cancelled
+            } catch (error: Exception) {
+                failed[index].complete(Unit)
+                results.send(Result.failure(error))
+            }
+        }
+    }
+    try {
+        withTimeoutOrNull(overallTimeoutMs) {
+            var firstError: Throwable? = null
+            repeat(urls.size) {
+                val outcome = results.receive()
+                val hit = outcome.getOrNull()
+                if (hit != null) return@withTimeoutOrNull hit
+                if (firstError == null) firstError = outcome.exceptionOrNull()
+            }
+            throw firstError ?: HomeFeedFailure(PublicHomeIssue.NETWORK)
+        } ?: throw HomeFeedFailure(PublicHomeIssue.TIMEOUT)
+    } finally {
+        requests.forEach { it.cancel() }
+        results.cancel()
+    }
+}
+
+private val HomeRequests = Executors.newFixedThreadPool(6) { task ->
     Thread(task, "public-home-feed").apply { isDaemon = true }
 }
 private val HomeCloser = Executors.newSingleThreadExecutor { task ->
@@ -160,8 +197,8 @@ private suspend fun requestOfficialFeed(url: String): ByteArray = suspendCancell
             connection = conn
             active.set(conn)
             if (!continuation.isActive) return@submit
-            conn.connectTimeout = 9000
-            conn.readTimeout = 12000
+            conn.connectTimeout = 5000
+            conn.readTimeout = 8000
             conn.instanceFollowRedirects = false
             conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
             conn.setRequestProperty("Accept", if (url == PublicHomeRepository.API_FEED)

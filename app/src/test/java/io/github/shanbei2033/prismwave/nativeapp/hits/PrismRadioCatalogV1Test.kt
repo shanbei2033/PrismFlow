@@ -263,9 +263,10 @@ class PrismRadioCatalogV1Test {
     }
 
     @Test
-    fun stationControllerAutoSkipsBadPrismFmTracksUpToSixAndSwitchesChannelsCleanly() = runBlocking(Dispatchers.Unconfined) {
+    fun stationControllerDoesNotAutoSkipOnFailureSupportsRetryRollsOverNaturallyAndSwitchesChannels() = runBlocking(Dispatchers.Unconfined) {
         val playedIds = mutableListOf<String>()
         var currentMediaItem: MediaItem? = null
+        var pauseCalls = 0
         val player = Proxy.newProxyInstance(
             Player::class.java.classLoader,
             arrayOf(Player::class.java),
@@ -286,6 +287,10 @@ class PrismRadioCatalogV1Test {
                     playedIds += item.mediaId
                     null
                 }
+                "pause" -> {
+                    pauseCalls++
+                    null
+                }
                 "clearMediaItems" -> {
                     currentMediaItem = null
                     null
@@ -302,7 +307,7 @@ class PrismRadioCatalogV1Test {
         val raw = readCatalogAssetJson()
         val engine = PrismRadioCatalogEngine.fromJson(raw)
         val base = Instant.parse("2026-12-21T06:00:00Z") // 14:00 Beijing afternoon
-        val programs = (1..9).map { idx ->
+        val programs = (1..5).map { idx ->
             HitsProgram(
                 id = "track-$idx",
                 title = "Song $idx",
@@ -322,7 +327,9 @@ class PrismRadioCatalogV1Test {
             zoneOffset = PRISM_RADIO_BEIJING_OFFSET,
         )
 
-        // Part 1: track-1 and track-2 fail resolution -> auto-skips silently to track-3 and prewarms track-4 cover + audio.
+        var clockNow = base.plusSeconds(10)
+        var track1Available = false
+        var track1Gate: CompletableDeferred<ResolvedRadioStream?>? = null
         val resolvedCalls = mutableListOf<String>()
         val precachedIds = mutableListOf<String>()
         val coverResolvedIds = mutableListOf<String>()
@@ -330,14 +337,24 @@ class PrismRadioCatalogV1Test {
             player = player,
             scope = this,
             beforeStart = {},
-            resolveProgram = { prog, _ ->
+            resolveProgram = { prog, excluded ->
                 resolvedCalls += prog.id
-                if (prog.id == "track-1" || prog.id == "track-2") null
-                else ResolvedRadioStream("https://cn.example/${prog.id}.mp3")
+                if (prog.id == "track-1") {
+                    val gate = track1Gate
+                    if (gate != null) {
+                        gate.await()
+                    } else if (!track1Available || excluded.isNotEmpty()) {
+                        null
+                    } else {
+                        ResolvedRadioStream("https://cn.example/${prog.id}.mp3")
+                    }
+                } else {
+                    ResolvedRadioStream("https://cn.example/${prog.id}.mp3")
+                }
             },
             isProgramCached = { false },
             precacheProgram = { prog, _ -> precachedIds += prog.id },
-            nowProvider = { base.plusSeconds(10) },
+            nowProvider = { clockNow },
             startTicker = false,
             buildMediaItem = { track -> MediaItem.Builder().setMediaId(track.id).build() },
             radioCatalog = engine,
@@ -347,24 +364,67 @@ class PrismRadioCatalogV1Test {
             },
         )
         try {
+            // Part 1: Current scheduled live track fails to resolve -> MUST NOT auto-skip to track-2!
             controller.setScheduleForTest(testSchedule)
             controller.start()
             repeat(3) { yield() }
-            assertTrue(controller.active)
-            assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
-            assertEquals("track-3", NativeStation.state.value.position?.current?.id)
-            assertTrue("Expected track-3 to play after auto-skipping 1 & 2", "hits:track-3" in playedIds)
-            assertTrue("Expected track-4 audio to be prewarmed", "track-4" in precachedIds)
-            assertTrue("Expected track-4 cover to be pre-resolved", "track-4" in coverResolvedIds)
-            // Failed tracks 1 & 2 must never reappear in upcoming while auto-skip override is active.
-            val upcomingIds = NativeStation.state.value.upcoming.map { it.id }
-            assertFalse("Failed track-1 must be excluded from upcoming", "track-1" in upcomingIds)
-            assertFalse("Failed track-2 must be excluded from upcoming", "track-2" in upcomingIds)
-            // Redundant start() while active must preserve auto-skip override without wiping state.
-            controller.start()
-            assertEquals("track-3", NativeStation.state.value.position?.current?.id)
+            assertTrue("Station should remain active waiting for Retry or next program", controller.active)
+            assertEquals("Must only attempt the current scheduled track, never auto-skip", listOf("track-1"), resolvedCalls)
+            assertTrue("Must not start playback of any subsequent track", playedIds.isEmpty())
+            assertTrue("Player must be paused cleanly on failure", pauseCalls >= 1)
+            assertEquals(null, currentMediaItem)
+            assertEquals(HitsStatus.PLAYBACK_FAILED, NativeStation.state.value.position?.status)
+            assertEquals("track-1", NativeStation.state.value.position?.current?.id)
+            assertFalse("Failed state must not stay stuck in buffering", NativeStation.state.value.buffering)
+            assertTrue(
+                "Upcoming list should still show subsequent scheduled programs",
+                NativeStation.state.value.upcoming.any { it.id == "track-2" },
+            )
 
-            // Switching channels while active cancels any in-flight refresh, regenerates live schedule, and stays active.
+            // Subsequent ticks within track-1's window must keep PLAYBACK_FAILED on track-1 without skipping.
+            clockNow = base.plusSeconds(60)
+            controller.tickNow()
+            repeat(2) { yield() }
+            assertEquals(listOf("track-1"), resolvedCalls)
+            assertEquals(HitsStatus.PLAYBACK_FAILED, NativeStation.state.value.position?.status)
+            assertEquals("track-1", NativeStation.state.value.position?.current?.id)
+
+            // Part 2: Manual retry() clears error state immediately while resolving, then plays track-1 when available.
+            val retryGate = CompletableDeferred<ResolvedRadioStream?>()
+            track1Gate = retryGate
+            controller.retry()
+            assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+            assertTrue("Retry should indicate buffering while resolving", NativeStation.state.value.buffering)
+            retryGate.complete(ResolvedRadioStream("https://cn.example/track-1.mp3"))
+            track1Gate = null
+            track1Available = true
+            repeat(3) { yield() }
+            assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+            assertEquals("track-1", NativeStation.state.value.position?.current?.id)
+            assertEquals(listOf("hits:track-1"), playedIds)
+            assertTrue("Expected track-2 audio to be prewarmed once track-1 is live", "track-2" in precachedIds)
+
+            // Part 3: Playback error on track-1 when alternate URL fails -> pauses cleanly & stays on track-1 (NO auto-skip!).
+            val pauseBeforeError = pauseCalls
+            controller.handleActivePlaybackError()
+            repeat(3) { yield() }
+            assertTrue("Player must be paused on unrecoverable playback error", pauseCalls > pauseBeforeError)
+            assertEquals(null, currentMediaItem)
+            assertEquals(HitsStatus.PLAYBACK_FAILED, NativeStation.state.value.position?.status)
+            assertEquals("track-1", NativeStation.state.value.position?.current?.id)
+            assertEquals("Playback error must NOT auto-skip to track-2", listOf("hits:track-1"), playedIds)
+
+            // Part 4: Natural live-window rollover (now >= track-1.window.end) automatically advances to & plays track-2!
+            clockNow = base.plusSeconds(181)
+            controller.tickNow()
+            repeat(3) { yield() }
+            assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+            assertEquals("track-2", NativeStation.state.value.position?.current?.id)
+            assertEquals(listOf("hits:track-1", "hits:track-2"), playedIds)
+            assertTrue("Expected track-3 audio to be prewarmed", "track-3" in precachedIds)
+            assertTrue("Expected track-3 cover to be pre-resolved", "track-3" in coverResolvedIds)
+
+            // Part 5: Switching channels while active cancels in-flight refresh, regenerates live schedule, and stays active.
             controller.refresh()
             controller.selectChannel("cpop-fm")
             repeat(3) { yield() }
@@ -376,37 +436,154 @@ class PrismRadioCatalogV1Test {
         } finally {
             controller.close()
         }
+    }
 
-        // Part 2: Every track fails -> capped strictly at 6 consecutive auto-skips (7 total attempts), then PLAYBACK_FAILED.
-        val allFailAttempts = mutableListOf<String>()
-        val failingController = StationController(
+    @Test
+    fun stationControllerClearsGhostAudioOnRolloverIgnoresStaleTrackErrorAndInvalidatesCacheOnFailureAndRetry() = runBlocking(Dispatchers.Unconfined) {
+        val playedIds = mutableListOf<String>()
+        var currentMediaItem: MediaItem? = null
+        var pauseCalls = 0
+        var clearCalls = 0
+        val player = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getMediaItemCount" -> if (currentMediaItem == null) 0 else 1
+                "getMediaItemAt" -> currentMediaItem
+                "getCurrentMediaItem" -> currentMediaItem
+                "getCurrentMediaItemIndex" -> 0
+                "getCurrentPosition" -> 0L
+                "getPlayWhenReady" -> true
+                "getPlaybackState" -> Player.STATE_READY
+                "getRepeatMode" -> Player.REPEAT_MODE_OFF
+                "getShuffleModeEnabled" -> false
+                "setMediaItem" -> {
+                    val item = args[0] as MediaItem
+                    currentMediaItem = item
+                    playedIds += item.mediaId
+                    null
+                }
+                "pause" -> {
+                    pauseCalls++
+                    null
+                }
+                "clearMediaItems" -> {
+                    clearCalls++
+                    currentMediaItem = null
+                    null
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    else -> null
+                }
+            }
+        } as Player
+
+        val base = Instant.parse("2026-12-21T06:00:00Z")
+        val programs = (1..3).map { idx ->
+            HitsProgram(
+                id = "track-$idx",
+                title = "Song $idx",
+                artist = "Artist $idx",
+                album = "Album $idx",
+                provider = PRISM_FM_PROVIDER,
+                audioUrl = "online://radio/curated-fm/track-$idx",
+                coverUrl = null,
+                window = HitsWindow(base.plusSeconds((idx - 1) * 180L), base.plusSeconds(idx * 180L)),
+                durationMs = 180_000L,
+                providerTrackId = "track-$idx",
+            )
+        }
+        val testSchedule = HitsSchedule(
+            date = LocalDate.of(2026, 12, 21),
+            programs = programs,
+            zoneOffset = PRISM_RADIO_BEIJING_OFFSET,
+        )
+
+        var clockNow = base.plusSeconds(10)
+        var track2Gate: CompletableDeferred<ResolvedRadioStream?>? = null
+        var isCachedReturn = false
+        val invalidatedIds = mutableListOf<String>()
+        val evictedIds = mutableListOf<String>()
+        val controller = StationController(
             player = player,
             scope = this,
             beforeStart = {},
-            resolveProgram = { prog, _ ->
-                allFailAttempts += prog.id
-                null
+            resolveProgram = { prog, excluded ->
+                if (prog.id == "track-2") {
+                    track2Gate?.await() ?: ResolvedRadioStream("https://cn.example/track-2-${excluded.size}.mp3")
+                } else {
+                    ResolvedRadioStream("https://cn.example/${prog.id}-${excluded.size}.mp3")
+                }
             },
-            isProgramCached = { false },
-            nowProvider = { base.plusSeconds(10) },
+            isProgramCached = { isCachedReturn },
+            invalidateProgram = { invalidatedIds += it.id },
+            evictProgramCache = { evictedIds += it.id },
+            precacheProgram = { _, _ -> },
+            nowProvider = { clockNow },
             startTicker = false,
             buildMediaItem = { track -> MediaItem.Builder().setMediaId(track.id).build() },
-            radioCatalog = engine,
             resolveProgramCover = { null },
-            maxConsecutiveAutoSkips = 6,
         )
         try {
-            failingController.setScheduleForTest(testSchedule)
-            failingController.start()
+            // 1. Start track-1 -> plays cleanly.
+            controller.setScheduleForTest(testSchedule)
+            controller.start()
             repeat(3) { yield() }
-            assertEquals(
-                "Expected initial attempt + 6 auto-skips = 7 resolution attempts",
-                listOf("track-1", "track-2", "track-3", "track-4", "track-5", "track-6", "track-7"),
-                allFailAttempts,
-            )
+            assertEquals("hits:track-1", currentMediaItem?.mediaId)
+
+            // 2. Roll over to track-2 while track-2 resolution suspends -> old track-1 audio MUST pause & clear immediately!
+            val pendingTrack2 = CompletableDeferred<ResolvedRadioStream?>()
+            track2Gate = pendingTrack2
+            val pausesBeforeRollover = pauseCalls
+            val clearsBeforeRollover = clearCalls
+            clockNow = base.plusSeconds(181)
+            controller.tickNow()
+            assertTrue("Must pause previous radio track immediately on slot switch", pauseCalls > pausesBeforeRollover)
+            assertTrue("Must clear previous radio MediaItem immediately on slot switch", clearCalls > clearsBeforeRollover)
+            assertEquals("Ghost audio item must be cleared while track-2 resolves", null, currentMediaItem)
+            assertTrue("Station should show buffering while track-2 resolves", NativeStation.state.value.buffering)
+
+            // 3. Stale async playback error from track-1 while track-2 is active MUST be ignored.
+            currentMediaItem = MediaItem.Builder().setMediaId("hits:track-1").build()
+            controller.handleActivePlaybackError()
+            assertFalse("Stale track-1 error must NOT invalidate track-2", "track-2" in invalidatedIds)
+            assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+            currentMediaItem = null
+
+            // Complete track-2 resolution -> track-2 plays.
+            pendingTrack2.complete(ResolvedRadioStream("https://cn.example/track-2-primary.mp3"))
+            track2Gate = null
+            repeat(3) { yield() }
+            assertEquals("hits:track-2", currentMediaItem?.mediaId)
+
+            // 4. First error on track-2 invalidates & retries fallback; second (terminal) error MUST invalidate cache again before failing.
+            controller.handleActivePlaybackError()
+            repeat(3) { yield() }
+            assertEquals(listOf("track-2"), invalidatedIds)
+            assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+            assertEquals("hits:track-2", currentMediaItem?.mediaId)
+
+            controller.handleActivePlaybackError()
+            repeat(3) { yield() }
+            assertEquals("Terminal playback error must invalidate resolver cache so Retry fetches fresh URL", listOf("track-2", "track-2"), invalidatedIds)
             assertEquals(HitsStatus.PLAYBACK_FAILED, NativeStation.state.value.position?.status)
+            assertEquals(null, currentMediaItem)
+
+            // 5. Manual retry() must invalidate resolver cache AND evict disk cache (bypassing stale cached audio).
+            isCachedReturn = true
+            evictedIds.clear()
+            controller.retry()
+            repeat(3) { yield() }
+            assertEquals(listOf("track-2", "track-2", "track-2"), invalidatedIds)
+            assertEquals("Manual retry must evict disk cache before re-resolving", listOf("track-2"), evictedIds)
+            assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+            assertEquals("hits:track-2", currentMediaItem?.mediaId)
         } finally {
-            failingController.close()
+            controller.close()
         }
     }
 
@@ -965,9 +1142,9 @@ class PrismRadioCatalogV1Test {
                 raceTimeoutMs = RadioCatalogRaceTimeoutMs,
             )
 
-            val now = Instant.parse("2026-12-21T06:00:30Z")
-            val initialSchedule = engine.generateSchedule("curated-fm", now)
-            val initialPlaying = initialSchedule.position(now).current
+            var clockNow = Instant.parse("2026-12-21T06:00:30Z")
+            val initialSchedule = engine.generateSchedule("curated-fm", clockNow)
+            val initialPlaying = initialSchedule.position(clockNow).current
             assertNotNull(initialPlaying)
 
             val syncGate = CompletableDeferred<Boolean>()
@@ -980,7 +1157,7 @@ class PrismRadioCatalogV1Test {
                 resolveProgram = { prog, _ -> ResolvedRadioStream("https://cn.example/${prog.id}.mp3") },
                 isProgramCached = { false },
                 precacheProgram = { _, _ -> },
-                nowProvider = { now },
+                nowProvider = { clockNow },
                 startTicker = false,
                 buildMediaItem = { track -> MediaItem.Builder().setMediaId(track.id).build() },
                 radioCatalog = engine,
@@ -1020,6 +1197,16 @@ class PrismRadioCatalogV1Test {
                 assertTrue(
                     "Upcoming schedule must immediately reflect freshly synced cloud tracks",
                     NativeStation.state.value.upcoming.any { it.id.startsWith("cloud-hotswap-") },
+                )
+
+                // Part 1b: Once the pinned track's window naturally ends, tickNow() transitions cleanly into the cloud schedule!
+                clockNow = initialPlaying.window.end.plusSeconds(1)
+                controller.tickNow()
+                repeat(3) { yield() }
+                assertEquals("Pinned track rollover should play next cloud schedule program", 2, playedIds.size)
+                assertTrue(
+                    "After pinned track ends, live program should come from cloud catalog",
+                    NativeStation.state.value.position?.current?.id?.startsWith("cloud-hotswap-") == true,
                 )
 
                 // Part 2: Channel switch while a cloud sync is in flight cancels/ignores stale sync for the old channel.

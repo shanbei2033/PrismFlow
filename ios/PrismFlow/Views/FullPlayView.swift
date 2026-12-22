@@ -153,6 +153,12 @@ public enum FullPlayLayoutMetrics {
 // MARK: - Apple Music Shared-Element Hero Cover Flight Metrics (Pure & Testable)
 
 public enum FullPlayHeroCoverMetrics: Sendable {
+    /// Fixed analytic shadow parameters kept constant across all 120Hz frames so CoreAnimation
+    /// never re-renders the Gaussian blur kernel every 8.3ms; only layer alpha fades (`0.0...1.0`).
+    public static let fixedShadowColorOpacity: Double = 0.34
+    public static let fixedShadowRadius: CGFloat = 14.0
+    public static let fixedShadowY: CGFloat = 7.0
+
     public struct FrameState: Equatable, Sendable {
         public let centerX: CGFloat
         public let centerY: CGFloat
@@ -160,6 +166,7 @@ public enum FullPlayHeroCoverMetrics: Sendable {
         public let scale: CGFloat
         public let visualCornerRadius: CGFloat
         public let unscaledCornerRadius: CGFloat
+        public let shadowOpacityFactor: Double
         public let shadowOpacity: Double
         public let shadowRadius: CGFloat
         public let shadowY: CGFloat
@@ -171,6 +178,7 @@ public enum FullPlayHeroCoverMetrics: Sendable {
             scale: CGFloat,
             visualCornerRadius: CGFloat,
             unscaledCornerRadius: CGFloat,
+            shadowOpacityFactor: Double,
             shadowOpacity: Double,
             shadowRadius: CGFloat,
             shadowY: CGFloat
@@ -181,6 +189,7 @@ public enum FullPlayHeroCoverMetrics: Sendable {
             self.scale = scale
             self.visualCornerRadius = visualCornerRadius
             self.unscaledCornerRadius = unscaledCornerRadius
+            self.shadowOpacityFactor = shadowOpacityFactor
             self.shadowOpacity = shadowOpacity
             self.shadowRadius = shadowRadius
             self.shadowY = shadowY
@@ -228,9 +237,8 @@ public enum FullPlayHeroCoverMetrics: Sendable {
         let visualCornerRadius = safeDockRadius + (safeFullRadius - safeDockRadius) * t
         let unscaledCornerRadius = visualCornerRadius / max(scale, 0.05)
 
-        let shadowOpacity = 0.36 * Double(t)
-        let shadowRadius = 16.0 * t
-        let shadowY = 8.0 * t
+        let shadowOpacityFactor = Double(t)
+        let shadowOpacity = fixedShadowColorOpacity * shadowOpacityFactor
 
         return FrameState(
             centerX: centerX,
@@ -239,9 +247,10 @@ public enum FullPlayHeroCoverMetrics: Sendable {
             scale: scale,
             visualCornerRadius: visualCornerRadius,
             unscaledCornerRadius: unscaledCornerRadius,
+            shadowOpacityFactor: shadowOpacityFactor,
             shadowOpacity: shadowOpacity,
-            shadowRadius: shadowRadius,
-            shadowY: shadowY
+            shadowRadius: fixedShadowRadius,
+            shadowY: fixedShadowY
         )
     }
 
@@ -448,6 +457,33 @@ public enum FullPlayPagerMetrics: Sendable {
     /// Symmetric release velocity clamp (in progress-units / second) for `interpolatingSpring`.
     public static let maxReleaseVelocity: CGFloat = 6.0
 
+    /// Tuned native iOS 120Hz ProMotion spring parameters for crisp zero-tail-creep Open & Dismiss motion.
+    public static let openSpringMass: Double = 0.9
+    public static let openSpringStiffness: Double = 380
+    public static let openSpringDamping: Double = 32
+
+    public static let dismissSpringMass: Double = 0.85
+    public static let dismissSpringStiffness: Double = 420
+    public static let dismissSpringDamping: Double = 33
+
+    public static func openSpring(initialVelocity: Double = 0) -> Animation {
+        .interpolatingSpring(
+            mass: openSpringMass,
+            stiffness: openSpringStiffness,
+            damping: openSpringDamping,
+            initialVelocity: initialVelocity
+        )
+    }
+
+    public static func dismissSpring(initialVelocity: Double = 0) -> Animation {
+        .interpolatingSpring(
+            mass: dismissSpringMass,
+            stiffness: dismissSpringStiffness,
+            damping: dismissSpringDamping,
+            initialVelocity: initialVelocity
+        )
+    }
+
     /// Lightweight dark veil opacity (`0.0...0.22`) driven directly by single-scalar `progress`.
     public static func backgroundVeilOpacity(progress: CGFloat) -> Double {
         guard progress.isFinite else { return 0 }
@@ -637,6 +673,25 @@ public final class FullPlayPresentationModel {
     }
 }
 
+/// Clock-locked 120Hz Animatable opacity modifier driving `PrismFullPlayVeilOverlay` directly from
+/// single-scalar `progress` so the dark veil interpolates on the exact same display clock as the sheet & hero cover.
+private struct FullPlayVeilOpacityAnimatableModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    let isVisible: Bool
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let opacity = isVisible
+            ? FullPlayPagerMetrics.backgroundVeilOpacity(progress: progress)
+            : 0.0
+        content.opacity(opacity)
+    }
+}
+
 /// Lightweight 1-line sibling dark veil mounted at `.zIndex(6)` (ABOVE static `PrismStatusBarBackdrop`
 /// at `.zIndex(5)` and BELOW `FullPlay` at `.zIndex(10)`) so ZERO modifiers wrapping the 5 tabs or Dock
 /// ever invalidate at 120Hz during open, pull-down, or dismiss.
@@ -648,11 +703,13 @@ public struct PrismFullPlayVeilOverlay: View {
     }
 
     public var body: some View {
-        let opacity = model.isVisible
-            ? FullPlayPagerMetrics.backgroundVeilOpacity(progress: model.progress)
-            : 0.0
         Color.black
-            .opacity(opacity)
+            .modifier(
+                FullPlayVeilOpacityAnimatableModifier(
+                    progress: model.progress,
+                    isVisible: model.isVisible
+                )
+            )
             .ignoresSafeArea()
             .allowsHitTesting(false)
     }
@@ -790,14 +847,18 @@ private struct FullPlayHeroCoverFlightModifier: ViewModifier, Animatable {
         Color.clear
             .frame(width: fullSide, height: fullSide)
             .background {
+                // Dedicated fixed-radius analytic shadow backing rounded rect:
+                // constant radius (14pt) & offset (7pt) eliminate per-frame 120Hz Gaussian blur kernel
+                // re-renders, fading cleanly via GPU layer alpha compositing (`0.0...1.0`).
                 shape
                     .fill(Color(prismHex: 0x10131C))
                     .shadow(
-                        color: Color.black.opacity(state.shadowOpacity),
-                        radius: state.shadowRadius,
+                        color: Color.black.opacity(FullPlayHeroCoverMetrics.fixedShadowColorOpacity),
+                        radius: FullPlayHeroCoverMetrics.fixedShadowRadius,
                         x: 0,
-                        y: state.shadowY
+                        y: FullPlayHeroCoverMetrics.fixedShadowY
                     )
+                    .opacity(state.shadowOpacityFactor)
             }
             .overlay {
                 content
@@ -1259,7 +1320,7 @@ public struct FullPlayView: View {
         )
         let directionSign: CGFloat = 1.0 < presentationModel.progress ? 1.0 : -1.0
         let springVelocity = Double(normV * directionSign)
-        withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: springVelocity)) {
+        withAnimation(FullPlayPagerMetrics.openSpring(initialVelocity: springVelocity)) {
             presentationModel.progress = 1.0
         } completion: {
             guard presentationModel.transitionEpoch == epoch,
@@ -2052,7 +2113,13 @@ public struct FullPlayView: View {
                 .accessibilityLabel(PrismL10n.tr("歌词", "Lyrics"))
             }
 
-            if let error = uiState.playbackState.error, !error.isEmpty {
+            let displayError: String? = {
+                if uiState.radioState.active && uiState.radioState.phase == .playbackFailed {
+                    return uiState.radioState.errorMessage ?? PrismRadioSkipPolicy.trackUnavailableErrorMessage
+                }
+                return uiState.playbackState.error
+            }()
+            if let error = displayError, !error.isEmpty {
                 VStack(spacing: 4) {
                     Text(error)
                         .font(.system(size: 12))

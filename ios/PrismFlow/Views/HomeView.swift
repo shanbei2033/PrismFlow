@@ -65,6 +65,58 @@ public enum PrismHomeStyle: Sendable {
         opacity: 0.95
     )
 
+    public struct TrendsPlayButtonSpec: Equatable, Sendable {
+        public let size: CGFloat
+        public let iconSize: CGFloat
+        public let iconOffsetX: CGFloat
+        public let fillWhiteOpacity: Double
+        public let borderWhiteOpacity: Double
+        public let borderLineWidth: CGFloat
+        public let shadowBlackOpacity: Double
+        public let shadowRadius: CGFloat
+        public let shadowY: CGFloat
+        public let iconHex: UInt32
+
+        public init(
+            size: CGFloat,
+            iconSize: CGFloat,
+            iconOffsetX: CGFloat,
+            fillWhiteOpacity: Double,
+            borderWhiteOpacity: Double,
+            borderLineWidth: CGFloat,
+            shadowBlackOpacity: Double,
+            shadowRadius: CGFloat,
+            shadowY: CGFloat,
+            iconHex: UInt32
+        ) {
+            self.size = size
+            self.iconSize = iconSize
+            self.iconOffsetX = iconOffsetX
+            self.fillWhiteOpacity = fillWhiteOpacity
+            self.borderWhiteOpacity = borderWhiteOpacity
+            self.borderLineWidth = borderLineWidth
+            self.shadowBlackOpacity = shadowBlackOpacity
+            self.shadowRadius = shadowRadius
+            self.shadowY = shadowY
+            self.iconHex = iconHex
+        }
+    }
+
+    /// Plan A Apple Music Editorial frosted-white circular Play button for the Top 100 Trends hero card:
+    /// crisp and luminous whether Liquid Glass is ON or OFF (zero scrolling CABackdropLayer, never a black circle).
+    public static let trendsPlayButton = TrendsPlayButtonSpec(
+        size: 46,
+        iconSize: 17,
+        iconOffsetX: 1,
+        fillWhiteOpacity: 0.92,
+        borderWhiteOpacity: 0.96,
+        borderLineWidth: 0.75,
+        shadowBlackOpacity: 0.20,
+        shadowRadius: 8,
+        shadowY: 3,
+        iconHex: 0x181922
+    )
+
     /// Localized Home page title (`首页` / `首頁` / `Home`).
     public static var pageTitle: String {
         PrismL10n.tr("首页", "Home")
@@ -806,18 +858,37 @@ private struct TrendsFanHeroCardView: View {
             .buttonStyle(.plain)
 
             if let onPlay {
-                // Content-layer editorial frosted Play button (no scrolling CABackdropLayer per Apple HIG)
-                PrismGlassIconButton(
-                    systemName: "play.fill",
-                    accessibilityLabel: PrismL10n.tr("播放趋势榜单", "Play trending"),
-                    tint: .white,
-                    useGlass: true,
-                    activateNativeGlass: false,
-                    glassKind: .mediaOverlay,
-                    size: 46,
-                    iconSize: 18,
-                    action: onPlay
-                )
+                // Plan A Apple Music Editorial frosted-white circular Play button
+                // (consistent whether Liquid Glass is ON or OFF; zero scrolling CABackdropLayer per Apple HIG)
+                let playSpec = PrismHomeStyle.trendsPlayButton
+                Button(action: onPlay) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.white.opacity(playSpec.fillWhiteOpacity))
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(
+                                        Color.white.opacity(playSpec.borderWhiteOpacity),
+                                        lineWidth: playSpec.borderLineWidth
+                                    )
+                            )
+                            .shadow(
+                                color: Color.black.opacity(playSpec.shadowBlackOpacity),
+                                radius: playSpec.shadowRadius,
+                                x: 0,
+                                y: playSpec.shadowY
+                            )
+
+                        Image(systemName: "play.fill")
+                            .font(.system(size: playSpec.iconSize, weight: .bold))
+                            .foregroundStyle(Color(prismHex: playSpec.iconHex))
+                            .offset(x: playSpec.iconOffsetX)
+                    }
+                    .frame(width: playSpec.size, height: playSpec.size)
+                    .contentShape(Circle())
+                }
+                .buttonStyle(PrismBouncyPressButtonStyle())
+                .accessibilityLabel(PrismL10n.tr("播放趋势榜单", "Play trending"))
                 .padding(.trailing, 14)
                 .padding(.bottom, 12)
             }

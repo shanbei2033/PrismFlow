@@ -430,4 +430,163 @@ class OnlinePlaybackAndSourcesTest {
         assertNotNull(result)
         assertEquals("https://m7.music.126.net/recovered.mp3", result!!.playbackUrl)
     }
+
+    @Test fun gdStudioCircuitBreakerShortCircuitsOn429EscalatesAndRecoversOn200() = runBlocking {
+        var now = 10_000L
+        var status = 429
+        val transportCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val maxObservedConcurrent = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val api = GdStudioApi(nowMs = { now }, maxConcurrent = 3) { url ->
+            transportCalls.incrementAndGet()
+            val cur = inFlight.incrementAndGet()
+            maxObservedConcurrent.updateAndGet { prev -> maxOf(prev, cur) }
+            try {
+                kotlinx.coroutines.delay(15L)
+                when {
+                    status != 200 -> PublicSearchResponse(status, "")
+                    url.contains("types=search") -> PublicSearchResponse(
+                        200,
+                        """[{"id":65528,"url_id":65528,"name":"十年","artist":["陈奕迅"],"album":"黑白灰"}]""",
+                    )
+                    else -> PublicSearchResponse(200, """{"url":"https://m7.music.126.net/ok.mp3"}""")
+                }
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+
+        // First 429 trips 15s circuit breaker and breaks resolveUrl bitrate loop immediately (only 1 transport call!).
+        assertFalse(api.isRateLimitedNow())
+        assertNull(api.resolveUrl("netease", "65528", OnlineQualityPreference.LOSSLESS_FLAC))
+        assertEquals(1, transportCalls.get())
+        assertTrue(api.isRateLimitedNow())
+
+        // During 15s cooldown: search, resolveUrl, resolvePic, and fetchLyric all short-circuit in 0ms (0 transport calls!).
+        now += 14_999L
+        assertTrue(api.isRateLimitedNow())
+        assertTrue(api.search("netease", "十年").isEmpty())
+        assertNull(api.resolveUrl("netease", "65528"))
+        assertNull(api.resolvePic("netease", "pic123"))
+        assertEquals(OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED), api.fetchLyric("netease", "65528"))
+        assertEquals(1, transportCalls.get())
+
+        // After 15s expires, a second 429 escalates cooldown to 30s.
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+        assertTrue(api.search("netease", "十年").isEmpty())
+        assertEquals(2, transportCalls.get())
+        assertTrue(api.isRateLimitedNow())
+        now += 29_999L
+        assertTrue(api.isRateLimitedNow())
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+
+        // A third consecutive 429 escalates cooldown to max 45s.
+        assertTrue(api.search("netease", "十年").isEmpty())
+        assertEquals(3, transportCalls.get())
+        now += 44_999L
+        assertTrue(api.isRateLimitedNow())
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+
+        // Recovery on HTTP 200 resets breaker and allows bounded concurrent requests (<= 3).
+        status = 200
+        val batch = kotlinx.coroutines.coroutineScope {
+            List(8) { async(Dispatchers.Default) { api.search("netease", "十年") } }.map { it.await() }
+        }
+        assertTrue(batch.all { it.size == 1 && it.first().urlId == "65528" })
+        assertFalse(api.isRateLimitedNow())
+        assertTrue("Max concurrent must stay <= 3, saw ${maxObservedConcurrent.get()}", maxObservedConcurrent.get() <= 3)
+
+        // After recovery, a fresh 429 starts back at 15s (not 45s).
+        status = 429
+        assertTrue(api.search("netease", "十年").isEmpty())
+        now += 15_000L
+        assertFalse(api.isRateLimitedNow())
+    }
+
+    @Test fun onlinePlaybackResolverRacesChinaDirectSearchesAndSkipsRateLimitedGdStudio() = runBlocking {
+        var now = 100_000L
+        val gdCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val gdApi = GdStudioApi(nowMs = { now }) { _ ->
+            gdCalls.incrementAndGet()
+            PublicSearchResponse(429, "")
+        }
+        // Trip GDStudio 429 breaker first.
+        assertTrue(gdApi.search("netease", "warmup").isEmpty())
+        assertEquals(1, gdCalls.get())
+        assertTrue(gdApi.isRateLimitedNow())
+
+        // Direct parsers handle QQ + Kuwo public search JSON cleanly.
+        val kuwoHits = parseKuwoDirectSearchHits(
+            """{"abslist":[{"MUSICRID":"MUSIC_324244","SONGNAME":"十年","ARTIST":"陈奕迅","ALBUM":"黑白灰","DURATION":"205","hts_MVPIC":"https://img4.kuwo.cn/star/albumcover/500/12/34/56.jpg"}]}""",
+        )
+        assertEquals(1, kuwoHits.size)
+        assertEquals("324244", kuwoHits.single().trackId)
+        assertEquals(205_000L, kuwoHits.single().durationMs)
+
+        val qqHits = parseQqDirectSearchHits(
+            """{"code":0,"data":{"song":{"list":[{"mid":"001OyHbk2MSIi4","name":"十年","singer":[{"name":"陈奕迅"}],"album":{"name":"黑白灰","mid":"002alb"},"interval":205}]}}}""",
+        )
+        assertEquals(1, qqHits.size)
+        assertEquals("001OyHbk2MSIi4", qqHits.single().trackId)
+        assertEquals(205_000L, qqHits.single().durationMs)
+
+        // Complementary GDStudio sources are strictly bounded to 2.
+        assertEquals(2, selectGdStudioComplementSources("netease").size)
+        assertEquals(2, selectGdStudioComplementSources(null).size)
+
+        val repo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { url ->
+                if (url.contains("api.xunhuisi.store") && url.contains("001OyHbk2MSIi4")) {
+                    PublicSearchResponse(200, """{"title":"十年","music_url":"https://dl.stream.qqmusic.qq.com/shinian_qq.m4a"}""")
+                } else PublicSearchResponse(404, "")
+            },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mp4", 4_800_000L, 128) },
+        )
+        val searchedProviders = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val resolver = OnlinePlaybackResolver(
+            sources = repo,
+            gdStudio = gdApi,
+            directSearcher = ChinaDirectCatalogSearcher { provider, _ ->
+                searchedProviders += provider
+                when (provider) {
+                    "qq" -> qqHits
+                    "kuwo" -> kuwoHits
+                    else -> emptyList()
+                }
+            },
+        )
+
+        // Duration guard rejects <= 45s VIP preview hits (even when target duration is 0L, e.g. GDStudio track) & > ±12s mismatches.
+        val editorial = CatalogTrack("editorial:today:0", "十年", "陈奕迅", "黑白灰", 205_000L)
+        assertFalse(resolver.matchesDirectHit(editorial, qqHits.single().copy(durationMs = 30_000L)))
+        assertFalse(resolver.matchesDirectHit(editorial.copy(durationMs = 0L), qqHits.single().copy(durationMs = 30_000L)))
+        assertFalse(resolver.matchesDirectHit(editorial.copy(durationMs = 0L), qqHits.single().copy(durationMs = 45_000L)))
+        assertTrue(resolver.matchesDirectHit(editorial.copy(durationMs = 0L), qqHits.single().copy(durationMs = 205_000L)))
+        assertFalse(resolver.matchesDirectHit(editorial, qqHits.single().copy(durationMs = 230_000L)))
+        assertTrue(resolver.matchesDirectHit(editorial, qqHits.single().copy(durationMs = 215_000L)))
+
+        // Resolves via QQ China direct search while firing ZERO additional GDStudio calls!
+        val resolved = resolver.resolve(editorial)
+        assertNotNull(resolved)
+        assertEquals("https://dl.stream.qqmusic.qq.com/shinian_qq.m4a", resolved!!.playbackUrl)
+        assertEquals("qq", resolved.provider)
+        assertEquals(1, gdCalls.get())
+        assertTrue("qq" in searchedProviders)
+
+        // OnlineCoverFallback also skips GDStudio when rate-limited.
+        val coverSkipped = OnlineCoverFallback.findOnlineCoverUrl(
+            hint = PublicArtworkHint("十年", "陈奕迅", "黑白灰", 205_000L),
+            gdStudio = gdApi,
+            netEaseRows = { _, _ -> emptyList() },
+            itunesLookup = { _, _ -> null },
+        )
+        assertNull(coverSkipped)
+        assertEquals(1, gdCalls.get())
+    }
 }

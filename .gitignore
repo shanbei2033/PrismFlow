@@ -1,3 +1,4 @@
+# Android & Gradle
 .gradle/
 .idea/
 **/build/
@@ -11,3 +12,23 @@ captures/
 **/*.log
 **/*.apk
 **/*.aab
+
+# iOS & Xcode
+ios/build/
+ios/*.xcodeproj/
+ios/*.xcworkspace/
+ios/DerivedData/
+DerivedData/
+**/xcuserdata/
+*.xcresult
+*.xcarchive
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM
+*.dSYM.zip
+.swiftpm/
+
+# OS & Editor
+.DS_Store
