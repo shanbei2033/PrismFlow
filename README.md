@@ -104,12 +104,14 @@ xcodebuild build \
 
 GitHub Actions CI runs automated tests and builds via [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) and [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml).
 
-## Latest release: v0.2.0-beta.10
+## Latest release: v0.2.0-beta.10 (Beta)
 
-Download the latest pre-release packages from the [v0.2.0-beta.10 release page](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.10):
+Download the latest Beta release packages from the [v0.2.0-beta.10 release page](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.10):
 
 - **Android (`.apk`)**: Install the `.apk` directly on Android 10 (API 29) or later.
 - **iOS (`.ipa`)**: Unsigned Release `.ipa` for iOS 17.0 or later (automatically enables native Liquid Glass on iOS 26). Install with **SideStore**, **Sideloadly**, **AltStore**, **TrollStore**, or personal signing.
+
+See the [release notes](docs/releases/v0.2.0-beta.10.md) for the full list of changes.
 
 ## Audio notes
 
