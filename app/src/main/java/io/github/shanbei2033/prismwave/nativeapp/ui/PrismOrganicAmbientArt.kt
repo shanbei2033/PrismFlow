@@ -1,15 +1,15 @@
 package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import android.graphics.Bitmap
-import android.graphics.Paint
-import android.graphics.RectF
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.unit.IntSize
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -335,23 +336,8 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
     }
     val systemAnimationsEnabled = rememberSystemAnimationsEnabled()
     val moving = resumed && movingAllowed && systemAnimationsEnabled
-    val frame = remember(landscape) { mutableStateOf<Bitmap?>(null) }
-    val frameRevision = remember(landscape) { mutableLongStateOf(0L) }
-    val frameBitmaps = remember(landscape) {
-        val w = if (landscape) 104 else 72
-        val h = if (landscape) 72 else 104
-        arrayOf(
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888),
-        )
-    }
-    var bufferIndex by remember(landscape) { mutableIntStateOf(0) }
-    DisposableEffect(frameBitmaps, frame) {
-        onDispose {
-            frame.value = null
-            frameBitmaps.forEach { if (!it.isRecycled) it.recycle() }
-        }
-    }
+    val frame = remember(landscape) { mutableStateOf<ImageBitmap?>(null) }
+    val velvetSurface = remember(mesh) { prismVelvetSurfaceColor(mesh) }
     val brightFactor = remember(mesh) { prismCoverBrightFactor(prismMeshCoverLuminance(mesh)) }
     val scrimBrush = remember(brightFactor) {
         val middleVelvet = brightFactor * .05f
@@ -364,28 +350,28 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
             1f to Color.Black.copy(alpha = PRISM_FULL_PLAY_CONTROL_SCRIM_ALPHA),
         ))
     }
-    val paint = remember { Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG) }
-    val destination = remember { RectF() }
     val clock = remember { mutableLongStateOf(0L) }
     val presented = remember { mutableStateOf(mesh) }
     val field = remember(landscape) {
         if (landscape) PrismOrganicFieldRaster(104, 72) else PrismOrganicFieldRaster(72, 104)
     }
-    LaunchedEffect(mesh, moving, movingAllowed, landscape, frameBitmaps) {
+    LaunchedEffect(mesh, moving, movingAllowed, landscape) {
         if (!movingAllowed) {
             if (frame.value != null) return@LaunchedEffect
         }
         suspend fun present(colors: PrismFlowMesh, elapsed: Long) {
-            val pixels = withContext(Dispatchers.Default) {
-                field.render(elapsed / 1_000_000_000f, colors)
+            // Allocate an immutable per-frame ARGB_8888 snapshot (~29.9 KB) and never mutate
+            // or manually recycle a Bitmap handed to Compose/HWUI RenderThread.
+            val imageBitmap = withContext(Dispatchers.Default) {
+                val snapshot = synchronized(field) {
+                    val pixels = field.render(elapsed / 1_000_000_000f, colors)
+                    Bitmap.createBitmap(pixels, field.width, field.height, Bitmap.Config.ARGB_8888)
+                }
+                snapshot.prepareToDraw()
+                snapshot.asImageBitmap()
             }
             withContext(Dispatchers.Main.immediate) {
-                val target = frameBitmaps[bufferIndex]
-                if (target.isRecycled) return@withContext
-                target.setPixels(pixels, 0, field.width, 0, 0, field.width, field.height)
-                bufferIndex = 1 - bufferIndex
-                frame.value = target
-                frameRevision.longValue += 1L
+                frame.value = imageBitmap
                 presented.value = colors
                 clock.longValue = elapsed
             }
@@ -411,12 +397,17 @@ internal fun PrismOrganicAmbientField(modifier: Modifier, mesh: PrismFlowMesh, m
     }
     Canvas(modifier) {
         if (size.width <= 0f || size.height <= 0f) return@Canvas
-        frameRevision.longValue
+        drawRect(velvetSurface)
         val image = frame.value
-        if (image == null || image.isRecycled) drawRect(prismVelvetSurfaceColor(mesh))
-        else drawIntoCanvas {
-            destination.set(0f, 0f, size.width, size.height)
-            it.nativeCanvas.drawBitmap(image, null, destination, paint)
+        if (image != null) {
+            drawImage(
+                image = image,
+                dstSize = IntSize(
+                    size.width.roundToInt().coerceAtLeast(1),
+                    size.height.roundToInt().coerceAtLeast(1),
+                ),
+                filterQuality = FilterQuality.Medium,
+            )
         }
         drawRect(scrimBrush)
     }

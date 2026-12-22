@@ -10,11 +10,15 @@ import io.github.shanbei2033.prismwave.nativeapp.catalog.OnlineCoverFallback
 import io.github.shanbei2033.prismwave.nativeapp.hits.*
 import java.time.Instant
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -104,8 +108,20 @@ private suspend fun resolveHitsProgramForChina(
         val catalogTrack = radioCatalogTrack(program)
         OnlineQueueCatalogRegistry.ensureBridge(ctx)
         OnlineQueueCatalogRegistry.remember(catalogTrack)
+        val resolver = OnlineQueueCatalogRegistry.resolver(ctx)
+        if (excludedUrls.isEmpty()) {
+            val cached = resolver.cachedResolution(catalogTrack)
+            if (cached != null && cached.playbackUrl.isNotBlank()) {
+                OnlineMediaResolverBridge.rememberHeaders(cached.playbackUrl, cached.headers)
+                return ResolvedRadioStream(
+                    url = cached.playbackUrl,
+                    headers = cached.headers,
+                    coverUrl = cached.coverUrl ?: program.coverUrl,
+                )
+            }
+        }
         val chinaHit = try {
-            OnlineQueueCatalogRegistry.resolver(ctx).resolve(catalogTrack, excludedUrls = excludedUrls)
+            resolver.resolve(catalogTrack, excludedUrls = excludedUrls)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -235,6 +251,7 @@ internal class StationController(
     private var cloudSyncJob: Job? = null
     private var resolveJob: Job? = null
     private var prewarmNextJob: Job? = null
+    private var previewPrewarmJob: Job? = null
     private var coverWarmJob: Job? = null
     private var resolvingSlot: String? = null
     private var activeSlot: String? = null
@@ -243,7 +260,15 @@ internal class StationController(
     private var fallbackAttemptedSlot: String? = null
     private var failedSlot: String? = null
     private var forceFreshNextResolve = false
-    private var lastPrewarmedSlot: String? = null
+    private var lastPrewarmedKey: String? = null
+    private var lastPrewarmedEpoch = 0
+    private var lastPrewarmedCompleted = false
+    private var playbackReadySignal: CompletableDeferred<Unit>? = null
+    private var previewPrewarmSlot: String? = null
+    private var previewPrewarmEpoch = 0
+    private var lastPreviewPrewarmedKey: String? = null
+    private var completedPreviewPrewarmKey: String? = null
+    private var inFlightPreviewDeferred: CompletableDeferred<ResolvedRadioStream?>? = null
     /** Used exclusively to finish an actively playing track after a mid-song cloud catalog hot-swap. */
     private var overrideProgram: HitsProgram? = null
     private var overrideStartedAt: Instant? = null
@@ -336,6 +361,9 @@ internal class StationController(
             resolveJob?.cancel()
             resolveJob = null
             resolvingSlot = null
+            if (forceFresh || previewPrewarmSlot != slot) {
+                cancelPreviewPrewarm()
+            }
             fallbackAttemptedSlot = null
             failedSlot = null
             activeSlot = slot
@@ -396,9 +424,14 @@ internal class StationController(
         } else {
             reconcileSessionPosition(loaded, now, session.tick(loaded, now))
         }
+        if (active && !isPlayerBuffering()) {
+            playbackReadySignal?.complete(Unit)
+        }
         // Do not freeze the programme clock while the schedule is being refreshed.
         publish(position, previous.loading, previous.error)
-        if (active && position.status == HitsStatus.LIVE) prewarmNextIfNeeded(position.next)
+        if (active && position.status == HitsStatus.LIVE && resolvingSlot == null && activeResolvedUrl != null) {
+            prewarmUpcomingIfNeeded(position)
+        }
         if (position.status == HitsStatus.SCHEDULE_EXPIRED &&
             (radioCatalog != null ||
                 (active && android.os.SystemClock.elapsedRealtime() - lastFetchAt >= 60_000))) {
@@ -419,12 +452,17 @@ internal class StationController(
         schedule = nextSchedule
     }
 
+    private fun isPlayerBuffering(): Boolean =
+        player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+
     private fun startPlayerForProgram(
         item: HitsProgram,
         uri: String,
         coverUrl: String?,
         offsetMs: Long,
     ) {
+        val readySignal = CompletableDeferred<Unit>()
+        playbackReadySignal = readySignal
         guarded {
             player.repeatMode = Player.REPEAT_MODE_OFF
             player.shuffleModeEnabled = false
@@ -441,6 +479,9 @@ internal class StationController(
             player.prepare()
             player.play()
         }
+        if (!isPlayerBuffering()) {
+            readySignal.complete(Unit)
+        }
     }
 
     private fun startProgramResolution(
@@ -452,6 +493,10 @@ internal class StationController(
     ) {
         resolveJob?.cancel()
         resolveJob = null
+        cancelUpcomingPrewarm()
+        coverWarmJob?.cancel()
+        coverWarmJob = null
+        playbackReadySignal = null
         resolvingSlot = slot
         publish(currentDisplayedPosition())
         val launched = scope.launch {
@@ -488,11 +533,25 @@ internal class StationController(
                     startPlayerForProgram(item, cachedUri, cachedCover(item), liveOffsetMs)
                     val displayed = currentDisplayedPosition()
                     publish(displayed)
-                    prewarmNextIfNeeded(displayed?.next)
+                    prewarmUpcomingIfNeeded(displayed)
+                    warmScheduleCovers(displayed)
                     return@launch
                 }
             }
-            val resolved = try {
+            val coalescedPreview = if (allowCacheHit && excludedUrls.isEmpty() && previewPrewarmSlot == slot) {
+                inFlightPreviewDeferred?.let { pending ->
+                    try {
+                        pending.await()
+                    } catch (_: CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                        null
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            } else null
+            if (!active || activeSlot != slot) return@launch
+            val resolved = coalescedPreview ?: try {
                 resolveProgram(item, excludedUrls)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -517,7 +576,8 @@ internal class StationController(
             startPlayerForProgram(item, resolved.url, resolved.coverUrl ?: cachedCover(item), liveOffsetMs)
             val displayed = currentDisplayedPosition()
             publish(displayed)
-            prewarmNextIfNeeded(displayed?.next)
+            prewarmUpcomingIfNeeded(displayed)
+            warmScheduleCovers(displayed)
         }
         if (launched.isActive) resolveJob = launched
     }
@@ -530,8 +590,8 @@ internal class StationController(
             reconcileSessionPosition(loaded, now, session.tick(loaded, now))
         }
         publish(nextPos)
-        if (active && nextPos.status == HitsStatus.LIVE) {
-            prewarmNextIfNeeded(nextPos.next)
+        if (active && nextPos.status == HitsStatus.LIVE && resolvingSlot == null && activeResolvedUrl != null) {
+            prewarmUpcomingIfNeeded(nextPos)
         }
     }
 
@@ -584,55 +644,202 @@ internal class StationController(
         return reconcileSessionPosition(loaded, now, session.tick(loaded, now))
     }
 
-    private fun prewarmNextIfNeeded(next: HitsProgram?) {
-        if (!active || next == null) return
-        val cacheKey = OnlineMediaResolverBridge.canonicalTrackCacheKey("hits:${next.id}")
-        val nextSlot = "${next.id}:${next.window.start}:$cacheKey"
-        if (nextSlot == lastPrewarmedSlot) return
-        lastPrewarmedSlot = nextSlot
-        prewarmNextJob?.cancel()
-        prewarmNextJob = scope.launch {
-            val alreadyCached = try {
-                isProgramCached(next)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                false
+    private fun upcomingPrewarmTargets(position: HitsPosition?, limit: Int = UPCOMING_PREWARM_LIMIT): List<HitsProgram> {
+        if (position == null || limit <= 0) return emptyList()
+        val loaded = schedule
+        val now = nowProvider()
+        val currentKey = position.current?.let(::slotKey)
+        val seen = LinkedHashSet<String>(limit + 1)
+        val targets = ArrayList<HitsProgram>(limit)
+        fun addIfNew(program: HitsProgram?) {
+            if (program == null || targets.size >= limit) return
+            val key = slotKey(program)
+            if (key == currentKey || !seen.add(key)) return
+            targets += program
+        }
+        addIfNew(position.next)
+        if (loaded != null && targets.size < limit) {
+            for (candidate in loaded.upcomingPrograms(now, position.current, limit = limit + 2)) {
+                addIfNew(candidate)
+                if (targets.size >= limit) break
             }
-            if (!alreadyCached) {
-                val resolved = try {
-                    resolveProgram(next, emptySet())
+        }
+        return targets
+    }
+
+    private fun cancelUpcomingPrewarm() {
+        prewarmNextJob?.cancel()
+        prewarmNextJob = null
+        lastPrewarmedKey = null
+        lastPrewarmedCompleted = false
+    }
+
+    private fun cancelPreviewPrewarm() {
+        previewPrewarmJob?.cancel()
+        previewPrewarmJob = null
+        inFlightPreviewDeferred?.complete(null)
+        inFlightPreviewDeferred = null
+        previewPrewarmSlot = null
+        lastPreviewPrewarmedKey = null
+        completedPreviewPrewarmKey = null
+    }
+
+    /**
+     * Lightly pre-resolves the current channel's live slot URL into OnlinePlaybackResolver cache
+     * while previewing (Home / Radio idle) without auto-playing audio or running heavy disk precache.
+     */
+    private fun prewarmPreviewIfNeeded(position: HitsPosition?) {
+        if (active) return
+        val current = position?.takeIf { it.status == HitsStatus.LIVE }?.current ?: return
+        val slot = slotKey(current)
+        val cacheKey = OnlineMediaResolverBridge.canonicalTrackCacheKey("hits:${current.id}")
+        val previewKey = "$slot:$cacheKey"
+        if (previewKey == completedPreviewPrewarmKey) return
+        if (previewKey == lastPreviewPrewarmedKey && previewPrewarmEpoch == revision && previewPrewarmJob?.isActive == true) {
+            return
+        }
+        val epoch = revision
+        val channelAtLaunch = selectedChannelId
+        previewPrewarmJob?.cancel()
+        previewPrewarmJob = null
+        inFlightPreviewDeferred?.complete(null)
+        val deferred = CompletableDeferred<ResolvedRadioStream?>()
+        inFlightPreviewDeferred = deferred
+        previewPrewarmSlot = slot
+        previewPrewarmEpoch = epoch
+        lastPreviewPrewarmedKey = previewKey
+        val launched = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var resolved: ResolvedRadioStream? = null
+            try {
+                if (active || revision != epoch || selectedChannelId != channelAtLaunch) return@launch
+                OnlineQueueCatalogRegistry.remember(radioCatalogTrack(current))
+                appContext?.let(OnlineQueueCatalogRegistry::ensureBridge)
+                val alreadyCached = try {
+                    isProgramCached(current)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                if (revision != epoch || selectedChannelId != channelAtLaunch) return@launch
+                if (alreadyCached) {
+                    completedPreviewPrewarmKey = previewKey
+                    return@launch
+                }
+                val resolvedStream = try {
+                    resolveProgram(current, emptySet())
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
                     null
                 }
-                if (resolved != null && active) {
-                    rememberCover(next.id, resolved.coverUrl)
-                    try {
-                        precacheProgram(next, resolved)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Best-effort prewarm; playback resolves on demand if prewarm fails.
+                resolved = resolvedStream
+                if (revision != epoch || selectedChannelId != channelAtLaunch) return@launch
+                if (resolvedStream != null) {
+                    completedPreviewPrewarmKey = previewKey
+                    OnlineMediaResolverBridge.rememberHeaders(resolvedStream.url, resolvedStream.headers)
+                    val prevCover = cachedCover(current)
+                    rememberCover(current.id, resolvedStream.coverUrl)
+                    if (!active && prevCover == null && cachedCover(current) != null) {
+                        publish(currentDisplayedPosition())
                     }
                 }
-            }
-            if (!active) return@launch
-            if (cachedCover(next) == null) {
-                val cover = try {
-                    resolveProgramCover(next)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    null
-                }
-                if (!cover.isNullOrBlank()) {
-                    rememberCover(next.id, cover)
-                    publish(currentDisplayedPosition())
+            } finally {
+                deferred.complete(resolved)
+                if (inFlightPreviewDeferred === deferred) {
+                    inFlightPreviewDeferred = null
+                    previewPrewarmSlot = null
                 }
             }
         }
+        if (launched.isActive) {
+            previewPrewarmJob = launched
+        }
+    }
+
+    /**
+     * Prewarms the next 1-2 upcoming slots sequentially once the active slot is no longer buffering,
+     * keeping 100% of startup bandwidth for active audio while ensuring rollover hits
+     * OnlinePlaybackResolver cache + NativeAudioCache in 0ms.
+     */
+    private fun prewarmUpcomingIfNeeded(position: HitsPosition?) {
+        if (!active || resolvingSlot != null || activeResolvedUrl == null) return
+        val targets = upcomingPrewarmTargets(position, limit = UPCOMING_PREWARM_LIMIT)
+        if (targets.isEmpty()) return
+        val batchKey = targets.joinToString("|") { program ->
+            val cacheKey = OnlineMediaResolverBridge.canonicalTrackCacheKey("hits:${program.id}")
+            "${slotKey(program)}:$cacheKey"
+        }
+        if (batchKey == lastPrewarmedKey &&
+            (lastPrewarmedCompleted || (lastPrewarmedEpoch == revision && prewarmNextJob?.isActive == true))
+        ) {
+            return
+        }
+        val epoch = revision
+        val slotAtLaunch = activeSlot
+        val readySignal = playbackReadySignal
+        lastPrewarmedKey = batchKey
+        lastPrewarmedEpoch = epoch
+        lastPrewarmedCompleted = false
+        prewarmNextJob?.cancel()
+        val launched = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // Defer background prewarm (resolve + multi-MB audio precache) until current playback exits initial buffering.
+            if (isPlayerBuffering() && readySignal != null) {
+                readySignal.await()
+            }
+            if (!active || revision != epoch || activeSlot != slotAtLaunch) return@launch
+            for (target in targets) {
+                if (!active || revision != epoch || activeSlot != slotAtLaunch) return@launch
+                val alreadyCached = try {
+                    isProgramCached(target)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                if (!active || revision != epoch || activeSlot != slotAtLaunch) return@launch
+                if (!alreadyCached) {
+                    val resolved = try {
+                        resolveProgram(target, emptySet())
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!active || revision != epoch || activeSlot != slotAtLaunch) return@launch
+                    if (resolved != null) {
+                        rememberCover(target.id, resolved.coverUrl)
+                        OnlineMediaResolverBridge.rememberHeaders(resolved.url, resolved.headers)
+                        try {
+                            precacheProgram(target, resolved)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Best-effort prewarm; playback resolves on demand if prewarm fails.
+                        }
+                    }
+                }
+                if (!active || revision != epoch || activeSlot != slotAtLaunch) return@launch
+                if (cachedCover(target) == null) {
+                    val cover = try {
+                        resolveProgramCover(target)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!active || revision != epoch || activeSlot != slotAtLaunch) return@launch
+                    if (!cover.isNullOrBlank()) {
+                        rememberCover(target.id, cover)
+                        publish(currentDisplayedPosition())
+                    }
+                }
+            }
+            if (lastPrewarmedKey == batchKey && lastPrewarmedEpoch == epoch && active && activeSlot == slotAtLaunch) {
+                lastPrewarmedCompleted = true
+            }
+        }
+        prewarmNextJob = if (launched.isActive) launched else null
     }
 
     private fun warmScheduleCovers(position: HitsPosition?) {
@@ -643,10 +850,17 @@ internal class StationController(
             addAll(loaded.upcomingPrograms(now, position?.current, limit = 3))
         }.distinctBy { it.id }.filter { cachedCover(it) == null }
         if (targets.isEmpty()) return
+        val epoch = revision
+        val readySignal = if (active) playbackReadySignal else null
         coverWarmJob?.cancel()
-        coverWarmJob = scope.launch {
+        val launched = scope.launch {
+            if (active && isPlayerBuffering() && readySignal != null) {
+                readySignal.await()
+            }
+            if (revision != epoch) return@launch
             var updated = false
             for (program in targets) {
+                if (revision != epoch) return@launch
                 if (cachedCover(program) != null) continue
                 val cover = try {
                     resolveProgramCover(program)
@@ -655,13 +869,15 @@ internal class StationController(
                 } catch (_: Exception) {
                     null
                 }
+                if (revision != epoch) return@launch
                 if (!cover.isNullOrBlank()) {
                     rememberCover(program.id, cover)
                     updated = true
                 }
             }
-            if (updated) publish(currentDisplayedPosition())
+            if (updated && revision == epoch) publish(currentDisplayedPosition())
         }
+        coverWarmJob = if (launched.isActive) launched else null
     }
 
     private fun cancelRadioTasks() {
@@ -672,9 +888,9 @@ internal class StationController(
         activeProgram = null
         activeResolvedUrl = null
         fallbackAttemptedSlot = null
-        prewarmNextJob?.cancel()
-        prewarmNextJob = null
-        lastPrewarmedSlot = null
+        playbackReadySignal = null
+        cancelUpcomingPrewarm()
+        cancelPreviewPrewarm()
         coverWarmJob?.cancel()
         coverWarmJob = null
     }
@@ -696,7 +912,13 @@ internal class StationController(
         cloudSyncJob = null
         pendingStart = false
         if (resolvedId == selectedChannelId && schedule != null) {
-            publish(currentDisplayedPosition())
+            val displayed = currentDisplayedPosition()
+            publish(displayed)
+            if (!active) {
+                prewarmPreviewIfNeeded(displayed)
+            } else if (displayed?.status == HitsStatus.LIVE && resolvingSlot == null && activeResolvedUrl != null) {
+                prewarmUpcomingIfNeeded(displayed)
+            }
             return
         }
         selectedChannelId = resolvedId
@@ -719,11 +941,13 @@ internal class StationController(
         }
         val position = reconcileSessionPosition(nextSchedule, now, rawPosition)
         publish(position)
-        if (wasActive && position.status == HitsStatus.LIVE) {
-            prewarmNextIfNeeded(position.next)
+        if (!wasActive) {
+            prewarmPreviewIfNeeded(position)
+            warmScheduleCovers(position)
         }
-        warmScheduleCovers(position)
     }
+
+    fun preview() = ensureSchedule()
 
     fun ensureSchedule() {
         val now = nowProvider()
@@ -734,6 +958,12 @@ internal class StationController(
                 refresh(forceCloudRefresh = false)
             }
         } else {
+            if (!active) {
+                val pos = loaded.position(now)
+                publish(pos)
+                prewarmPreviewIfNeeded(pos)
+                warmScheduleCovers(pos)
+            }
             triggerCloudCatalogRefresh(force = false)
         }
     }
@@ -781,12 +1011,13 @@ internal class StationController(
         if (!active) {
             val pos = refreshed.position(now)
             publish(pos)
+            prewarmPreviewIfNeeded(pos)
             warmScheduleCovers(pos)
         } else {
             val displayed = currentDisplayedPosition()
             publish(displayed)
-            if (displayed?.status == HitsStatus.LIVE) {
-                prewarmNextIfNeeded(displayed.next)
+            if (displayed?.status == HitsStatus.LIVE && resolvingSlot == null && activeResolvedUrl != null) {
+                prewarmUpcomingIfNeeded(displayed)
             }
         }
     }
@@ -794,42 +1025,40 @@ internal class StationController(
     fun refresh(forceCloudRefresh: Boolean = true) {
         if (load?.isActive == true) return
         revision++
-        val epoch = revision
         val catalog = radioCatalog
         if (catalog != null) {
-            triggerCloudCatalogRefresh(force = forceCloudRefresh)
-            load = scope.launch {
-                val now = nowProvider()
-                val next = withContext(Dispatchers.Default) {
-                    catalog.generateSchedule(selectedChannelId, now)
+            // Serve the cached/bundled deterministic schedule immediately (0ms) while cloud refreshes in background.
+            val now = nowProvider()
+            val next = catalog.generateSchedule(selectedChannelId, now)
+            schedule = next
+            clearPinnedAndFailedState()
+            if (pendingStart && !active) {
+                pendingStart = false
+                if (next.position(now).status == HitsStatus.LIVE) {
+                    beforeStart()
+                    val started = reconcileSessionPosition(next, now, session.start(next, now))
+                    forceFreshNextResolve = false
+                    publish(started)
+                    triggerCloudCatalogRefresh(force = forceCloudRefresh)
+                    return
                 }
-                if (epoch != revision) return@launch
-                schedule = next
-                clearPinnedAndFailedState()
-                if (pendingStart && !active) {
-                    pendingStart = false
-                    if (next.position(now).status == HitsStatus.LIVE) {
-                        beforeStart()
-                        val started = reconcileSessionPosition(next, now, session.start(next, now))
-                        publish(started)
-                        if (started.status == HitsStatus.LIVE) prewarmNextIfNeeded(started.next)
-                        warmScheduleCovers(started)
-                        return@launch
-                    }
-                }
-                val tickedRaw = if (active) {
-                    session.resetActiveSlot()
-                    session.tick(next, now)
-                } else {
-                    session.tick(next, now)
-                }
-                val ticked = reconcileSessionPosition(next, now, tickedRaw)
-                publish(ticked)
-                if (active && ticked.status == HitsStatus.LIVE) prewarmNextIfNeeded(ticked.next)
+            }
+            val tickedRaw = if (active) {
+                session.resetActiveSlot()
+                session.tick(next, now)
+            } else {
+                session.tick(next, now)
+            }
+            val ticked = reconcileSessionPosition(next, now, tickedRaw)
+            publish(ticked)
+            if (!active) {
+                prewarmPreviewIfNeeded(ticked)
                 warmScheduleCovers(ticked)
             }
+            triggerCloudCatalogRefresh(force = forceCloudRefresh)
             return
         }
+        val epoch = revision
         lastFetchAt = android.os.SystemClock.elapsedRealtime()
         NativeStation.publish(NativeStation.state.value.copy(loading = true, error = false))
         load = scope.launch {
@@ -844,13 +1073,14 @@ internal class StationController(
                         beforeStart()
                         val started = session.start(next, now)
                         publish(started)
-                        prewarmNextIfNeeded(started.next)
                         return@launch
                     }
                 }
                 val ticked = session.tick(next, nowProvider())
                 publish(ticked)
-                if (active) prewarmNextIfNeeded(ticked.next)
+                if (!active) {
+                    prewarmPreviewIfNeeded(ticked)
+                }
             } catch (ex: CancellationException) {
                 throw ex
             } catch (_: Exception) {
@@ -862,22 +1092,44 @@ internal class StationController(
 
     fun start() {
         if (active) return
-        val loaded = schedule
-        if (loaded == null) {
-            pendingStart = true
-            refresh(forceCloudRefresh = false)
-            return
+        val now = nowProvider()
+        val existingSchedule = schedule
+        val generatedFromCatalog: Boolean
+        val loaded: HitsSchedule = if (existingSchedule == null ||
+            (radioCatalog != null && existingSchedule.position(now).status == HitsStatus.SCHEDULE_EXPIRED)
+        ) {
+            val catalog = radioCatalog
+            if (catalog == null) {
+                pendingStart = true
+                refresh(forceCloudRefresh = false)
+                return
+            }
+            // Start playing immediately from cached/bundled schedule while cloud refreshes in background.
+            revision++
+            load?.cancel()
+            load = null
+            generatedFromCatalog = true
+            catalog.generateSchedule(selectedChannelId, now).also { schedule = it }
+        } else {
+            generatedFromCatalog = false
+            existingSchedule
         }
         pendingStart = false
-        val now = nowProvider()
-        if (loaded.position(now).status != HitsStatus.LIVE) return
+        if (loaded.position(now).status != HitsStatus.LIVE) {
+            if (generatedFromCatalog) {
+                publish(loaded.position(now))
+                triggerCloudCatalogRefresh(force = false)
+            }
+            return
+        }
         clearPinnedAndFailedState()
         beforeStart()
         val started = reconcileSessionPosition(loaded, now, session.start(loaded, now))
         forceFreshNextResolve = false
         publish(started)
-        if (started.status == HitsStatus.LIVE) prewarmNextIfNeeded(started.next)
-        warmScheduleCovers(started)
+        if (generatedFromCatalog) {
+            triggerCloudCatalogRefresh(force = false)
+        }
     }
 
     fun retry() {
@@ -885,6 +1137,7 @@ internal class StationController(
         val now = nowProvider()
         val targetProgram = activeProgram ?: schedule?.position(now)?.current
         clearPinnedAndFailedState()
+        cancelPreviewPrewarm()
         targetProgram?.let(invalidateProgram)
         if (state.error || state.position?.status == HitsStatus.SCHEDULE_EXPIRED) {
             forceFreshNextResolve = false
@@ -896,10 +1149,10 @@ internal class StationController(
                 return
             }
             forceFreshNextResolve = true
+            session.resetActiveSlot()
             val retried = reconcileSessionPosition(loaded, now, session.retry(loaded, now))
             forceFreshNextResolve = false
             publish(retried)
-            if (active && retried.status == HitsStatus.LIVE) prewarmNextIfNeeded(retried.next)
         } ?: run {
             forceFreshNextResolve = false
             refresh()
@@ -966,18 +1219,29 @@ internal class StationController(
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         if (!active) return
+        if (playbackState == Player.STATE_READY) {
+            playbackReadySignal?.complete(Unit)
+        }
         if (playbackState == Player.STATE_ENDED && overrideProgram != null) {
             val loaded = schedule
             if (loaded != null) {
                 val nextPos = releasePinnedProgramAndTick(loaded, nowProvider())
                 publish(nextPos)
-                if (nextPos.status == HitsStatus.LIVE) {
-                    prewarmNextIfNeeded(nextPos.next)
+                if (nextPos.status == HitsStatus.LIVE && resolvingSlot == null && activeResolvedUrl != null) {
+                    prewarmUpcomingIfNeeded(nextPos)
                 }
                 return
             }
         }
-        publish(currentDisplayedPosition())
+        val displayed = currentDisplayedPosition()
+        publish(displayed)
+        if (playbackState == Player.STATE_READY &&
+            displayed?.status == HitsStatus.LIVE &&
+            resolvingSlot == null &&
+            activeResolvedUrl != null
+        ) {
+            prewarmUpcomingIfNeeded(displayed)
+        }
     }
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -998,6 +1262,7 @@ internal class StationController(
         val slot = activeSlot
         val item = activeProgram
         if (item != null && mediaId != "hits:${item.id}") return
+        cancelPreviewPrewarm()
         if (slot != null && item != null && fallbackAttemptedSlot != slot) {
             fallbackAttemptedSlot = slot
             val failedUrl = activeResolvedUrl ?: player.currentMediaItem?.localConfiguration?.uri?.toString()
@@ -1065,13 +1330,16 @@ internal class StationController(
                 loading = loading,
                 error = error,
                 queuedAfterStation = queueEdits.count,
-                buffering = active && (resolvingSlot != null ||
-                    (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)),
+                buffering = active && (resolvingSlot != null || isPlayerBuffering()),
                 upcoming = upcoming,
                 channelId = activeChannel?.id ?: selectedChannelId,
                 channels = channels,
                 daypartKey = daypartKey,
             ),
         )
+    }
+
+    private companion object {
+        const val UPCOMING_PREWARM_LIMIT = 2
     }
 }

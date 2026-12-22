@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="PrismFlow Pf">
+  <rect x="0" y="0" width="1024" height="1024" rx="226" fill="#FFFFFF"/>
+  <g fill="#050505">
+    <path fill-rule="evenodd" d="M 262 322 H 417 C 497 322 548 371 548 451 C 548 531 497 580 417 580 H 343 V 705 H 262 Z M 343 389 V 514 H 403 C 443 514 464 490 464 451.5 C 464 413 443 389 403 389 Z"/>
+    <path d="M 618 705 V 477 H 578 V 418 H 618 V 394 C 618 335 652 305 715 305 C 737 305 755 309 766 318 L 756 371 C 741 365 731 363 720 363 C 701 363 696 376 696 396 V 418 H 754 V 477 H 696 V 705 Z"/>
+  </g>
+</svg>

@@ -43,8 +43,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.BlurredEdgeTreatment
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
@@ -53,9 +51,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
@@ -1059,6 +1059,7 @@ private fun LyricsPage(
             }
         } else {
             val canBlur = Build.VERSION.SDK_INT >= 31
+            val blurEdgeTreatment = if (Build.VERSION.SDK_INT >= 33) TileMode.Decal else TileMode.Clamp
             LazyColumn(
                 Modifier
                     .fillMaxSize()
@@ -1082,7 +1083,7 @@ private fun LyricsPage(
                     )
                     val distance = if (active >= 0) abs(index - active) else index
                     val targetBlur = prismLyricDofBlurDp(distance = distance, emphasize = emphasize, browsing = browsing)
-                    val blurDp by animateFloatAsState(
+                    val blurDpState = animateFloatAsState(
                         targetBlur,
                         tween(if (!animationsEnabled || dragging) 0 else 280, easing = FastOutSlowInEasing),
                         label = "lyric blur",
@@ -1103,8 +1104,6 @@ private fun LyricsPage(
                     } else {
                         null
                     }
-                    val rowBlur = if (canBlur && blurDp > .05f)
-                        Modifier.blur(blurDp.dp, BlurredEdgeTreatment.Unbounded) else Modifier
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(11.dp)).combinedClickable(
                         onLongClickLabel = tr("歌词工具", "Lyric tools"), onLongClick = tools,
                         onClick = if (timed && !state.radio.active) { { action(PrismAction.Seek((line.atMs + state.lyricOffsetMs).coerceAtLeast(0))) } }
@@ -1114,7 +1113,10 @@ private fun LyricsPage(
                         scaleX = scale
                         scaleY = scale
                         transformOrigin = TransformOrigin(0f, .5f)
-                    }.then(rowBlur)) {
+                        val blurDp = blurDpState.value
+                        val blurPx = if (canBlur && isVisible && blurDp > .05f) blurDp.dp.toPx() else 0f
+                        renderEffect = if (blurPx > 0f) BlurEffect(blurPx, blurPx, blurEdgeTreatment) else null
+                    }) {
                         if (emphasize && line.words.isNotEmpty()) {
                             PrismWordLyric(line, clock, Modifier, Color.White, activeGlow, size)
                         } else {

@@ -150,7 +150,8 @@ internal fun readJsonPath(root: Any?, path: String): String? {
 
 /**
  * In-memory route latency & failure backoff ranker matching desktop SourcePriority.cs.
- * Lower rank is better; Double.POSITIVE_INFINITY means temporarily cooled down.
+ * Lower rank is better; Double.POSITIVE_INFINITY means temporarily cooled down, and
+ * expired cooldowns re-enter at a neutral background probe rank behind healthy routes.
  */
 internal class SourcePriority(private val clockMs: () -> Long = { System.currentTimeMillis() }) {
     private data class Sample(
@@ -186,7 +187,7 @@ internal class SourcePriority(private val clockMs: () -> Long = { System.current
         val sample = samples[key] ?: return DEFAULT_RANK
         if (now - sample.updatedMs > TTL_MS) return DEFAULT_RANK
         val retryAt = sample.retryAtMs
-        if (retryAt != null) return if (retryAt > now) Double.POSITIVE_INFINITY else -1.0
+        if (retryAt != null) return if (retryAt > now) Double.POSITIVE_INFINITY else EXPIRED_COOLDOWN_PROBE_RANK
         if (sample.failures > 0) return DEGRADED_RANK
         return sample.milliseconds ?: DEFAULT_RANK
     }
@@ -204,6 +205,7 @@ internal class SourcePriority(private val clockMs: () -> Long = { System.current
     private companion object {
         const val TTL_MS = 5 * 60_000L
         const val DEFAULT_RANK = 1500.0
+        const val EXPIRED_COOLDOWN_PROBE_RANK = 2_500.0
         const val DEGRADED_RANK = 15_000.0
     }
 }

@@ -203,7 +203,7 @@ internal class OnlinePlaybackResolver(
                     results.trySend(hit)
                 }
                 val crossJob = launch {
-                    val speculativeDelayMs = if (provider == "netease" && NetEaseSessionProvider.hasSession()) 950L else 300L
+                    val speculativeDelayMs = if (provider == "netease" && NetEaseSessionProvider.isVip()) 950L else 150L
                     withTimeoutOrNull(speculativeDelayMs) { directMissed.await() }
                     val hit = try {
                         searchAndResolve(track, excludedUrls)
@@ -286,26 +286,7 @@ internal class OnlinePlaybackResolver(
                             val resolved = try {
                                 val hits = cachedDirectSearch(directProvider, query)
                                 val matching = rankDirectHits(track, hits)
-                                var winner: OnlinePlaybackResolution? = null
-                                for (hit in matching.take(2)) {
-                                    currentCoroutineContext().ensureActive()
-                                    val effectiveDuration = track.durationMs.takeIf { it > 0L } ?: hit.durationMs
-                                    val hitTrack = track.copy(
-                                        provider = directProvider,
-                                        providerTrackId = hit.trackId,
-                                        durationMs = effectiveDuration,
-                                        artworkUri = track.artworkUri ?: hit.coverUrl,
-                                    )
-                                    val attempt = sources.resolve(hitTrack, directProvider, hit.trackId, excludedUrls)
-                                    if (attempt != null) {
-                                        winner = attempt.copy(
-                                            coverUrl = attempt.coverUrl ?: track.artworkUri ?: hit.coverUrl,
-                                            durationMs = attempt.durationMs.takeIf { it > 0L } ?: effectiveDuration,
-                                        )
-                                        break
-                                    }
-                                }
-                                winner
+                                resolveTopDirectCandidates(track, directProvider, matching.take(2), excludedUrls)
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (_: Exception) {
@@ -361,6 +342,78 @@ internal class OnlinePlaybackResolver(
                     jobs.forEach { it.cancel() }
                     results.close()
                 }
+            }
+        }
+    }
+
+    private suspend fun resolveDirectCandidate(
+        track: CatalogTrack,
+        directProvider: String,
+        hit: DirectCatalogHit,
+        excludedUrls: Set<String>,
+    ): OnlinePlaybackResolution? {
+        currentCoroutineContext().ensureActive()
+        val effectiveDuration = track.durationMs.takeIf { it > 0L } ?: hit.durationMs
+        val hitTrack = track.copy(
+            provider = directProvider,
+            providerTrackId = hit.trackId,
+            durationMs = effectiveDuration,
+            artworkUri = track.artworkUri ?: hit.coverUrl,
+        )
+        val attempt = sources.resolve(hitTrack, directProvider, hit.trackId, excludedUrls) ?: return null
+        return attempt.copy(
+            coverUrl = attempt.coverUrl ?: track.artworkUri ?: hit.coverUrl,
+            durationMs = attempt.durationMs.takeIf { it > 0L } ?: effectiveDuration,
+        )
+    }
+
+    private suspend fun resolveTopDirectCandidates(
+        track: CatalogTrack,
+        directProvider: String,
+        candidates: List<DirectCatalogHit>,
+        excludedUrls: Set<String>,
+    ): OnlinePlaybackResolution? {
+        if (candidates.isEmpty()) return null
+        if (candidates.size == 1) {
+            return resolveDirectCandidate(track, directProvider, candidates[0], excludedUrls)
+        }
+        val first = candidates[0]
+        val second = candidates[1]
+        return coroutineScope {
+            val results = Channel<OnlinePlaybackResolution?>(2)
+            val firstMissed = CompletableDeferred<Unit>()
+            val firstJob = launch {
+                val hit = try {
+                    resolveDirectCandidate(track, directProvider, first, excludedUrls)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (hit == null) firstMissed.complete(Unit)
+                results.trySend(hit)
+            }
+            val secondJob = launch {
+                withTimeoutOrNull(DIRECT_CANDIDATE_SPECULATIVE_DELAY_MS) { firstMissed.await() }
+                val hit = try {
+                    resolveDirectCandidate(track, directProvider, second, excludedUrls)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                results.trySend(hit)
+            }
+            try {
+                repeat(2) {
+                    val winner = results.receive()
+                    if (winner != null) return@coroutineScope winner
+                }
+                null
+            } finally {
+                firstJob.cancel()
+                secondJob.cancel()
+                results.close()
             }
         }
     }
@@ -468,6 +521,7 @@ internal class OnlinePlaybackResolver(
         const val CACHE_TTL_MS = 5 * 60_000L
         const val DIRECT_SEARCH_CACHE_TTL_MS = 2 * 60_000L
         const val MAX_DURATION_DIFF_MS = 12_000L
+        const val DIRECT_CANDIDATE_SPECULATIVE_DELAY_MS = 220L
     }
 }
 
@@ -497,28 +551,108 @@ private suspend fun defaultChinaDirectSearch(provider: String, query: String): L
         else -> emptyList()
     }
 
-private suspend fun searchQqDirectHits(query: String): List<DirectCatalogHit> {
+private const val QQ_RICH_GRACE_WINDOW_MS = 250L
+private const val QQ_SEARCH_ENDPOINT_TIMEOUT_MS = 2_800L
+
+internal fun mergeDirectCatalogHits(
+    primary: List<DirectCatalogHit>,
+    secondary: List<DirectCatalogHit>,
+): List<DirectCatalogHit> {
+    if (primary.isEmpty()) return secondary
+    if (secondary.isEmpty()) return primary
+    val merged = LinkedHashMap<String, DirectCatalogHit>(primary.size + secondary.size)
+    for (hit in primary) {
+        merged.putIfAbsent(hit.trackId, hit)
+    }
+    for (hit in secondary) {
+        val existing = merged[hit.trackId]
+        if (existing == null) {
+            merged[hit.trackId] = hit
+        } else {
+            val enriched = existing.copy(
+                artist = existing.artist.ifBlank { hit.artist },
+                album = existing.album.ifBlank { hit.album },
+                durationMs = if (existing.durationMs > 0L) existing.durationMs else hit.durationMs,
+                coverUrl = existing.coverUrl?.takeIf(String::isNotBlank)
+                    ?: hit.coverUrl?.takeIf(String::isNotBlank),
+            )
+            if (enriched != existing) merged[hit.trackId] = enriched
+        }
+    }
+    return merged.values.toList()
+}
+
+internal suspend fun searchQqDirectHits(
+    query: String,
+    transport: suspend (String) -> PublicSearchResponse = ::requestPublicSearch,
+    richGraceWindowMs: Long = QQ_RICH_GRACE_WINDOW_MS,
+    endpointTimeoutMs: Long = QQ_SEARCH_ENDPOINT_TIMEOUT_MS,
+): List<DirectCatalogHit> {
     val clean = query.trim().take(100)
     if (clean.isEmpty()) return emptyList()
     val encoded = URLEncoder.encode(clean, Charsets.UTF_8.name())
-    val endpoints = listOf(
-        "https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=10&format=json&new_json=1",
-        "https://c.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=10&format=json&new_json=1",
-        "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=$encoded&format=json",
-    )
-    for (endpoint in endpoints) {
+    val shc6Endpoint = "https://shc6.y.qq.com/soso/fcgi-bin/client_search_cp?w=$encoded&p=1&n=10&format=json&new_json=1"
+    val smartboxEndpoint = "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=$encoded&format=json"
+
+    suspend fun fetchHits(endpoint: String): List<DirectCatalogHit> {
         val reply = try {
-            withTimeoutOrNull(2_800L) { requestPublicSearch(endpoint) }
+            withTimeoutOrNull(endpointTimeoutMs) { transport(endpoint) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             null
-        } ?: continue
-        if (reply.status !in 200..299) continue
-        val parsed = parseQqDirectSearchHits(reply.body)
-        if (parsed.isNotEmpty()) return parsed
+        } ?: return emptyList()
+        if (reply.status !in 200..299) return emptyList()
+        return parseQqDirectSearchHits(reply.body)
     }
-    return emptyList()
+
+    return coroutineScope {
+        val done = Channel<Boolean>(2) // true = shc6, false = smartbox
+        val shc6Deferred = async {
+            try {
+                fetchHits(shc6Endpoint)
+            } finally {
+                done.trySend(true)
+            }
+        }
+        val smartboxDeferred = async {
+            try {
+                fetchHits(smartboxEndpoint)
+            } finally {
+                done.trySend(false)
+            }
+        }
+        try {
+            val firstIsShc6 = done.receive()
+            if (firstIsShc6) {
+                val shc6Hits = shc6Deferred.await()
+                if (shc6Hits.isNotEmpty()) {
+                    return@coroutineScope shc6Hits
+                }
+                return@coroutineScope smartboxDeferred.await()
+            } else {
+                val smartboxHits = smartboxDeferred.await()
+                if (smartboxHits.isEmpty()) {
+                    return@coroutineScope shc6Deferred.await()
+                }
+                val shc6Hits = if (shc6Deferred.isCompleted) {
+                    shc6Deferred.await()
+                } else {
+                    withTimeoutOrNull(richGraceWindowMs.coerceAtLeast(0L)) {
+                        shc6Deferred.await()
+                    }.orEmpty()
+                }
+                if (shc6Hits.isNotEmpty()) {
+                    return@coroutineScope mergeDirectCatalogHits(shc6Hits, smartboxHits)
+                }
+                return@coroutineScope smartboxHits
+            }
+        } finally {
+            shc6Deferred.cancel()
+            smartboxDeferred.cancel()
+            done.close()
+        }
+    }
 }
 
 private val qqDirectIdPattern = Regex("[A-Za-z0-9]{1,32}")

@@ -108,6 +108,9 @@ internal fun isValidSourceGroup(group: SourceGroup): Boolean {
 }
 
 internal const val GDSTUDIO_SENTINEL_URL = "builtin://gdstudio"
+
+internal fun isPureGdStudioGroup(group: SourceGroup): Boolean =
+    group.script == null && group.sources.isNotEmpty() && group.sources.all { it.url == GDSTUDIO_SENTINEL_URL }
 internal const val LEGACY_GDSTUDIO_GROUP_NAME = "GDStudio · 在线音源"
 internal const val NETEASE_DIRECT_GROUP_NAME = "网易云 · 原厂直连 (会员优先)"
 internal const val GDSTUDIO_CN_GROUP_NAME = "GDStudio · 网易云 & 酷我"
@@ -529,8 +532,13 @@ internal class MusicSourcesRepository(
     ): OnlinePlaybackResolution? = withContext(Dispatchers.IO) {
         val normalizedProvider = provider.lowercase(Locale.ROOT)
         val hasNetEaseSession = normalizedProvider == "netease" && NetEaseSessionProvider.hasSession()
+        val gdStudioTripped = gdStudio.isRateLimitedNow()
         val ranked = _groups
-            .filter { it.enabled && it.sources.any { s -> s.provider == normalizedProvider } }
+            .filter { group ->
+                group.enabled &&
+                    group.sources.any { s -> s.provider == normalizedProvider } &&
+                    !(gdStudioTripped && isPureGdStudioGroup(group))
+            }
             .map { group ->
                 val baseRank = priority.rank(routeKey(normalizedProvider, group.name))
                 val effectiveRank = if (hasNetEaseSession && group.name == NETEASE_DIRECT_GROUP_NAME) {
@@ -549,7 +557,7 @@ internal class MusicSourcesRepository(
                 val jobs = ranked.mapIndexed { index, (group, rank) ->
                     launch {
                         if (index > 0) {
-                            val baseStagger = if (rank >= 15_000.0) 1L else 180L * index
+                            val baseStagger = if (rank >= 15_000.0) 1L else (80L * index).coerceAtMost(320L)
                             delay(vipLeadMs + baseStagger)
                         }
                         val resolved = try {
@@ -594,7 +602,11 @@ internal class MusicSourcesRepository(
                 val rawUrl: String? = when {
                     source.url == GDSTUDIO_SENTINEL_URL -> {
                         val gdSource = providerToGdStudioSource(provider)
-                        gdStudio.resolveUrl(gdSource, trackId, quality)
+                        val resolvedUrl = gdStudio.resolveUrl(gdSource, trackId, quality)
+                        if (resolvedUrl == null && gdStudio.isRateLimitedNow()) {
+                            outcome = "rate-limited"
+                        }
+                        resolvedUrl
                     }
                     group.script != null -> {
                         LxSourceEngine.resolve(
@@ -698,7 +710,7 @@ internal class MusicSourcesRepository(
                 outcome = "network-error"
             } finally {
                 if (outcome != "ready") {
-                    if (outcome in setOf("timeout", "network-error") || status in setOf(408, 429) || (status ?: 0) >= 500) {
+                    if (outcome in setOf("timeout", "network-error", "rate-limited") || status in setOf(401, 403, 408, 429) || (status ?: 0) >= 500) {
                         priority.failed(routeKey(provider, group.name))
                     }
                     report?.invoke(outcome, status)
@@ -770,6 +782,9 @@ internal class MusicSourcesRepository(
             normalizeTrackTag(stripTitleBracketsAndSuffixes(a)) == normalizeTrackTag(stripTitleBracketsAndSuffixes(b))
     }
 
+    internal fun routeRank(provider: String, groupName: String): Double =
+        priority.rank(routeKey(provider.lowercase(Locale.ROOT), groupName))
+
     private fun routeKey(provider: String, groupName: String) = "$provider:$groupName"
 
     companion object {
@@ -837,7 +852,7 @@ internal suspend fun defaultFetchSourceJson(endpoint: String): PublicSearchRespo
     if (!isPublicHttpsUrl(endpoint)) throw IOException("Non-public source URL")
     val conn = URL(endpoint).openConnection() as HttpsURLConnection
     try {
-        conn.connectTimeout = 4_500
+        conn.connectTimeout = 3_000
         conn.readTimeout = 6_500
         conn.instanceFollowRedirects = false
         conn.useCaches = false
@@ -886,60 +901,65 @@ internal suspend fun defaultFetchSourceJson(endpoint: String): PublicSearchRespo
 
 internal suspend fun defaultProbeStream(url: String, headers: Map<String, String>): ProbeHttpResult =
     withContext(Dispatchers.IO) {
-        var currentUrl = url
-        for (hop in 0..3) {
-            currentCoroutineContext().ensureActive()
-            if (!isPublicHttpsUrl(currentUrl)) throw IOException("Invalid stream host")
-            val conn = URL(currentUrl).openConnection() as HttpsURLConnection
-            try {
-                conn.requestMethod = "GET"
-                conn.instanceFollowRedirects = false
-                conn.useCaches = false
-                conn.connectTimeout = 4_000
-                conn.readTimeout = 5_000
-                conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
-                conn.setRequestProperty("Range", "bytes=0-127")
-                headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
-                val status = conn.responseCode
-                if (hop < 3 && status in setOf(301, 302, 303, 307, 308)) {
-                    val loc = conn.getHeaderField("Location")
-                    if (!loc.isNullOrBlank()) {
-                        val next = runCatching { URI(currentUrl).resolve(loc).toASCIIString() }.getOrNull()
-                        val upgraded = normalizeHttpsMediaUrl(next)
-                        if (upgraded != null) {
-                            currentUrl = upgraded
-                            continue
+        withTimeoutOrNull(3_500L) {
+            var currentUrl = url
+            val deadlineNs = System.nanoTime() + 3_500_000_000L
+            for (hop in 0..2) {
+                currentCoroutineContext().ensureActive()
+                val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+                if (remainingMs <= 100) throw SocketTimeoutException("Stream probe deadline exceeded")
+                if (!isPublicHttpsUrl(currentUrl)) throw IOException("Invalid stream host")
+                val conn = URL(currentUrl).openConnection() as HttpsURLConnection
+                try {
+                    conn.requestMethod = "GET"
+                    conn.instanceFollowRedirects = false
+                    conn.useCaches = false
+                    conn.connectTimeout = minOf(2_000, remainingMs)
+                    conn.readTimeout = minOf(2_500, remainingMs)
+                    conn.setRequestProperty("User-Agent", "PrismFlow/0.1 (Android)")
+                    conn.setRequestProperty("Range", "bytes=0-127")
+                    headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+                    val status = conn.responseCode
+                    if (hop < 2 && status in setOf(301, 302, 303, 307, 308)) {
+                        val loc = conn.getHeaderField("Location")
+                        if (!loc.isNullOrBlank()) {
+                            val next = runCatching { URI(currentUrl).resolve(loc).toASCIIString() }.getOrNull()
+                            val upgraded = normalizeHttpsMediaUrl(next)
+                            if (upgraded != null) {
+                                currentUrl = upgraded
+                                continue
+                            }
                         }
                     }
+                    val contentRange = conn.getHeaderField("Content-Range")
+                    val totalSize = parseContentRangeTotal(contentRange)
+                        ?: conn.contentLengthLong.takeIf { it > 0L }
+                    val contentType = conn.contentType
+                    val sample = if (status in 200..299) {
+                        conn.inputStream.use { input ->
+                            val buf = ByteArray(128)
+                            var total = 0
+                            while (total < buf.size) {
+                                val n = input.read(buf, total, buf.size - total)
+                                if (n <= 0) break
+                                total += n
+                            }
+                            total
+                        }
+                    } else 0
+                    return@withTimeoutOrNull ProbeHttpResult(
+                        finalUrl = currentUrl,
+                        statusCode = status,
+                        contentType = contentType,
+                        contentSize = totalSize,
+                        sampleBytes = sample,
+                    )
+                } finally {
+                    conn.disconnect()
                 }
-                val contentRange = conn.getHeaderField("Content-Range")
-                val totalSize = parseContentRangeTotal(contentRange)
-                    ?: conn.contentLengthLong.takeIf { it > 0L }
-                val contentType = conn.contentType
-                val sample = if (status in 200..299) {
-                    conn.inputStream.use { input ->
-                        val buf = ByteArray(128)
-                        var total = 0
-                        while (total < buf.size) {
-                            val n = input.read(buf, total, buf.size - total)
-                            if (n <= 0) break
-                            total += n
-                        }
-                        total
-                    }
-                } else 0
-                return@withContext ProbeHttpResult(
-                    finalUrl = currentUrl,
-                    statusCode = status,
-                    contentType = contentType,
-                    contentSize = totalSize,
-                    sampleBytes = sample,
-                )
-            } finally {
-                conn.disconnect()
             }
-        }
-        throw IOException("Too many stream redirects")
+            throw IOException("Too many stream redirects")
+        } ?: throw SocketTimeoutException("Stream probe timed out")
     }
 
 internal fun parseContentRangeTotal(header: String?): Long? {

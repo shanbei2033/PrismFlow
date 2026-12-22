@@ -67,7 +67,7 @@ internal fun mergePublicSearchItems(
 class PublicSearchRepository internal constructor(
     private val transport: suspend (String) -> PublicSearchResponse,
     private val isGdStudioRateLimited: () -> Boolean,
-    private val onGdStudioRateLimited: (String?) -> Unit,
+    private val onGdStudioOutage: (Int, String?) -> Unit,
     private val isNetEaseVip: () -> Boolean,
     private val audiusTimeoutMs: Long,
     private val gdStudioTimeoutMs: Long,
@@ -78,7 +78,7 @@ class PublicSearchRepository internal constructor(
     ) : this(
         transport = transport,
         isGdStudioRateLimited = { GdStudioApi.shared.isRateLimitedNow() },
-        onGdStudioRateLimited = { retryAfter -> GdStudioApi.shared.noteRateLimit(retryAfter) },
+        onGdStudioOutage = { status, retryAfter -> GdStudioApi.shared.noteOutage(status, retryAfter) },
         isNetEaseVip = { NetEaseSessionProvider.isVip() },
         audiusTimeoutMs = DEFAULT_AUDIUS_TIMEOUT_MS,
         gdStudioTimeoutMs = DEFAULT_GDSTUDIO_TIMEOUT_MS,
@@ -125,8 +125,8 @@ class PublicSearchRepository internal constructor(
         return try {
             val reply = withTimeoutOrNull(gdStudioTimeoutMs) { transport(endpoint) }
                 ?: return PublicSearchResult(emptyList(), mapOf(PublicSource.GDSTUDIO to PublicSearchIssue.NETWORK_OR_PROTOCOL))
-            if (reply.status == 429 || reply.status == 521) {
-                onGdStudioRateLimited(reply.retryAfter)
+            if (isGdStudioOutageStatus(reply.status)) {
+                onGdStudioOutage(reply.status, reply.retryAfter)
                 val issue = if (reply.status == 429) PublicSearchIssue.RATE_LIMITED else PublicSearchIssue.NETWORK_OR_PROTOCOL
                 return PublicSearchResult(emptyList(), mapOf(PublicSource.GDSTUDIO to issue))
             }
@@ -443,6 +443,7 @@ internal fun parsePublicSearch(source: PublicSource, response: PublicSearchRespo
 }
 
 private val SearchPool = Executors.newFixedThreadPool(8) { thread -> Thread(thread, "public-search").apply { isDaemon = true } }
+private val QuietSearchPool = Executors.newFixedThreadPool(4) { thread -> Thread(thread, "public-search-quiet").apply { isDaemon = true } }
 private val SearchCloser = Executors.newSingleThreadExecutor { thread -> Thread(thread, "public-search-close").apply { isDaemon = true } }
 
 internal suspend fun requestPublicSearch(endpoint: String): PublicSearchResponse = requestPublicSearch(endpoint, true)
@@ -451,7 +452,8 @@ internal suspend fun requestPublicSearchQuietly(endpoint: String): PublicSearchR
 
 private suspend fun requestPublicSearch(endpoint: String, reportDiagnostics: Boolean): PublicSearchResponse = suspendCancellableCoroutine { continuation ->
     val opened = AtomicReference<HttpsURLConnection?>()
-    val future = SearchPool.submit {
+    val pool = if (reportDiagnostics) SearchPool else QuietSearchPool
+    val future = pool.submit {
         var active: HttpsURLConnection? = null
         val startedAt = System.nanoTime()
         val requestUri = runCatching { URI(endpoint) }.getOrNull()

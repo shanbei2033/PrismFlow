@@ -1224,4 +1224,365 @@ class PrismRadioCatalogV1Test {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun stationControllerStartsImmediatelyFromCatalogWhileCloudSyncRunsInBackground() = runBlocking(Dispatchers.Unconfined) {
+        val playedIds = CopyOnWriteArrayList<String>()
+        var currentMediaItem: MediaItem? = null
+        val player = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getMediaItemCount" -> if (currentMediaItem == null) 0 else 1
+                "getMediaItemAt" -> currentMediaItem
+                "getCurrentMediaItem" -> currentMediaItem
+                "getCurrentMediaItemIndex" -> 0
+                "getCurrentPosition" -> 0L
+                "getPlayWhenReady" -> true
+                "getPlaybackState" -> Player.STATE_READY
+                "getRepeatMode" -> Player.REPEAT_MODE_OFF
+                "getShuffleModeEnabled" -> false
+                "setMediaItem" -> {
+                    val item = args[0] as MediaItem
+                    currentMediaItem = item
+                    playedIds += item.mediaId
+                    null
+                }
+                "clearMediaItems" -> {
+                    currentMediaItem = null
+                    null
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    else -> null
+                }
+            }
+        } as Player
+
+        val tempDir = Files.createTempDirectory("prism-radio-instant-start").toFile()
+        try {
+            val cacheFile = File(File(tempDir, RadioCatalogCacheDirName), RadioCatalogAssetName)
+            val engine = PrismRadioCatalogEngine.fromBootLoader(cacheFile) { readCatalogAssetJson() }
+            val cloudJson = buildSyntheticCloudCatalogJson(trackPrefix = "cloud-bg", trackCount = 64)
+            val cloudCatalog = parseValidatedCloudRadioCatalog(cloudJson)
+            val clockNow = Instant.parse("2026-12-21T06:00:30Z")
+            val expectedBundledCurrent = engine.generateSchedule("curated-fm", clockNow).position(clockNow).current
+            assertNotNull(expectedBundledCurrent)
+
+            val cloudSyncGate = CompletableDeferred<Boolean>()
+            val syncForceFlags = CopyOnWriteArrayList<Boolean>()
+            NativeStation.publish(io.github.shanbei2033.prismwave.nativeapp.playback.StationState())
+            val controller = StationController(
+                player = player,
+                scope = this,
+                beforeStart = {},
+                resolveProgram = { prog, _ -> ResolvedRadioStream("https://cn.example/${prog.id}.mp3") },
+                isProgramCached = { false },
+                precacheProgram = { _, _ -> },
+                nowProvider = { clockNow },
+                startTicker = false,
+                buildMediaItem = { track -> MediaItem.Builder().setMediaId(track.id).build() },
+                radioCatalog = engine,
+                resolveProgramCover = { null },
+                radioCatalogSync = { force ->
+                    syncForceFlags += force
+                    val updated = cloudSyncGate.await()
+                    if (updated) engine.updateCatalog(cloudCatalog, fromCloudCache = true)
+                    updated
+                },
+            )
+            try {
+                // Cold start() with schedule == null must start playing immediately from bundled/cached catalog
+                // WITHOUT waiting for cloud sync to finish!
+                controller.start()
+                repeat(2) { yield() }
+                assertTrue("Station must become active immediately on cold start", controller.active)
+                assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+                assertEquals(listOf("hits:${expectedBundledCurrent!!.id}"), playedIds)
+                assertEquals("Non-forced background cloud refresh must be triggered", listOf(false), syncForceFlags)
+
+                // When cloud sync later completes mid-song, current track stays pinned while upcoming updates!
+                cloudSyncGate.complete(true)
+                val deadline = System.nanoTime() + 3_000_000_000L
+                while (
+                    NativeStation.state.value.upcoming.none { it.id.startsWith("cloud-bg-") } &&
+                    System.nanoTime() < deadline
+                ) {
+                    delay(10L)
+                }
+                assertEquals("Mid-song cloud sync must keep current track playing uninterrupted", 1, playedIds.size)
+                assertEquals(expectedBundledCurrent.id, NativeStation.state.value.position?.current?.id)
+                assertTrue(NativeStation.state.value.upcoming.any { it.id.startsWith("cloud-bg-") })
+            } finally {
+                controller.close()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stationControllerPreviewPreResolvesLiveSlotWithoutAutoPlayCoalescesOnStartAndCancelsOnChannelSwitch() = runBlocking(Dispatchers.Unconfined) {
+        val playedIds = CopyOnWriteArrayList<String>()
+        var currentMediaItem: MediaItem? = null
+        val player = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getMediaItemCount" -> if (currentMediaItem == null) 0 else 1
+                "getMediaItemAt" -> currentMediaItem
+                "getCurrentMediaItem" -> currentMediaItem
+                "getCurrentMediaItemIndex" -> 0
+                "getCurrentPosition" -> 0L
+                "getPlayWhenReady" -> true
+                "getPlaybackState" -> Player.STATE_READY
+                "getRepeatMode" -> Player.REPEAT_MODE_OFF
+                "getShuffleModeEnabled" -> false
+                "setMediaItem" -> {
+                    val item = args[0] as MediaItem
+                    currentMediaItem = item
+                    playedIds += item.mediaId
+                    null
+                }
+                "clearMediaItems" -> {
+                    currentMediaItem = null
+                    null
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    else -> null
+                }
+            }
+        } as Player
+
+        val engine = PrismRadioCatalogEngine.fromJson(readCatalogAssetJson())
+        val clockNow = Instant.parse("2026-12-21T06:00:30Z")
+        val curatedCurrent = engine.generateSchedule("curated-fm", clockNow).position(clockNow).current!!
+        val cpopCurrent = engine.generateSchedule("cpop-fm", clockNow).position(clockNow).current!!
+        val westernCurrent = engine.generateSchedule("western-fm", clockNow).position(clockNow).current!!
+        val nightCurrent = engine.generateSchedule("night-citypop-fm", clockNow).position(clockNow).current!!
+
+        val resolvedIds = CopyOnWriteArrayList<String>()
+        val precachedIds = CopyOnWriteArrayList<String>()
+        var activeGateTargetId: String? = null
+        var activeGate: CompletableDeferred<ResolvedRadioStream?>? = null
+
+        NativeStation.publish(io.github.shanbei2033.prismwave.nativeapp.playback.StationState())
+        val controller = StationController(
+            player = player,
+            scope = this,
+            beforeStart = {},
+            resolveProgram = { prog, _ ->
+                resolvedIds += prog.id
+                if (prog.id == activeGateTargetId) {
+                    activeGate?.await()
+                } else {
+                    ResolvedRadioStream(
+                        url = "https://cn.example/${prog.id}.mp3",
+                        coverUrl = "https://covers.example/${prog.id}.jpg",
+                    )
+                }
+            },
+            isProgramCached = { false },
+            precacheProgram = { prog, _ -> precachedIds += prog.id },
+            nowProvider = { clockNow },
+            startTicker = false,
+            buildMediaItem = { track -> MediaItem.Builder().setMediaId(track.id).build() },
+            radioCatalog = engine,
+            resolveProgramCover = { null },
+        )
+        try {
+            // 1. Home preview() pre-resolves live slot URL lightly without auto-playing or downloading audio bytes.
+            controller.preview()
+            repeat(2) { yield() }
+            assertFalse("Preview must never auto-start radio playback", controller.active)
+            assertTrue("Preview must never touch Player.setMediaItem", playedIds.isEmpty())
+            assertTrue("Preview must not run heavy audio disk precache", precachedIds.isEmpty())
+            assertEquals(listOf(curatedCurrent.id), resolvedIds)
+            assertEquals(
+                "Preview resolve cover should enrich HomeRadioCard immediately",
+                "https://covers.example/${curatedCurrent.id}.jpg",
+                NativeStation.state.value.position?.current?.coverUrl,
+            )
+
+            // Repeated ensureSchedule() on same slot must deduplicate (0 extra resolve calls).
+            controller.ensureSchedule()
+            repeat(2) { yield() }
+            assertEquals(listOf(curatedCurrent.id), resolvedIds)
+
+            // 2. Idle channel switch starts preview pre-resolve for cpop-fm; tapping start() while in-flight coalesces onto it!
+            val cpopGate = CompletableDeferred<ResolvedRadioStream?>()
+            activeGateTargetId = cpopCurrent.id
+            activeGate = cpopGate
+            controller.selectChannel("cpop-fm")
+            assertFalse(controller.active)
+            assertTrue(playedIds.isEmpty())
+            assertEquals(listOf(curatedCurrent.id, cpopCurrent.id), resolvedIds)
+
+            controller.start()
+            assertTrue(controller.active)
+            assertTrue("Should show buffering while awaiting coalesced preview resolve", NativeStation.state.value.buffering)
+            assertEquals("start() must coalesce onto in-flight preview without duplicate resolve", listOf(curatedCurrent.id, cpopCurrent.id), resolvedIds)
+
+            activeGateTargetId = null
+            activeGate = null
+            cpopGate.complete(ResolvedRadioStream("https://cn.example/${cpopCurrent.id}.mp3"))
+            repeat(3) { yield() }
+            assertEquals(listOf("hits:${cpopCurrent.id}"), playedIds)
+            assertFalse(NativeStation.state.value.buffering)
+
+            // 3. Rapid channel switch while idle cancels stale in-flight preview cleanly.
+            controller.stop()
+            val westernGate = CompletableDeferred<ResolvedRadioStream?>()
+            activeGateTargetId = westernCurrent.id
+            activeGate = westernGate
+            controller.selectChannel("western-fm")
+            activeGateTargetId = null
+            activeGate = null
+            controller.selectChannel("night-citypop-fm")
+            westernGate.complete(ResolvedRadioStream("https://cn.example/${westernCurrent.id}.mp3"))
+            repeat(2) { yield() }
+            assertFalse(controller.active)
+            assertEquals("night-citypop-fm", controller.currentChannelId)
+            assertEquals(nightCurrent.id, NativeStation.state.value.position?.current?.id)
+            assertTrue("New channel live slot must be pre-resolved", nightCurrent.id in resolvedIds)
+            assertEquals("Stale preview completion must never start audio", 1, playedIds.size)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun stationControllerDefersUpcomingPrewarmUntilPlayerReadyThenPrewarmsNextTwoSlotsForZeroMsRollover() = runBlocking(Dispatchers.Unconfined) {
+        val playedIds = CopyOnWriteArrayList<String>()
+        var currentMediaItem: MediaItem? = null
+        var playbackState = Player.STATE_BUFFERING
+        val player = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getMediaItemCount" -> if (currentMediaItem == null) 0 else 1
+                "getMediaItemAt" -> currentMediaItem
+                "getCurrentMediaItem" -> currentMediaItem
+                "getCurrentMediaItemIndex" -> 0
+                "getCurrentPosition" -> 0L
+                "getPlayWhenReady" -> true
+                "getPlaybackState" -> playbackState
+                "getRepeatMode" -> Player.REPEAT_MODE_OFF
+                "getShuffleModeEnabled" -> false
+                "setMediaItem" -> {
+                    val item = args[0] as MediaItem
+                    currentMediaItem = item
+                    playedIds += item.mediaId
+                    null
+                }
+                "clearMediaItems" -> {
+                    currentMediaItem = null
+                    null
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    else -> null
+                }
+            }
+        } as Player
+
+        val base = Instant.parse("2026-12-21T06:00:00Z")
+        val programs = (1..5).map { idx ->
+            HitsProgram(
+                id = "track-$idx",
+                title = "Song $idx",
+                artist = "Artist $idx",
+                album = "Album $idx",
+                provider = PRISM_FM_PROVIDER,
+                audioUrl = "online://radio/curated-fm/track-$idx",
+                coverUrl = null,
+                window = HitsWindow(base.plusSeconds((idx - 1) * 180L), base.plusSeconds(idx * 180L)),
+                durationMs = 180_000L,
+                providerTrackId = "track-$idx",
+            )
+        }
+        val testSchedule = HitsSchedule(
+            date = LocalDate.of(2026, 12, 21),
+            programs = programs,
+            zoneOffset = PRISM_RADIO_BEIJING_OFFSET,
+        )
+
+        var clockNow = base.plusSeconds(10)
+        val resolvedIds = CopyOnWriteArrayList<String>()
+        val precachedIds = CopyOnWriteArrayList<String>()
+        val cachedDiskIds = HashSet<String>()
+        val invalidatedIds = CopyOnWriteArrayList<String>()
+        val evictedIds = CopyOnWriteArrayList<String>()
+
+        NativeStation.publish(io.github.shanbei2033.prismwave.nativeapp.playback.StationState())
+        val controller = StationController(
+            player = player,
+            scope = this,
+            beforeStart = {},
+            resolveProgram = { prog, _ ->
+                resolvedIds += prog.id
+                ResolvedRadioStream("https://cn.example/${prog.id}.mp3")
+            },
+            isProgramCached = { prog -> prog.id in cachedDiskIds },
+            invalidateProgram = { invalidatedIds += it.id },
+            evictProgramCache = { prog ->
+                evictedIds += prog.id
+                cachedDiskIds.remove(prog.id)
+            },
+            precacheProgram = { prog, _ ->
+                precachedIds += prog.id
+                cachedDiskIds += prog.id
+            },
+            nowProvider = { clockNow },
+            startTicker = false,
+            buildMediaItem = { track -> MediaItem.Builder().setMediaId(track.id).build() },
+            resolveProgramCover = { null },
+        )
+        try {
+            // 1. Start track-1 while ExoPlayer is in STATE_BUFFERING -> MUST NOT steal bandwidth with upcoming prewarm yet!
+            controller.setScheduleForTest(testSchedule)
+            controller.start()
+            repeat(3) { yield() }
+            assertEquals(listOf("hits:track-1"), playedIds)
+            assertTrue("Station should reflect ExoPlayer buffering state", NativeStation.state.value.buffering)
+            assertEquals("Only track-1 may resolve while player is still buffering", listOf("track-1"), resolvedIds)
+            assertTrue("Heavy audio precache must wait for Player.STATE_READY", precachedIds.isEmpty())
+
+            // 2. ExoPlayer reaches STATE_READY -> immediately prewarms BOTH upcoming slots (track-2 and track-3)!
+            playbackState = Player.STATE_READY
+            controller.onPlaybackStateChanged(Player.STATE_READY)
+            repeat(3) { yield() }
+            assertFalse(NativeStation.state.value.buffering)
+            assertEquals("Must prewarm next 2 slots sequentially once STATE_READY", listOf("track-2", "track-3"), precachedIds)
+            assertFalse("Must not over-prewarm beyond 2 upcoming slots", "track-4" in precachedIds)
+
+            // 3. Natural rollover to track-2 hits NativeAudioCache in 0ms (0 extra resolve calls for track-2) and prewarms track-4!
+            val track2ResolvesBeforeRollover = resolvedIds.count { it == "track-2" }
+            clockNow = base.plusSeconds(181)
+            controller.tickNow()
+            repeat(3) { yield() }
+            assertEquals(listOf("hits:track-1", "hits:track-2"), playedIds)
+            assertEquals("Rollover to precached track-2 must hit disk cache with 0 extra resolve calls", track2ResolvesBeforeRollover, resolvedIds.count { it == "track-2" })
+            assertTrue("After rollover to track-2, track-4 should be prewarmed as new Slot +2", "track-4" in precachedIds)
+
+            // 4. Manual retry() still invalidates resolver cache AND evicts disk cache cleanly (Round 16 invariant).
+            controller.retry()
+            repeat(3) { yield() }
+            assertTrue("track-2" in invalidatedIds)
+            assertTrue("track-2" in evictedIds)
+            assertEquals("Retry must bypass evicted disk cache and resolve fresh URL", track2ResolvesBeforeRollover + 1, resolvedIds.count { it == "track-2" })
+        } finally {
+            controller.close()
+        }
+    }
 }

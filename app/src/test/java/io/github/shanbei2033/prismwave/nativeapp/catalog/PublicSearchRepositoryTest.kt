@@ -86,7 +86,10 @@ class PublicSearchRepositoryTest {
                 }
             },
             isGdStudioRateLimited = { false },
-            onGdStudioRateLimited = { rateLimitTripped.incrementAndGet() },
+            onGdStudioOutage = { status, _ ->
+                assertEquals(521, status)
+                rateLimitTripped.incrementAndGet()
+            },
             isNetEaseVip = { false },
             audiusTimeoutMs = 220L,
             gdStudioTimeoutMs = 250L,
@@ -143,7 +146,7 @@ class PublicSearchRepositoryTest {
                 }
             },
             isGdStudioRateLimited = { true },
-            onGdStudioRateLimited = {},
+            onGdStudioOutage = { _, _ -> },
             isNetEaseVip = { false },
             audiusTimeoutMs = 150L,
             gdStudioTimeoutMs = 200L,
@@ -165,7 +168,11 @@ class PublicSearchRepositoryTest {
                 }
             },
             isGdStudioRateLimited = { false },
-            onGdStudioRateLimited = { cooldownCalls.incrementAndGet() },
+            onGdStudioOutage = { status, retryAfter ->
+                assertEquals(429, status)
+                assertEquals("30", retryAfter)
+                cooldownCalls.incrementAndGet()
+            },
             isNetEaseVip = { false },
             audiusTimeoutMs = 150L,
             gdStudioTimeoutMs = 200L,
@@ -189,7 +196,7 @@ class PublicSearchRepositoryTest {
                 }
             },
             isGdStudioRateLimited = { false },
-            onGdStudioRateLimited = {},
+            onGdStudioOutage = { _, _ -> },
             isNetEaseVip = { isVip },
             audiusTimeoutMs = 150L,
             gdStudioTimeoutMs = 300L,
@@ -232,7 +239,7 @@ class PublicSearchRepositoryTest {
                 }
             },
             isGdStudioRateLimited = { true },
-            onGdStudioRateLimited = {},
+            onGdStudioOutage = { _, _ -> },
             isNetEaseVip = { true },
             audiusTimeoutMs = 180L,
             gdStudioTimeoutMs = 200L,
@@ -287,7 +294,7 @@ class PublicSearchRepositoryTest {
                     }
                 },
                 isGdStudioRateLimited = { false },
-                onGdStudioRateLimited = {},
+                onGdStudioOutage = { _, _ -> },
                 isNetEaseVip = { round % 2 == 0 },
                 audiusTimeoutMs = 1_000L,
                 gdStudioTimeoutMs = 1_000L,
@@ -317,5 +324,72 @@ class PublicSearchRepositoryTest {
             }
             assertEquals("Final emission must contain all tracks (round $round)", expectedFinalIds, emissions.last().items.map { it.track.id }.toSet())
         }
+    }
+
+    @Test
+    fun gdStudioOutageStatuses502To504And520To526TripSharedOutageCooldown() = runBlocking {
+        var now = 10_000L
+        var gdStatus = 521
+        val gdCalls = AtomicInteger(0)
+        val gdApi = GdStudioApi(nowMs = { now }) { PublicSearchResponse(200, "[]") }
+
+        val repo = PublicSearchRepository(
+            transport = { url ->
+                when {
+                    url.contains("music-api.gdstudio.xyz") -> {
+                        gdCalls.incrementAndGet()
+                        PublicSearchResponse(gdStatus, "")
+                    }
+                    url.contains("music.163.com") -> PublicSearchResponse(200, netEaseJson)
+                    else -> PublicSearchResponse(404, "")
+                }
+            },
+            isGdStudioRateLimited = { gdApi.isRateLimitedNow() },
+            onGdStudioOutage = { status, retryAfter -> gdApi.noteOutage(status, retryAfter) },
+            isNetEaseVip = { false },
+            audiusTimeoutMs = 150L,
+            gdStudioTimeoutMs = 200L,
+            chinaSourceTimeoutMs = 1_000L,
+        )
+
+        // 1. HTTP 521 trips 30s outage cooldown and subsequent searches short-circuit with 0 GDStudio HTTP calls.
+        repo.searchStreaming("晴天", debounceMs = 0L).toList()
+        assertEquals(1, gdCalls.get())
+        assertTrue(gdApi.isRateLimitedNow())
+
+        now += 29_999L
+        repo.searchStreaming("晴天", debounceMs = 0L).toList()
+        assertEquals("GDStudio must stay skipped during 30s 521 cooldown", 1, gdCalls.get())
+
+        // 2. After 30s, HTTP 502 escalates outage cooldown to 60s.
+        now += 1L
+        gdStatus = 502
+        repo.searchStreaming("晴天", debounceMs = 0L).toList()
+        assertEquals(2, gdCalls.get())
+        assertTrue(gdApi.isRateLimitedNow())
+        now += 59_999L
+        assertTrue(gdApi.isRateLimitedNow())
+
+        // 3. After 60s, HTTP 503 escalates outage cooldown to 120s.
+        now += 1L
+        gdStatus = 503
+        repo.searchStreaming("晴天", debounceMs = 0L).toList()
+        assertEquals(3, gdCalls.get())
+        assertTrue(gdApi.isRateLimitedNow())
+        now += 119_999L
+        assertTrue(gdApi.isRateLimitedNow())
+
+        // 4. After 120s, HTTP 504 and HTTP 522 also trip outage cooldown cleanly.
+        now += 1L
+        gdStatus = 504
+        repo.searchStreaming("晴天", debounceMs = 0L).toList()
+        assertEquals(4, gdCalls.get())
+        assertTrue(gdApi.isRateLimitedNow())
+
+        now += 120_000L
+        gdStatus = 522
+        repo.searchStreaming("晴天", debounceMs = 0L).toList()
+        assertEquals(5, gdCalls.get())
+        assertTrue(gdApi.isRateLimitedNow())
     }
 }

@@ -2,6 +2,7 @@ package io.github.shanbei2033.prismwave.nativeapp.ui
 
 import kotlin.math.abs
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -90,6 +91,36 @@ class PrismOrganicFieldRasterTest {
         assertTrue(organicControlScale(.45f) > .99f)
         assertTrue(organicControlScale(.02f) in .64f.. .68f)
         assertTrue(organicControlScale(.97f) in .57f.. .59f)
+    }
+
+    @Test fun initialAnimatedAndLandscapeFramesAreFullyOpaqueValidArgb() {
+        val meshes = listOf(
+            mesh(),
+            PrismFlowMesh.sample(96, 96, IntArray(96 * 96) { 0xffffffff.toInt() }),
+            PrismFlowMesh.sample(96, 96, IntArray(96 * 96) { 0xff08080c.toInt() }),
+        )
+        val timestamps = listOf(0f, 0.042f, 1.5f, 7.25f, -3.0f, Float.NaN, Float.POSITIVE_INFINITY)
+        val rasters = listOf(
+            PrismOrganicFieldRaster(72, 104, seed = 713),
+            PrismOrganicFieldRaster(104, 72, seed = 713),
+        )
+        for (raster in rasters) {
+            val expectedCount = raster.width * raster.height
+            for (sampleMesh in meshes) {
+                for (seconds in timestamps) {
+                    val pixels = raster.render(seconds, sampleMesh)
+                    assertEquals(expectedCount, pixels.size)
+                    for (pixel in pixels) {
+                        val alpha = (pixel ushr 24) and 0xFF
+                        assertEquals("Expected opaque ARGB pixel at t=$seconds", 0xFF, alpha)
+                        assertTrue(
+                            "Unexpected Skia missing-texture magenta pixel at t=$seconds",
+                            pixel != 0xFFFF00FF.toInt(),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     private fun colorDistance(first: Int, second: Int) = maxOf(
