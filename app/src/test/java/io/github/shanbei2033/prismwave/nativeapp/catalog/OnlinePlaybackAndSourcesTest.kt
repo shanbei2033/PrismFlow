@@ -61,7 +61,7 @@ class OnlinePlaybackAndSourcesTest {
         assertTrue(priority.rank("netease:B").isInfinite())
 
         now += 6_000L
-        assertEquals(-1.0, priority.rank("netease:B"), 0.01)
+        assertEquals(2_500.0, priority.rank("netease:B"), 0.01)
     }
 
     @Test fun lxSourceEngineInspectsAndResolvesViaQuickJsBridge() = runBlocking {
@@ -588,5 +588,404 @@ class OnlinePlaybackAndSourcesTest {
         )
         assertNull(coverSkipped)
         assertEquals(1, gdCalls.get())
+    }
+
+    @Test fun gdStudioOutageCircuitBreakerTrips30s60s120sOn521And502To504AndResetsOn200() = runBlocking {
+        for (code in listOf(429, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526)) {
+            assertTrue("Expected $code to be a GDStudio outage status", isGdStudioOutageStatus(code))
+        }
+        for (code in listOf(200, 404, 500, 501, 527)) {
+            assertFalse("Expected $code NOT to be a GDStudio outage status", isGdStudioOutageStatus(code))
+        }
+
+        var now = 50_000L
+        var status = 521
+        val transportCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val api = GdStudioApi(nowMs = { now }) { url ->
+            transportCalls.incrementAndGet()
+            when {
+                status != 200 -> PublicSearchResponse(status, "")
+                url.contains("types=search") -> PublicSearchResponse(
+                    200,
+                    """[{"id":65528,"url_id":65528,"name":"十年","artist":["陈奕迅"],"album":"黑白灰"}]""",
+                )
+                else -> PublicSearchResponse(200, """{"url":"https://m7.music.126.net/ok.mp3"}""")
+            }
+        }
+
+        // Isolated lyrics lane hitting 521 does NOT trip global breaker when unthrottled.
+        assertEquals(OnlineLyricResult.Unavailable(OnlineLyricIssue.PROVIDER), api.fetchLyric("netease", "65528"))
+        assertFalse(api.isRateLimitedNow())
+        assertEquals(1, transportCalls.get())
+
+        // First HTTP 521 on resolveUrl trips 30s outage cooldown and breaks bitrate fallback loop after 1 call!
+        assertNull(api.resolveUrl("netease", "65528", OnlineQualityPreference.LOSSLESS_FLAC))
+        assertEquals(2, transportCalls.get())
+        assertTrue(api.isRateLimitedNow())
+
+        // During 30s outage cooldown: ALL callers short-circuit in 0ms with 0 extra transport calls!
+        now += 29_999L
+        assertTrue(api.isRateLimitedNow())
+        assertTrue(api.search("netease", "十年").isEmpty())
+        assertNull(api.resolveUrl("netease", "65528"))
+        assertNull(api.resolvePic("netease", "pic123"))
+        assertEquals(OnlineLyricResult.Unavailable(OnlineLyricIssue.THROTTLED), api.fetchLyric("netease", "65528"))
+        assertEquals(2, transportCalls.get())
+
+        // After 30s expires, HTTP 502 escalates outage cooldown to 60s.
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+        status = 502
+        assertTrue(api.search("netease", "十年").isEmpty())
+        assertEquals(3, transportCalls.get())
+        assertTrue(api.isRateLimitedNow())
+        now += 59_999L
+        assertTrue(api.isRateLimitedNow())
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+
+        // Third consecutive outage (HTTP 503) escalates cooldown to 120s.
+        status = 503
+        assertTrue(api.search("netease", "十年").isEmpty())
+        assertEquals(4, transportCalls.get())
+        assertTrue(api.isRateLimitedNow())
+        now += 119_999L
+        assertTrue(api.isRateLimitedNow())
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+
+        // Fourth consecutive outage (HTTP 504) remains capped at 120s.
+        status = 504
+        assertTrue(api.search("netease", "十年").isEmpty())
+        assertEquals(5, transportCalls.get())
+        now += 119_999L
+        assertTrue(api.isRateLimitedNow())
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+
+        // Recovery on HTTP 200 resets outage escalation cleanly.
+        status = 200
+        val recovered = api.search("netease", "十年")
+        assertEquals(1, recovered.size)
+        assertFalse(api.isRateLimitedNow())
+
+        // Fresh HTTP 521 after recovery starts back at 30s (not 120s), and noteOutage(429) uses 15s.
+        api.noteOutage(521)
+        assertTrue(api.isRateLimitedNow())
+        now += 29_999L
+        assertTrue(api.isRateLimitedNow())
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+
+        api.resetRateLimitState()
+        api.noteOutage(429)
+        assertTrue(api.isRateLimitedNow())
+        now += 14_999L
+        assertTrue(api.isRateLimitedNow())
+        now += 1L
+        assertFalse(api.isRateLimitedNow())
+    }
+
+    @Test fun musicSourcesSkipsTrippedPureGdStudioGroupsInZeroMsAndDemotesOnOutage() = runBlocking {
+        assertTrue(isPureGdStudioGroup(BuiltInSourceGroups.first { it.name == GDSTUDIO_CN_GROUP_NAME }))
+        assertTrue(isPureGdStudioGroup(BuiltInSourceGroups.first { it.name == GDSTUDIO_GLOBAL_GROUP_NAME }))
+        assertTrue(isPureGdStudioGroup(BuiltInSourceGroups.first { it.name == GDSTUDIO_FALLBACK_GROUP_NAME }))
+        assertFalse(isPureGdStudioGroup(BuiltInSourceGroups.first { it.name == CHINA_DIRECT_GROUP_NAME }))
+        assertFalse(isPureGdStudioGroup(BuiltInSourceGroups.first { it.name == XUNHUISI_QQ_GROUP_NAME }))
+
+        var now = 200_000L
+        val gdCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val gdApi = GdStudioApi(nowMs = { now }) {
+            gdCalls.incrementAndGet()
+            PublicSearchResponse(521, "")
+        }
+
+        // 1. First resolve hits GDStudio HTTP 521 -> trips breaker AND demotes GDStudio's SourcePriority rank cleanly.
+        val qqTrack = CatalogTrack("qq:001OyHbk2MSIi4", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "qq", providerTrackId = "001OyHbk2MSIi4")
+        val metingSeen = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val demoteRepo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { url ->
+                when {
+                    url.contains("api.i-meto.com") -> {
+                        metingSeen.complete(Unit)
+                        PublicSearchResponse(401, "")
+                    }
+                    url.contains("api.xunhuisi.store") -> {
+                        kotlinx.coroutines.withTimeoutOrNull(500L) { metingSeen.await() }
+                        kotlinx.coroutines.delay(25L)
+                        PublicSearchResponse(200, """{"title":"十年","music_url":"https://dl.stream.qqmusic.qq.com/shinian_qq.m4a"}""")
+                    }
+                    else -> PublicSearchResponse(404, "")
+                }
+            },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mp4", 4_800_000L, 128) },
+            clockMs = { now },
+        )
+        val firstRes = demoteRepo.resolve(qqTrack, "qq", "001OyHbk2MSIi4")
+        assertNotNull(firstRes)
+        assertEquals(XUNHUISI_QQ_GROUP_NAME, firstRes!!.backupSourceName)
+        assertTrue(gdApi.isRateLimitedNow())
+        assertEquals(1, gdCalls.get())
+        assertTrue(
+            "Tripped GDStudio group must be demoted in SourcePriority (rank=${demoteRepo.routeRank("qq", GDSTUDIO_GLOBAL_GROUP_NAME)})",
+            demoteRepo.routeRank("qq", GDSTUDIO_GLOBAL_GROUP_NAME) >= 15_000.0,
+        )
+        assertTrue(
+            "HTTP 401 Meting group must be demoted in SourcePriority (rank=${demoteRepo.routeRank("qq", METING_FALLBACK_GROUP_NAME)})",
+            demoteRepo.routeRank("qq", METING_FALLBACK_GROUP_NAME) >= 15_000.0,
+        )
+
+        // 2. With GDStudio tripped, a fresh repo skips ALL pure-GDStudio groups in 0ms so Kuwo Direct & Xunhuisi run at index 0 (0ms stagger!).
+        val firstKuwoFetchMs = java.util.concurrent.atomic.AtomicLong(-1L)
+        val kuwoStartMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val skipRepo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { url ->
+                if (url.contains("kuwo.cn") && firstKuwoFetchMs.get() < 0L) {
+                    firstKuwoFetchMs.set((System.nanoTime() / 1_000_000L) - kuwoStartMs.get())
+                }
+                if (url.contains("kuwo.cn")) {
+                    PublicSearchResponse(200, """{"data":{"url":"https://sycdn.kuwo.cn/shinian.mp3"}}""")
+                } else PublicSearchResponse(404, "")
+            },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mpeg", 4_200_000L, 128) },
+            clockMs = { now },
+        )
+        val kuwoTrack = CatalogTrack("kuwo:324244", "十年", "陈奕迅", "黑白灰", 205_000L, provider = "kuwo", providerTrackId = "324244")
+        kuwoStartMs.set(System.nanoTime() / 1_000_000L)
+        val kuwoRes = skipRepo.resolve(kuwoTrack, "kuwo", "324244")
+        assertNotNull(kuwoRes)
+        assertEquals(CHINA_DIRECT_GROUP_NAME, kuwoRes!!.backupSourceName)
+        assertEquals("Tripped pure-GDStudio groups must make 0 additional calls", 1, gdCalls.get())
+        assertTrue(
+            "Healthy Kuwo Direct group must run at index 0 with 0ms stagger (observed ${firstKuwoFetchMs.get()}ms)",
+            firstKuwoFetchMs.get() in 0L..75L,
+        )
+    }
+
+    @Test fun onlinePlaybackResolverSpeculativelyRacesTopTwoDirectCandidates() = runBlocking {
+        var now = 300_000L
+        val gdApi = GdStudioApi(nowMs = { now }) { PublicSearchResponse(521, "") }
+        gdApi.noteOutage(521)
+
+        // Case A: Candidate 0 stalls 2.0s and misses; Candidate 1 resolves in 15ms via speculative 220ms launch.
+        val cand0Cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val stallRepo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { url ->
+                when {
+                    url.contains("cand0") -> {
+                        try {
+                            kotlinx.coroutines.delay(2_000L)
+                        } catch (c: kotlinx.coroutines.CancellationException) {
+                            cand0Cancelled.set(true)
+                            throw c
+                        }
+                        PublicSearchResponse(404, "")
+                    }
+                    url.contains("cand1") -> {
+                        kotlinx.coroutines.delay(15L)
+                        PublicSearchResponse(200, """{"title":"晴天","music_url":"https://dl.stream.qqmusic.qq.com/cand1_full.m4a"}""")
+                    }
+                    else -> PublicSearchResponse(404, "")
+                }
+            },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mp4", 4_900_000L, 128) },
+        )
+        val stallResolver = OnlinePlaybackResolver(
+            sources = stallRepo,
+            gdStudio = gdApi,
+            directSearcher = ChinaDirectCatalogSearcher { provider, _ ->
+                if (provider == "qq") {
+                    listOf(
+                        DirectCatalogHit("qq", "cand0", "晴天", "周杰伦", "叶惠美", 269_000L),
+                        DirectCatalogHit("qq", "cand1", "晴天", "周杰伦", "叶惠美", 269_000L),
+                    )
+                } else emptyList()
+            },
+        )
+        val trackA = CatalogTrack("editorial:race:a", "晴天", "周杰伦", "叶惠美", 269_000L)
+        val startA = System.nanoTime() / 1_000_000L
+        val resA = stallResolver.resolve(trackA)
+        val elapsedA = (System.nanoTime() / 1_000_000L) - startA
+        assertNotNull(resA)
+        assertEquals("https://dl.stream.qqmusic.qq.com/cand1_full.m4a", resA!!.playbackUrl)
+        assertTrue("Candidate 1 must win speculatively without waiting 2s for cand0 (got ${elapsedA}ms)", elapsedA < 1_000L)
+        assertTrue("Stalled candidate 0 must be cancelled when candidate 1 wins", cand0Cancelled.get())
+
+        // Case B: Candidate 0 returns a 30s NetEase VIP trial immediately -> rejected, wakes Candidate 1 immediately (<220ms)!
+        val fastMissRepo = MusicSourcesRepository(
+            storageFile = null,
+            gdStudio = gdApi,
+            jsonFetcher = SourceJsonFetcher { url ->
+                when {
+                    url.contains("music.163.com") && url.contains("10001") -> PublicSearchResponse(
+                        200,
+                        """{"data":[{"id":10001,"url":"https://m7.music.126.net/trial30.mp3","time":30000,"freeTrialInfo":{"start":0,"end":30}}]}""",
+                    )
+                    url.contains("music.163.com") && url.contains("10002") -> PublicSearchResponse(
+                        200,
+                        """{"data":[{"id":10002,"url":"https://m7.music.126.net/full_10002.mp3","time":269000,"freeTrialInfo":null}]}""",
+                    )
+                    else -> PublicSearchResponse(404, "")
+                }
+            },
+            prober = StreamProber { url, _ -> ProbeHttpResult(url, 206, "audio/mpeg", 4_800_000L, 128) },
+        )
+        val fastMissResolver = OnlinePlaybackResolver(
+            sources = fastMissRepo,
+            gdStudio = gdApi,
+            directSearcher = ChinaDirectCatalogSearcher { provider, _ ->
+                if (provider == "netease") {
+                    listOf(
+                        DirectCatalogHit("netease", "10001", "晴天", "周杰伦", "叶惠美", 269_000L),
+                        DirectCatalogHit("netease", "10002", "晴天", "周杰伦", "叶惠美", 269_000L),
+                    )
+                } else emptyList()
+            },
+        )
+        val trackB = CatalogTrack("editorial:race:b", "晴天", "周杰伦", "叶惠美", 269_000L)
+        val startB = System.nanoTime() / 1_000_000L
+        val resB = fastMissResolver.resolve(trackB)
+        val elapsedB = (System.nanoTime() / 1_000_000L) - startB
+        assertNotNull(resB)
+        assertEquals("https://m7.music.126.net/full_10002.mp3", resB!!.playbackUrl)
+        assertTrue("Candidate 1 must wake immediately on candidate 0 miss (got ${elapsedB}ms)", elapsedB < 500L)
+    }
+
+    @Test fun searchQqDirectHitsRacesSmartboxAndShc6ConcurrentlyWithGraceWindow() = runBlocking {
+        val smartboxBody = """{"code":0,"data":{"song":{"itemlist":[
+            {"mid":"0039MnYb0qxYhV","name":"晴天","singer":"周杰伦"},
+            {"mid":"0099ExtraMid","name":"晴天 (Live)","singer":"周杰伦"}
+        ]}}}"""
+        val shc6Body = """{"code":0,"data":{"song":{"list":[
+            {"mid":"0039MnYb0qxYhV","name":"晴天","singer":[{"name":"周杰伦"}],"album":{"name":"叶惠美","mid":"000MkMni19ClKG"},"interval":269}
+        ]}}}"""
+
+        // 1. Fast smartbox (15ms) + Slow shc6 (2000ms) -> returns smartbox after 250ms grace, cancels shc6, never hits dead c.y.qq.com/soso!
+        val shc6Cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val deadEndpointCalled = java.util.concurrent.atomic.AtomicInteger(0)
+        val start1 = System.nanoTime() / 1_000_000L
+        val fastSmartboxHits = searchQqDirectHits(
+            query = "晴天 周杰伦",
+            transport = { url ->
+                when {
+                    url.contains("smartbox_new.fcg") -> {
+                        kotlinx.coroutines.delay(15L)
+                        PublicSearchResponse(200, smartboxBody)
+                    }
+                    url.contains("shc6.y.qq.com") -> {
+                        try {
+                            kotlinx.coroutines.delay(2_000L)
+                        } catch (c: kotlinx.coroutines.CancellationException) {
+                            shc6Cancelled.set(true)
+                            throw c
+                        }
+                        PublicSearchResponse(200, shc6Body)
+                    }
+                    else -> {
+                        deadEndpointCalled.incrementAndGet()
+                        PublicSearchResponse(500, "")
+                    }
+                }
+            },
+        )
+        val elapsed1 = (System.nanoTime() / 1_000_000L) - start1
+        assertEquals(2, fastSmartboxHits.size)
+        assertEquals("0039MnYb0qxYhV", fastSmartboxHits[0].trackId)
+        assertTrue("Must return smartbox without waiting 2s for slow shc6 (got ${elapsed1}ms)", elapsed1 < 900L)
+        assertTrue("Slow shc6 must be cancelled after grace window", shc6Cancelled.get())
+        assertEquals(0, deadEndpointCalled.get())
+
+        // 2. Fast smartbox (15ms) + shc6 arrives within 250ms grace window (60ms) -> prefers merged shc6 metadata + unique smartbox hit!
+        val mergedHits = searchQqDirectHits(
+            query = "晴天 周杰伦",
+            transport = { url ->
+                when {
+                    url.contains("smartbox_new.fcg") -> {
+                        kotlinx.coroutines.delay(15L)
+                        PublicSearchResponse(200, smartboxBody)
+                    }
+                    url.contains("shc6.y.qq.com") -> {
+                        kotlinx.coroutines.delay(60L)
+                        PublicSearchResponse(200, shc6Body)
+                    }
+                    else -> PublicSearchResponse(404, "")
+                }
+            },
+        )
+        assertEquals(2, mergedHits.size)
+        assertEquals("0039MnYb0qxYhV", mergedHits[0].trackId)
+        assertEquals("叶惠美", mergedHits[0].album)
+        assertEquals(269_000L, mergedHits[0].durationMs)
+        assertEquals("https://y.gtimg.cn/music/photo_new/T002R800x800M000000MkMni19ClKG.jpg", mergedHits[0].coverUrl)
+        assertEquals("0099ExtraMid", mergedHits[1].trackId)
+
+        // 3. Fast shc6 (15ms) + Slow smartbox (2000ms) -> returns shc6 immediately and cancels smartbox!
+        val smartboxCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val start3 = System.nanoTime() / 1_000_000L
+        val fastShc6Hits = searchQqDirectHits(
+            query = "晴天 周杰伦",
+            transport = { url ->
+                when {
+                    url.contains("shc6.y.qq.com") -> {
+                        kotlinx.coroutines.delay(15L)
+                        PublicSearchResponse(200, shc6Body)
+                    }
+                    url.contains("smartbox_new.fcg") -> {
+                        try {
+                            kotlinx.coroutines.delay(2_000L)
+                        } catch (c: kotlinx.coroutines.CancellationException) {
+                            smartboxCancelled.set(true)
+                            throw c
+                        }
+                        PublicSearchResponse(200, smartboxBody)
+                    }
+                    else -> PublicSearchResponse(404, "")
+                }
+            },
+        )
+        val elapsed3 = (System.nanoTime() / 1_000_000L) - start3
+        assertEquals(1, fastShc6Hits.size)
+        assertEquals("叶惠美", fastShc6Hits[0].album)
+        assertTrue("Fast shc6 must return immediately without waiting for smartbox (got ${elapsed3}ms)", elapsed3 < 500L)
+        assertTrue("Slow smartbox must be cancelled when shc6 wins", smartboxCancelled.get())
+
+        // 4. Empty smartbox (10ms) + slower shc6 (350ms > 250ms grace) -> does NOT cancel shc6 early!
+        val shc6OnlyHits = searchQqDirectHits(
+            query = "晴天 周杰伦",
+            transport = { url ->
+                when {
+                    url.contains("smartbox_new.fcg") -> {
+                        kotlinx.coroutines.delay(10L)
+                        PublicSearchResponse(200, """{"code":0,"data":{"song":{"itemlist":[]}}}""")
+                    }
+                    url.contains("shc6.y.qq.com") -> {
+                        kotlinx.coroutines.delay(350L)
+                        PublicSearchResponse(200, shc6Body)
+                    }
+                    else -> PublicSearchResponse(404, "")
+                }
+            },
+        )
+        assertEquals(1, shc6OnlyHits.size)
+        assertEquals("0039MnYb0qxYhV", shc6OnlyHits[0].trackId)
+
+        // 5. Both smartbox and shc6 fail -> returns empty immediately without calling dead c.y.qq.com/soso!
+        val calledUrls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val bothFailedHits = searchQqDirectHits(
+            query = "十年 陈奕迅",
+            transport = { url ->
+                calledUrls += url
+                PublicSearchResponse(503, "")
+            },
+        )
+        assertTrue(bothFailedHits.isEmpty())
+        assertEquals(2, calledUrls.size)
+        assertFalse(calledUrls.any { it.contains("c.y.qq.com/soso/") })
     }
 }

@@ -46,6 +46,8 @@ object NativeAudioCache {
     const val MinimumLimitBytes = 512L * 1024 * 1024
     const val MaximumLimitBytes = 1024L * 1024 * 1024 * 1024
     const val DefaultLimitBytes = 1024L * 1024 * 1024
+    internal const val HttpConnectTimeoutMs = 5_000
+    internal const val HttpReadTimeoutMs = 12_000
     private const val PreferencesName = "prismwave_online_audio_cache"
     private const val LimitKey = "limit_bytes"
     private const val DirectoryName = "prismwave-online-audio-v1"
@@ -66,8 +68,8 @@ object NativeAudioCache {
         val app = context.applicationContext
         val httpUpstream = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-            .setConnectTimeoutMs(8_000)
-            .setReadTimeoutMs(12_000)
+            .setConnectTimeoutMs(HttpConnectTimeoutMs)
+            .setReadTimeoutMs(HttpReadTimeoutMs)
         val upstream = DefaultDataSource.Factory(app, httpUpstream)
         return DataSource.Factory { AudioSource(app, upstream) }
     }

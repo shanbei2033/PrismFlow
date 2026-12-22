@@ -163,6 +163,9 @@ internal fun parseGdStudioLyric(body: String, maxDurationMs: Long = 3_602_000L):
     return OnlineLyricResult.Unavailable(OnlineLyricIssue.NOT_FOUND)
 }
 
+internal fun isGdStudioOutageStatus(status: Int): Boolean =
+    status == 429 || status in 502..504 || status in 520..526
+
 internal class GdStudioApi(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val maxConcurrent: Int = DEFAULT_MAX_CONCURRENT,
@@ -175,20 +178,30 @@ internal class GdStudioApi(
     private var rateLimitedUntilMs: Long = 0L
 
     private var consecutiveRateLimits: Int = 0
+    private var consecutiveOutages: Int = 0
 
     @Volatile
     private var lyricsBlockedUntilMs: Long = 0L
 
-    /** Returns true while GDStudio is inside a 429 circuit-breaker cooldown so callers can short-circuit in 0ms. */
+    /** Returns true while GDStudio is inside a 429/5xx/52x circuit-breaker cooldown so callers can short-circuit in 0ms. */
     fun isRateLimitedNow(): Boolean = nowMs() < rateLimitedUntilMs
 
-    /** Allows sibling callers (e.g. PublicSearchRepository) to trip the shared GDStudio cooldown on HTTP 429/521. */
+    /** Allows sibling callers (e.g. PublicSearchRepository) to trip the shared GDStudio cooldown on HTTP 429/502-504/520-526. */
+    internal fun noteOutage(status: Int, retryAfter: String? = null) {
+        when {
+            status == 429 -> recordRateLimit(retryAfter)
+            isGdStudioOutageStatus(status) -> recordOutage(retryAfter)
+        }
+    }
+
+    /** Allows sibling callers to trip the shared GDStudio 429 rate-limit cooldown. */
     internal fun noteRateLimit(retryAfter: String? = null) = recordRateLimit(retryAfter)
 
     internal fun resetRateLimitState() {
         synchronized(rateLimitLock) {
             rateLimitedUntilMs = 0L
             consecutiveRateLimits = 0
+            consecutiveOutages = 0
             lyricsBlockedUntilMs = 0L
         }
     }
@@ -218,9 +231,35 @@ internal class GdStudioApi(
         }
     }
 
+    private fun recordOutage(retryAfter: String?) {
+        synchronized(rateLimitLock) {
+            val now = nowMs()
+            if (now < rateLimitedUntilMs && consecutiveOutages > 0) {
+                val headerMs = parseRetryAfterMilliseconds(retryAfter, now)
+                    ?.coerceIn(BASE_OUTAGE_COOLDOWN_MS, MAX_OUTAGE_COOLDOWN_MS)
+                if (headerMs != null) {
+                    val nextUntil = if (now > Long.MAX_VALUE - headerMs) Long.MAX_VALUE else now + headerMs
+                    if (nextUntil > rateLimitedUntilMs) rateLimitedUntilMs = nextUntil
+                }
+                return
+            }
+            consecutiveOutages = (consecutiveOutages + 1).coerceAtMost(3)
+            val baseCooldown = when (consecutiveOutages) {
+                1 -> BASE_OUTAGE_COOLDOWN_MS
+                2 -> 60_000L
+                else -> MAX_OUTAGE_COOLDOWN_MS
+            }
+            val headerMs = parseRetryAfterMilliseconds(retryAfter, now)
+            val cooldownMs = headerMs?.coerceIn(baseCooldown, MAX_OUTAGE_COOLDOWN_MS) ?: baseCooldown
+            val nextUntil = if (now > Long.MAX_VALUE - cooldownMs) Long.MAX_VALUE else now + cooldownMs
+            if (nextUntil > rateLimitedUntilMs) rateLimitedUntilMs = nextUntil
+        }
+    }
+
     private fun recordSuccess() {
         synchronized(rateLimitLock) {
             consecutiveRateLimits = 0
+            consecutiveOutages = 0
             rateLimitedUntilMs = 0L
         }
     }
@@ -237,6 +276,10 @@ internal class GdStudioApi(
             when {
                 reply.status == 429 -> {
                     if (affectsGlobalRateLimit) recordRateLimit(reply.retryAfter)
+                    reply
+                }
+                isGdStudioOutageStatus(reply.status) -> {
+                    if (affectsGlobalRateLimit) recordOutage(reply.retryAfter)
                     reply
                 }
                 reply.status in 200..299 -> {
@@ -292,7 +335,7 @@ internal class GdStudioApi(
             } catch (_: Exception) {
                 continue
             } ?: return null
-            if (reply.status == 429) return null
+            if (isGdStudioOutageStatus(reply.status)) return null
             if (reply.status !in 200..299) continue
             val resolved = parseGdStudioUrl(reply.body)
             if (resolved != null) return resolved
@@ -417,6 +460,8 @@ internal class GdStudioApi(
         internal const val DEFAULT_MAX_CONCURRENT = 3
         internal const val BASE_RATE_LIMIT_COOLDOWN_MS = 15_000L
         internal const val MAX_RATE_LIMIT_COOLDOWN_MS = 45_000L
+        internal const val BASE_OUTAGE_COOLDOWN_MS = 30_000L
+        internal const val MAX_OUTAGE_COOLDOWN_MS = 120_000L
         val shared by lazy { GdStudioApi() }
     }
 }

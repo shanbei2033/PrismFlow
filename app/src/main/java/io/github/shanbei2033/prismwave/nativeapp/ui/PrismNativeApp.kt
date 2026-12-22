@@ -7,13 +7,16 @@ import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.core.view.WindowCompat
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -61,6 +64,7 @@ import coil.compose.AsyncImage
 import coil.imageLoader
 import coil.memory.MemoryCache
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 internal val LocalPrismDark = staticCompositionLocalOf { true }
 internal val LocalPrismChinese = compositionLocalOf { true }
@@ -379,19 +383,43 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             },
             clockState = clockState,
         ) { fullscreen = false }
-        staticState.notice?.takeIf { it.isNotBlank() }?.let { notice ->
+        val latestAction by rememberUpdatedState(action)
+        val activeNotice = staticState.notice?.takeIf { it.isNotBlank() }
+        var renderedNotice by remember { mutableStateOf("") }
+        if (activeNotice != null && renderedNotice != activeNotice) {
+            renderedNotice = activeNotice
+        }
+        LaunchedEffect(staticState.noticeId, staticState.notice) {
+            if (!staticState.notice.isNullOrBlank()) {
+                delay(PRISM_NOTICE_AUTO_DISMISS_MS)
+                latestAction(PrismAction.DismissNotice)
+            }
+        }
+        val noticeFadeMs = if (animateMotion) 180 else 0
+        val noticeSlideInMs = if (animateMotion) 200 else 0
+        val noticeExitMs = if (animateMotion) 180 else 0
+        AnimatedVisibility(
+            visible = activeNotice != null,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = if (fullOpen) 62.dp else 12.dp, start = 18.dp, end = 18.dp),
+            enter = fadeIn(tween(noticeFadeMs)) + slideInVertically(tween(noticeSlideInMs)) { -it / 2 },
+            exit = fadeOut(tween(noticeExitMs)) + slideOutVertically(tween(noticeExitMs)) { -it / 2 },
+            label = "prism_top_notice",
+        ) {
             Surface(
-                Modifier.align(Alignment.TopCenter).statusBarsPadding()
-                    .padding(top = if (fullOpen) 62.dp else 12.dp, start = 18.dp, end = 18.dp),
-                shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceVariant, shadowElevation = 4.dp
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shadowElevation = 4.dp,
             ) {
                 Row(Modifier.padding(start = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        PrismLocalization.localizeZh(notice, LocalPrismLanguage.current),
+                        PrismLocalization.localizeZh(renderedNotice, LocalPrismLanguage.current),
                         Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    IconTap(Glyph.Close, tr("关闭提示", "Dismiss")) { action(PrismAction.DismissNotice) }
+                    IconTap(Glyph.Close, tr("关闭提示", "Dismiss")) { latestAction(PrismAction.DismissNotice) }
                 }
             }
         }
@@ -735,12 +763,11 @@ internal fun PrismGlyph(glyph: Glyph, modifier: Modifier, color: Color) {
             Glyph.Settings -> {dot(12,12,3);dot(12,12,7);lines(12 to 2,12 to 5);lines(12 to 19,12 to 22);lines(2 to 12,5 to 12);lines(19 to 12,22 to 12);lines(5 to 5,7 to 7);lines(17 to 17,19 to 19);lines(19 to 5,17 to 7);lines(7 to 17,5 to 19)}
             Glyph.Arrow -> lines(9 to 6,15 to 12,9 to 18)
             Glyph.Radio -> {dot(12,12,2,true);arc(5,5,14,-44f,88f);arc(5,5,14,136f,88f);arc(1,1,22,-44f,88f);arc(1,1,22,136f,88f)}
-            Glyph.Refresh -> {arc(4,4,16,-25f,285f);lines(20 to 3,20 to 9,14 to 9)}
-            Glyph.RadioRefresh -> {
-                // Single, recognisable clockwise arrow (different from repeat/sync).
-                arc(4,4,16,18f,294f)
-                lines(17.35 to 6.05,19.3 to 8)
-                lines(19.3 to 4.4,19.3 to 8,15.7 to 8)
+            Glyph.Refresh, Glyph.RadioRefresh -> {
+                // iOS SF Symbols arrow.clockwise geometry: centered open clockwise ring (15° -> 310°/-50°)
+                // with symmetric chevron flush at the 1:30 endpoint (16.63, 6.68).
+                arc(4.8, 5.0, 14.4, 15f, 295f)
+                lines(15.76 to 3.19, 16.63 to 6.68, 13.11 to 7.43)
             }
             Glyph.Add -> {lines(12 to 5,12 to 19);lines(5 to 12,19 to 12)}
             Glyph.Check -> lines(5 to 12,10 to 17,20 to 7)

@@ -1,9 +1,9 @@
 <div align="center">
   <h1>PrismFlow</h1>
-  <img src="assets/logo.svg" alt="logo" width="128">
+  <img src="assets/pf-icon-rounded-1024.png" alt="PrismFlow Logo" width="128">
   <br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="License"></a>
-  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.11-blue" alt="Release"></a>
+  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.12-blue" alt="Release"></a>
   <img src="https://img.shields.io/badge/Android-10%2B-3DDC84" alt="Android">
   <img src="https://img.shields.io/badge/iOS-17%2B-000000" alt="iOS">
   <a href="https://github.com/shanbei2033/PrismWave"><img src="https://img.shields.io/badge/PrismWave-Mobile-blueviolet" alt="PrismWave Mobile"></a>
@@ -13,12 +13,20 @@
 
 > 当前为独立 **Android** 分支（`android`）。iOS 端请见 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios)，双端统一仓库请见 [`main`](https://github.com/shanbei2033/PrismFlow/tree/main)。
 
+> 让音乐，自在流淌。
+
 **PrismFlow** 是 [PrismWave](https://github.com/shanbei2033/PrismWave) 的官方移动版，采用 **Android（Kotlin + Jetpack Compose + Media3）** 与 **iOS（Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass）** 原生双端实现。
 与桌面端共享在线歌单与电台生态（[prismwave-hits](https://github.com/shanbei2033/prismwave-hits)），并针对中国大陆网络与弱网环境进行了专项调优。
 
-## v0.2.0-beta.11 更新
+## v0.2.0-beta.12 更新
 
 仓库采用三分支协作结构：统一集成在 [`main`](https://github.com/shanbei2033/PrismFlow/tree/main)，Android 独立代码库位于 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android)，iOS 独立代码库位于 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios)。
+
+- **feat（品牌图标全面焕新）**：全新重绘 `Pf` 品牌图标（纯白 `#FFFFFF` 底板 + 纯黑 `#050505` 字形），与桌面端 **PrismWave（`Pw`）** 严格同光学网格、同字高、同基线、同字重及 `f`-`w` x-height 对齐；iOS（Build 28）更新无 Alpha 通道纯 RGB `1024×1024` Light / Dark / Tinted 三变体 `AppIcon`；Android（v19）接入 Adaptive Icon（`#FFFFFF` 纯白背景 + 66% 安全圆前景层）、Android 13+ Material You `<monochrome>` 单色主题图标层与全套 5 密度（`mdpi`–`xxxhdpi`）方形/圆形传统兜底图标，并同步刷新中英双语 README 头图与矢量源标。
+- **feat（Android 在线提速与交互升级）**：Android 在线点歌与 HITS 电台大幅提速——QQ 音乐直连检索升级为 `smartbox` + `shc6` 并发竞速，直连通道新增 Top-2 候选推测并发竞速（保留 30 秒 VIP 试听拦截），`DefaultLoadControl` 收紧至 900ms 快速起播，HITS 电台支持零阻塞即时冷启动与延迟 2 槽位后台预热；顶部悬浮通知条升级为约 1.8 秒自动渐隐收起（支持平滑滑入/淡出、减弱动态效果适配及手动 `×` 关闭）。
+- **fix**：新增 GDStudio `HTTP 521` / `5xx` 源站宕机熔断器（`30s→60s→120s` 指数退避，跨播放、电台、搜索与封面兜底 0ms 跳过，同步 0ms 跳过已熔断的纯 GDStudio 音源组）并修复 `SourcePriority` 冷却过期排序复位问题；Android `Glyph.Refresh` 替换为贴合 iOS SF Symbols `arrow.clockwise` 比例的顺时针圆弧刷新图标；移除 `PrismOrganicAmbientArt` 可变 `Bitmap.setPixels` 双缓冲复写与手动 `Bitmap.recycle()`，改为每帧不可变 `ImageBitmap` 原子切换与不透明基底色，彻底消除 Android 全屏播放页（FullPlay）开场瞬时紫黑棋盘格 GPU 闪屏。
+
+### v0.2.0-beta.11 更新回顾
 
 - **feat**：Android 新增零外部依赖纯 Kotlin 位精确 **ALAC（Apple Lossless）软件解码器与 Media3 `AlacAudioRenderer`**（完整支持 16/20/24/32-bit 单/立体声/多声道 `.m4a` 无损音频并直连 10 段均衡器），`PrismEqualizerAudioProcessor` 扩展支持全部 8 种线性 PCM 格式；Android 搜索页新增 450ms 自动防抖在线搜索、`全部 / 本地曲库 / 在线歌曲` 胶囊、`搜在线` 按钮、「曲库」一键跳转在线搜索，以及网易云 / QQ（`smartbox` + `shc6`）/ 酷我 / 受熔断保护 GDStudio 大陆优先流式并发搜索。
 - **fix**：彻底修复 Android 播放 `.m4a` 进度条在走但完全无声的问题（补齐 ALAC 软解、开启 `DefaultRenderersFactory.setEnableDecoderFallback(true)` 与 CBR 寻址、增加无可用音轨检测提示）；修复中文拼音输入法点击搜索失焦清空在线搜索状态导致只能搜本地的问题，并修复流式搜索并发乱序丢曲竞态。
@@ -68,7 +76,7 @@ PrismFlow/
   ios/                   iOS 工程（Swift、SwiftUI、AVFoundation、XcodeGen project.yml、XCTest）
   shared/radio/          跨端 prism-radio-v1 电台目录与规范（与 PrismWave 共享）
   .github/workflows/     GitHub Actions 自动构建（Android .apk 与 iOS .ipa）
-  assets/                应用图标素材
+  assets/                品牌图标与矢量 Logo 素材
   docs/                  歌词与音源研究报告、桌面端同步指南与第三方声明
   tools/                 测试音频素材脚本
 ```
@@ -111,14 +119,14 @@ xcodebuild build \
 
 仓库通过 [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) 与 [`.github/workflows/ios-build.yml`](https://github.com/shanbei2033/PrismFlow/blob/ios/.github/workflows/ios-build.yml) 在 GitHub Actions 中自动执行测试与打包。
 
-## 最新测试版 v0.2.0-beta.11（Beta）
+## 最新测试版 v0.2.0-beta.12（Beta）
 
-下载请前往 [v0.2.0-beta.11 Release 页面](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.11)：
+下载请前往 [v0.2.0-beta.12 Release 页面](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.12)：
 
 - **Android（`.apk`）**：直接下载 `.apk` 安装，要求 Android 10（API 29）及以上。
 - **iOS（`.ipa`）**：未签名 Release `.ipa`，要求 iOS 17.0 及以上（iOS 26 自动启用原生 Liquid Glass），可通过 **SideStore**、**Sideloadly**、**AltStore**、**TrollStore** 或个人证书签名安装。
 
-完整改动请查看[版本说明](docs/releases/v0.2.0-beta.11.md)。
+完整改动请查看[版本说明](docs/releases/v0.2.0-beta.12.md)。
 
 ## 音频说明
 

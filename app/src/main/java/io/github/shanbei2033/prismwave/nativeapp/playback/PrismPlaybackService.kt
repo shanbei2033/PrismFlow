@@ -13,6 +13,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
@@ -37,6 +38,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+
+internal const val PRISM_MIN_BUFFER_MS = 15_000
+internal const val PRISM_MAX_BUFFER_MS = 50_000
+internal const val PRISM_BUFFER_FOR_PLAYBACK_MS = 900
+internal const val PRISM_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_800
+
+/** Tuned ExoPlayer load control for fast online and radio start/seek without starving weak networks. */
+@OptIn(UnstableApi::class)
+internal fun createPrismLoadControl(): DefaultLoadControl =
+    DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            PRISM_MIN_BUFFER_MS,
+            PRISM_MAX_BUFFER_MS,
+            PRISM_BUFFER_FOR_PLAYBACK_MS,
+            PRISM_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+        )
+        .build()
 
 /** Single player/session authority. Android owns the MediaStyle notification and hardware controls. */
 @OptIn(UnstableApi::class)
@@ -122,6 +140,7 @@ class PrismPlaybackService : MediaSessionService() {
             .setConstantBitrateSeekingEnabled(true)
 
         val player = ExoPlayer.Builder(this, renderersFactory)
+            .setLoadControl(createPrismLoadControl())
             .setMediaSourceFactory(
                 DefaultMediaSourceFactory(this, extractorsFactory)
                     .setDataSourceFactory(NativeAudioCache.dataSourceFactory(this))

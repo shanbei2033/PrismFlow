@@ -266,6 +266,9 @@ data class PrismMusicSourceUi(
     val testStatus: String? = null,
     val testing: Boolean = false,
 )
+/** Auto-dismiss timeout for transient top notice banners. */
+internal const val PRISM_NOTICE_AUTO_DISMISS_MS = 1_800L
+
 @Immutable
 data class PrismUiState(
     val themeMode: PrismThemeMode = PrismThemeMode.Dark,
@@ -301,6 +304,7 @@ data class PrismUiState(
     val lyricOffsetMs: Long = 0,
     val error: String? = null,
     val notice: String? = null,
+    val noticeId: Long = 0L,
     val outputs: List<PrismOutput> = emptyList(),
     val cacheLimitGb: Double = 2.0,
     val cacheUsageText: String? = null,

@@ -1,9 +1,9 @@
 <div align="center">
   <h1>PrismFlow</h1>
-  <img src="assets/logo.svg" alt="logo" width="128">
+  <img src="assets/pf-icon-rounded-1024.png" alt="PrismFlow Logo" width="128">
   <br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="License"></a>
-  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.11-blue" alt="Release"></a>
+  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.12-blue" alt="Release"></a>
   <img src="https://img.shields.io/badge/Android-10%2B-3DDC84" alt="Android">
   <img src="https://img.shields.io/badge/iOS-17%2B-000000" alt="iOS">
   <a href="https://github.com/shanbei2033/PrismWave"><img src="https://img.shields.io/badge/PrismWave-Mobile-blueviolet" alt="PrismWave Mobile"></a>
@@ -13,12 +13,20 @@
 
 > You are viewing the standalone **Android** branch (`android`). For iOS, see [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios); for the unified repo, see [`main`](https://github.com/shanbei2033/PrismFlow/tree/main).
 
+> Let music flow freely.
+
 **PrismFlow** is the official mobile edition of [PrismWave](https://github.com/shanbei2033/PrismWave), built natively for **Android (Kotlin + Jetpack Compose + Media3)** and **iOS (Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass)**.
 It shares PrismWave's online catalog and radio ecosystem ([prismwave-hits](https://github.com/shanbei2033/prismwave-hits)) and is tuned for mainland China networks and weak-network resilience.
 
-## What's new in v0.2.0-beta.11
+## What's new in v0.2.0-beta.12
 
 Repository development is organized across three branches: unified integration on [`main`](https://github.com/shanbei2033/PrismFlow/tree/main), standalone Android code on [`android`](https://github.com/shanbei2033/PrismFlow/tree/android), and standalone iOS code on [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios).
+
+- **feat (Brand Icon Refresh)**: Redesigned the `Pf` brand icon (`#FFFFFF` / `#050505`) aligned on the exact same optical grid, cap height, baseline, stem weight, and `f`-to-`w` x-height as desktop **PrismWave (`Pw`)**, with opaque alpha-free `1024×1024` iOS `AppIcon` assets (Light / Dark / Tinted, Build 28), Android Adaptive Icon (`#FFFFFF` background + 66% safe-zone centered foreground) + Android 13+ Material You `<monochrome>` themed icon + 5-density (`mdpi`–`xxxhdpi`) legacy square/round mipmaps (v19), and refreshed README/vector brand marks.
+- **feat (Android Online Speedup & UI Polish)**: Accelerated Android online playback and HITS Radio with concurrent QQ `smartbox` + `shc6` racing, top-2 speculative candidate racing (keeping 30s VIP trial filtering), `DefaultLoadControl` 900ms fast start, instant HITS Radio cold start with deferred 2-slot prewarming, and a ~1.8s auto-dismiss floating top notice banner (with smooth slide/fade transitions, Reduced Motion awareness, and manual `×` dismiss).
+- **fix**: Added a `30s→60s→120s` GDStudio `HTTP 521` / `5xx` outage circuit breaker (0ms skip across online playback, HITS Radio, search, and cover fallback, plus 0ms skipping of tripped GDStudio-only source groups) and fixed `SourcePriority` expired-cooldown ranking; replaced Android's `Glyph.Refresh` with an iOS SF Symbols `arrow.clockwise`-proportioned refresh icon; and eliminated the momentary purple-black GPU checkerboard flash on Android FullPlay open by replacing mutable `Bitmap.setPixels` double-buffering / manual `Bitmap.recycle()` in `PrismOrganicAmbientArt` with per-frame immutable Compose `ImageBitmap` swaps over an opaque base fill.
+
+### What's new in v0.2.0-beta.11
 
 - **feat**: Added a zero-dependency pure-Kotlin bit-exact **Apple Lossless (ALAC) software decoder and Media3 `AlacAudioRenderer`** on Android (supporting 16/20/24/32-bit mono/stereo/multichannel `.m4a` ALAC directly through the 10-band EQ pipeline), expanded `PrismEqualizerAudioProcessor` across all 8 linear PCM encodings, and upgraded Android Search with 450ms auto-debounce, `All / Local / Online` scope chips, a Library-to-Online one-tap jump, and progressive China-first streaming across NetEase, QQ (`smartbox` + `shc6`), Kuwo, and cooldown-guarded GDStudio.
 - **fix**: Fixed Android `.m4a` silent playback (adding software ALAC decoding, `DefaultRenderersFactory.setEnableDecoderFallback(true)`, CBR seeking, and unsupported-audio-track detection in `NativePlayback`); fixed Chinese IME `clearFocus()` wiping submitted online search queries on Android; and eliminated out-of-order streaming snapshot drops in `PublicSearchRepository`.
@@ -68,7 +76,7 @@ PrismFlow/
   ios/                   iOS app (Swift, SwiftUI, AVFoundation, XcodeGen project.yml, XCTest)
   shared/radio/          Cross-platform prism-radio-v1 catalog & spec (shared with PrismWave)
   .github/workflows/     GitHub Actions CI for Android (.apk) and iOS (.ipa)
-  assets/                App logo assets
+  assets/                Brand icon & vector logo assets
   docs/                  Lyrics/source research, desktop sync guide, third-party notices
   tools/                 Test audio fixture scripts
 ```
@@ -111,14 +119,14 @@ xcodebuild build \
 
 GitHub Actions CI runs automated tests and builds via [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) and [`.github/workflows/ios-build.yml`](https://github.com/shanbei2033/PrismFlow/blob/ios/.github/workflows/ios-build.yml).
 
-## Latest release: v0.2.0-beta.11 (Beta)
+## Latest release: v0.2.0-beta.12 (Beta)
 
-Download the latest Beta release packages from the [v0.2.0-beta.11 release page](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.11):
+Download the latest Beta release packages from the [v0.2.0-beta.12 release page](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.12):
 
 - **Android (`.apk`)**: Install the `.apk` directly on Android 10 (API 29) or later.
 - **iOS (`.ipa`)**: Unsigned Release `.ipa` for iOS 17.0 or later (automatically enables native Liquid Glass on iOS 26). Install with **SideStore**, **Sideloadly**, **AltStore**, **TrollStore**, or personal signing.
 
-See the [release notes](docs/releases/v0.2.0-beta.11.md) for the full list of changes.
+See the [release notes](docs/releases/v0.2.0-beta.12.md) for the full list of changes.
 
 ## Audio notes
 

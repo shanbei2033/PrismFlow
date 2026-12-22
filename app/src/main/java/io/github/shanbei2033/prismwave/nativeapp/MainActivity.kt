@@ -633,7 +633,7 @@ class MainActivity : ComponentActivity() {
             catch (_: Exception) { notice(message) }
         }
     }
-    private fun notice(text: String) { ui.update { it.copy(notice = text) } }
+    private fun notice(text: String) { ui.update { it.copy(notice = text, noticeId = it.noticeId + 1L) } }
 
     private fun publishCatalog(newSnapshot: CatalogSnapshot) {
         snapshot = newSnapshot
