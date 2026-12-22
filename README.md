@@ -3,7 +3,7 @@
   <img src="assets/logo.svg" alt="logo" width="128">
   <br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="License"></a>
-  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.10-blue" alt="Release"></a>
+  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.11-blue" alt="Release"></a>
   <img src="https://img.shields.io/badge/Android-10%2B-3DDC84" alt="Android">
   <img src="https://img.shields.io/badge/iOS-17%2B-000000" alt="iOS">
   <a href="https://github.com/shanbei2033/PrismWave"><img src="https://img.shields.io/badge/PrismWave-Mobile-blueviolet" alt="PrismWave Mobile"></a>
@@ -14,9 +14,14 @@
 **PrismFlow** is the official mobile edition of [PrismWave](https://github.com/shanbei2033/PrismWave), built natively for **Android (Kotlin + Jetpack Compose + Media3)** and **iOS (Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass)**.
 It shares PrismWave's online catalog and radio ecosystem ([prismwave-hits](https://github.com/shanbei2033/prismwave-hits)) and is tuned for mainland China networks and weak-network resilience.
 
-## What's new in v0.2.0-beta.10
+## What's new in v0.2.0-beta.11
 
 Repository development is organized across three branches: unified integration on [`main`](https://github.com/shanbei2033/PrismFlow/tree/main), standalone Android code on [`android`](https://github.com/shanbei2033/PrismFlow/tree/android), and standalone iOS code on [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios).
+
+- **feat**: Added a zero-dependency pure-Kotlin bit-exact **Apple Lossless (ALAC) software decoder and Media3 `AlacAudioRenderer`** on Android (supporting 16/20/24/32-bit mono/stereo/multichannel `.m4a` ALAC directly through the 10-band EQ pipeline), expanded `PrismEqualizerAudioProcessor` across all 8 linear PCM encodings, and upgraded Android Search with 450ms auto-debounce, `All / Local / Online` scope chips, a Library-to-Online one-tap jump, and progressive China-first streaming across NetEase, QQ (`smartbox` + `shc6`), Kuwo, and cooldown-guarded GDStudio.
+- **fix**: Fixed Android `.m4a` silent playback (adding software ALAC decoding, `DefaultRenderersFactory.setEnableDecoderFallback(true)`, CBR seeking, and unsupported-audio-track detection in `NativePlayback`); fixed Chinese IME `clearFocus()` wiping submitted online search queries on Android; and eliminated out-of-order streaming snapshot drops in `PublicSearchRepository`.
+
+### What's new in v0.2.0-beta.10
 
 - **feat**: Added iOS 120Hz ProMotion Hero-Cover enter/exit transitions (`CADisplayLink` frame scheduling, single-scalar progress, and analytic shadow fade), Liquid Glass OFF translucent frosted media overlay buttons and a frosted white Top 100 Play CTA, and 24/7 Cloud-First HITS Radio synced with `prismwave-hits` (50% curated classics / 50% live daily hits); added Android mainland China weak-network acceleration with jsDelivr CDN mirror racing for Home and Trends, concurrent NetEase/QQ/Kuwo/LX playback racing, and unlocked NetEase/QQ/iTunes HD cover rescue.
 - **fix**: Stopped failure auto-skip in HITS Radio on both platforms—retaining the failed slot with manual retry on Android and iOS; added a global GDStudio concurrency cap and HTTP 429 circuit-breaker on Android; and fixed Search local-result collapse and 120Hz card overlap on Android.
@@ -104,14 +109,14 @@ xcodebuild build \
 
 GitHub Actions CI runs automated tests and builds via [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) and [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml).
 
-## Latest release: v0.2.0-beta.10 (Beta)
+## Latest release: v0.2.0-beta.11 (Beta)
 
-Download the latest Beta release packages from the [v0.2.0-beta.10 release page](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.10):
+Download the latest Beta release packages from the [v0.2.0-beta.11 release page](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.11):
 
 - **Android (`.apk`)**: Install the `.apk` directly on Android 10 (API 29) or later.
 - **iOS (`.ipa`)**: Unsigned Release `.ipa` for iOS 17.0 or later (automatically enables native Liquid Glass on iOS 26). Install with **SideStore**, **Sideloadly**, **AltStore**, **TrollStore**, or personal signing.
 
-See the [release notes](docs/releases/v0.2.0-beta.10.md) for the full list of changes.
+See the [release notes](docs/releases/v0.2.0-beta.11.md) for the full list of changes.
 
 ## Audio notes
 

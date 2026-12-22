@@ -1,28 +1,27 @@
-# PrismFlow 当前交接｜2026-12-22（`v0.2.0-beta.10`：iOS 液态玻璃关闭透明光感按钮 + 120Hz FullPlay 退场优化 + Android 大陆弱网加速/搜索重叠根治 + 双端电台取消失败跳歌 + 三分支架构与 PrismWave 同款双语 README）
+# PrismFlow 当前交接｜2026-12-22（`v0.2.0-beta.11`：Android 纯 Kotlin 位精确 ALAC `.m4a` 解码与 8-PCM 均衡器 + 在线搜索 IME 防清空/自动防抖/大陆流式并发）
 
-> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.9` 至 `v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；最新双端统一代码库位于 `shanbei2033/PrismFlow` 主线 `main`（本地活跃 worktree `F:\Project\PrismFlow-ios`，同步分支 `feat/ios-and-android-fixes`），并已拆分独立 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android) 与 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios) 双端纯净分支；云端电台仓库位于 `F:\Project\prismwave-hits`（`shanbei2033/prismwave-hits` `main`）。
+> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.10` 至 `v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；最新双端统一代码库位于 `shanbei2033/PrismFlow` 主线 `main`（本地活跃 worktree `F:\Project\PrismFlow-ios`，同步分支 `feat/ios-and-android-fixes`），并维护独立 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android) 与 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios) 双端纯净分支；云端电台仓库位于 `F:\Project\prismwave-hits`（`shanbei2033/prismwave-hits` `main`）。
 
-## 当前状态（`v0.2.0-beta.10` Pre-Release + 三分支仓库整理已全部上线）
+## 当前状态（`v0.2.0-beta.11 (Beta)` Latest Release 已上线）
 
-- **GitHub 三分支结构（`shanbei2033/PrismFlow`）**：
-  - **`main`**：统一整合与仓库主页（含 `app/`、`ios/`、`shared/radio/`、精简 `docs/`、PrismWave 同款 `README.md` + `README_zh.md`、双端 CI 工作流与本 `HANDOFF.md`，已清理 7 份 v10–v16 内部临时文档）。
-  - **`android`**：独立 Android 纯净分支（仅保留 `app/`、Gradle、`shared/radio/`、`tools/`、Android 文档与 `.github/workflows/android-build.yml`，零 `ios/` 文件，独立 Gradle 编译/测试 100% 通过）。
-  - **`ios`**：独立 iOS 纯净分支（保留 `ios/` 前缀、`shared/radio/`、iOS 文档与 `.github/workflows/ios-build.yml`，零 `app/`/Gradle 文件，`ios-latest` 仅在 `refs/heads/ios` 自动更新）。
-- **Pre-Release**：[v0.2.0-beta.10](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.10)
-- **iOS 产物与云构建（Round 16 终版，Xcode 26.6 Debug + Release `-O` WMO 均 0 警告）**：
-  - 验证提交：`85ba263481343ee4c8f220b69e88ad7d0827cd80`（Build `27`）
-  - GitHub Actions：`macos-26` · Xcode 26.6 (`17F113`) · Swift 6.3.3 · iOS 26.5 SDK · [Run #50978677663](https://github.com/shanbei2033/PrismFlow/actions/runs/50978677663)（**0 Swift 警告**，Debug + Release `-O` WMO 均 0 警告）
-  - 单测基线：**154 / 154 XCTest 通过，0 失败**（17 组套件全绿）。
-  - 单一纯净包：`PrismFlow-iOS.ipa`（Build `27`，`4,813,352` bytes，SHA-256：`B1BF5ED2484B8673237AE39850EFCE83E310884BC490E689081D394D1D392AF3`，内含 `radio-catalog-v1.json` 兜底母库）。
-- **Android 产物、CI 与真机模拟实测（Round 16 终版）**：
-  - GitHub Actions `ubuntu-latest`（新增 `.github/workflows/android-build.yml`）：[Run #50978677742](https://github.com/shanbei2033/PrismFlow/actions/runs/50978677742) **首次一次全绿（3m35s，0 警告）**。
-  - 宿主全量测试（Gradle 8.13 `--rerun-tasks`）：**328 / 328 活跃用例通过（58 套件 / 329 总计，1 项可选跳过 `EmbeddedAudioTagsTest`，0 失败、0 错误、0 Kotlin 警告）**。
-  - 模拟器实机验收（`Pixel_8_API_35`，`adb install -r`）：首页 Top 100 趋势 / 为你推荐 / 每日专辑 / 频道 / 流派 / 电台在线封面清晰秒出；搜索 `Eason` 与 `Synthetic`（`本地歌曲 (137)` 自动收起/手动展开）**零重叠**；电台 4 频道云端节目单 `PLAYING(3)` 实播通过，Logcat **0 崩溃、0 自动跳歌死循环、0 `netease failure=permission`、0 `HTTP 429` 风暴**。
-  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.10.apk`（`46,523,126` bytes，SHA-256：`18385060C69E5DEB0AF92E4A831F652DE243A9CD646A271BCC632AEF604EDC2C`）。
-- **云端电台仓库（[shanbei2033/prismwave-hits](https://github.com/shanbei2033/prismwave-hits) `main` @ `04bba88`）**：
-  - 每日 `23:30 UTC` 自动融合 50.0% 精选经典（206 首）+ 50.0% 每日实时热歌（206 首）共 412 首、`>=170s`、0 Audius 24/7 不断播，首页趋势未动；配套 Windows `.NET 10` 补丁见 [docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md](docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md) §9.8 与 [shared/radio/PRISM-RADIO-V1-SPEC.md](shared/radio/PRISM-RADIO-V1-SPEC.md) §7。
+- **Latest Release**：[PrismFlow v0.2.0-beta.11 (Beta)](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.11)（版本说明见 [docs/releases/v0.2.0-beta.11.md](docs/releases/v0.2.0-beta.11.md)）。
+- **Android 产物、CI 与真机模拟实测（Round 17 终版）**：
+  - 宿主全量测试（Gradle 8.13 clean `--no-daemon`）：**345 / 345 活跃用例通过（60 套件 / 346 总计，1 项可选跳过 `EmbeddedAudioTagsTest`，0 失败、0 错误、0 Kotlin 警告**；`AlacDecoderTest` 9/9、`PrismEqualizerTest` 6/6、`PrismSearchStateTest` 5/5、`PublicSearchRepositoryTest` 5/5）。
+  - 模拟器实机验收（`Pixel_8_API_35`，无原生 AOSP `audio/alac` MediaCodec，`adb install -r`）：
+    - 在线搜索：输入 `Eason` **无需按回车**，450ms 自动防抖 + 流式秒出 `在线歌曲 (61)`，`全部 / 本地曲库 / 在线歌曲` 胶囊与 `搜在线` 对齐清晰、零重叠；「曲库」搜索支持一键 `在全网在线搜索「Eason」` 跳转。
+    - `.m4a` 播放：实测 FFmpeg 16-bit 44.1kHz ALAC、24-bit 48kHz ALAC、41.18 MB 商业 Apple Music 24-bit ALAC（`陈奕迅 - 无条件`）均由纯 Kotlin `AlacAudioRenderer` 软解（0 `MediaCodec` 分配），`AudioFlinger` 活跃输出 PCM `Underruns=0`；AAC-LC `.m4a` 正常走 `c2.android.aac.decoder`；6,210 行 Logcat **0 崩溃、0 无声不支持格式错误**。
+  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.11.apk`（`46,670,582` bytes，SHA-256：`90800C2AADA24CCC45163606E58CEA41EFB16A15538BCCD3129F797BD8989CDC`）。
+- **iOS 产物与云构建（维持 Build `27`，本轮未改 `ios/`）**：
+  - `macos-26` Xcode 26.6 [Run #50978677663](https://github.com/shanbei2033/PrismFlow/actions/runs/50978677663) 及独立 `ios` 分支 [Run #50984404637](https://github.com/shanbei2033/PrismFlow/actions/runs/50984404637) 全绿 — **154 / 154 XCTest 通过，0 Swift 警告**；`PrismFlow-iOS.ipa`（Build `27`，`4,813,352` bytes，SHA-256 `B1BF5ED2484B8673237AE39850EFCE83E310884BC490E689081D394D1D392AF3`）。
 
-## Round 16（`v0.2.0-beta.10`）核心修复与交付清单
+## Round 17（`v0.2.0-beta.11`）核心修复与交付清单
+
+1. **Android 纯 Kotlin 位精确 ALAC `.m4a` 解码 + 8-PCM 均衡器 + 解码回退**
+   - 新增零依赖 `AlacDecoder.kt` + `AlacAudioRenderer.kt`（支持 24/28/36/48B `ALACSpecificConfig`、`ID_SCE/CPE/LFE/DSE/FIL/END`、16/20/24/32-bit 压缩与未压缩帧、6/7/8 声道映射与 OOM/截断守卫），插入 `PrismPlaybackService` 首个音频渲染器位（保留 `enableFloatOutput = false` 绝不绕过 `PrismEqualizerAudioProcessor`），开启 `.setEnableDecoderFallback(true)` 与 CBR 寻址；`PrismEqualizerAudioProcessor` 扩展支持全部 8 种 Media3 线性 PCM；`NativePlayback.onTracksChanged` 补齐无可用音轨错误提示及状态清理。
+2. **Android 在线搜索 IME 防清空 + 450ms 自动防抖 + 大陆流式并发**
+   - 修复 `PrismSearchField` 失焦触发输入法提交回调误清 `submitted` 的 Bug（先回调 `onSearch` 再 `clearFocus()`，且仅在 `newQuery.trim() != submitted` 时清空）；补齐 450ms 自动防抖、`全部 / 本地曲库 / 在线歌曲` 范围胶囊、`搜在线` 按钮与「曲库」一键跳转全网搜索；`PublicSearchRepository` 升级 `searchStreaming`（网易云 + QQ `smartbox`/`shc6` + 酷我 + 熔断保护 GDStudio + 限时 2.2s Audius），锁内顺序发射防止并发丢曲。
+
+## Round 16（`v0.2.0-beta.10`）历史摘要（已全部继承）
 
 1. **iOS 液态玻璃关闭样式优化 + FullPlay 120Hz 退场顺滑度提升**
    - 方案 A：关闭液态玻璃时 FullPlay 返回/更多/上一首/下一首 `.mediaOverlay` 按钮改为通透白色光感底（`Color.white.opacity(0.14)` + 白色菲涅耳高光边，彻底消除纯黑底，同时保留 `reduceTransparency` 可读性与开启液态玻璃时的 iOS 26 原生 `.glassEffect`）；首页 Top 100 趋势卡片播放按钮统一为磨砂白圆形（`Color.white.opacity(0.92)` + 深炭黑三角 + 弹性按压），关闭液态玻璃不再发黑。

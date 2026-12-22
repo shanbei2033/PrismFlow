@@ -182,6 +182,9 @@ internal class GdStudioApi(
     /** Returns true while GDStudio is inside a 429 circuit-breaker cooldown so callers can short-circuit in 0ms. */
     fun isRateLimitedNow(): Boolean = nowMs() < rateLimitedUntilMs
 
+    /** Allows sibling callers (e.g. PublicSearchRepository) to trip the shared GDStudio cooldown on HTTP 429/521. */
+    internal fun noteRateLimit(retryAfter: String? = null) = recordRateLimit(retryAfter)
+
     internal fun resetRateLimitState() {
         synchronized(rateLimitLock) {
             rateLimitedUntilMs = 0L

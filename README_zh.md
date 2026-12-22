@@ -3,7 +3,7 @@
   <img src="assets/logo.svg" alt="logo" width="128">
   <br>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue" alt="License"></a>
-  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.10-blue" alt="Release"></a>
+  <a href="https://github.com/shanbei2033/PrismFlow/releases"><img src="https://img.shields.io/badge/release-v0.2.0--beta.11-blue" alt="Release"></a>
   <img src="https://img.shields.io/badge/Android-10%2B-3DDC84" alt="Android">
   <img src="https://img.shields.io/badge/iOS-17%2B-000000" alt="iOS">
   <a href="https://github.com/shanbei2033/PrismWave"><img src="https://img.shields.io/badge/PrismWave-Mobile-blueviolet" alt="PrismWave Mobile"></a>
@@ -14,9 +14,14 @@
 **PrismFlow** 是 [PrismWave](https://github.com/shanbei2033/PrismWave) 的官方移动版，采用 **Android（Kotlin + Jetpack Compose + Media3）** 与 **iOS（Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass）** 原生双端实现。
 与桌面端共享在线歌单与电台生态（[prismwave-hits](https://github.com/shanbei2033/prismwave-hits)），并针对中国大陆网络与弱网环境进行了专项调优。
 
-## v0.2.0-beta.10 更新
+## v0.2.0-beta.11 更新
 
 仓库采用三分支协作结构：统一集成在 [`main`](https://github.com/shanbei2033/PrismFlow/tree/main)，Android 独立代码库位于 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android)，iOS 独立代码库位于 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios)。
+
+- **feat**：Android 新增零外部依赖纯 Kotlin 位精确 **ALAC（Apple Lossless）软件解码器与 Media3 `AlacAudioRenderer`**（完整支持 16/20/24/32-bit 单/立体声/多声道 `.m4a` 无损音频并直连 10 段均衡器），`PrismEqualizerAudioProcessor` 扩展支持全部 8 种线性 PCM 格式；Android 搜索页新增 450ms 自动防抖在线搜索、`全部 / 本地曲库 / 在线歌曲` 胶囊、`搜在线` 按钮、「曲库」一键跳转在线搜索，以及网易云 / QQ（`smartbox` + `shc6`）/ 酷我 / 受熔断保护 GDStudio 大陆优先流式并发搜索。
+- **fix**：彻底修复 Android 播放 `.m4a` 进度条在走但完全无声的问题（补齐 ALAC 软解、开启 `DefaultRenderersFactory.setEnableDecoderFallback(true)` 与 CBR 寻址、增加无可用音轨检测提示）；修复中文拼音输入法点击搜索失焦清空在线搜索状态导致只能搜本地的问题，并修复流式搜索并发乱序丢曲竞态。
+
+### v0.2.0-beta.10 更新回顾
 
 - **feat**：iOS 新增 120Hz ProMotion Hero-Cover 进出全屏动效（`CADisplayLink` 帧调度、单标量进度与解析阴影淡变）、关闭液态玻璃时的半透明磨砂媒体覆盖按钮与磨砂白 Top 100 播放按钮，以及接入 `prismwave-hits` 的 24/7 云端优先 HITS 电台（50% 精选经典 / 50% 每日实时热歌）；Android 新增大陆弱网加速链路，覆盖首页与趋势的 jsDelivr CDN 镜像竞速、网易云 / QQ / 酷我 / LX 并发播放竞速，以及解锁网易云 / QQ / iTunes 高清封面救援。
 - **fix**：双端关闭 HITS 电台播放失败自动跳歌，保留当前失败节目位并支持手动重试；Android 为 GDStudio 加入全局并发上限与 HTTP 429 熔断保护，并修复搜索页本地结果折叠与 120Hz 滑动重叠问题。
@@ -104,14 +109,14 @@ xcodebuild build \
 
 仓库通过 [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) 与 [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) 在 GitHub Actions 中自动执行测试与打包。
 
-## 最新测试版 v0.2.0-beta.10（Beta）
+## 最新测试版 v0.2.0-beta.11（Beta）
 
-下载请前往 [v0.2.0-beta.10 Release 页面](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.10)：
+下载请前往 [v0.2.0-beta.11 Release 页面](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.11)：
 
 - **Android（`.apk`）**：直接下载 `.apk` 安装，要求 Android 10（API 29）及以上。
 - **iOS（`.ipa`）**：未签名 Release `.ipa`，要求 iOS 17.0 及以上（iOS 26 自动启用原生 Liquid Glass），可通过 **SideStore**、**Sideloadly**、**AltStore**、**TrollStore** 或个人证书签名安装。
 
-完整改动请查看[版本说明](docs/releases/v0.2.0-beta.10.md)。
+完整改动请查看[版本说明](docs/releases/v0.2.0-beta.11.md)。
 
 ## 音频说明
 

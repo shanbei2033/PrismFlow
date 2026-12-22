@@ -17,6 +17,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -902,11 +903,15 @@ private fun PrismSearchField(query: String, onChange: (String) -> Unit, hint: St
     val focus = LocalFocusManager.current
     val fill = MaterialTheme.colorScheme.surfaceVariant
     val edge = MaterialTheme.colorScheme.outlineVariant
+    val latestOnSearch by rememberUpdatedState(onSearch)
     OutlinedTextField(
         value = query, onValueChange = onChange, singleLine = true, placeholder = { Text(hint, maxLines = 1) },
         leadingIcon = {
             if (onSearch == null) PrismGlyph(Glyph.Search, Modifier.size(19.dp), MaterialTheme.colorScheme.onSurfaceVariant)
-            else IconTap(Glyph.Search, tr("开始搜索","Search")) { focus.clearFocus(); onSearch() }
+            else IconTap(Glyph.Search, tr("开始搜索", "Search")) {
+                latestOnSearch?.invoke()
+                focus.clearFocus()
+            }
         },
         trailingIcon = if (query.isNotBlank()) ({ IconTap(Glyph.Close, tr("清空", "Clear")) { onChange("") } }) else null,
         shape = shape, modifier = Modifier.fillMaxWidth().padding(horizontal = 21.dp, vertical = 4.dp),
@@ -914,7 +919,13 @@ private fun PrismSearchField(query: String, onChange: (String) -> Unit, hint: St
             focusedContainerColor = fill, unfocusedContainerColor = fill, focusedBorderColor = MaterialTheme.colorScheme.primary,
             unfocusedBorderColor = edge),
         keyboardOptions = KeyboardOptions(imeAction = if (onSearch != null) ImeAction.Search else ImeAction.Done),
-        keyboardActions = KeyboardActions(onSearch = { focus.clearFocus(); onSearch?.invoke() }, onDone = { focus.clearFocus() }),
+        keyboardActions = KeyboardActions(
+            onSearch = {
+                latestOnSearch?.invoke()
+                focus.clearFocus()
+            },
+            onDone = { focus.clearFocus() },
+        ),
     )
 }
 
@@ -972,7 +983,15 @@ private fun LibraryPlayAllButton(onPlay: () -> Unit) {
 }
 
 @Composable
-internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, onManage: () -> Unit, enrichThisViewport: Boolean = true) {
+internal fun PrismLibrary(
+    state: PrismUiState,
+    bottom: Dp,
+    action: (PrismAction) -> Unit,
+    menu: (PrismTrackMenuRequest) -> Unit,
+    onManage: () -> Unit,
+    enrichThisViewport: Boolean = true,
+    onSearchOnline: ((String) -> Unit)? = null,
+) {
     var query by rememberSaveable { mutableStateOf("") }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(PrismLibraryFilter.All) }
@@ -1044,6 +1063,34 @@ internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction)
             }
         }
         if (searchOpen) item("library-search") { PrismSearchField(query, { query = it }, tr("搜索曲库", "Search library")) }
+        if (searchOpen && trimmed.isNotEmpty() && state.onlineEnabled && onSearchOnline != null) {
+            item("library-search-online") {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 20.dp, vertical = 4.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f))
+                        .clickable(role = Role.Button) { onSearchOnline(trimmed) }
+                        .testTag("prism_library_search_online_row")
+                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    PrismGlyph(Glyph.Search, Modifier.size(18.dp), MaterialTheme.colorScheme.onSecondaryContainer)
+                    Text(
+                        tr("在全网在线搜索「$trimmed」", "Search online for \"$trimmed\""),
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    PrismGlyph(Glyph.Arrow, Modifier.size(16.dp), MaterialTheme.colorScheme.onSecondaryContainer)
+                }
+            }
+        }
         if (matches.isEmpty()) item("library-empty") {
             if (state.library.isEmpty()) InlineState(tr("曲库还是空的", "Your library is empty"),
                 tr("你可以在设置的「本地曲库」导入音乐。", "Import music under Local Library in Settings."), Glyph.Music,
@@ -1065,6 +1112,17 @@ internal fun PrismLibrary(state: PrismUiState, bottom: Dp, action: (PrismAction)
     if (enrichThisViewport) PrismVisibleEnrichment(visibleIds, action)
 }
 
+internal enum class PrismSearchScope { All, Local, Online }
+
+internal fun prismSearchShouldClearSubmitted(newQuery: String, submitted: String): Boolean =
+    newQuery.trim() != submitted
+
+internal fun prismSearchShowsLocal(scope: PrismSearchScope): Boolean =
+    scope != PrismSearchScope.Online
+
+internal fun prismSearchShowsOnline(scope: PrismSearchScope): Boolean =
+    scope != PrismSearchScope.Local
+
 internal const val PRISM_SEARCH_AUTO_COLLAPSE_THRESHOLD = 3
 
 internal fun prismSearchShouldAutoCollapseLocal(
@@ -1072,7 +1130,9 @@ internal fun prismSearchShouldAutoCollapseLocal(
     showingOnline: Boolean,
     onlineCount: Int,
     isSearching: Boolean,
-): Boolean = localCount >= PRISM_SEARCH_AUTO_COLLAPSE_THRESHOLD &&
+    scope: PrismSearchScope = PrismSearchScope.All,
+): Boolean = scope == PrismSearchScope.All &&
+    localCount >= PRISM_SEARCH_AUTO_COLLAPSE_THRESHOLD &&
     showingOnline &&
     (onlineCount > 0 || isSearching)
 
@@ -1082,12 +1142,15 @@ internal fun prismSearchIsLocalCollapsed(
     showingOnline: Boolean,
     onlineCount: Int,
     isSearching: Boolean,
+    scope: PrismSearchScope = PrismSearchScope.All,
 ): Boolean {
+    if (scope == PrismSearchScope.Local) return false
     val autoCollapse = prismSearchShouldAutoCollapseLocal(
         localCount = localCount,
         showingOnline = showingOnline,
         onlineCount = onlineCount,
         isSearching = isSearching,
+        scope = scope,
     )
     return userLocalExpanded?.let { !it } ?: autoCollapse
 }
@@ -1098,17 +1161,67 @@ internal fun prismSearchDeduplicateTracks(tracks: List<PrismTrack>): List<PrismT
     tracks.distinctBy(PrismTrack::id)
 
 @Composable
-internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) -> Unit, menu: (PrismTrackMenuRequest) -> Unit, back: () -> Unit) {
-    var query by rememberSaveable { mutableStateOf("") }
+internal fun PrismSearch(
+    state: PrismUiState,
+    bottom: Dp,
+    action: (PrismAction) -> Unit,
+    menu: (PrismTrackMenuRequest) -> Unit,
+    back: () -> Unit,
+    initialQuery: String = "",
+    onInitialQueryConsumed: () -> Unit = {},
+) {
+    var query by rememberSaveable { mutableStateOf(initialQuery) }
     var submitted by rememberSaveable { mutableStateOf("") }
+    var scope by rememberSaveable { mutableStateOf(PrismSearchScope.All) }
     val trimmedQuery = query.trim()
     var userLocalExpanded by rememberSaveable(trimmedQuery) { mutableStateOf<Boolean?>(null) }
     val listState = rememberLazyListState()
+    val latestAction by rememberUpdatedState(action)
+    val latestOnInitialQueryConsumed by rememberUpdatedState(onInitialQueryConsumed)
+
+    val triggerOnlineSearch: () -> Unit = {
+        val target = query.trim()
+        if (target.isNotBlank() && state.onlineEnabled) {
+            if (scope == PrismSearchScope.Local) scope = PrismSearchScope.All
+            submitted = target
+            latestAction(PrismAction.Search(target))
+        }
+    }
+
+    LaunchedEffect(initialQuery) {
+        val clean = initialQuery.trim()
+        if (clean.isNotEmpty()) {
+            query = clean
+            if (state.onlineEnabled) {
+                if (scope == PrismSearchScope.Local) scope = PrismSearchScope.All
+                submitted = clean
+                latestAction(PrismAction.Search(clean))
+            } else {
+                submitted = ""
+            }
+            latestOnInitialQueryConsumed()
+        }
+    }
+
+    LaunchedEffect(trimmedQuery, state.onlineEnabled, scope) {
+        if (trimmedQuery.isBlank() || !state.onlineEnabled || scope == PrismSearchScope.Local || submitted == trimmedQuery) {
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(450L)
+        if (submitted != trimmedQuery) {
+            submitted = trimmedQuery
+            latestAction(PrismAction.Search(trimmedQuery))
+        }
+    }
+
     val local = remember(state.library, trimmedQuery) {
         if (trimmedQuery.isEmpty()) emptyList()
         else prismSearchDeduplicateTracks(state.library.filter { it.matches(trimmedQuery) })
     }
-    val showingOnline = state.onlineEnabled && submitted.isNotBlank() && submitted == trimmedQuery
+    val showingOnline = state.onlineEnabled &&
+        prismSearchShowsOnline(scope) &&
+        submitted.isNotBlank() &&
+        submitted == trimmedQuery
     val online = remember(showingOnline, state.onlineSearch) {
         if (showingOnline) prismSearchDeduplicateTracks(state.onlineSearch) else emptyList()
     }
@@ -1120,10 +1233,12 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
         showingOnline = showingOnline,
         onlineCount = online.size,
         isSearching = state.isSearching,
+        scope = scope,
     )
     val hasOnlineInLibraryMatches = remember(local) { local.any { !it.isLocal } }
-    PrismVisibleEnrichment(remember(local, localCollapsed) {
-        if (localCollapsed) emptyList() else local.asSequence().filter { it.isLocal }.take(12).map(PrismTrack::id).toList()
+    PrismVisibleEnrichment(remember(local, localCollapsed, scope) {
+        if (!prismSearchShowsLocal(scope) || localCollapsed) emptyList()
+        else local.asSequence().filter { it.isLocal }.take(12).map(PrismTrack::id).toList()
     }, action)
     LazyColumn(
         Modifier.fillMaxSize(),
@@ -1133,75 +1248,273 @@ internal fun PrismSearch(state: PrismUiState, bottom: Dp, action: (PrismAction) 
     ) {
         item("search-title") { PageTitle(tr("搜索", "Search"), back = back) }
         item("search-field") {
-            PrismSearchField(query, { query = it; submitted = "" }, tr("歌曲、艺人或专辑", "Songs, artists, or albums")) {
-                submitted = query.trim()
-                if (submitted.isNotBlank()) action(PrismAction.Search(submitted))
-            }
+            PrismSearchField(
+                query = query,
+                onChange = { next ->
+                    query = next
+                    if (prismSearchShouldClearSubmitted(next, submitted)) submitted = ""
+                },
+                hint = tr("歌曲、艺人或专辑", "Songs, artists, or albums"),
+                onSearch = triggerOnlineSearch,
+            )
         }
-        if (trimmedQuery.isEmpty()) item("search-guide") {
-            InlineState(tr("从一首歌开始", "Find a song"), tr("查找歌曲、艺人和专辑。", "Search songs, artists, and albums."), Glyph.Search)
-        }
-        if (local.isNotEmpty()) {
-            item("search-local-label") {
-                SectionTitle(
-                    title = if (hasOnlineInLibraryMatches) tr("曲库歌曲 (${local.size})", "In your library (${local.size})")
-                    else tr("本地歌曲 (${local.size})", "On this device (${local.size})"),
-                    actionText = if (localCollapsed) tr("展开 ▾", "Expand ▾") else tr("收起 ▴", "Collapse ▴"),
-                    action = { userLocalExpanded = prismSearchToggleUserLocalExpanded(localCollapsed) },
-                )
-            }
-            if (localCollapsed) {
-                item("search-local-collapsed") {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                            .clickable(role = Role.Button) { userLocalExpanded = true }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+        item("search-scope") {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 2.dp)
+                    .testTag("prism_search_scope_row"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    listOf(
+                        PrismSearchScope.All to tr("全部", "All"),
+                        PrismSearchScope.Local to tr("本地曲库", "Local"),
+                        PrismSearchScope.Online to tr("在线歌曲", "Online"),
+                    ).forEach { (option, label) ->
+                        FilterChip(
+                            selected = scope == option,
+                            onClick = {
+                                scope = option
+                                if (option == PrismSearchScope.Local) {
+                                    userLocalExpanded = null
+                                } else if (option == PrismSearchScope.Online &&
+                                    state.onlineEnabled &&
+                                    trimmedQuery.isNotBlank() &&
+                                    submitted != trimmedQuery
+                                ) {
+                                    triggerOnlineSearch()
+                                }
+                            },
+                            label = { Text(label, maxLines = 1) },
+                        )
+                    }
+                }
+                if (state.onlineEnabled && trimmedQuery.isNotEmpty()) {
+                    TextButton(
+                        onClick = triggerOnlineSearch,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("prism_search_online_button"),
                     ) {
                         Text(
-                            if (hasOnlineInLibraryMatches) tr("已收起 ${local.size} 首曲库匹配歌曲，轻触展开", "${local.size} library matches collapsed — tap to expand")
-                            else tr("已收起 ${local.size} 首本地匹配歌曲，轻触展开", "${local.size} local matches collapsed — tap to expand"),
-                            Modifier.weight(1f),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text(
-                            tr("展开 ▾", "Expand ▾"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
+                            tr("搜在线", "Search online"),
+                            maxLines = 1,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
                 }
-            } else {
-                items(local, key = { "local:" + it.id }, contentType = { "local_track" }) {
-                    PrismTrackRow(
-                        track = it,
-                        selected = state.current?.id == it.id,
-                        action = action,
-                        menu = menu,
-                        order = localOrder,
-                        resolving = state.resolvingTrackId == it.id,
-                        showCloudBadge = prismIsTrackSavedOnline(it, state.savedOnlineIds),
+            }
+        }
+        if (trimmedQuery.isEmpty()) {
+            item("search-guide") {
+                if (!state.onlineEnabled && scope == PrismSearchScope.Online) {
+                    InlineState(
+                        tr("当前离线", "Offline"),
+                        tr("当前离线，仅显示本地歌曲", "Offline — showing local library only"),
+                        Glyph.Offline,
+                    )
+                } else {
+                    InlineState(
+                        tr("从一首歌开始", "Find a song"),
+                        tr("即时筛选本地曲库，输入或点击搜在线查找全网歌曲。", "Filter your library instantly or search online tracks."),
+                        Glyph.Search,
                     )
                 }
             }
-        }
-        if (showingOnline) {
-            item("search-online-label") { SectionTitle(tr("在线歌曲", "Online music")) }
-            if (state.isSearching) item("search-loading") {
-                Box(Modifier.fillMaxWidth().padding(18.dp), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        } else {
+            if (prismSearchShowsLocal(scope) && local.isNotEmpty()) {
+                item("search-local-label") {
+                    val localTitle = if (hasOnlineInLibraryMatches) {
+                        tr("曲库歌曲 (${local.size})", "In your library (${local.size})")
+                    } else {
+                        tr("本地歌曲 (${local.size})", "On this device (${local.size})")
+                    }
+                    if (scope == PrismSearchScope.All) {
+                        SectionTitle(
+                            title = localTitle,
+                            actionText = if (localCollapsed) tr("展开 ▾", "Expand ▾") else tr("收起 ▴", "Collapse ▴"),
+                            action = { userLocalExpanded = prismSearchToggleUserLocalExpanded(localCollapsed) },
+                        )
+                    } else {
+                        SectionTitle(title = localTitle)
+                    }
                 }
-            } else if (online.isEmpty()) item("search-empty-online") {
-                Text(tr("没有找到在线歌曲", "No online tracks found"), Modifier.padding(horizontal = 22.dp, vertical = 10.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else items(online, key = { "online:" + it.id }, contentType = { "online_track" }) {
-                PrismTrackRow(it, state.current?.id == it.id, action, menu, order = onlineOrder, resolving = state.resolvingTrackId == it.id)
+                if (localCollapsed) {
+                    item("search-local-collapsed") {
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                                .clickable(role = Role.Button) { userLocalExpanded = true }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                if (hasOnlineInLibraryMatches) tr("已收起 ${local.size} 首曲库匹配歌曲，轻触展开", "${local.size} library matches collapsed — tap to expand")
+                                else tr("已收起 ${local.size} 首本地匹配歌曲，轻触展开", "${local.size} local matches collapsed — tap to expand"),
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                tr("展开 ▾", "Expand ▾"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                } else {
+                    items(local, key = { "local:" + it.id }, contentType = { "local_track" }) {
+                        PrismTrackRow(
+                            track = it,
+                            selected = state.current?.id == it.id,
+                            action = action,
+                            menu = menu,
+                            order = localOrder,
+                            resolving = state.resolvingTrackId == it.id,
+                            showCloudBadge = prismIsTrackSavedOnline(it, state.savedOnlineIds),
+                        )
+                    }
+                }
+            } else if (scope == PrismSearchScope.Local && local.isEmpty()) {
+                item("search-empty-local-only") {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            tr("没有匹配的本地歌曲", "No local tracks found"),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (state.onlineEnabled) {
+                            FilledTonalButton(onClick = triggerOnlineSearch) {
+                                Text(tr("搜索「$trimmedQuery」", "Search \"$trimmedQuery\""), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
             }
-        } else if (trimmedQuery.isNotEmpty() && local.isEmpty()) item("search-empty-local") {
-            Text(tr("没有匹配的本地歌曲", "No local tracks found"), Modifier.padding(horizontal = 22.dp, vertical = 14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            if (prismSearchShowsOnline(scope)) {
+                if (!state.onlineEnabled) {
+                    item("search-offline-hint") {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 8.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f))
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            PrismGlyph(Glyph.Offline, Modifier.size(18.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                tr("当前离线，仅显示本地歌曲", "Offline — showing local library only"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                } else if (showingOnline) {
+                    item("search-online-label") {
+                        val onlineTitle = if (online.isNotEmpty()) {
+                            tr("在线歌曲 (${online.size})", "Online music (${online.size})")
+                        } else {
+                            tr("在线歌曲", "Online music")
+                        }
+                        if (state.isSearching && online.isNotEmpty()) {
+                            SectionTitle(
+                                title = onlineTitle,
+                                trailing = {
+                                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                                },
+                            )
+                        } else {
+                            SectionTitle(title = onlineTitle)
+                        }
+                    }
+                    if (state.isSearching && online.isEmpty()) {
+                        item("search-loading") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 22.dp, horizontal = 20.dp),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    tr("正在搜索在线曲库…", "Searching online…"),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    } else if (online.isEmpty()) {
+                        item("search-empty-online") {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    tr("没有找到在线歌曲", "No online tracks found"),
+                                    Modifier.weight(1f),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                TextButton(onClick = triggerOnlineSearch) {
+                                    Text(tr("重试", "Retry"), maxLines = 1)
+                                }
+                            }
+                        }
+                    } else {
+                        items(online, key = { "online:" + it.id }, contentType = { "online_track" }) {
+                            PrismTrackRow(
+                                track = it,
+                                selected = state.current?.id == it.id,
+                                action = action,
+                                menu = menu,
+                                order = onlineOrder,
+                                resolving = state.resolvingTrackId == it.id,
+                            )
+                        }
+                    }
+                } else {
+                    item("search-online-cta") {
+                        if (local.isEmpty() || scope == PrismSearchScope.Online) {
+                            InlineState(
+                                title = tr("搜索在线音乐", "Search online music"),
+                                detail = tr("轻触下方按钮立即搜索在线可播曲目。", "Tap below to search and stream online tracks."),
+                                glyph = Glyph.Search,
+                                button = tr("搜索「$trimmedQuery」", "Search \"$trimmedQuery\""),
+                                action = triggerOnlineSearch,
+                            )
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                FilledTonalButton(onClick = triggerOnlineSearch) {
+                                    PrismGlyph(Glyph.Search, Modifier.size(16.dp), MaterialTheme.colorScheme.onSecondaryContainer)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        tr("搜索「$trimmedQuery」", "Search \"$trimmedQuery\""),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

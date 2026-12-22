@@ -10,6 +10,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -38,10 +39,37 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     private val pending = ArrayDeque<(MediaController) -> Unit>()
     private val knownTracks = LinkedHashMap<String, PlaybackTrack>()
     private var message: String? = null
+    private var unsupportedAudioTrack = false
 
     private val listener = object : Player.Listener {
+        override fun onTracksChanged(tracks: Tracks) {
+            val wasUnsupported = unsupportedAudioTrack
+            unsupportedAudioTrack = hasOnlyUnsupportedAudioTracks(tracks)
+            if (unsupportedAudioTrack) {
+                message = UNSUPPORTED_AUDIO_FORMAT_MESSAGE
+                publish()
+            } else if (wasUnsupported && message == UNSUPPORTED_AUDIO_FORMAT_MESSAGE) {
+                message = null
+                publish()
+            }
+        }
+
         override fun onEvents(player: Player, events: Player.Events) {
-            if (player.playerError == null && (player.isPlaying || player.playbackState == Player.STATE_READY)) {
+            if (events.contains(Player.EVENT_TRACKS_CHANGED)) {
+                val wasUnsupported = unsupportedAudioTrack
+                unsupportedAudioTrack = hasOnlyUnsupportedAudioTracks(player.currentTracks)
+                if (!unsupportedAudioTrack && wasUnsupported && message == UNSUPPORTED_AUDIO_FORMAT_MESSAGE) {
+                    message = null
+                }
+            } else if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION)) {
+                unsupportedAudioTrack = false
+                if (message == UNSUPPORTED_AUDIO_FORMAT_MESSAGE) {
+                    message = null
+                }
+            }
+            if (unsupportedAudioTrack) {
+                message = UNSUPPORTED_AUDIO_FORMAT_MESSAGE
+            } else if (player.playerError == null && (player.isPlaying || player.playbackState == Player.STATE_READY)) {
                 message = null
             }
             publish(rebuildQueue = events.contains(Player.EVENT_TIMELINE_CHANGED) ||
@@ -56,6 +84,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
         }
 
         override fun onPlayerError(error: PlaybackException) {
+            unsupportedAudioTrack = false
             message = when (error.errorCode) {
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                 PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "网络连接失败，请稍后重试。"
@@ -66,7 +95,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
                 PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
                 PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
                 PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
-                PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> "这台设备暂时不支持此音频格式。"
+                PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> UNSUPPORTED_AUDIO_FORMAT_MESSAGE
                 else -> "暂时无法播放这首歌曲，请重试。"
             }
             publish()
@@ -97,6 +126,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
                     main.removeCallbacks(tick)
                     controller = null
                     connection = null
+                    unsupportedAudioTrack = false
                     message = "播放器已断开，请重试。"
                     publish()
                 }
@@ -115,6 +145,10 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
             }
             controller = connected
             connected.addListener(listener)
+            unsupportedAudioTrack = hasOnlyUnsupportedAudioTracks(connected.currentTracks)
+            if (unsupportedAudioTrack) {
+                message = UNSUPPORTED_AUDIO_FORMAT_MESSAGE
+            }
             publish(rebuildQueue = true)
             main.removeCallbacks(tick)
             main.post(tick)
@@ -124,6 +158,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
 
     fun replaceQueue(tracks: List<PlaybackTrack>, startIndex: Int = 0, play: Boolean = true) = command { player ->
         message = null
+        unsupportedAudioTrack = false
         if (tracks.isEmpty()) {
             if (NativeStation.state.value.active) NativeStation.controller?.dismissForNewQueue()
             player.pause()
@@ -179,6 +214,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
 
     private fun installQueue(player: MediaController, tracks: List<PlaybackTrack>, startIndex: Int, play: Boolean) {
         message = null
+        unsupportedAudioTrack = false
         knownTracks.clear()
         tracks.forEach { knownTracks[it.id] = it }
         if (!play) player.pause()
@@ -228,6 +264,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     fun previous() = command { player ->
         if (previousTarget(player) != null) {
             message = null
+            unsupportedAudioTrack = false
             // Explicit Previous must reach the previous song, not restart a >3s current track.
             player.seekToPreviousMediaItem()
             if (player.playbackState == Player.STATE_IDLE) player.prepare()
@@ -238,6 +275,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     fun next() = command { player ->
         if (nextTarget(player) != null) {
             message = null
+            unsupportedAudioTrack = false
             player.seekToNextMediaItem()
             if (player.playbackState == Player.STATE_IDLE) player.prepare()
             publish()
@@ -263,6 +301,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     fun playAt(index: Int) = command { player ->
         if (index !in 0 until player.mediaItemCount) return@command
         message = null
+        unsupportedAudioTrack = false
         player.seekToDefaultPosition(index)
         if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.play()
@@ -291,6 +330,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
 
     fun removeAt(index: Int) = command {
         message = null
+        unsupportedAudioTrack = false
         if (NativeStation.state.value.active) {
             if (index == 0) NativeStation.controller?.stop()
             return@command
@@ -328,6 +368,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     }
 
     fun stop() = command { player ->
+        unsupportedAudioTrack = false
         if (NativeStation.state.value.active) {
             NativeStation.controller?.stop()
             publish()
@@ -348,6 +389,7 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
         connection = null
         pending.clear()
         knownTracks.clear()
+        unsupportedAudioTrack = false
         main.removeCallbacks(tick)
     }
 
@@ -401,4 +443,34 @@ class NativePlayback(context: Context, scope: CoroutineScope) : AutoCloseable {
     private inline fun onMain(crossinline block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else main.post { block() }
     }
+
+    private companion object {
+        const val UNSUPPORTED_AUDIO_FORMAT_MESSAGE = "这台设备暂时不支持此音频格式。"
+    }
 }
+
+/**
+ * Pure decision helper for [hasOnlyUnsupportedAudioTracks], decoupled from Android framework
+ * classes so JVM unit tests can exercise every audio-track support combination deterministically.
+ */
+internal fun hasOnlyUnsupportedAudioTrackStates(audioGroupSupported: Iterable<Boolean>): Boolean {
+    var hasAudioGroup = false
+    for (supported in audioGroupSupported) {
+        hasAudioGroup = true
+        if (supported) return false
+    }
+    return hasAudioGroup
+}
+
+/**
+ * Returns true when the media exposes at least one audio track group, yet every audio track group
+ * is unsupported by the available renderers (the silent-playback condition where ExoPlayer enters
+ * `STATE_READY` and advances playback time with no audio renderer selected).
+ */
+internal fun hasOnlyUnsupportedAudioTracks(tracks: Tracks): Boolean =
+    hasOnlyUnsupportedAudioTrackStates(
+        tracks.groups.asSequence()
+            .filter { it.type == C.TRACK_TYPE_AUDIO }
+            .map { it.isSupported }
+            .asIterable()
+    )
