@@ -106,12 +106,14 @@ xcodebuild build \
 
 仓库通过 [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) 与 [`.github/workflows/ios-build.yml`](https://github.com/shanbei2033/PrismFlow/blob/ios/.github/workflows/ios-build.yml) 在 GitHub Actions 中自动执行测试与打包。
 
-## 最新测试版 v0.2.0-beta.10
+## 最新测试版 v0.2.0-beta.10（Beta）
 
 下载请前往 [v0.2.0-beta.10 Release 页面](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.10)：
 
 - **Android（`.apk`）**：直接下载 `.apk` 安装，要求 Android 10（API 29）及以上。
 - **iOS（`.ipa`）**：未签名 Release `.ipa`，要求 iOS 17.0 及以上（iOS 26 自动启用原生 Liquid Glass），可通过 **SideStore**、**Sideloadly**、**AltStore**、**TrollStore** 或个人证书签名安装。
+
+完整改动请查看[版本说明](docs/releases/v0.2.0-beta.10.md)。
 
 ## 音频说明
 
