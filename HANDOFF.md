@@ -1,33 +1,41 @@
-# PrismFlow 当前交接｜2026-12-22（`v0.2.0-beta.8`：三端通用 4 频道策展电台 + iOS FullPlay 120Hz 零底栏跳动与下拉封面缩放 + 顶栏羽化渐隐 + 在线歌词搜艺人 + 列表式语言选择）
+# PrismFlow 当前交接｜2026-12-22（`v0.2.0-beta.9`：iOS FullPlay 真实封面缩小归位播放栏 + 6 大 120Hz 顿挫根治 + 底栏上移 + `prismwave-hits` 50/50 云端电台与三端云同步）
 
-> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.7`、`v0.2.0-beta.6`、`v0.2.0-beta.5`、`v0.2.0-beta.4`、`v0.2.0-beta.3`、`v0.2.0-beta.2`、`v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`）。
+> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.8`、`v0.2.0-beta.7`、`v0.2.0-beta.6`、`v0.2.0-beta.5`、`v0.2.0-beta.4`、`v0.2.0-beta.3`、`v0.2.0-beta.2`、`v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；本轮最新双端开发目录为独立 worktree `F:\Project\PrismFlow-ios`（分支 `feat/ios-and-android-fixes`），云端电台仓库位于 `F:\Project\prismwave-hits`（`shanbei2033/prismwave-hits` `main`）。
 
-## 当前状态（`v0.2.0-beta.8` Pre-Release 已发布）
+## 当前状态（`v0.2.0-beta.9` Pre-Release + `prismwave-hits` 云端 50/50 已全部上线）
 
-- **活跃开发目录与分支**：`F:\Project\PrismFlow-ios`，分支 `feat/ios-and-android-fixes`（已发布 [v0.2.0-beta.8](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.8)）。
-- **三端通用电台曲库资产**：`shared/radio/radio-catalog-v1.json`、`ios/PrismFlow/Resources/radio-catalog-v1.json`、`app/src/main/assets/radio-catalog-v1.json`（及 `.ipa`/`.apk` 包内副本）五份 **逐字节一致**（`65,683` bytes，SHA-256：`1f7bd581c499c67cbb17b70887fadffcdf73cfb200da8a7f6a87ec3ad8de7b0d`，206 首高辨识度曲目、0 条 `audius`/外链），配套规范 [shared/radio/PRISM-RADIO-V1-SPEC.md](shared/radio/PRISM-RADIO-V1-SPEC.md)（含 `.NET 10` 0 警告编译通过的 Windows C# 参考实现与 4 频道黄金向量）及 [docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md](docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md) §9。
-- **iOS 产物与云构建（Round 14 终版，首次推送一次全绿，Xcode 26.6 Release `-O` WMO 0 警告）**：
-  - 提交：`83931fc1598c79f92bbc801ae9bc03397c06df1a`（Build `25`）
-  - GitHub Actions：`macos-26` · Xcode 26.6 (`17F113`) · Swift 6.3.3 · iOS 26.5 SDK · [Run #50838567776](https://github.com/shanbei2033/PrismFlow/actions/runs/50838567776)（**0 Swift 警告**，Debug + Release `-O` WMO 均 0 警告）
-  - 单测基线：**146 / 146 XCTest 通过，0 失败**（覆盖 17 组套件，新增 `Round14RadioAndLyricTests` 6/6 与 `FullPlayAndBackdropTests` 9/9）。
-  - 单一纯净包：`PrismFlow-iOS.ipa`（Build `25`，`4,723,150` bytes，SHA-256：`6fad1ed274d65c941fb6d2002d1dfaffe9ec4f8012b91214f3dde4fb517c2d35`，已验证内含 `Payload/PrismFlow.app/radio-catalog-v1.json`）。
-- **Android 产物、单测与真模拟器验收（Round 14 终版）**：
-  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.8.apk`（`46,359,286` bytes，SHA-256：`2d747a389fa98851c4751f2926c4fb2f8af68388fe9e9a4a1b0f4700aa5a4388`，已验证内含 `assets/radio-catalog-v1.json`）。
-  - 宿主测试基线（Gradle 8.13 `--rerun-tasks`）：**314 / 315 通过（0 失败、0 错误、1 项可选跳过 `EmbeddedAudioTagsTest`，0 Kotlin 编译警告**，`PrismRadioCatalogV1Test` 5/5 全过）。
-  - **真模拟器验收（`Pixel_8_API_35`，Android 15，同签名 `adb install -r` 保留用户数据）**：实测 4 频道切换与跨 00:00 CST 午夜换日排播、设置单行列表式语言勾选弹窗（简/繁/英实时切换）及首页羽化渐隐，全程 `logcat` **0 闪退 / 0 ANR / 0 `audius` 日志**。
+- **活跃开发目录与分支**：`F:\Project\PrismFlow-ios`，分支 `feat/ios-and-android-fixes`（已发布 [v0.2.0-beta.9](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.9)）。
+- **云端电台仓库（[shanbei2033/prismwave-hits](https://github.com/shanbei2033/prismwave-hits) `main`）**：
+  - 提交 `8da8f7f` + `f785f46` + Actions 发布 `04bba88`（[`Build HITS Schedule` Run #50964517053](https://github.com/shanbei2033/prismwave-hits/actions/runs/50964517053)，22s 全绿，17/17 Python 单测全过）。
+  - 彻底移除 Audius，保留首页趋势 `build_home.py` / `build_home.yml` / `home/**` 100% 未动；每日 `23:30 UTC` 自动将 `206` 首精选经典骨架（`data/radio_curated_seed.json`，50.0%）与 `206` 首每日 iTunes 多区 / Deezer / 网易云热歌（50.0%）融合发布至 `radio/radio-catalog-v1.json`（共 **412 首**，`duration_ms` 严格 `170_000..409_000ms` 对齐三端 `±12s` 解析容差，`0` Audius）以及兼容版 `latest.json` + `schedules/YYYY-MM-DD.json`（24/7 不断播，`off_air_windows: []`）。
+  - 配套 Windows `.NET 10` 补丁见 [docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md](docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md) §9.8 与 [shared/radio/PRISM-RADIO-V1-SPEC.md](shared/radio/PRISM-RADIO-V1-SPEC.md) §7。
+- **iOS 产物与云构建（Round 15 终版，首次推送一次全绿，Xcode 26.6 Release `-O` WMO 0 警告）**：
+  - 提交：`9edd2eb2aae8e32edb1f4c3538cbc1dce7c3b392`（Build `26`）
+  - GitHub Actions：`macos-26` · Xcode 26.6 (`17F113`) · Swift 6.3.3 · iOS 26.5 SDK · [Run #50965565015](https://github.com/shanbei2033/PrismFlow/actions/runs/50965565015)（**0 Swift 警告**，Debug + Release `-O` WMO 均 0 警告）
+  - 单测基线：**153 / 153 XCTest 通过，0 失败**（覆盖 17 组套件：`FullPlayAndBackdropTests` 12/12、`LiquidGlassAndHomeTests` 7/7、`Round14RadioAndLyricTests` 9/9）。
+  - 单一纯净包：`PrismFlow-iOS.ipa`（Build `26`，`4,799,687` bytes，SHA-256：`69e4f26be290d38c483f45e22f611aec6d270dbd30d1c2fe40126fed651201bb`，内含 `Payload/PrismFlow.app/radio-catalog-v1.json` 兜底母库）。
+- **Android 产物与全量单测（Round 15 终版）**：
+  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.9.apk`（`46,408,438` bytes，SHA-256：`59dc217a18705e4e751d7ed2869e4e33ca01f72a5388a167fcf07d94734769c2`，`apksigner verify` PASS 同签名可覆盖升级，内含 `assets/radio-catalog-v1.json`）。
+  - 宿主测试基线（Gradle 8.13 `--rerun-tasks`）：**319 / 319 活跃用例通过（320 总计，0 失败、0 错误、1 项可选跳过 `EmbeddedAudioTagsTest`，0 Kotlin 编译警告**，`PrismRadioCatalogV1Test` 10/10 全过）。
 
-## Round 14（`v0.2.0-beta.8`）核心修复与交付清单
+## Round 15（`v0.2.0-beta.9`）核心修复与交付清单
 
-1. **三端通用 4 频道精品电台（`PRISM-RADIO-V1` · iOS / Android / Windows 规范）**
-   - 内置 4 频道策展曲库 `radio-catalog-v1.json`（`精选综合 FM` 按北京时间早/午/傍晚/深夜自动换氛围、`华语金曲 FM`、`欧美流行 FM`、`深夜微醺 FM`，206 首耐听经典、彻底移除 `audius` 死链）；三端共享按北京时间确定性洗牌与 3 曲艺人防扎堆算法（`FNV-1a-64` + `SplitMix64`），并在 iOS/Android 实现播放失败自动静默跳过（上限 6 首）及下一首音频与高清封面静默预解析/预缓存。
-2. **iOS FullPlay 120fps 性能、零底栏跳动、下拉封面缩放与按钮弹性回弹**
-   - 移除 `PrismBackgroundRecedeModifier` 的全屏 `.scaleEffect(0.96)`（彻底解决退场时底部菜单栏与播放栏先抬起再跳回原位并大幅减负 GPU）；将 `Queue`/`Lyrics`/`AirPlay` 延迟至动画停稳后（或用户手动触发时）挂载消除 360ms 开场中途卡顿；恢复手指下拉实时跟手封面缩小（`1.0 → 0.54`，松手无缝收至 `0.42`）；为顶栏「返回」与「更多」按钮加入 `PrismBouncyPressButtonStyle`（`0.86` 缩放、阻尼 `0.52` + 轻触觉）且在下拉手势中严格排除按钮区。
-3. **双端首页顶栏柔和羽化渐隐（保留方案 A 趋势卡片不动）**
-   - iOS `HomeView` 改用悬浮 `floatingHomeHeader` + `24pt` 非拦截底部羽化渐变（Android `PrismHome` 同步加 `24dp` 滚动激活渐隐），向上滚动时 `Top 100 趋势` 卡片柔和淡入顶栏下方，不再被生硬斩断。
-4. **双端在线歌词挑选弹窗新增「可编辑搜索 + 一键仅搜艺人歌词」**
-   - 解决日语/外语歌名被翻译成英文搜不到歌词的痛点：支持直接修改歌名/艺人重搜，或一键「仅搜艺人歌词」跨网易云/QQ/酷狗/LRCLIB 检索该艺人全部候选并按时长亲和度置顶原语言版本。
-5. **双端设置页「语言」改为原生列表式勾选**
-   - 移除原先 4 枚胶囊按钮，改为单行 `语言` 入口点开 4 行带勾列表（跟随系统 / 简体中文 / 繁體中文 / English）。
+1. **iOS FullPlay 真实 Apple Music 共享封面缩小并归位播放栏（`44×44 r=10 ↔ FullPlay 大封面 r=18`）**
+   - `LiquidGlassDock` 改在 `.named("PrismRootSpace")` 精准上报 44×44 封面坐标，并以独立 `DockArtworkVisibilityModifier` 控制显隐（0 重绘）；`FullPlayHeroCoverMetrics` + `Animatable` `FullPlayHeroCoverOverlay`（`.zIndex(15)`）通过固定大框 + `scale` + `unscaledCornerRadius = visualR / scale` 实现零布局重算的 120Hz 精准缩放飞行与阴影平滑过渡（数学验证任意进度下歌名始终 ≥16pt 位于封面下方，且队列/歌词页下拉不误触封面）。
+2. **彻底根治 iOS 进出与上下滑动 FullPlay 的 6 大 120Hz 顿挫源**
+   - 合并为单一标量 `progress` + `liveProgress` + 统一 `transitionEpoch`，彻底删除引发 1 帧跳帧的 `foldTx`，松手使用 `.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity:)` 真实继承手指下滑速度，支持中途打断与零跳变抓取；
+   - 新增 `@MainActor` 单次 120Hz `CADisplayLink`（`PrismNextFrameScheduler`）确保 Frame 0 提交后再起飞，并用 `.transaction(value: visible) { $0.animation = nil }` 杜绝 `.glassEffect` 发黑；
+   - `VerticalPullDownGestureView` 覆盖整个 Cover 页并在 `.began` 归零锚点（消除首帧 14pt 硬跳），轴锁对称 `1.15`；水平分页器门控于 `isSettledOpen`；
+   - `AmbientFluidBackdrop` 启用 `.drawingGroup(opaque: true)` + `.interpolation(.medium)` 并在动效/横滑/关闭时暂停；固定圆角常量消除每帧重绘 squircle 蒙版；FullPlay 壳体保活离屏复用且关闭时卸载 5Hz 进度订阅；
+   - 浅色模式状态栏改为打开落地后翻白 + 单次拖动锁存（上下反复滑 0 次 `preferredColorScheme` 全窗重绘），暗幕拆为独立兄弟层 `.zIndex(6)`，根部 5 Tab 树 0 重算。
+3. **iOS 底部菜单栏与播放栏轻度上移避开系统导航条**
+   - `PrismMetrics.chromeBottomMarginFaceID` 由 `17pt` 调至 `23pt`（+6pt，距 13pt Home Indicator 留出 10pt 安全间隙，依然比 34pt 系统安全区低 11pt 保持贴底美感）。
+4. **`shanbei2033/prismwave-hits` 50/50 云端电台重构 + 三端「云端优先 + 本地兜底」同步**
+   - iOS / Android 均按 `本地磁盘缓存 → 内置母库` 0ms 启动，后台竞速拉取 `cdn.jsdelivr.net → fastly.jsdelivr.net → raw.githubusercontent.com` 的 `radio/radio-catalog-v1.json`（6 小时 TTL、并发去重、严格 schema & 0-Audius 校验、原子落盘），且播放中热切换绝不打断当前正在播的歌曲（自然切歌后平滑切换新排单）；Windows 同步文档 §9.8 同步落盘。
+
+## Round 14（`v0.2.0-beta.8`）历史摘要（已全部继承）
+
+- iOS CI Run `#50838567776`（146/146 XCTests，0 警告），Android 314/315 测试 + `Pixel_8_API_35` 实机验收；完成三端通用 4 频道策展电台引擎（`PRISM-RADIO-V1`）、移除背景缩放解决底栏跳动、顶栏返回/更多按钮弹性回弹、双端首页顶栏羽化渐隐、在线歌词可编辑搜艺人及列表式语言选择。
 
 ## Round 13（`v0.2.0-beta.7`）历史摘要（已全部继承）
 
