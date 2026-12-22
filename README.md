@@ -13,7 +13,7 @@
 
 > You are viewing the standalone **Android** branch (`android`). For iOS, see [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios); for the unified repo, see [`main`](https://github.com/shanbei2033/PrismFlow/tree/main).
 
-> Let music flow freely.
+> Let the music flow.
 
 **PrismFlow** is the official mobile edition of [PrismWave](https://github.com/shanbei2033/PrismWave), built natively for **Android (Kotlin + Jetpack Compose + Media3)** and **iOS (Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass)**.
 It shares PrismWave's online catalog and radio ecosystem ([prismwave-hits](https://github.com/shanbei2033/prismwave-hits)) and is tuned for mainland China networks and weak-network resilience.
