@@ -1,9 +1,0 @@
-<resources>
-    <style name="Theme.PrismWave" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:windowBackground">#101015</item>
-        <item name="android:colorAccent">#E99AB5</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@android:color/transparent</item>
-    </style>
-</resources>

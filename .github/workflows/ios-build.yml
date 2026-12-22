@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - ios
-      - main
-      - feat/ios-and-android-fixes
     paths:
       - 'ios/**'
       - 'shared/radio/**'

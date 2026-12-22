@@ -11,6 +11,8 @@
 
 [English README](./README.md)
 
+> **分支提示：** 当前位于独立 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios) 分支（仅包含 iOS SwiftUI 应用与 XcodeGen 工程）。完整双端代码请见 [`main`](https://github.com/shanbei2033/PrismFlow/tree/main)，Android 独立代码库请见 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android)。
+
 **PrismFlow** 是 [PrismWave](https://github.com/shanbei2033/PrismWave) 的官方移动版，采用 **Android（Kotlin + Jetpack Compose + Media3）** 与 **iOS（Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass）** 原生双端实现。
 与桌面端共享在线歌单与电台生态（[prismwave-hits](https://github.com/shanbei2033/prismwave-hits)），并针对中国大陆网络与弱网环境进行了专项调优。
 
@@ -102,7 +104,7 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 ```
 
-仓库通过 [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) 与 [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) 在 GitHub Actions 中自动执行测试与打包。
+仓库通过 [`.github/workflows/android-build.yml`](https://github.com/shanbei2033/PrismFlow/blob/android/.github/workflows/android-build.yml) 与 [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) 在 GitHub Actions 中自动执行测试与打包。
 
 ## 最新测试版 v0.2.0-beta.10
 
@@ -124,7 +126,7 @@ xcodebuild build \
 - [QQMusicDecoder](https://github.com/WXRIW/QQMusicDecoder)：QQ `QRC` 逐字歌词解密与解压流程参考。
 - [LDDC](https://github.com/chenmozhijin/LDDC)：逐字 / 同步歌词格式解析、容错与边界处理参考。
 - [AMLL TTML DB](https://github.com/Steve-xmh/amll-ttml-db)：社区 TTML 逐字歌词数据库。
-- [AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass)：Android 端 Backdrop 液态玻璃渲染参考；详见 [docs/BACKDROP-NOTICE.md](docs/BACKDROP-NOTICE.md)。
+- [AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass)：Android 端 Backdrop 液态玻璃渲染参考；详见 [docs/BACKDROP-NOTICE.md](https://github.com/shanbei2033/PrismFlow/blob/android/docs/BACKDROP-NOTICE.md)。
 
 ## 许可证
 

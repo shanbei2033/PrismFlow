@@ -11,6 +11,8 @@
 
 [中文说明](./README_zh.md)
 
+> **Branch note:** You are viewing the standalone [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios) branch (iOS SwiftUI app & XcodeGen project only). See [`main`](https://github.com/shanbei2033/PrismFlow/tree/main) for the unified repository or [`android`](https://github.com/shanbei2033/PrismFlow/tree/android) for the standalone Android codebase.
+
 **PrismFlow** is the official mobile edition of [PrismWave](https://github.com/shanbei2033/PrismWave), built natively for **Android (Kotlin + Jetpack Compose + Media3)** and **iOS (Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass)**.
 It shares PrismWave's online catalog and radio ecosystem ([prismwave-hits](https://github.com/shanbei2033/prismwave-hits)) and is tuned for mainland China networks and weak-network resilience.
 
@@ -102,7 +104,7 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 ```
 
-GitHub Actions CI runs automated tests and builds via [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) and [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml).
+GitHub Actions CI runs automated tests and builds via [`.github/workflows/android-build.yml`](https://github.com/shanbei2033/PrismFlow/blob/android/.github/workflows/android-build.yml) and [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml).
 
 ## Latest release: v0.2.0-beta.10
 
@@ -124,7 +126,7 @@ Download the latest pre-release packages from the [v0.2.0-beta.10 release page](
 - [QQMusicDecoder](https://github.com/WXRIW/QQMusicDecoder): reference for QQ `QRC` word-timing lyrics decryption and decompression.
 - [LDDC](https://github.com/chenmozhijin/LDDC): reference for synced / word-timing lyrics parsing, tolerance, and edge cases.
 - [AMLL TTML DB](https://github.com/Steve-xmh/amll-ttml-db): community TTML word-synced lyrics database.
-- [AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass): Android Backdrop glass rendering reference; see [docs/BACKDROP-NOTICE.md](docs/BACKDROP-NOTICE.md).
+- [AndroidLiquidGlass](https://github.com/Kyant0/AndroidLiquidGlass): Android Backdrop glass rendering reference; see [docs/BACKDROP-NOTICE.md](https://github.com/shanbei2033/PrismFlow/blob/android/docs/BACKDROP-NOTICE.md).
 
 ## License
 

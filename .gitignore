@@ -1,18 +1,3 @@
-# Android & Gradle
-.gradle/
-.idea/
-**/build/
-local.properties
-*.jks
-*.keystore
-test-artifacts/
-.kotlin/
-gradle-local.properties
-captures/
-**/*.log
-**/*.apk
-**/*.aab
-
 # iOS & Xcode
 ios/build/
 ios/*.xcodeproj/
@@ -29,6 +14,7 @@ DerivedData/
 *.dSYM
 *.dSYM.zip
 .swiftpm/
+**/*.log
 
 # OS & Editor
 .DS_Store
