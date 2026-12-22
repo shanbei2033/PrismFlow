@@ -19,13 +19,23 @@ import io.github.shanbei2033.prismwave.nativeapp.ui.PrismAppLanguage
 import io.github.shanbei2033.prismwave.nativeapp.ui.prismLanguageOptionLabel
 import io.github.shanbei2033.prismwave.nativeapp.ui.prismLyricSourceDisplayLabel
 import java.io.File
+import java.io.IOException
 import java.lang.reflect.Proxy
+import java.nio.file.Files
 import java.time.Instant
 import java.time.LocalDate
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -544,5 +554,487 @@ class PrismRadioCatalogV1Test {
         assertEquals("QQ Music", prismLyricSourceDisplayLabel("QQ 音乐", PrismAppLanguage.En))
         assertEquals("Kugou Music", prismLyricSourceDisplayLabel("酷狗音乐", PrismAppLanguage.En))
         assertEquals("LRCLIB", prismLyricSourceDisplayLabel("LRCLIB", PrismAppLanguage.En))
+    }
+
+    private fun buildSyntheticCloudCatalogJson(
+        trackPrefix: String = "cloud-track",
+        schemaVersion: Int = 1,
+        algorithm: String = "prism-radio-v1",
+        channelCount: Int = 4,
+        trackCount: Int = 60,
+        overrideFirstTrackId: String? = null,
+    ): String {
+        val channels = JSONArray()
+        val channelIds = mutableListOf<String>()
+        PrismRadioCatalogEngine.DefaultFallbackChannels.take(channelCount).forEach { ch ->
+            channelIds += ch.id
+            channels.put(
+                JSONObject()
+                    .put("id", ch.id)
+                    .put("name_zh_hans", ch.nameZhHans)
+                    .put("name_zh_hant", ch.nameZhHant)
+                    .put("name_en", ch.nameEn)
+                    .put("tagline_zh_hans", ch.taglineZhHans)
+                    .put("tagline_zh_hant", ch.taglineZhHant)
+                    .put("tagline_en", ch.taglineEn)
+                    .put("uses_dayparts", ch.usesDayparts),
+            )
+        }
+        val effectiveChannels = if (channelIds.isEmpty()) listOf("curated-fm") else channelIds
+        val dayparts = listOf("morning", "afternoon", "evening", "latenight")
+        val tracks = JSONArray()
+        for (i in 0 until trackCount) {
+            val id = if (i == 0 && overrideFirstTrackId != null) {
+                overrideFirstTrackId
+            } else {
+                "$trackPrefix-${i.toString().padStart(3, '0')}"
+            }
+            tracks.put(
+                JSONObject()
+                    .put("id", id)
+                    .put("title", "Cloud Song $i")
+                    .put("artist", "Cloud Artist ${i % 20}")
+                    .put("album", "Cloud Edition")
+                    .put("duration_ms", 210_000L)
+                    .put("channels", JSONArray(effectiveChannels))
+                    .put("dayparts", JSONArray(dayparts)),
+            )
+        }
+        return JSONObject()
+            .put("schema_version", schemaVersion)
+            .put("schedule_algorithm", algorithm)
+            .put("timezone", "Asia/Shanghai")
+            .put("channels", channels)
+            .put("tracks", tracks)
+            .toString()
+    }
+
+    @Test
+    fun cloudCatalogSyncOverridesBundledPersistsAtomicallyRespectsTtlAndDeduplicates() = runBlocking {
+        // Exact 3 China-fast CDN endpoints in race order.
+        assertEquals(
+            listOf(
+                "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json",
+                "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json",
+                "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/radio/radio-catalog-v1.json",
+            ),
+            RadioCatalogCloudEndpoints.map { it.url },
+        )
+
+        val tempDir = Files.createTempDirectory("prism-radio-cloud-android").toFile()
+        try {
+            val cacheFile = File(File(tempDir, RadioCatalogCacheDirName), RadioCatalogAssetName)
+            val bundledRaw = readCatalogAssetJson()
+            val engine = PrismRadioCatalogEngine.fromBootLoader(cacheFile) { bundledRaw }
+            assertFalse(engine.loadedFromCloudCache)
+
+            val clockMs = AtomicLong(1_700_000_000_000L)
+            val requestedUrls = CopyOnWriteArrayList<String>()
+            val cloudJson = buildSyntheticCloudCatalogJson(trackPrefix = "cloud-v1", trackCount = 64)
+            val cloudBytes = cloudJson.toByteArray(Charsets.UTF_8)
+
+            val repo = HitsScheduleRepository(
+                fetch = { error("Legacy schedule endpoint must not be called") },
+                catalogEngine = engine,
+                cloudCacheFile = cacheFile,
+                cloudFetch = { url ->
+                    requestedUrls += url
+                    when {
+                        url.contains("cdn.jsdelivr.net") -> throw IOException("CDN edge timeout")
+                        url.contains("fastly.jsdelivr.net") -> cloudBytes
+                        else -> {
+                            delay(500L)
+                            cloudBytes
+                        }
+                    }
+                },
+                nowEpochMs = { clockMs.get() },
+                ttlMs = RadioCatalogFreshnessTtlMs,
+                raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+            )
+
+            // 1. Before cloud sync, schedule serves bundled catalog synchronously (0ms).
+            val midday = Instant.parse("2026-12-21T04:00:00Z")
+            val beforeSchedule = repo.fetchSchedule("curated-fm", midday)
+            assertNotNull(beforeSchedule)
+            assertFalse(beforeSchedule!!.programs.first().id.startsWith("cloud-v1-"))
+
+            // 2. Cloud sync races fastly fallback, writes disk cache atomically, hot-swaps engine & clears schedule cache.
+            assertTrue(repo.refreshCloudCatalogIfNeeded(force = false))
+            assertTrue(engine.loadedFromCloudCache)
+            assertTrue(cacheFile.isFile)
+            assertEquals(64, engine.catalog.tracks.size)
+            assertTrue(requestedUrls.any { it.contains("fastly.jsdelivr.net") })
+
+            val afterSchedule = repo.fetchSchedule("curated-fm", midday)
+            assertNotNull(afterSchedule)
+            assertTrue(
+                "Hot-swapped engine must immediately serve new cloud tracks",
+                afterSchedule!!.programs.first().id.startsWith("cloud-v1-"),
+            )
+
+            // 3. Cold-start boot prioritizes valid disk cache ahead of bundled asset.
+            val rebooted = PrismRadioCatalogEngine.fromBootLoader(cacheFile) { bundledRaw }
+            assertEquals(64, rebooted.catalog.tracks.size)
+            assertTrue(rebooted.loadedFromCloudCache)
+
+            // 4. 6-hour freshness TTL skips redundant network calls unless force = true or TTL expires.
+            requestedUrls.clear()
+            assertFalse(repo.refreshCloudCatalogIfNeeded(force = false))
+            assertTrue(requestedUrls.isEmpty())
+
+            clockMs.addAndGet(RadioCatalogFreshnessTtlMs + 1_000L)
+            assertTrue(repo.refreshCloudCatalogIfNeeded(force = false))
+            assertTrue(requestedUrls.isNotEmpty())
+
+            // 5. Concurrent force refreshes deduplicate into a single in-flight fetch wave.
+            val dedupeCalls = AtomicInteger(0)
+            val dedupeRepo = HitsScheduleRepository(
+                fetch = { error("Unused") },
+                catalogEngine = engine,
+                cloudCacheFile = cacheFile,
+                cloudFetch = {
+                    dedupeCalls.incrementAndGet()
+                    delay(80L)
+                    cloudBytes
+                },
+                nowEpochMs = { clockMs.get() },
+                ttlMs = RadioCatalogFreshnessTtlMs,
+                raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+            )
+            val d1 = async { dedupeRepo.refreshCloudCatalogIfNeeded(force = true) }
+            val d2 = async { dedupeRepo.refreshCloudCatalogIfNeeded(force = true) }
+            assertTrue(d1.await())
+            assertTrue(d2.await())
+            assertTrue("Concurrent refresh calls must deduplicate (got ${dedupeCalls.get()})", dedupeCalls.get() <= 3)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cloudCatalogSyncRejectsCorruptedWrongSchemaAndAudiusWithoutOverwritingValidCache() = runBlocking {
+        val tempDir = Files.createTempDirectory("prism-radio-invalid-android").toFile()
+        try {
+            val cacheFile = File(File(tempDir, RadioCatalogCacheDirName), RadioCatalogAssetName)
+            cacheFile.parentFile?.mkdirs()
+            val validBytes = buildSyntheticCloudCatalogJson(trackPrefix = "valid-cached", trackCount = 56)
+                .toByteArray(Charsets.UTF_8)
+            cacheFile.writeBytes(validBytes)
+
+            val invalidPayloads = listOf(
+                "empty" to ByteArray(0),
+                "truncated" to "{\"schema_version\":1,\"schedule_algorithm\":\"prism-radio-v1\",\"tracks\":[".toByteArray(Charsets.UTF_8),
+                "wrong_schema" to buildSyntheticCloudCatalogJson(schemaVersion = 2, trackCount = 60).toByteArray(Charsets.UTF_8),
+                "wrong_algorithm" to buildSyntheticCloudCatalogJson(algorithm = "legacy-v0", trackCount = 60).toByteArray(Charsets.UTF_8),
+                "too_few_channels" to buildSyntheticCloudCatalogJson(channelCount = 3, trackCount = 60).toByteArray(Charsets.UTF_8),
+                "too_few_tracks" to buildSyntheticCloudCatalogJson(trackCount = 49).toByteArray(Charsets.UTF_8),
+                "audius_track" to buildSyntheticCloudCatalogJson(trackCount = 60, overrideFirstTrackId = "audius-bad-1").toByteArray(Charsets.UTF_8),
+            )
+
+            for ((label, badBytes) in invalidPayloads) {
+                assertTrue(
+                    "parseValidatedCloudRadioCatalog must reject $label",
+                    runCatching { parseValidatedCloudRadioCatalog(badBytes) }.isFailure,
+                )
+                val engine = PrismRadioCatalogEngine.fromBootLoader(cacheFile) { readCatalogAssetJson() }
+                assertEquals("valid-cached-000", engine.catalog.tracks.first().id)
+
+                val repo = HitsScheduleRepository(
+                    fetch = { error("Unused") },
+                    catalogEngine = engine,
+                    cloudCacheFile = cacheFile,
+                    cloudFetch = { badBytes },
+                    nowEpochMs = System::currentTimeMillis,
+                    ttlMs = RadioCatalogFreshnessTtlMs,
+                    raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+                )
+                assertFalse("refreshCloudCatalogIfNeeded must reject $label", repo.refreshCloudCatalogIfNeeded(force = true))
+                assertEquals("valid-cached-000", engine.catalog.tracks.first().id)
+                assertTrue("Valid disk cache must remain untouched for $label", validBytes.contentEquals(cacheFile.readBytes()))
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cloudCatalogSyncOfflineFailurePreservesBundledAndCachedEnginesAndNeverBlocksStationController() = runBlocking(Dispatchers.Unconfined) {
+        val tempDir = Files.createTempDirectory("prism-radio-offline-android").toFile()
+        try {
+            val missingCache = File(File(tempDir, RadioCatalogCacheDirName), RadioCatalogAssetName)
+            val bundledRaw = readCatalogAssetJson()
+
+            // 1. Offline cold start falls back cleanly to bundled catalog and creates no corrupt cache file.
+            val bundledEngine = PrismRadioCatalogEngine.fromBootLoader(missingCache) { bundledRaw }
+            assertEquals(206, bundledEngine.catalog.tracks.size)
+            assertFalse(bundledEngine.loadedFromCloudCache)
+
+            val offlineRepo = HitsScheduleRepository(
+                fetch = { error("Unused") },
+                catalogEngine = bundledEngine,
+                cloudCacheFile = missingCache,
+                cloudFetch = { throw IOException("Offline") },
+                nowEpochMs = System::currentTimeMillis,
+                ttlMs = RadioCatalogFreshnessTtlMs,
+                raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+            )
+            assertFalse(offlineRepo.refreshCloudCatalogIfNeeded(force = true))
+            assertFalse(missingCache.exists())
+            assertEquals(206, bundledEngine.catalog.tracks.size)
+
+            // 2. StationController.refresh() serves schedule immediately and triggers non-blocking cloud sync.
+            val player = Proxy.newProxyInstance(
+                Player::class.java.classLoader,
+                arrayOf(Player::class.java),
+            ) { _, method, _ ->
+                when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    else -> null
+                }
+            } as Player
+
+            NativeStation.publish(io.github.shanbei2033.prismwave.nativeapp.playback.StationState())
+            val syncForceFlags = CopyOnWriteArrayList<Boolean>()
+            val controller = StationController(
+                player = player,
+                scope = this,
+                beforeStart = {},
+                nowProvider = { Instant.parse("2026-12-21T06:00:00Z") },
+                startTicker = false,
+                radioCatalog = bundledEngine,
+                resolveProgramCover = { null },
+                radioCatalogSync = { force ->
+                    syncForceFlags += force
+                    offlineRepo.refreshCloudCatalogIfNeeded(force = force)
+                },
+            )
+            try {
+                controller.refresh(forceCloudRefresh = false)
+                val deadline = System.nanoTime() + 3_000_000_000L
+                while (
+                    (NativeStation.state.value.position?.status != HitsStatus.LIVE || syncForceFlags.isEmpty()) &&
+                    System.nanoTime() < deadline
+                ) {
+                    delay(10L)
+                }
+                assertEquals(HitsStatus.LIVE, NativeStation.state.value.position?.status)
+                assertEquals(listOf(false), syncForceFlags)
+            } finally {
+                controller.close()
+            }
+
+            // 3. Offline refresh when valid disk cache exists preserves cached engine safely.
+            missingCache.parentFile?.mkdirs()
+            val cachedBytes = buildSyntheticCloudCatalogJson(trackPrefix = "offline-cached", trackCount = 55)
+                .toByteArray(Charsets.UTF_8)
+            missingCache.writeBytes(cachedBytes)
+            val cachedEngine = PrismRadioCatalogEngine.fromBootLoader(missingCache) { bundledRaw }
+            assertEquals("offline-cached-000", cachedEngine.catalog.tracks.first().id)
+            assertTrue(cachedEngine.loadedFromCloudCache)
+
+            val cachedOfflineRepo = HitsScheduleRepository(
+                fetch = { error("Unused") },
+                catalogEngine = cachedEngine,
+                cloudCacheFile = missingCache,
+                cloudFetch = { throw IOException("Offline") },
+                nowEpochMs = System::currentTimeMillis,
+                ttlMs = RadioCatalogFreshnessTtlMs,
+                raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+            )
+            assertFalse(cachedOfflineRepo.refreshCloudCatalogIfNeeded(force = true))
+            assertEquals("offline-cached-000", cachedEngine.catalog.tracks.first().id)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cloudCatalogSyncHonorsSixHourTtlAcrossColdStartsWithLazyBootEngine() = runBlocking {
+        val tempDir = Files.createTempDirectory("prism-radio-cold-ttl-android").toFile()
+        try {
+            val cacheFile = File(File(tempDir, RadioCatalogCacheDirName), RadioCatalogAssetName)
+            cacheFile.parentFile?.mkdirs()
+            val cachedBytes = buildSyntheticCloudCatalogJson(trackPrefix = "cold-cached", trackCount = 58)
+                .toByteArray(Charsets.UTF_8)
+            val freshBytes = buildSyntheticCloudCatalogJson(trackPrefix = "cold-fresh", trackCount = 62)
+                .toByteArray(Charsets.UTF_8)
+            cacheFile.writeBytes(cachedBytes)
+
+            val nowMs = System.currentTimeMillis()
+            // 1. Fresh disk cache (10 min old) + brand-new lazy boot engine -> MUST honor 6h TTL (0 CDN calls).
+            assertTrue(cacheFile.setLastModified(nowMs - 10 * 60_000L))
+            val lazyFreshEngine = PrismRadioCatalogEngine.fromBootLoader(cacheFile) { readCatalogAssetJson() }
+            assertFalse("Engine must remain lazy before first catalog access", lazyFreshEngine.loadedFromCloudCache)
+
+            val freshCalls = AtomicInteger(0)
+            val freshRepo = HitsScheduleRepository(
+                fetch = { error("Unused") },
+                catalogEngine = lazyFreshEngine,
+                cloudCacheFile = cacheFile,
+                cloudFetch = {
+                    freshCalls.incrementAndGet()
+                    freshBytes
+                },
+                nowEpochMs = { nowMs },
+                ttlMs = RadioCatalogFreshnessTtlMs,
+                raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+            )
+            assertFalse(freshRepo.refreshCloudCatalogIfNeeded(force = false))
+            assertEquals("Fresh disk cache must skip CDN on cold start", 0, freshCalls.get())
+            assertTrue(lazyFreshEngine.loadedFromCloudCache)
+            assertEquals("cold-cached-000", lazyFreshEngine.catalog.tracks.first().id)
+
+            // 2. Stale disk cache (7h old) + brand-new lazy boot engine -> MUST refresh even when force == false.
+            assertTrue(cacheFile.setLastModified(nowMs - 7 * 60 * 60_000L))
+            val lazyStaleEngine = PrismRadioCatalogEngine.fromBootLoader(cacheFile) { readCatalogAssetJson() }
+            val staleCalls = AtomicInteger(0)
+            val staleRepo = HitsScheduleRepository(
+                fetch = { error("Unused") },
+                catalogEngine = lazyStaleEngine,
+                cloudCacheFile = cacheFile,
+                cloudFetch = {
+                    staleCalls.incrementAndGet()
+                    freshBytes
+                },
+                nowEpochMs = { nowMs },
+                ttlMs = RadioCatalogFreshnessTtlMs,
+                raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+            )
+            assertTrue(staleRepo.refreshCloudCatalogIfNeeded(force = false))
+            assertTrue(staleCalls.get() > 0)
+            assertEquals("cold-fresh-000", lazyStaleEngine.catalog.tracks.first().id)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stationControllerCloudHotSwapPreservesPlayingTrackAndCannotClobberChannelSwitch() = runBlocking(Dispatchers.Unconfined) {
+        val playedIds = CopyOnWriteArrayList<String>()
+        var currentMediaItem: MediaItem? = null
+        val player = Proxy.newProxyInstance(
+            Player::class.java.classLoader,
+            arrayOf(Player::class.java),
+        ) { _, method, args ->
+            when (method.name) {
+                "getMediaItemCount" -> if (currentMediaItem == null) 0 else 1
+                "getMediaItemAt" -> currentMediaItem
+                "getCurrentMediaItem" -> currentMediaItem
+                "getCurrentMediaItemIndex" -> 0
+                "getCurrentPosition" -> 0L
+                "getPlayWhenReady" -> true
+                "getPlaybackState" -> Player.STATE_READY
+                "getRepeatMode" -> Player.REPEAT_MODE_OFF
+                "getShuffleModeEnabled" -> false
+                "setMediaItem" -> {
+                    val item = args[0] as MediaItem
+                    currentMediaItem = item
+                    playedIds += item.mediaId
+                    null
+                }
+                "clearMediaItems" -> {
+                    currentMediaItem = null
+                    null
+                }
+                else -> when (method.returnType) {
+                    java.lang.Boolean.TYPE -> false
+                    java.lang.Integer.TYPE -> 0
+                    java.lang.Long.TYPE -> 0L
+                    else -> null
+                }
+            }
+        } as Player
+
+        val tempDir = Files.createTempDirectory("prism-radio-hotswap-ctrl").toFile()
+        try {
+            val cacheFile = File(File(tempDir, RadioCatalogCacheDirName), RadioCatalogAssetName)
+            val bundledRaw = readCatalogAssetJson()
+            val engine = PrismRadioCatalogEngine.fromBootLoader(cacheFile) { bundledRaw }
+            val hotSwapBytes = buildSyntheticCloudCatalogJson(trackPrefix = "cloud-hotswap", trackCount = 64)
+                .toByteArray(Charsets.UTF_8)
+            val repo = HitsScheduleRepository(
+                fetch = { error("Unused") },
+                catalogEngine = engine,
+                cloudCacheFile = cacheFile,
+                cloudFetch = { hotSwapBytes },
+                nowEpochMs = System::currentTimeMillis,
+                ttlMs = RadioCatalogFreshnessTtlMs,
+                raceTimeoutMs = RadioCatalogRaceTimeoutMs,
+            )
+
+            val now = Instant.parse("2026-12-21T06:00:30Z")
+            val initialSchedule = engine.generateSchedule("curated-fm", now)
+            val initialPlaying = initialSchedule.position(now).current
+            assertNotNull(initialPlaying)
+
+            val syncGate = CompletableDeferred<Boolean>()
+            var useGatedSync = false
+            NativeStation.publish(io.github.shanbei2033.prismwave.nativeapp.playback.StationState())
+            val controller = StationController(
+                player = player,
+                scope = this,
+                beforeStart = {},
+                resolveProgram = { prog, _ -> ResolvedRadioStream("https://cn.example/${prog.id}.mp3") },
+                isProgramCached = { false },
+                precacheProgram = { _, _ -> },
+                nowProvider = { now },
+                startTicker = false,
+                buildMediaItem = { track -> MediaItem.Builder().setMediaId(track.id).build() },
+                radioCatalog = engine,
+                resolveProgramCover = { null },
+                radioCatalogSync = { force ->
+                    if (useGatedSync) {
+                        syncGate.await()
+                    } else {
+                        repo.refreshCloudCatalogIfNeeded(force = force)
+                    }
+                },
+            )
+            try {
+                // Part 1: Start live playback, then trigger cloud hot-swap via ensureSchedule() ->
+                // currently playing audio & metadata MUST NOT cut off mid-song, while upcoming immediately reflects cloud tracks!
+                controller.setScheduleForTest(initialSchedule)
+                controller.start()
+                repeat(3) { yield() }
+                assertTrue(controller.active)
+                assertEquals(1, playedIds.size)
+                assertEquals("hits:${initialPlaying!!.id}", playedIds[0])
+
+                controller.ensureSchedule()
+                val deadline = System.nanoTime() + 3_000_000_000L
+                while (
+                    NativeStation.state.value.upcoming.none { it.id.startsWith("cloud-hotswap-") } &&
+                    System.nanoTime() < deadline
+                ) {
+                    delay(10L)
+                }
+                assertEquals("Hot-swap must NOT cut off currently playing track mid-song", 1, playedIds.size)
+                assertEquals(
+                    "Now-playing metadata must stay pinned to the currently playing track",
+                    initialPlaying.id,
+                    NativeStation.state.value.position?.current?.id,
+                )
+                assertTrue(
+                    "Upcoming schedule must immediately reflect freshly synced cloud tracks",
+                    NativeStation.state.value.upcoming.any { it.id.startsWith("cloud-hotswap-") },
+                )
+
+                // Part 2: Channel switch while a cloud sync is in flight cancels/ignores stale sync for the old channel.
+                useGatedSync = true
+                controller.refresh(forceCloudRefresh = true)
+                controller.selectChannel("cpop-fm")
+                syncGate.complete(true)
+                delay(40L)
+                assertEquals("cpop-fm", controller.currentChannelId)
+                assertEquals("cpop-fm", NativeStation.state.value.channelId)
+            } finally {
+                controller.close()
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

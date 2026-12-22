@@ -311,6 +311,79 @@ PrismFlow iOS & Android now share a **zero-latency, deterministic 4-channel cura
 | `src/PrismWave.Core/ViewModels/Hits/HitsStatusViewModel.cs`<br>`src/PrismWave.Core/ViewModels/Hits/HitsStatusViewModel.Fallback.cs` | Treat `Provider == "PRISM-FM"` / `online://radio/...` as China-first editorial resolution via `OnlineProviderService.SearchAndResolveAsync` (`netease`, `qq`, `kuwo`, `kugou`, `migu`) + `CoverService.ResolveHighResCoverAsync`. Add **silent auto-skip** on unplayable slots (capped at `6` consecutive skips) and **background pre-resolve + `OnlineAudioCache` pre-warm** for the next `1–2` upcoming slots. |
 | `src/PrismWave.WinUI/Views/Hits/HitsStatusPage.xaml(.cs)`<br>`src/PrismWave.Avalonia/Views/Hits/HitsStatusPage.axaml(.cs)` | Mirror mobile's 4-channel FM selector bar (`精选综合 FM` / `华语金曲 FM` / `欧美流行 FM` / `深夜微醺 FM`, localized across `zh-Hans` / `zh-Hant` / `en`), channel tagline, current Beijing daypart badge, and read-only live schedule list. |
 
+### 9.8 Cloud-First Catalog Refresh from `shanbei2033/prismwave-hits`
+
+Keep `0ms` instant cold-start and full offline resilience while picking up daily cloud track rotations from `shanbei2033/prismwave-hits` with **ZERO rework** to the existing 4-channel UI or `PrismRadioCatalogEngine.cs`:
+
+- **Cold-Start Priority**: `(a)` Valid disk cache (`%LocalAppData%\PrismWave\radio\radio-catalog-v1.json`) -> `(b)` Embedded `radio-catalog-v1.json` resource (`PrismWave.Core`).
+- **China-Fast CDN Ladder (`<= 5s`, `<= 2 MB`, 6h TTL)**:
+  1. `https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json`
+  2. `https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json`
+  3. `https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/radio/radio-catalog-v1.json`
+- **Drop-In `.NET 10` C# Sync Helper for `HitsService.cs`** (call `_ = RefreshCloudCatalogIfNeededAsync(force: false);` non-blockingly on `GetSnapshotAsync` / startup, and `force: true` on user manual refresh; while `HitsStatusViewModel.IsSessionActive` is playing a track, apply the hot-swapped `_engine` on natural slot rollover or `Stop` so active playback is never cut off mid-song):
+
+```csharp
+private static readonly string[] CloudCatalogUrls = [
+    "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json",
+    "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json",
+    "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/radio/radio-catalog-v1.json"
+];
+private static readonly string CatalogCachePath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "PrismWave", "radio", "radio-catalog-v1.json");
+private static readonly HttpClient FallbackCloudHttp = new();
+private readonly SemaphoreSlim _cloudSyncGate = new(1, 1);
+private PrismRadioCatalogEngine _engine = LoadBootEngine(CatalogCachePath); // disk cache -> embedded fallback
+private DateTimeOffset _lastCloudSyncUtc;
+
+public async Task<bool> RefreshCloudCatalogIfNeededAsync(bool force = false, CancellationToken ct = default)
+{
+    if (!force && DateTimeOffset.UtcNow - _lastCloudSyncUtc < TimeSpan.FromHours(6)) return false;
+    if (!await _cloudSyncGate.WaitAsync(0, ct).ConfigureAwait(false)) return false; // deduplicate
+    try
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(5));
+        var tasks = CloudCatalogUrls.Select(u => FetchValidCloudCatalogAsync(u, cts.Token)).ToList();
+        while (tasks.Count > 0)
+        {
+            var done = await Task.WhenAny(tasks).ConfigureAwait(false);
+            tasks.Remove(done);
+            if (await done.ConfigureAwait(false) is not { } hit) continue;
+            await cts.CancelAsync().ConfigureAwait(false);
+            Directory.CreateDirectory(Path.GetDirectoryName(CatalogCachePath)!);
+            var tmp = $"{CatalogCachePath}.{Guid.NewGuid():N}.tmp";
+            await File.WriteAllBytesAsync(tmp, hit.Utf8, ct).ConfigureAwait(false);
+            File.Move(tmp, CatalogCachePath, overwrite: true);
+            Volatile.Write(ref _engine, hit.Engine);
+            _lastCloudSyncUtc = DateTimeOffset.UtcNow;
+            return true;
+        }
+        return false;
+    }
+    finally { _cloudSyncGate.Release(); }
+}
+
+private async Task<(byte[] Utf8, PrismRadioCatalogEngine Engine)?> FetchValidCloudCatalogAsync(string url, CancellationToken ct)
+{
+    try
+    {
+        var http = _httpClient ?? FallbackCloudHttp;
+        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode || resp.Content.Headers.ContentLength > 2 * 1024 * 1024) return null;
+        var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        if (bytes.Length is 0 or > 2 * 1024 * 1024) return null;
+        var engine = PrismRadioCatalogEngine.Parse(bytes);
+        var c = engine.Catalog;
+        if (c.SchemaVersion != 1 || c.ScheduleAlgorithm != "prism-radio-v1" || c.Channels.Count < 4 || c.Tracks.Count < 50
+            || c.Tracks.Any(t => t.Id.Contains("audius", StringComparison.OrdinalIgnoreCase))) return null;
+        return (bytes, engine);
+    }
+    catch { return null; }
+}
+```
+
 ### Round 14 `PrismWave.Tests` Verification Cases
 - `PrismRadioCatalogEngineTests`: Load embedded `radio-catalog-v1.json`, assert `schema_version == 1`, `4` channels, `>= 50` tracks/channel, `>= 30` tracks per `curated-fm` daypart, `0` `audius`/`http` URLs, **bit-exact match** against all §5 golden test vectors (`2026-12-21` seeds, `SplitMix64[0..2]`, slot counts `339/329/351/337`, first 5 slots/channel, and `0` 3-track artist-spacing violations).
+- `HitsServiceCloudCatalogSyncTests`: Verify valid cloud JSON overrides embedded catalog, writes atomically to disk cache, and hot-swaps `_engine`; malformed/wrong-schema/`<50`-track/`audius` JSON is rejected without touching valid disk cache; offline cold start falls back cleanly to cached or embedded engine.
 - `HitsStatusViewModelRadioResilienceTests`: Assert unplayable `PRISM-FM` slot triggers silent auto-skip capped at `6` retries, channel switch regenerates schedule immediately, and next slot pre-resolves into `OnlineAudioCache`.

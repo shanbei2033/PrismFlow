@@ -8,6 +8,42 @@ public enum HitsScheduleError: Error, Sendable {
     case fetchFailed
 }
 
+public enum PrismRadioCatalogError: Error, Sendable, Equatable {
+    case emptyPayload
+    case payloadTooLarge
+    case invalidUTF8
+    case invalidJSON
+    case unsupportedSchemaVersion(Int)
+    case unsupportedAlgorithm(String)
+    case insufficientChannels(Int)
+    case duplicateChannelId(String)
+    case insufficientTracks(Int)
+    case invalidTrack(String)
+    case forbiddenAudiusTrack(String)
+    case duplicateTrackId(String)
+}
+
+private final class ActiveRadioEngineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: PrismRadioCatalogEngine
+
+    init(_ initial: PrismRadioCatalogEngine) {
+        self.engine = initial
+    }
+
+    func get() -> PrismRadioCatalogEngine {
+        lock.lock()
+        defer { lock.unlock() }
+        return engine
+    }
+
+    func set(_ next: PrismRadioCatalogEngine) {
+        lock.lock()
+        engine = next
+        lock.unlock()
+    }
+}
+
 private let hitsJsDelivrCdnRoot = "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/"
 private let hitsJsDelivrFastlyRoot = "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/"
 private let hitsRawRoot = "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/"
@@ -190,7 +226,30 @@ public enum PrismRadioSkipPolicy: Sendable {
 
 /// Pure, zero-network `PRISM-RADIO-V1` 24-hour curated FM schedule generator.
 public final class PrismRadioCatalogEngine: Sendable {
-    public static let shared = PrismRadioCatalogEngine.loadFromBundle()
+    public static let requiredSchemaVersion: Int = 1
+    public static let requiredScheduleAlgorithm: String = "prism-radio-v1"
+    public static let minRequiredChannels: Int = 4
+    public static let minRequiredTracks: Int = 50
+    public static let maxCloudCatalogBytes: Int = 2 * 1024 * 1024
+    public static let cloudCacheDirectoryName: String = "PrismRadio"
+    public static let cloudCacheFileName: String = "radio-catalog-v1.json"
+
+    private static let activeEngineBox = ActiveRadioEngineBox(PrismRadioCatalogEngine.loadBootEngine())
+
+    /// Instant & synchronous cold-start active engine (cloud disk cache -> bundled JSON -> minimal fallback).
+    public static var active: PrismRadioCatalogEngine {
+        activeEngineBox.get()
+    }
+
+    /// Backwards-compatible alias for `active`. Always reflects the latest hot-swapped engine.
+    public static var shared: PrismRadioCatalogEngine {
+        activeEngineBox.get()
+    }
+
+    public static func setActive(_ engine: PrismRadioCatalogEngine) {
+        activeEngineBox.set(engine)
+    }
+
     public static let beijingTimeZoneOffsetSeconds: Int = 8 * 3600
     public static let minProgramDurationMs: Int64 = 180_000
     public static let artistSpacingWindow: Int = 3
@@ -198,10 +257,136 @@ public final class PrismRadioCatalogEngine: Sendable {
 
     public let catalog: PrismRadioCatalog
     public let loadedFromBundle: Bool
+    public let loadedFromCloudCache: Bool
 
-    public init(catalog: PrismRadioCatalog, loadedFromBundle: Bool = false) {
+    public init(
+        catalog: PrismRadioCatalog,
+        loadedFromBundle: Bool = false,
+        loadedFromCloudCache: Bool = false
+    ) {
         self.catalog = catalog
         self.loadedFromBundle = loadedFromBundle
+        self.loadedFromCloudCache = loadedFromCloudCache
+    }
+
+    public static func defaultCloudCacheURL() -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return base
+            .appendingPathComponent(cloudCacheDirectoryName, isDirectory: true)
+            .appendingPathComponent(cloudCacheFileName)
+    }
+
+    public static func stripUTF8BOM(_ data: Data) -> Data {
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            return Data(data.dropFirst(3))
+        }
+        return data
+    }
+
+    /// Strictly parses and validates a `radio-catalog-v1.json` payload before caching or hot-swapping.
+    /// Rejects malformed, oversized (> 2 MB), wrong-schema, under-populated (< 4 channels / < 50 tracks),
+    /// duplicate-ID, or `audius`-containing payloads.
+    public static func parse(
+        data: Data,
+        loadedFromCloudCache: Bool = false
+    ) throws -> PrismRadioCatalogEngine {
+        guard !data.isEmpty else {
+            throw PrismRadioCatalogError.emptyPayload
+        }
+        guard data.count <= maxCloudCatalogBytes else {
+            throw PrismRadioCatalogError.payloadTooLarge
+        }
+        let cleanData = stripUTF8BOM(data)
+        guard !cleanData.isEmpty else {
+            throw PrismRadioCatalogError.emptyPayload
+        }
+        guard String(data: cleanData, encoding: .utf8) != nil else {
+            throw PrismRadioCatalogError.invalidUTF8
+        }
+
+        let decoded: PrismRadioCatalog
+        do {
+            decoded = try JSONDecoder().decode(PrismRadioCatalog.self, from: cleanData)
+        } catch {
+            throw PrismRadioCatalogError.invalidJSON
+        }
+
+        guard decoded.schemaVersion == requiredSchemaVersion else {
+            throw PrismRadioCatalogError.unsupportedSchemaVersion(decoded.schemaVersion)
+        }
+        guard decoded.scheduleAlgorithm == requiredScheduleAlgorithm else {
+            throw PrismRadioCatalogError.unsupportedAlgorithm(decoded.scheduleAlgorithm)
+        }
+        guard decoded.channels.count >= minRequiredChannels else {
+            throw PrismRadioCatalogError.insufficientChannels(decoded.channels.count)
+        }
+
+        var seenChannelIds = Set<String>()
+        for channel in decoded.channels {
+            let id = channel.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else {
+                throw PrismRadioCatalogError.insufficientChannels(decoded.channels.count)
+            }
+            guard seenChannelIds.insert(id).inserted else {
+                throw PrismRadioCatalogError.duplicateChannelId(id)
+            }
+        }
+
+        guard decoded.tracks.count >= minRequiredTracks else {
+            throw PrismRadioCatalogError.insufficientTracks(decoded.tracks.count)
+        }
+
+        var seenTrackIds = Set<String>()
+        seenTrackIds.reserveCapacity(decoded.tracks.count)
+        for track in decoded.tracks {
+            let id = track.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, !title.isEmpty, !artist.isEmpty, track.durationMs > 0 else {
+                throw PrismRadioCatalogError.invalidTrack(id)
+            }
+            let lowerId = id.lowercased()
+            if lowerId.contains("audius") || lowerId.contains("http://") || lowerId.contains("https://") {
+                throw PrismRadioCatalogError.forbiddenAudiusTrack(id)
+            }
+            guard seenTrackIds.insert(id).inserted else {
+                throw PrismRadioCatalogError.duplicateTrackId(id)
+            }
+        }
+
+        return PrismRadioCatalogEngine(
+            catalog: decoded,
+            loadedFromBundle: false,
+            loadedFromCloudCache: loadedFromCloudCache
+        )
+    }
+
+    public static func loadFromDiskCache(at url: URL? = nil) -> PrismRadioCatalogEngine? {
+        let targetURL = url ?? defaultCloudCacheURL()
+        guard let values = try? targetURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              let size = values.fileSize,
+              size > 0,
+              size <= maxCloudCatalogBytes,
+              let data = try? Data(contentsOf: targetURL) else {
+            return nil
+        }
+        return try? parse(data: data, loadedFromCloudCache: true)
+    }
+
+    /// Cold-start boot priority:
+    /// (a) Valid cached cloud `Caches/PrismRadio/radio-catalog-v1.json` ->
+    /// (b) Bundled `radio-catalog-v1.json` ->
+    /// (c) Embedded minimal fallback.
+    public static func loadBootEngine(
+        cacheURL: URL? = nil,
+        bundles: [Bundle]? = nil
+    ) -> PrismRadioCatalogEngine {
+        if let cached = loadFromDiskCache(at: cacheURL) {
+            return cached
+        }
+        return loadFromBundle(bundles: bundles)
     }
 
     public static func loadFromBundle(bundles: [Bundle]? = nil) -> PrismRadioCatalogEngine {
@@ -214,21 +399,24 @@ public final class PrismRadioCatalogEngine: Sendable {
             ].compactMap { $0 }
             for url in candidateURLs {
                 if let rawData = try? Data(contentsOf: url) {
-                    let cleanData: Data
-                    if rawData.starts(with: [0xEF, 0xBB, 0xBF]) {
-                        cleanData = Data(rawData.dropFirst(3))
-                    } else {
-                        cleanData = rawData
-                    }
+                    let cleanData = stripUTF8BOM(rawData)
                     if let decoded = try? decoder.decode(PrismRadioCatalog.self, from: cleanData),
                        !decoded.channels.isEmpty,
                        !decoded.tracks.isEmpty {
-                        return PrismRadioCatalogEngine(catalog: decoded, loadedFromBundle: true)
+                        return PrismRadioCatalogEngine(
+                            catalog: decoded,
+                            loadedFromBundle: true,
+                            loadedFromCloudCache: false
+                        )
                     }
                 }
             }
         }
-        return PrismRadioCatalogEngine(catalog: emergencyFallbackCatalog, loadedFromBundle: false)
+        return PrismRadioCatalogEngine(
+            catalog: emergencyFallbackCatalog,
+            loadedFromBundle: false,
+            loadedFromCloudCache: false
+        )
     }
 
     public var channels: [PrismRadioChannel] {
@@ -501,27 +689,123 @@ public final class PrismRadioCatalogEngine: Sendable {
 }
 
 public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked Sendable {
-    public static let shared = HitsScheduleRepository()
+    public static let shared = HitsScheduleRepository(syncGlobalActive: true)
 
-    public let catalogEngine: PrismRadioCatalogEngine
+    public static let radioCatalogPath = "radio/radio-catalog-v1.json"
+    public static let cloudCatalogMaxBytes = PrismRadioCatalogEngine.maxCloudCatalogBytes
+    public static let defaultCloudCatalogTTLSeconds: TimeInterval = 6 * 3600
+
+    /// China-fast CDN ladder for `radio/radio-catalog-v1.json` (same mirror order as Home Trends).
+    public static let radioCatalogMirrorEndpoints: [(url: String, accept: String, staggerMs: UInt64)] = [
+        (hitsJsDelivrCdnRoot + radioCatalogPath, "application/json, text/plain;q=0.8", 0),
+        (hitsJsDelivrFastlyRoot + radioCatalogPath, "application/json, text/plain;q=0.8", 0),
+        (hitsRawRoot + radioCatalogPath, "application/json, text/plain;q=0.8", 250)
+    ]
+
+    private static let cloudCatalogRaceTimeoutSeconds: TimeInterval = 5.0
+    private static let cloudCatalogRequestTimeout = NetworkTimeoutBudget(
+        connectMillis: 2_500,
+        readMillis: 4_000,
+        totalMillis: 5_000
+    )
+
+    private enum CloudCatalogRaceOutcome: Sendable {
+        case success(Data, PrismRadioCatalogEngine)
+        case failure
+        case timeout
+    }
+
+    public var catalogEngine: PrismRadioCatalogEngine {
+        engineBox.get()
+    }
+
+    /// True when this repository serves the curated `PRISM-RADIO-V1` catalog rather than a legacy custom schedule fetcher.
+    public var usesCuratedRadioCatalog: Bool {
+        customFetch == nil
+    }
+
+    private let engineBox: ActiveRadioEngineBox
+    private let syncGlobalActive: Bool
     private let client: ChinaWeakNetworkClient
     private let cacheFileURL: URL
+    private let cloudCatalogCacheURL: URL
+    private let cloudCatalogTTLSeconds: TimeInterval
     private let cacheLock = NSLock()
+    private let cloudStateLock = NSLock()
+    private var lastCloudRefreshAt: Date?
+    private var inFlightCloudRefresh: Task<Bool, Never>?
+    private var scheduleCache: [String: HitsSchedule] = [:]
     private let customFetch: (@Sendable (String) async throws -> String)?
+    private let customCloudFetch: (@Sendable (URL) async throws -> Data)?
+    private let nowProvider: @Sendable () -> Date
 
-    public init(
+    public convenience init(
         client: ChinaWeakNetworkClient = .shared,
         storageDirectory: URL? = nil,
         fetch: (@Sendable (String) async throws -> String)? = nil,
-        catalogEngine: PrismRadioCatalogEngine = .shared
+        catalogEngine: PrismRadioCatalogEngine? = nil,
+        cloudCatalogCacheURL: URL? = nil,
+        cloudFetch: (@Sendable (URL) async throws -> Data)? = nil,
+        cloudCatalogTTLSeconds: TimeInterval = HitsScheduleRepository.defaultCloudCatalogTTLSeconds,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.init(
+            client: client,
+            storageDirectory: storageDirectory,
+            fetch: fetch,
+            catalogEngine: catalogEngine,
+            cloudCatalogCacheURL: cloudCatalogCacheURL,
+            cloudFetch: cloudFetch,
+            cloudCatalogTTLSeconds: cloudCatalogTTLSeconds,
+            nowProvider: nowProvider,
+            syncGlobalActive: false
+        )
+    }
+
+    private init(
+        client: ChinaWeakNetworkClient = .shared,
+        storageDirectory: URL? = nil,
+        fetch: (@Sendable (String) async throws -> String)? = nil,
+        catalogEngine: PrismRadioCatalogEngine? = nil,
+        cloudCatalogCacheURL: URL? = nil,
+        cloudFetch: (@Sendable (URL) async throws -> Data)? = nil,
+        cloudCatalogTTLSeconds: TimeInterval = HitsScheduleRepository.defaultCloudCatalogTTLSeconds,
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        syncGlobalActive: Bool
     ) {
         self.client = client
         self.customFetch = fetch
-        self.catalogEngine = catalogEngine
+        self.customCloudFetch = cloudFetch
+        self.syncGlobalActive = syncGlobalActive
+        self.cloudCatalogTTLSeconds = max(0, cloudCatalogTTLSeconds)
+        self.nowProvider = nowProvider
+
         let base = storageDirectory
             ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.cacheFileURL = base.appendingPathComponent("hits-schedule-cache-v1.json")
+
+        let resolvedCloudCacheURL = cloudCatalogCacheURL ?? PrismRadioCatalogEngine.defaultCloudCacheURL()
+        self.cloudCatalogCacheURL = resolvedCloudCacheURL
+
+        let bootEngine: PrismRadioCatalogEngine
+        if let explicitEngine = catalogEngine {
+            bootEngine = explicitEngine
+        } else if syncGlobalActive {
+            bootEngine = PrismRadioCatalogEngine.active
+        } else if cloudCatalogCacheURL != nil {
+            bootEngine = PrismRadioCatalogEngine.loadBootEngine(cacheURL: resolvedCloudCacheURL)
+        } else {
+            bootEngine = PrismRadioCatalogEngine.active
+        }
+        self.engineBox = ActiveRadioEngineBox(bootEngine)
+
+        if bootEngine.loadedFromCloudCache,
+           let values = try? resolvedCloudCacheURL.resourceValues(forKeys: [.contentModificationDateKey]),
+           let modifiedAt = values.contentModificationDate,
+           modifiedAt <= nowProvider() {
+            self.lastCloudRefreshAt = modifiedAt
+        }
     }
 
     public static func hitsMirrorEndpoints(for path: String) -> [(url: String, accept: String, staggerMs: UInt64)] {
@@ -537,6 +821,202 @@ public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked 
         readCachedSchedule()
     }
 
+    // MARK: - Cloud-First + Local-Fallback Catalog Sync (`shanbei2033/prismwave-hits`)
+
+    /// Races the 3 China-fast endpoints for `radio/radio-catalog-v1.json` (`<= 5s`, `<= 2 MB`),
+    /// strictly validates the payload via `PrismRadioCatalogEngine.parse(data:)`, atomically persists
+    /// clean UTF-8 JSON to `Caches/PrismRadio/radio-catalog-v1.json`, hot-swaps the active engine,
+    /// and clears the schedule cache. Deduplicates concurrent calls and respects a 6-hour TTL unless `force == true`.
+    @discardableResult
+    public func refreshCloudCatalogIfNeeded(force: Bool = false) async -> Bool {
+        guard let task = beginOrJoinCloudRefresh(force: force) else {
+            return false
+        }
+        return await task.value
+    }
+
+    /// Launches a non-blocking background cloud catalog refresh without delaying Frame 0 schedule reads.
+    public func triggerBackgroundCloudCatalogRefresh(force: Bool = false) {
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            _ = await self.refreshCloudCatalogIfNeeded(force: force)
+        }
+    }
+
+    private func beginOrJoinCloudRefresh(force: Bool) -> Task<Bool, Never>? {
+        cloudStateLock.lock()
+        defer { cloudStateLock.unlock() }
+        if let existing = inFlightCloudRefresh {
+            return existing
+        }
+        if !force,
+           let last = lastCloudRefreshAt,
+           nowProvider().timeIntervalSince(last) < cloudCatalogTTLSeconds {
+            return nil
+        }
+        let task = Task<Bool, Never> { [self] in
+            await self.performCloudCatalogRefresh()
+        }
+        inFlightCloudRefresh = task
+        return task
+    }
+
+    private func finishCloudRefresh(success: Bool, completedAt: Date) {
+        cloudStateLock.lock()
+        if success {
+            lastCloudRefreshAt = completedAt
+        }
+        inFlightCloudRefresh = nil
+        cloudStateLock.unlock()
+    }
+
+    private func applyHotSwappedEngine(_ engine: PrismRadioCatalogEngine) {
+        engineBox.set(engine)
+        if syncGlobalActive {
+            PrismRadioCatalogEngine.setActive(engine)
+        }
+        clearScheduleCache()
+    }
+
+    private func clearScheduleCache() {
+        cloudStateLock.lock()
+        scheduleCache.removeAll()
+        cloudStateLock.unlock()
+    }
+
+    private func cachedOrGeneratedSchedule(channelId: String, date: Date) -> HitsSchedule {
+        let engine = engineBox.get()
+        let canonicalChannel = engine.canonicalChannelId(channelId)
+        let dateKey = beijingDateString(for: date)
+        let cacheKey = "\(canonicalChannel)|\(dateKey)"
+
+        cloudStateLock.lock()
+        if let cached = scheduleCache[cacheKey] {
+            cloudStateLock.unlock()
+            return cached
+        }
+        cloudStateLock.unlock()
+
+        let generated = engine.generateSchedule(channelId: canonicalChannel, beijingDate: dateKey)
+
+        // Only cache if the engine did not hot-swap while generating.
+        if engineBox.get() === engine {
+            cloudStateLock.lock()
+            if engineBox.get() === engine {
+                if scheduleCache.count >= 16 {
+                    scheduleCache.removeAll(keepingCapacity: true)
+                }
+                scheduleCache[cacheKey] = generated
+            }
+            cloudStateLock.unlock()
+        }
+        return generated
+    }
+
+    private func writeCloudCatalogCacheAtomically(_ cleanUTF8Data: Data) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        let dir = cloudCatalogCacheURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try cleanUTF8Data.write(to: cloudCatalogCacheURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func performCloudCatalogRefresh() async -> Bool {
+        var didUpdate = false
+        defer {
+            finishCloudRefresh(success: didUpdate, completedAt: nowProvider())
+        }
+
+        if customCloudFetch == nil {
+            guard OnlineMaterialsPolicy.isEnabled(), client.connectivity.isOnline else {
+                return false
+            }
+        }
+
+        guard let (cleanData, parsedEngine) = await raceCloudCatalogEndpoints() else {
+            return false
+        }
+
+        guard writeCloudCatalogCacheAtomically(cleanData) else {
+            return false
+        }
+
+        applyHotSwappedEngine(parsedEngine)
+        didUpdate = true
+        return true
+    }
+
+    private func raceCloudCatalogEndpoints() async -> (Data, PrismRadioCatalogEngine)? {
+        let endpoints = Self.radioCatalogMirrorEndpoints
+        let timeoutNanos = UInt64(Self.cloudCatalogRaceTimeoutSeconds * 1_000_000_000)
+        let deadlineMs = monotonicMillis() + Int64(Self.cloudCatalogRaceTimeoutSeconds * 1_000)
+
+        return await withTaskGroup(of: CloudCatalogRaceOutcome.self) { group in
+            for entry in endpoints {
+                group.addTask { [self] in
+                    if entry.staggerMs > 0 {
+                        try? await Task.sleep(nanoseconds: entry.staggerMs * 1_000_000)
+                    }
+                    if Task.isCancelled { return .failure }
+                    guard let url = URL(string: entry.url) else { return .failure }
+                    do {
+                        let rawData: Data
+                        if let customCloudFetch = self.customCloudFetch {
+                            rawData = try await customCloudFetch(url)
+                        } else {
+                            let response = try await self.client.get(
+                                url: url,
+                                headers: ["Accept": entry.accept],
+                                timeout: Self.cloudCatalogRequestTimeout,
+                                maxBytes: Self.cloudCatalogMaxBytes,
+                                maxRetries: 0,
+                                deadlineElapsedMs: deadlineMs
+                            )
+                            guard response.status == 200 else {
+                                return .failure
+                            }
+                            rawData = response.data
+                        }
+                        let cleanData = PrismRadioCatalogEngine.stripUTF8BOM(rawData)
+                        let engine = try PrismRadioCatalogEngine.parse(data: cleanData, loadedFromCloudCache: true)
+                        return .success(cleanData, engine)
+                    } catch {
+                        return .failure
+                    }
+                }
+            }
+
+            group.addTask {
+                try? await Task.sleep(nanoseconds: timeoutNanos)
+                return .timeout
+            }
+
+            var failedCount = 0
+            for await outcome in group {
+                switch outcome {
+                case .success(let data, let engine):
+                    group.cancelAll()
+                    return (data, engine)
+                case .timeout:
+                    group.cancelAll()
+                    return nil
+                case .failure:
+                    failedCount += 1
+                    if failedCount >= endpoints.count {
+                        group.cancelAll()
+                        return nil
+                    }
+                }
+            }
+            return nil
+        }
+    }
+
     // MARK: - Curated 4-Channel PRISM-RADIO-V1 Schedule (`0ms` Instant Generation)
 
     public func fetchSchedule(
@@ -544,18 +1024,33 @@ public final class HitsScheduleRepository: HitsRadioServiceProtocol, @unchecked 
         date: Date = Date(),
         forceRefresh: Bool = false
     ) async -> HitsSchedule? {
-        _ = forceRefresh
-        return catalogEngine.generateSchedule(channelId: channelId, date: date)
+        if forceRefresh {
+            _ = await refreshCloudCatalogIfNeeded(force: true)
+            return cachedOrGeneratedSchedule(channelId: channelId, date: date)
+        }
+        let schedule = cachedOrGeneratedSchedule(channelId: channelId, date: date)
+        triggerBackgroundCloudCatalogRefresh(force: false)
+        return schedule
+    }
+
+    public func fetchLatestSchedule(
+        channelId: String = PrismRadioCatalog.defaultChannelId,
+        date: Date = Date(),
+        forceRefresh: Bool = false
+    ) async -> HitsSchedule? {
+        await fetchSchedule(channelId: channelId, date: date, forceRefresh: forceRefresh)
     }
 
     // MARK: - HitsRadioServiceProtocol
 
     public func fetchSchedule(forceRefresh: Bool = false) async -> HitsSchedule? {
         if customFetch == nil {
-            return catalogEngine.generateSchedule(
+            let schedule = cachedOrGeneratedSchedule(
                 channelId: PrismRadioCatalog.defaultChannelId,
-                date: Date()
+                date: nowProvider()
             )
+            triggerBackgroundCloudCatalogRefresh(force: forceRefresh)
+            return schedule
         }
         if !forceRefresh, let cached = readCachedSchedule(), cached.dateString == utcDateString(for: Date()) {
             return cached

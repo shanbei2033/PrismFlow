@@ -338,4 +338,42 @@ final class LiquidGlassAndHomeTests: XCTestCase {
         XCTAssertEqual(PrismHomeStyle.pageTitle, "Home")
         XCTAssertEqual(PrismHomeStyle.trendsHeroTitle, "Top 100 Trending")
     }
+
+    // MARK: - Floating Chrome Home-Indicator Clearance & Dock Presentation Isolation
+
+    @MainActor
+    func testFloatingChromeBottomMarginClearsHomeIndicatorAndDockInitCompatibility() {
+        // Face ID floating Tab Bar sits 23pt from physical bottom edge (10pt above 13pt Home Indicator,
+        // 11pt below 34pt safe area) while scrollable content retains >= 160pt Dock clearance.
+        XCTAssertEqual(PrismMetrics.chromeBottomMarginFaceID, 23, accuracy: 0.01)
+        XCTAssertEqual(PrismMetrics.chromeBottomMarginFaceID - 13, 10, accuracy: 0.01)
+        XCTAssertLessThan(PrismMetrics.chromeBottomMarginFaceID, 34)
+        XCTAssertGreaterThanOrEqual(PrismMetrics.bottomChromeClearance, 160)
+
+        // Backward-compatible LiquidGlassDock initializer works both with and without presentationModel
+        let legacyDock = LiquidGlassDock(
+            track: nil,
+            isPlaying: false,
+            canSkipNext: false,
+            hideArtwork: false,
+            onOpenFullPlay: {},
+            onTogglePlay: {},
+            onNext: {}
+        )
+        XCTAssertNil(legacyDock.presentationModel)
+        XCTAssertFalse(legacyDock.hideArtwork)
+
+        let model = FullPlayPresentationModel()
+        let heroAwareDock = LiquidGlassDock(
+            track: nil,
+            isPlaying: false,
+            canSkipNext: false,
+            hideArtwork: false,
+            presentationModel: model,
+            onOpenFullPlay: {},
+            onTogglePlay: {},
+            onNext: {}
+        )
+        XCTAssertTrue(heroAwareDock.presentationModel === model)
+    }
 }

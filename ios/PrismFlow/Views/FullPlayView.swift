@@ -1,8 +1,66 @@
 import Observation
 import SwiftUI
 #if canImport(UIKit)
+import QuartzCore
 import UIKit
 #endif
+
+// MARK: - Next-Vsync Post-Commit Scheduler (120Hz ProMotion Frame-0 Guarantee)
+
+/// Schedules a single-shot `@MainActor` callback strictly on the next display vsync
+/// AFTER `kCFRunLoopBeforeWaiting` / `CA::Transaction::commit()` flushes Frame 0 so
+/// newly mounted views & overlays always render their start keyframe before springs launch.
+@MainActor
+internal enum PrismNextFrameScheduler {
+    #if canImport(UIKit)
+    @MainActor
+    private final class DisplayLinkTicket: NSObject {
+        private var action: (@MainActor () -> Void)?
+        private var displayLink: CADisplayLink?
+        private var onComplete: (@MainActor (ObjectIdentifier) -> Void)?
+
+        init(
+            action: @escaping @MainActor () -> Void,
+            onComplete: @escaping @MainActor (ObjectIdentifier) -> Void
+        ) {
+            self.action = action
+            self.onComplete = onComplete
+            super.init()
+            let link = CADisplayLink(target: self, selector: #selector(handleFrame(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+            self.displayLink = link
+        }
+
+        @objc private func handleFrame(_ sender: CADisplayLink) {
+            displayLink?.invalidate()
+            displayLink = nil
+            let callback = action
+            action = nil
+            let cleanup = onComplete
+            onComplete = nil
+            cleanup?(ObjectIdentifier(self))
+            callback?()
+        }
+    }
+
+    private static var activeTickets: [ObjectIdentifier: DisplayLinkTicket] = [:]
+    #endif
+
+    internal static func schedule(_ action: @escaping @MainActor () -> Void) {
+        #if canImport(UIKit)
+        let ticket = DisplayLinkTicket(action: action) { id in
+            activeTickets.removeValue(forKey: id)
+        }
+        activeTickets[ObjectIdentifier(ticket)] = ticket
+        #else
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 16_000_000)
+            action()
+        }
+        #endif
+    }
+}
 
 // MARK: - Deterministic Shared FullPlay Cover Layout & Pager Metrics
 
@@ -41,6 +99,164 @@ public enum FullPlayLayoutMetrics {
 
     public static func estimatedCoverRect(in rootSize: CGSize) -> CGRect {
         coverLayout(in: rootSize, compact: false).coverRect
+    }
+
+    /// Exact resting `FullPlayArtworkView` rect in `"PrismRootSpace"`, matching `FullPlayView`'s
+    /// `coverPage` geometry to sub-point precision across SE, Pro, Pro Max, and landscape layouts.
+    public static func coverRectInRootSpace(
+        rootSize: CGSize,
+        safeAreaInsets: EdgeInsets = EdgeInsets(),
+        compact: Bool = false
+    ) -> CGRect {
+        let fullWidth = rootSize.width + safeAreaInsets.leading + safeAreaInsets.trailing
+        let fullHeight = rootSize.height + safeAreaInsets.top + safeAreaInsets.bottom
+        let isWide = fullWidth >= 560 && fullWidth > fullHeight
+        let horizontalInset: CGFloat = isWide ? max(safeAreaInsets.leading, safeAreaInsets.trailing) : 0
+        let safeContentWidth = max(fullWidth - horizontalInset * 2, 240)
+        let safeContentHeight = max(rootSize.height, 300)
+        let pageWidth = compact ? safeContentWidth * 0.49 : safeContentWidth
+        let layout = coverLayout(
+            in: CGSize(width: pageWidth, height: safeContentHeight),
+            compact: compact
+        )
+        let artSize = layout.coverSize
+        let x = (pageWidth - artSize) * 0.5 + (horizontalInset - safeAreaInsets.leading)
+        let y = topBreathingPadding + headerHeight + layout.topPadding
+        return CGRect(x: x, y: y, width: artSize, height: artSize)
+    }
+
+    /// Deterministic fallback rect for `LiquidGlassDock`'s leading-left 44x44 artwork slot
+    /// in `"PrismRootSpace"` before the first preference pass reports.
+    public static func fallbackDockCoverRectInRootSpace(
+        rootSize: CGSize,
+        safeAreaInsets: EdgeInsets = EdgeInsets(),
+        chromeBottomPadding: CGFloat? = nil
+    ) -> CGRect {
+        let resolvedBottomPadding = chromeBottomPadding ?? (
+            safeAreaInsets.bottom >= 20
+                ? PrismMetrics.chromeBottomMarginFaceID
+                : PrismMetrics.chromeBottomMarginCompact
+        )
+        let coverSide: CGFloat = 44
+        let x: CGFloat = 26
+        let y = rootSize.height
+            + safeAreaInsets.bottom
+            - resolvedBottomPadding
+            - PrismMetrics.navigationHeight
+            - PrismMetrics.chromeGap
+            - PrismMetrics.dockHeight
+            + (PrismMetrics.dockHeight - coverSide) * 0.5
+        return CGRect(x: x, y: y, width: coverSide, height: coverSide)
+    }
+}
+
+// MARK: - Apple Music Shared-Element Hero Cover Flight Metrics (Pure & Testable)
+
+public enum FullPlayHeroCoverMetrics: Sendable {
+    public struct FrameState: Equatable, Sendable {
+        public let centerX: CGFloat
+        public let centerY: CGFloat
+        public let size: CGFloat
+        public let scale: CGFloat
+        public let visualCornerRadius: CGFloat
+        public let unscaledCornerRadius: CGFloat
+        public let shadowOpacity: Double
+        public let shadowRadius: CGFloat
+        public let shadowY: CGFloat
+
+        public init(
+            centerX: CGFloat,
+            centerY: CGFloat,
+            size: CGFloat,
+            scale: CGFloat,
+            visualCornerRadius: CGFloat,
+            unscaledCornerRadius: CGFloat,
+            shadowOpacity: Double,
+            shadowRadius: CGFloat,
+            shadowY: CGFloat
+        ) {
+            self.centerX = centerX
+            self.centerY = centerY
+            self.size = size
+            self.scale = scale
+            self.visualCornerRadius = visualCornerRadius
+            self.unscaledCornerRadius = unscaledCornerRadius
+            self.shadowOpacity = shadowOpacity
+            self.shadowRadius = shadowRadius
+            self.shadowY = shadowY
+        }
+    }
+
+    public static let maxRubberBandProgress: CGFloat = 1.04
+
+    /// Computes GPU-fast, zero-layout-pass transform parameters mapping `progress` (`0.0 = Dock`,
+    /// `1.0 = FullPlay`, `1.0...1.04 = gentle upward rubber-band`) between `dockRect` and `fullRect`.
+    public static func interpolate(
+        progress: CGFloat,
+        dockRect: CGRect,
+        fullRect: CGRect,
+        dockCornerRadius: CGFloat = 10,
+        fullCornerRadius: CGFloat = 18
+    ) -> FrameState {
+        let safeP: CGFloat = progress.isFinite
+            ? min(max(progress, 0.0), maxRubberBandProgress)
+            : 0.0
+        let t = min(safeP, 1.0)
+        let overshoot = max(0.0, safeP - 1.0)
+
+        let dockMidX = dockRect.midX.isFinite ? dockRect.midX : 48
+        let dockMidY = dockRect.midY.isFinite ? dockRect.midY : 680
+        let fullMidX = fullRect.midX.isFinite ? fullRect.midX : 200
+        let fullMidY = fullRect.midY.isFinite ? fullRect.midY : 250
+
+        let dockSide = (dockRect.width.isFinite && dockRect.width > 1) ? dockRect.width : 44
+        let fullSide = (fullRect.width.isFinite && fullRect.width > 1) ? fullRect.width : 280
+
+        let safeDockRadius = dockCornerRadius.isFinite ? max(0, dockCornerRadius) : 10
+        let safeFullRadius = fullCornerRadius.isFinite ? max(0, fullCornerRadius) : 18
+
+        let baseCenterX = dockMidX + (fullMidX - dockMidX) * t
+        let baseCenterY = dockMidY + (fullMidY - dockMidY) * t
+        let baseSize = dockSide + (fullSide - dockSide) * t
+
+        // Slight gentle overscale & upward float strictly above 1.0 during upward rubber-banding
+        let size = baseSize * (1.0 + overshoot * 0.5)
+        let centerX = baseCenterX
+        let centerY = baseCenterY - overshoot * fullSide * 0.65
+
+        let scale = size / max(fullSide, 1.0)
+        let visualCornerRadius = safeDockRadius + (safeFullRadius - safeDockRadius) * t
+        let unscaledCornerRadius = visualCornerRadius / max(scale, 0.05)
+
+        let shadowOpacity = 0.36 * Double(t)
+        let shadowRadius = 16.0 * t
+        let shadowY = 8.0 * t
+
+        return FrameState(
+            centerX: centerX,
+            centerY: centerY,
+            size: size,
+            scale: scale,
+            visualCornerRadius: visualCornerRadius,
+            unscaledCornerRadius: unscaledCornerRadius,
+            shadowOpacity: shadowOpacity,
+            shadowRadius: shadowRadius,
+            shadowY: shadowY
+        )
+    }
+
+    /// Computes vertical FullPlay sheet offset from single-scalar `progress`:
+    /// `(1.0 - p) * screenHeight` across `0.0...1.0`, and gentle `-((p - 1.0) * screenHeight * 0.22)`
+    /// upward rubber-band for `p > 1.0`.
+    public static func sheetOffsetY(progress: CGFloat, screenHeight: CGFloat) -> CGFloat {
+        let safeHeight = (screenHeight.isFinite && screenHeight > 0) ? screenHeight : 844
+        let safeP = progress.isFinite
+            ? min(max(progress, 0.0), maxRubberBandProgress)
+            : 0.0
+        if safeP <= 1.0 {
+            return (1.0 - safeP) * safeHeight
+        }
+        return -((safeP - 1.0) * safeHeight * 0.22)
     }
 }
 
@@ -223,51 +439,227 @@ public enum FullPlayPagerMetrics: Sendable {
         let totalOffsetY = max(0, containerOffsetY) + max(0, pullOffsetY)
         return totalOffsetY < statusBarCoverageThreshold(topInset: topInset)
     }
+
+    // MARK: - Single-Scalar 120Hz Presentation & Pull-Down Helpers (Round 15)
+
+    /// Progress threshold below which an interactive pull-down drag latches the Light Mode status bar clear.
+    public static let statusBarDragClearThreshold: CGFloat = 0.94
+
+    /// Symmetric release velocity clamp (in progress-units / second) for `interpolatingSpring`.
+    public static let maxReleaseVelocity: CGFloat = 6.0
+
+    /// Lightweight dark veil opacity (`0.0...0.22`) driven directly by single-scalar `progress`.
+    public static func backgroundVeilOpacity(progress: CGFloat) -> Double {
+        guard progress.isFinite else { return 0 }
+        let clamped = min(max(Double(progress), 0.0), 1.0)
+        return backgroundVeilMaxOpacity * clamped
+    }
+
+    /// Fixed hardware-friendly sheet corner radius throughout active animation/drag (`38pt` on Face ID
+    /// devices where `bottomInset >= 20`, `28pt` on flat-bezel devices), switching to `0pt` strictly
+    /// when settled open so CoreAnimation never re-tessellates a squircle `CGPath` per frame.
+    public static func fixedPresentationCornerRadius(
+        isSettledOpen: Bool,
+        isPulling: Bool,
+        progress: CGFloat,
+        bottomInset: CGFloat
+    ) -> CGFloat {
+        let safeProgress = progress.isFinite ? progress : 0
+        if isSettledOpen && !isPulling && safeProgress >= 0.999 {
+            return 0
+        }
+        let safeBottom = bottomInset.isFinite ? bottomInset : 0
+        return safeBottom >= 20 ? 38 : 28
+    }
+
+    /// Symmetric vertical pull-down axis lock (`1.15` ratio matching horizontal pager) with a low
+    /// `4pt` start threshold so one-handed diagonal swipes have zero deadzone.
+    public static func verticalPullShouldBegin(
+        velocityX: CGFloat,
+        velocityY: CGFloat,
+        translationY: CGFloat
+    ) -> Bool {
+        guard velocityX.isFinite, velocityY.isFinite, translationY.isFinite else { return false }
+        let verticallyDominant = abs(velocityY) > abs(velocityX) * 1.15
+        let clearDownwardDrag = (translationY >= 4 && velocityY > 0) || velocityY > 100
+        return verticallyDominant && clearDownwardDrag
+    }
+
+    /// Maps anchor-zeroed `deltaY` (starting at `0.0` on `.began`) from `startProgress` across
+    /// `dragTravel` into `[0.0...1.04]`, preserving 1:1 finger-sticky tracking across `[0.0...1.0]`
+    /// and gentle upward rubber-banding across `(1.0...1.04]`.
+    public static func pullProgress(
+        startProgress: CGFloat,
+        deltaY: CGFloat,
+        dragTravel: CGFloat
+    ) -> CGFloat {
+        let safeStart = startProgress.isFinite
+            ? min(max(startProgress, 0.0), FullPlayHeroCoverMetrics.maxRubberBandProgress)
+            : 1.0
+        let safeDelta = deltaY.isFinite ? deltaY : 0.0
+        let safeTravel = (dragTravel.isFinite && dragTravel > 1.0) ? dragTravel : 844.0
+        let raw = safeStart - safeDelta / safeTravel
+        if raw <= 0.0 { return 0.0 }
+        if raw <= 1.0 { return raw }
+        return min(FullPlayHeroCoverMetrics.maxRubberBandProgress, 1.0 + (raw - 1.0) * 0.25)
+    }
+
+    /// Normalizes vertical release velocity (`pt/s`) into progress-units / second clamped strictly
+    /// within `[-6.0, +6.0]` for velocity-preserving `interpolatingSpring` hand-offs.
+    public static func normalizedReleaseVelocity(
+        velocityY: CGFloat,
+        dragTravel: CGFloat
+    ) -> CGFloat {
+        guard velocityY.isFinite else { return 0 }
+        let safeTravel = (dragTravel.isFinite && dragTravel > 1.0) ? dragTravel : 844.0
+        let normalized = velocityY / safeTravel
+        return min(max(normalized, -maxReleaseVelocity), maxReleaseVelocity)
+    }
+
+    /// Resolves dismiss vs snap-back on pull-down release using progress depth, displacement, and velocity.
+    public static func shouldDismissOnRelease(
+        progress: CGFloat,
+        deltaY: CGFloat,
+        velocityY: CGFloat
+    ) -> Bool {
+        let safeProgress = progress.isFinite ? progress : 1.0
+        let safeDelta = deltaY.isFinite ? deltaY : 0.0
+        let safeVelocity = velocityY.isFinite ? velocityY : 0.0
+        // Decisive upward flick cancels dismissal even after a deep pull
+        if safeVelocity < -300 {
+            return false
+        }
+        if safeProgress <= 0.78 || safeDelta >= 116 {
+            return true
+        }
+        if safeVelocity >= 720 && (safeDelta >= 24 || safeProgress <= 0.96) {
+            return true
+        }
+        if safeVelocity >= 480 && safeProgress <= 0.88 {
+            return true
+        }
+        return false
+    }
 }
 
-// MARK: - Unified Atomic GPU Presentation & 120Hz Pull-Down Model (0 Body Re-Evals!)
+// MARK: - Unified Single-Scalar GPU Presentation & 120Hz Hero Cover Model (0 Body Re-Evals!)
 
-/// Shared single-source-of-truth `@Observable` presentation model read exclusively inside tiny
-/// isolated `ViewModifier`s so opening, 120Hz pull-down drags, and closing trigger ZERO
-/// `PrismRootShellView.body` or `FullPlayView.body` re-evaluations!
+/// Shared single-source-of-truth `@Observable` presentation model driven by ONE continuous
+/// `progress` scalar (`0.0 = Dock`, `1.0 = FullPlay`, `1.0...1.04 = upward rubber-band`) read
+/// exclusively inside tiny isolated `ViewModifier`s & overlays so opening, 120Hz pull-down drags,
+/// and closing trigger ZERO `PrismThemeHostView.body`, `PrismRootShellView.body`, or `FullPlayView.body`
+/// re-evaluations!
 @MainActor
 @Observable
 public final class FullPlayPresentationModel {
-    public var containerOffsetY: CGFloat = 0
-    public var pullOffsetY: CGFloat = 0
-    public var cornerRadius: CGFloat = 0
-    public var coverScale: CGFloat = 1.0
-    public var coverOffsetY: CGFloat = 0
-    public var recedeProgress: CGFloat = 0.0
+    public var progress: CGFloat = 0.0
+    public var isVisible: Bool = false
+    public var isOpen: Bool = false
     public var isPulling: Bool = false
     public var isSettledOpen: Bool = false
     public var hasTriggeredDismiss: Bool = false
+    public var isHeroCoverActive: Bool = false
+    public var coversStatusBar: Bool = false
+    public var hasLatchedDragStatusBarClear: Bool = false
     public var activeScreenHeight: CGFloat = 844
     public var activeTopInset: CGFloat = 0
-    public var isOpen: Bool = false
-    public var coversStatusBar: Bool = false
+    public var activeBottomInset: CGFloat = 0
+    public var dockCoverRect: CGRect = .zero
+    public var fullPlayCoverRect: CGRect = .zero
+
+    /// Exact 120Hz rendered progress updated by `FullPlaySheetOffsetAnimatableModifier` on every
+    /// display tick (non-observed so SwiftUI never triggers view invalidations) enabling snap-free
+    /// mid-open and mid-snap-back gesture handoffs.
+    @ObservationIgnored public var liveProgress: CGFloat = 0.0
+
+    /// Shared monotonic epoch counter bumped on every open, mid-dismiss retarget, pull-start,
+    /// snap-back, dismiss, and reset so stale spring completions or next-frame callbacks never fire.
+    @ObservationIgnored public var transitionEpoch: Int = 0
 
     public init() {}
 
-    /// Updates `coversStatusBar` ONLY when crossing the status-bar threshold (at most once per edge
-    /// crossing — never mutates at 120Hz during pull-down drags).
-    public func syncStatusBarCoverage() {
-        let next = FullPlayPagerMetrics.coversStatusBar(
-            isOpen: isOpen,
-            hasTriggeredDismiss: hasTriggeredDismiss,
-            containerOffsetY: containerOffsetY,
-            pullOffsetY: pullOffsetY,
-            topInset: activeTopInset
-        )
-        if coversStatusBar != next {
-            coversStatusBar = next
+    @discardableResult
+    public func bumpTransitionEpoch() -> Int {
+        transitionEpoch &+= 1
+        return transitionEpoch
+    }
+
+    /// Updates continuous drag `progress` and latches Light Mode status-bar clear AT MOST ONCE
+    /// per pull-down session when `progress < 0.94` so repeated up-and-down scrubbing triggers
+    /// ZERO `preferredColorScheme` / `traitCollectionDidChange` oscillation.
+    public func handleDragProgress(_ nextProgress: CGFloat) {
+        let clamped = nextProgress.isFinite
+            ? min(max(nextProgress, 0.0), FullPlayHeroCoverMetrics.maxRubberBandProgress)
+            : 0.0
+        progress = clamped
+        liveProgress = clamped
+        if clamped < FullPlayPagerMetrics.statusBarDragClearThreshold && !hasLatchedDragStatusBarClear {
+            hasLatchedDragStatusBarClear = true
+            if coversStatusBar {
+                coversStatusBar = false
+            }
+        }
+    }
+
+    /// Commits post-settle open state cleanly after the open or snap-back spring finishes:
+    /// hands cover artwork seamlessly back to `FullPlayArtworkView` and flips Light Mode status bar
+    /// to crisp white strictly post-settle (zero mid-animation trait cascade).
+    public func markSettledOpen() {
+        progress = 1.0
+        liveProgress = 1.0
+        isVisible = true
+        isOpen = true
+        isPulling = false
+        isSettledOpen = true
+        hasTriggeredDismiss = false
+        isHeroCoverActive = false
+        hasLatchedDragStatusBarClear = false
+        if !coversStatusBar {
+            coversStatusBar = true
+        }
+    }
+
+    /// Commits clean off-screen warm-shell sleep state strictly after dismiss completion:
+    /// hands cover artwork seamlessly back to `LiquidGlassDock` and restores Light Mode status bar.
+    public func markDismissed() {
+        progress = 0.0
+        liveProgress = 0.0
+        isOpen = false
+        isVisible = false
+        isPulling = false
+        isSettledOpen = false
+        hasTriggeredDismiss = false
+        isHeroCoverActive = false
+        hasLatchedDragStatusBarClear = false
+        if coversStatusBar {
+            coversStatusBar = false
         }
     }
 }
 
-/// Applies a lightweight, GPU-fast dark veil over stationary (`scale = 1.0`) background tabs + Dock
-/// in an isolated modifier so 120Hz pull-down gestures never re-evaluate any tab `NavigationStack`
-/// and NEVER shift the bottom Dock or TabBar vertically.
+/// Lightweight 1-line sibling dark veil mounted at `.zIndex(6)` (ABOVE static `PrismStatusBarBackdrop`
+/// at `.zIndex(5)` and BELOW `FullPlay` at `.zIndex(10)`) so ZERO modifiers wrapping the 5 tabs or Dock
+/// ever invalidate at 120Hz during open, pull-down, or dismiss.
+public struct PrismFullPlayVeilOverlay: View {
+    public let model: FullPlayPresentationModel
+
+    public init(model: FullPlayPresentationModel) {
+        self.model = model
+    }
+
+    public var body: some View {
+        let opacity = model.isVisible
+            ? FullPlayPagerMetrics.backgroundVeilOpacity(progress: model.progress)
+            : 0.0
+        Color.black
+            .opacity(opacity)
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+    }
+}
+
+/// Backward-compatible veil modifier retained for API parity; production root shell uses the sibling
+/// `PrismFullPlayVeilOverlay` at `.zIndex(6)` so tabs & Dock stay 100% wrapper-free.
 public struct PrismBackgroundRecedeModifier: ViewModifier {
     public let model: FullPlayPresentationModel
 
@@ -276,11 +668,9 @@ public struct PrismBackgroundRecedeModifier: ViewModifier {
     }
 
     public func body(content: Content) -> some View {
-        let veilOpacity = FullPlayPagerMetrics.backgroundVeilOpacity(
-            recedeProgress: model.recedeProgress,
-            pullOffsetY: model.pullOffsetY,
-            screenHeight: model.activeScreenHeight
-        )
+        let veilOpacity = model.isVisible
+            ? FullPlayPagerMetrics.backgroundVeilOpacity(progress: model.progress)
+            : 0.0
         content
             .overlay {
                 Color.black
@@ -291,46 +681,218 @@ public struct PrismBackgroundRecedeModifier: ViewModifier {
     }
 }
 
+private struct FullPlaySheetOffsetAnimatableModifier: ViewModifier, Animatable {
+    let model: FullPlayPresentationModel
+    var progress: CGFloat
+    let screenHeight: CGFloat
+    let isVisible: Bool
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        if isVisible {
+            model.liveProgress = progress
+        }
+        let offsetY = isVisible
+            ? FullPlayHeroCoverMetrics.sheetOffsetY(progress: progress, screenHeight: screenHeight)
+            : (screenHeight + 120)
+        return content.offset(y: offsetY)
+    }
+}
+
 private struct FullPlayContainerTransformModifier: ViewModifier {
     let model: FullPlayPresentationModel
 
     func body(content: Content) -> some View {
-        let totalY = max(0, model.containerOffsetY + model.pullOffsetY)
-        let radius = FullPlayPagerMetrics.containerCornerRadius(
-            baseRadius: model.cornerRadius,
-            totalOffsetY: totalY
-        )
+        let visible = model.isVisible
+        let screenH = max(model.activeScreenHeight, 1)
+        let radius = visible
+            ? FullPlayPagerMetrics.fixedPresentationCornerRadius(
+                isSettledOpen: model.isSettledOpen,
+                isPulling: model.isPulling,
+                progress: model.progress,
+                bottomInset: model.activeBottomInset
+            )
+            : 0
         content
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .offset(y: totalY)
+            .modifier(
+                FullPlaySheetOffsetAnimatableModifier(
+                    model: model,
+                    progress: model.progress,
+                    screenHeight: screenH,
+                    isVisible: visible
+                )
+            )
+            .opacity(visible ? 1.0 : 0.0)
+            .transaction(value: visible) { tx in
+                tx.animation = nil
+            }
+            .allowsHitTesting(visible && model.isOpen)
+            .accessibilityHidden(!visible || !model.isOpen)
             .ignoresSafeArea()
     }
 }
 
-private struct FullPlayCoverScaleModifier: ViewModifier {
+/// Isolated cover-slot visibility modifier reading ONLY `model.isHeroCoverActive` so
+/// `FullPlayView.body` NEVER re-evaluates at transition start or end.
+private struct FullPlayInternalCoverVisibilityModifier: ViewModifier {
     let model: FullPlayPresentationModel
 
     func body(content: Content) -> some View {
-        let scale = FullPlayPagerMetrics.interactiveCoverScale(
-            baseCoverScale: model.coverScale,
-            pullOffsetY: model.pullOffsetY,
-            screenHeight: model.activeScreenHeight
-        )
-        let offsetY = FullPlayPagerMetrics.interactiveCoverOffsetY(
-            baseCoverOffsetY: model.coverOffsetY,
-            pullOffsetY: model.pullOffsetY,
-            screenHeight: model.activeScreenHeight
-        )
-        content
-            .scaleEffect(scale)
-            .offset(y: offsetY)
+        content.opacity(model.isHeroCoverActive ? 0 : 1)
     }
 }
 
-/// Isolated backdrop host so toggling `isSettledOpen` / `isPulling` / `hasTriggeredDismiss` only updates
-/// `movingAllowed` without re-evaluating `FullPlayView.body` or touching `.glassEffect` button hierarchies.
+/// Captures `FullPlayArtworkView`'s exact rect in `"PrismRootSpace"` strictly when settled open
+/// on the Cover page (never mounted during animations, pull-down drags, or horizontal swipes).
+private struct FullPlaySettledCoverFrameProbe: View {
+    let model: FullPlayPresentationModel
+    let pagerModel: FullPlayPagerModel
+    let isActiveCoverPage: Bool
+
+    var body: some View {
+        if isActiveCoverPage && model.isSettledOpen && !model.isPulling && !pagerModel.isDragging {
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: PrismFullPlayCoverFrameKey.self,
+                    value: geo.frame(in: .named("PrismRootSpace"))
+                )
+            }
+        }
+    }
+}
+
+/// Clock-locked 120Hz Animatable flight modifier interpolating the single leaf hero cover between
+/// Dock (`44x44 r=10`) and FullPlay (`artSize x artSize r=18`) with ZERO SwiftUI layout passes.
+private struct FullPlayHeroCoverFlightModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    let dockRect: CGRect
+    let fullRect: CGRect
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let state = FullPlayHeroCoverMetrics.interpolate(
+            progress: progress,
+            dockRect: dockRect,
+            fullRect: fullRect
+        )
+        let fullSide = max(fullRect.width, 1)
+        let shape = RoundedRectangle(cornerRadius: state.unscaledCornerRadius, style: .continuous)
+
+        Color.clear
+            .frame(width: fullSide, height: fullSide)
+            .background {
+                shape
+                    .fill(Color(prismHex: 0x10131C))
+                    .shadow(
+                        color: Color.black.opacity(state.shadowOpacity),
+                        radius: state.shadowRadius,
+                        x: 0,
+                        y: state.shadowY
+                    )
+            }
+            .overlay {
+                content
+                    .frame(width: fullSide, height: fullSide)
+                    .clipShape(shape)
+            }
+            .scaleEffect(state.scale)
+            .position(x: state.centerX, y: state.centerY)
+    }
+}
+
+private struct FullPlayHeroArtworkLeaf: View {
+    let image: UIImage?
+    let seed: String
+
+    var body: some View {
+        if let image {
+            Image(uiImage: image)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFill()
+        } else {
+            AbstractCoverView(variant: Int(prismStableHash(seed) % 3))
+        }
+    }
+}
+
+/// Shared-element Hero Cover overlay mounted at `.zIndex(15)` in `"PrismRootSpace"`.
+/// Renders its single leaf artwork strictly while `model.isHeroCoverActive` is `true`, flying in
+/// 100% clock-locked synchrony with `FullPlayPullContainer` and `PrismFullPlayVeilOverlay`.
+public struct FullPlayHeroCoverOverlay: View {
+    @Environment(PrismUIState.self) private var uiState
+    @Environment(\.prismApp) private var appActions
+
+    public let model: FullPlayPresentationModel
+    public let fallbackDockRect: CGRect
+    public let fallbackFullRect: CGRect
+
+    public init(
+        model: FullPlayPresentationModel,
+        fallbackDockRect: CGRect,
+        fallbackFullRect: CGRect
+    ) {
+        self.model = model
+        self.fallbackDockRect = fallbackDockRect
+        self.fallbackFullRect = fallbackFullRect
+    }
+
+    public var body: some View {
+        if model.isHeroCoverActive {
+            let track = uiState.playbackState.currentTrack
+            let image = resolveImmediateImage(for: track)
+            let seed = track?.id ?? "PrismFlow"
+            let dockRect = (model.dockCoverRect.width > 1 && model.dockCoverRect.height > 1)
+                ? model.dockCoverRect
+                : fallbackDockRect
+            let fullRect = (model.fullPlayCoverRect.width > 1 && model.fullPlayCoverRect.height > 1)
+                ? model.fullPlayCoverRect
+                : fallbackFullRect
+
+            FullPlayHeroArtworkLeaf(image: image, seed: seed)
+                .modifier(
+                    FullPlayHeroCoverFlightModifier(
+                        progress: model.progress,
+                        dockRect: dockRect,
+                        fullRect: fullRect
+                    )
+                )
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func resolveImmediateImage(for track: PlaybackTrack?) -> UIImage? {
+        guard let track else { return nil }
+        if uiState.fullPlayArtworkTrackId == track.id, let loaded = uiState.fullPlayArtworkImage {
+            return loaded
+        }
+        let uri = appActions?.resolvedArtworkURI(for: track)
+            ?? uiState.resolvedOnlineCovers[track.id]
+            ?? track.artworkUri
+        return PrismArtworkLoader.shared.cachedImageInMemory(
+            uri: uri,
+            targetPixelSize: 1024,
+            revision: uiState.artworkRevision,
+            allowSmallerFallback: true
+        )
+    }
+}
+
+/// Isolated backdrop host so toggling `isVisible` / `isSettledOpen` / `isPulling` / `hasTriggeredDismiss` /
+/// `pagerModel.isDragging` only updates `movingAllowed` without re-evaluating `FullPlayView.body`.
 private struct FullPlayBackdropHost: View {
     let model: FullPlayPresentationModel
+    let pagerModel: FullPlayPagerModel
     let mesh: PrismFlowMesh
     let silkImage: UIImage?
     let landscape: Bool
@@ -339,7 +901,11 @@ private struct FullPlayBackdropHost: View {
         AmbientFluidBackdrop(
             mesh: mesh,
             silkImage: silkImage,
-            movingAllowed: model.isSettledOpen && !model.isPulling && !model.hasTriggeredDismiss,
+            movingAllowed: model.isVisible
+                && model.isSettledOpen
+                && !model.isPulling
+                && !model.hasTriggeredDismiss
+                && !pagerModel.isDragging,
             scrimAlpha: 0.0,
             landscape: landscape
         )
@@ -348,7 +914,7 @@ private struct FullPlayBackdropHost: View {
 }
 
 /// Isolated settle observer so `FullPlayView` mounts heavy secondary views (AirPlay, Queue, Lyrics)
-/// strictly AFTER the 360ms open spring settles (0ms mount work during open animation!).
+/// strictly AFTER the open spring settles (0ms mount work during open animation!).
 private struct FullPlaySettledMountObserver: View {
     let model: FullPlayPresentationModel
     let onSettledChanged: @MainActor (Bool) -> Void
@@ -363,6 +929,100 @@ private struct FullPlaySettledMountObserver: View {
             .onChange(of: settled) { _, next in
                 onSettledChanged(next)
             }
+    }
+}
+
+/// Isolated warm-shell visibility observer resetting `currentPage` to Cover and tearing down heavy
+/// off-screen subscriptions (Queue / Lyrics) whenever FullPlay finishes closing.
+private struct FullPlayVisibilityObserver: View {
+    let model: FullPlayPresentationModel
+    let onVisibilityChanged: @MainActor (Bool) -> Void
+
+    var body: some View {
+        let visible = model.isVisible
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                onVisibilityChanged(visible)
+            }
+            .onChange(of: visible) { _, next in
+                onVisibilityChanged(next)
+            }
+    }
+}
+
+/// Isolated horizontal pager gesture host so `panRecognizer.isEnabled` flips strictly off when
+/// FullPlay warm shell sleeps closed (`!model.isOpen`) with ZERO `FullPlayView.body` re-evaluation.
+private struct FullPlayHorizontalPagerGestureHost: View {
+    let isModalFree: Bool
+    let isSeekExclusionActive: Bool
+    let presentationModel: FullPlayPresentationModel
+    let seekBarFrameBox: SeekBarWindowFrameBox
+    let onChanged: @MainActor (CGFloat) -> Void
+    let onEnded: @MainActor (CGFloat, CGFloat) -> Void
+    let onCancelled: @MainActor () -> Void
+
+    var body: some View {
+        HorizontalPagePanGestureView(
+            isEnabled: presentationModel.isOpen
+                && presentationModel.isVisible
+                && presentationModel.isSettledOpen
+                && isModalFree,
+            isSeekExclusionActive: isSeekExclusionActive,
+            presentationModel: presentationModel,
+            seekBarFrameBox: seekBarFrameBox,
+            onChanged: onChanged,
+            onEnded: onEnded,
+            onCancelled: onCancelled
+        )
+    }
+}
+
+/// Isolated visibility gate mounting `FullPlayProgressScrubberContainer` (and its 5Hz
+/// `PlaybackProgressState` / `RadioProgressState` subscriptions) strictly while FullPlay is visible.
+private struct FullPlayProgressScrubberGate: View {
+    let presentationModel: FullPlayPresentationModel
+    let trackId: String
+    let fallbackDurationMs: Int64
+    let radioDurationMs: Int64
+    let canSeek: Bool
+    let isLive: Bool
+    let seekBarFrameBox: SeekBarWindowFrameBox
+    let onSeek: (Int64) -> Void
+
+    var body: some View {
+        if presentationModel.isVisible {
+            FullPlayProgressScrubberContainer(
+                trackId: trackId,
+                fallbackDurationMs: fallbackDurationMs,
+                radioDurationMs: radioDurationMs,
+                canSeek: canSeek,
+                isLive: isLive,
+                seekBarFrameBox: seekBarFrameBox,
+                onSeek: onSeek
+            )
+        } else {
+            Color.clear
+                .frame(height: 57)
+        }
+    }
+}
+
+/// Isolated visibility gate for wide-screen split `WordLyricView` so warm-shell sleep incurs 0 ticks.
+private struct FullPlaySplitLyricsGate: View {
+    let presentationModel: FullPlayPresentationModel
+    let bottomInset: CGFloat
+    let onOpenTools: () -> Void
+
+    var body: some View {
+        if presentationModel.isVisible {
+            WordLyricView(isActivePage: true, onOpenTools: onOpenTools)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.bottom, bottomInset)
+        } else {
+            Color.clear
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
     }
 }
 
@@ -394,12 +1054,12 @@ private final class SeekBarWindowFrameBox {
 public struct FullPlayPullContainer: View {
     public let presentationModel: FullPlayPresentationModel
     public let externalSafeAreaInsets: EdgeInsets
-    public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
+    public let onDismiss: (_ velocityY: CGFloat, _ activePage: Int) -> Void
 
     public init(
         presentationModel: FullPlayPresentationModel,
         externalSafeAreaInsets: EdgeInsets = EdgeInsets(),
-        onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
+        onDismiss: @escaping (_ velocityY: CGFloat, _ activePage: Int) -> Void
     ) {
         self.presentationModel = presentationModel
         self.externalSafeAreaInsets = externalSafeAreaInsets
@@ -428,12 +1088,13 @@ public struct FullPlayView: View {
 
     private let presentationModel: FullPlayPresentationModel
     public let externalSafeAreaInsets: EdgeInsets
-    public let onDismiss: (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
+    public let onDismiss: (_ velocityY: CGFloat, _ activePage: Int) -> Void
 
     /// 0 = Queue, 1 = Cover, 2 = Lyrics
     @State private var currentPage: Int = FullPlayPagerMetrics.coverPage
     @State private var pagerModel = FullPlayPagerModel()
     @State private var seekBarFrameBox = SeekBarWindowFrameBox()
+    @State private var dragStartProgress: CGFloat = 1.0
     @State private var wideSplitOptIn: Bool = false
     @State private var showMoreMenu: Bool = false
     @State private var pendingMoreAction: (() -> Void)?
@@ -464,7 +1125,7 @@ public struct FullPlayView: View {
     fileprivate init(
         presentationModel: FullPlayPresentationModel,
         externalSafeAreaInsets: EdgeInsets = EdgeInsets(),
-        onDismiss: @escaping (_ pullOffsetY: CGFloat, _ activePage: Int) -> Void
+        onDismiss: @escaping (_ velocityY: CGFloat, _ activePage: Int) -> Void
     ) {
         self.presentationModel = presentationModel
         self.externalSafeAreaInsets = externalSafeAreaInsets
@@ -477,6 +1138,9 @@ public struct FullPlayView: View {
 
     private func selectPage(_ target: Int) {
         let clamped = min(max(target, FullPlayPagerMetrics.queuePage), FullPlayPagerMetrics.lyricsPage)
+        if clamped != FullPlayPagerMetrics.coverPage && presentationModel.isHeroCoverActive {
+            presentationModel.isHeroCoverActive = false
+        }
         if clamped == FullPlayPagerMetrics.queuePage && !mountQueuePage { mountQueuePage = true }
         if clamped == FullPlayPagerMetrics.lyricsPage && !mountLyricsPage { mountLyricsPage = true }
         currentPage = clamped
@@ -528,68 +1192,140 @@ public struct FullPlayView: View {
         selectPage(currentPage)
     }
 
-    private func handlePullChanged(_ translationY: CGFloat) {
+    private func handlePullChanged(_ deltaY: CGFloat, isSplit: Bool) {
         guard !presentationModel.hasTriggeredDismiss, !pagerModel.isDragging else { return }
         if !presentationModel.isPulling {
-            presentationModel.isPulling = true
+            presentationModel.bumpTransitionEpoch()
+            // Capture exact 120Hz live rendered progress so grabbing mid-open or mid-snap-back NEVER snaps!
+            let captured = presentationModel.liveProgress.isFinite
+                ? min(max(presentationModel.liveProgress, 0.0), FullPlayHeroCoverMetrics.maxRubberBandProgress)
+                : presentationModel.progress
+            dragStartProgress = captured
             deferredMountTask?.cancel()
             deferredMountTask = nil
-            // If user grabs FullPlay before the open spring finishes settling, cleanly catch control
-            // without snapping or stalling so rapid repeated open -> pull-down feels 100% fluid!
-            if !presentationModel.isSettledOpen && presentationModel.containerOffsetY > 0.5 {
-                presentationModel.containerOffsetY = 0
-                presentationModel.cornerRadius = 0
-                presentationModel.coverScale = 1.0
-                presentationModel.coverOffsetY = 0
-                presentationModel.recedeProgress = 1.0
+            var startTx = Transaction()
+            startTx.disablesAnimations = true
+            withTransaction(startTx) {
+                presentationModel.isPulling = true
+                presentationModel.isSettledOpen = false
+                presentationModel.isHeroCoverActive = (!isSplit && currentPage == FullPlayPagerMetrics.coverPage)
+                presentationModel.progress = captured
+                presentationModel.liveProgress = captured
             }
         }
-        presentationModel.pullOffsetY = max(0, translationY)
-        presentationModel.syncStatusBarCoverage()
+        let dragTravel = max(presentationModel.activeScreenHeight, 1)
+        let nextProgress = FullPlayPagerMetrics.pullProgress(
+            startProgress: dragStartProgress,
+            deltaY: deltaY,
+            dragTravel: dragTravel
+        )
+        presentationModel.handleDragProgress(nextProgress)
     }
 
-    private func handlePullEnded(translationY: CGFloat, velocityY: CGFloat, dismissThreshold: CGFloat) {
+    private func handlePullEnded(deltaY: CGFloat, velocityY: CGFloat, isSplit: Bool) {
         guard !presentationModel.hasTriggeredDismiss else { return }
         presentationModel.isPulling = false
-        let shouldDismiss = translationY >= dismissThreshold
-            || (translationY >= dismissThreshold * 0.35 && velocityY >= 820)
-        if shouldDismiss {
-            triggerAtomicDismiss()
+        if FullPlayPagerMetrics.shouldDismissOnRelease(
+            progress: presentationModel.progress,
+            deltaY: deltaY,
+            velocityY: velocityY
+        ) {
+            triggerAtomicDismiss(velocityY: velocityY, isSplit: isSplit)
         } else {
-            withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
-                presentationModel.containerOffsetY = 0
-                presentationModel.pullOffsetY = 0
-                presentationModel.cornerRadius = 0
-                presentationModel.coverScale = 1.0
-                presentationModel.coverOffsetY = 0
-                presentationModel.recedeProgress = 1.0
-            } completion: {
-                if presentationModel.isOpen && !presentationModel.isPulling && !presentationModel.hasTriggeredDismiss {
-                    presentationModel.isSettledOpen = true
-                    presentationModel.syncStatusBarCoverage()
-                }
-            }
-            presentationModel.syncStatusBarCoverage()
+            launchSnapBack(velocityY: velocityY)
         }
     }
 
     private func handlePullCancelled() {
         guard !presentationModel.hasTriggeredDismiss else { return }
         presentationModel.isPulling = false
-        withAnimation(animate ? .spring(response: 0.32, dampingFraction: 0.84) : nil) {
-            presentationModel.containerOffsetY = 0
-            presentationModel.pullOffsetY = 0
-            presentationModel.cornerRadius = 0
-            presentationModel.coverScale = 1.0
-            presentationModel.coverOffsetY = 0
-            presentationModel.recedeProgress = 1.0
+        launchSnapBack(velocityY: 0)
+    }
+
+    private func launchSnapBack(velocityY: CGFloat) {
+        let epoch = presentationModel.bumpTransitionEpoch()
+        if !animate || abs(presentationModel.progress - 1.0) < 0.0001 {
+            var settleTx = Transaction()
+            settleTx.disablesAnimations = true
+            withTransaction(settleTx) {
+                presentationModel.markSettledOpen()
+            }
+            return
+        }
+        let dragTravel = max(presentationModel.activeScreenHeight, 1)
+        let normV = FullPlayPagerMetrics.normalizedReleaseVelocity(
+            velocityY: velocityY,
+            dragTravel: dragTravel
+        )
+        let directionSign: CGFloat = 1.0 < presentationModel.progress ? 1.0 : -1.0
+        let springVelocity = Double(normV * directionSign)
+        withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: springVelocity)) {
+            presentationModel.progress = 1.0
         } completion: {
-            if presentationModel.isOpen && !presentationModel.isPulling && !presentationModel.hasTriggeredDismiss {
-                presentationModel.isSettledOpen = true
-                presentationModel.syncStatusBarCoverage()
+            guard presentationModel.transitionEpoch == epoch,
+                  presentationModel.isOpen,
+                  !presentationModel.isPulling,
+                  !presentationModel.hasTriggeredDismiss,
+                  presentationModel.progress >= 0.999 else { return }
+            var settleTx = Transaction()
+            settleTx.disablesAnimations = true
+            withTransaction(settleTx) {
+                presentationModel.markSettledOpen()
             }
         }
-        presentationModel.syncStatusBarCoverage()
+    }
+
+    private func handleVisibilityChanged(_ visible: Bool) {
+        if !visible {
+            deferredMountTask?.cancel()
+            deferredMountTask = nil
+            if mountQueuePage { mountQueuePage = false }
+            if mountLyricsPage { mountLyricsPage = false }
+            if queueActionIndex != nil { queueActionIndex = nil }
+            if wideSplitOptIn { wideSplitOptIn = false }
+            if currentPage != FullPlayPagerMetrics.coverPage {
+                currentPage = FullPlayPagerMetrics.coverPage
+            }
+            pagerModel.animatedPagePosition = CGFloat(FullPlayPagerMetrics.coverPage)
+            pagerModel.dragOffsetX = 0
+            pagerModel.isDragging = false
+            appActions?.setLyricsPageActive(false)
+        } else {
+            if currentPage != FullPlayPagerMetrics.coverPage {
+                currentPage = FullPlayPagerMetrics.coverPage
+            }
+            pagerModel.animatedPagePosition = CGFloat(FullPlayPagerMetrics.coverPage)
+            pagerModel.dragOffsetX = 0
+            pagerModel.isDragging = false
+            syncPresentedTrackImmediately()
+            appActions?.setLyricsPageActive(wideSplitOptIn)
+        }
+    }
+
+    private func syncPresentedTrackImmediately() {
+        let track = uiState.playbackState.currentTrack
+        let nextId = track?.id
+        let nextImage = resolveImmediateImage(for: track)
+        let nextTitle = Self.displayTitle(for: track)
+        let nextArtist = track?.artist ?? ""
+        let needsSync = presentedTrackId != nextId
+            || presentedImage !== nextImage
+            || presentedTitle != nextTitle
+            || presentedArtist != nextArtist
+            || outgoingSeed != nil
+            || outgoingImage != nil
+            || coverProgress != 1.0
+            || titleProgress != 1.0
+        guard needsSync else { return }
+        trackAnimToken &+= 1
+        presentedTrackId = nextId
+        presentedImage = nextImage
+        presentedTitle = nextTitle
+        presentedArtist = nextArtist
+        outgoingSeed = nil
+        outgoingImage = nil
+        coverProgress = 1.0
+        titleProgress = 1.0
     }
 
     private func handleSettledStateChanged(_ settled: Bool) {
@@ -639,14 +1375,13 @@ public struct FullPlayView: View {
             let isWide = size.width >= 560 && size.width > size.height
             let horizontalInset: CGFloat = isWide ? max(neededLeadingInset, neededTrailingInset) : 0
             let isSplit = isWide && wideSplitOptIn
-            let dismissThreshold = min(116, size.height * 0.28)
             let safeContentHeight = max(size.height - neededTopInset - bottomInset, 300)
             let safeContentWidth = max(size.width - horizontalInset * 2, 240)
             let pagerHeight = max(size.height - topInset - FullPlayLayoutMetrics.headerHeight, 240)
             let canSeekNow = uiState.playbackState.canSeek && !uiState.radioState.active
 
             VStack(spacing: 0) {
-                topHeader(isSplit: isSplit, isWide: isWide, dismissThreshold: dismissThreshold)
+                topHeader(isSplit: isSplit, isWide: isWide)
                     .padding(.top, topInset)
 
                 if isSplit {
@@ -655,15 +1390,16 @@ public struct FullPlayView: View {
                             compact: true,
                             rootSize: CGSize(width: safeContentWidth * 0.49, height: safeContentHeight),
                             bottomInset: bottomInset,
-                            dismissThreshold: dismissThreshold
+                            isSplit: true
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                        WordLyricView(isActivePage: true) {
+                        FullPlaySplitLyricsGate(
+                            presentationModel: presentationModel,
+                            bottomInset: bottomInset
+                        ) {
                             openLyricTools()
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .padding(.bottom, bottomInset)
                     }
                 } else {
                     // Unified single-hierarchy 120Hz GPU 3-page horizontal pager (Queue = 0, Cover = 1, Lyrics = 2).
@@ -685,7 +1421,7 @@ public struct FullPlayView: View {
                             compact: false,
                             rootSize: CGSize(width: safeContentWidth, height: safeContentHeight),
                             bottomInset: bottomInset,
-                            dismissThreshold: dismissThreshold
+                            isSplit: false
                         )
                         .frame(width: safeContentWidth, height: pagerHeight)
                         .accessibilityHidden(currentPage != FullPlayPagerMetrics.coverPage)
@@ -707,8 +1443,8 @@ public struct FullPlayView: View {
                     .frame(width: safeContentWidth, height: pagerHeight, alignment: .leading)
                     .clipped()
                     .background {
-                        HorizontalPagePanGestureView(
-                            isEnabled: !showMoreMenu && !showEqualizerSheet && uiState.activeSheet == nil && queueActionIndex == nil,
+                        FullPlayHorizontalPagerGestureHost(
+                            isModalFree: !showMoreMenu && !showEqualizerSheet && uiState.activeSheet == nil && queueActionIndex == nil,
                             isSeekExclusionActive: currentPage == FullPlayPagerMetrics.coverPage && canSeekNow,
                             presentationModel: presentationModel,
                             seekBarFrameBox: seekBarFrameBox,
@@ -734,6 +1470,7 @@ public struct FullPlayView: View {
             .background {
                 FullPlayBackdropHost(
                     model: presentationModel,
+                    pagerModel: pagerModel,
                     mesh: uiState.fullPlayMesh,
                     silkImage: uiState.fullPlaySilkImage,
                     landscape: isWide
@@ -743,13 +1480,18 @@ public struct FullPlayView: View {
                 if !wide { wideSplitOptIn = false }
             }
             .onChange(of: isSplit) { _, split in
-                appActions?.setLyricsPageActive(split || currentPage == FullPlayPagerMetrics.lyricsPage)
+                appActions?.setLyricsPageActive(presentationModel.isVisible && (split || currentPage == FullPlayPagerMetrics.lyricsPage))
             }
         }
         .environment(\.colorScheme, .dark)
         .background {
-            FullPlaySettledMountObserver(model: presentationModel) { settled in
-                handleSettledStateChanged(settled)
+            ZStack {
+                FullPlaySettledMountObserver(model: presentationModel) { settled in
+                    handleSettledStateChanged(settled)
+                }
+                FullPlayVisibilityObserver(model: presentationModel) { visible in
+                    handleVisibilityChanged(visible)
+                }
             }
         }
         .onAppear {
@@ -885,8 +1627,11 @@ public struct FullPlayView: View {
         if uiState.fullPlayArtworkTrackId == track.id, let loaded = uiState.fullPlayArtworkImage {
             return loaded
         }
+        let uri = appActions?.resolvedArtworkURI(for: track)
+            ?? uiState.resolvedOnlineCovers[track.id]
+            ?? track.artworkUri
         return PrismArtworkLoader.shared.cachedImageInMemory(
-            uri: appActions?.resolvedArtworkURI(for: track) ?? track.artworkUri,
+            uri: uri,
             targetPixelSize: 1024,
             revision: uiState.artworkRevision,
             allowSmallerFallback: true
@@ -945,11 +1690,16 @@ public struct FullPlayView: View {
             return
         }
 
-        guard let prevId = presentedTrackId, prevId != newId else {
+        guard let prevId = presentedTrackId, prevId != newId, presentationModel.isVisible else {
+            trackAnimToken &+= 1
             presentedTrackId = newId
             presentedImage = nextImage
             presentedTitle = nextTitle
             presentedArtist = nextArtist
+            outgoingSeed = nil
+            outgoingImage = nil
+            coverProgress = 1.0
+            titleProgress = 1.0
             return
         }
 
@@ -1025,25 +1775,27 @@ public struct FullPlayView: View {
         appActions?.activeSheet = .lyricTools(track: track)
     }
 
-    private func triggerAtomicDismiss() {
+    private func triggerAtomicDismiss(velocityY: CGFloat = 0, isSplit: Bool = false) {
         guard !presentationModel.hasTriggeredDismiss else { return }
+        presentationModel.bumpTransitionEpoch()
         presentationModel.hasTriggeredDismiss = true
-        presentationModel.syncStatusBarCoverage()
-        onDismiss(presentationModel.pullOffsetY, currentPage)
+        let activePage = isSplit ? -1 : currentPage
+        onDismiss(velocityY, activePage)
     }
 
     // MARK: - Top Header Bar
 
-    private func topHeader(isSplit: Bool, isWide: Bool, dismissThreshold: CGFloat) -> some View {
+    private func topHeader(isSplit: Bool, isWide: Bool) -> some View {
         ZStack {
             VerticalPullDownGestureView(
                 leadingExclusionWidth: 56,
                 trailingExclusionWidth: isWide ? 108 : 56,
-                onChanged: { translationY in
-                    handlePullChanged(translationY)
+                presentationModel: presentationModel,
+                onChanged: { deltaY in
+                    handlePullChanged(deltaY, isSplit: isSplit)
                 },
-                onEnded: { translationY, velocityY in
-                    handlePullEnded(translationY: translationY, velocityY: velocityY, dismissThreshold: dismissThreshold)
+                onEnded: { deltaY, velocityY in
+                    handlePullEnded(deltaY: deltaY, velocityY: velocityY, isSplit: isSplit)
                 },
                 onCancelled: {
                     handlePullCancelled()
@@ -1062,7 +1814,7 @@ public struct FullPlayView: View {
                     if !isSplit && currentPage != FullPlayPagerMetrics.coverPage {
                         selectPage(FullPlayPagerMetrics.coverPage)
                     } else {
-                        triggerAtomicDismiss()
+                        triggerAtomicDismiss(velocityY: 0, isSplit: isSplit)
                     }
                 }
                 Spacer()
@@ -1078,6 +1830,9 @@ public struct FullPlayView: View {
                             activateNativeGlass: true,
                             glassKind: .mediaOverlay
                         ) {
+                            if presentationModel.isHeroCoverActive {
+                                presentationModel.isHeroCoverActive = false
+                            }
                             wideSplitOptIn.toggle()
                         }
                     }
@@ -1124,7 +1879,7 @@ public struct FullPlayView: View {
         compact: Bool,
         rootSize: CGSize,
         bottomInset: CGFloat,
-        dismissThreshold: CGFloat
+        isSplit: Bool
     ) -> some View {
         let track = uiState.playbackState.currentTrack
         let layout = FullPlayLayoutMetrics.coverLayout(in: rootSize, compact: compact)
@@ -1169,7 +1924,14 @@ public struct FullPlayView: View {
                     .opacity(isSwitching ? Double(min(max(coverProgress, 0), 1)) : 1.0)
                 }
                 .frame(width: artSize, height: artSize)
-                .modifier(FullPlayCoverScaleModifier(model: presentationModel))
+                .modifier(FullPlayInternalCoverVisibilityModifier(model: presentationModel))
+                .background {
+                    FullPlaySettledCoverFrameProbe(
+                        model: presentationModel,
+                        pagerModel: pagerModel,
+                        isActiveCoverPage: !isSplit && currentPage == FullPlayPagerMetrics.coverPage
+                    )
+                }
                 .allowsHitTesting(false)
 
                 // Fixed-height Title+Artist slot so 1-line <-> 2-line switches NEVER shift cover/controls vertically!
@@ -1236,21 +1998,9 @@ public struct FullPlayView: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, layout.topPadding)
-            .background {
-                VerticalPullDownGestureView(
-                    onChanged: { translationY in
-                        handlePullChanged(translationY)
-                    },
-                    onEnded: { translationY, velocityY in
-                        handlePullEnded(translationY: translationY, velocityY: velocityY, dismissThreshold: dismissThreshold)
-                    },
-                    onCancelled: {
-                        handlePullCancelled()
-                    }
-                )
-            }
 
-            FullPlayProgressScrubberContainer(
+            FullPlayProgressScrubberGate(
+                presentationModel: presentationModel,
                 trackId: track?.id ?? "",
                 fallbackDurationMs: track?.durationMs ?? 0,
                 radioDurationMs: uiState.radioState.durationMs,
@@ -1320,6 +2070,22 @@ public struct FullPlayView: View {
         }
         .padding(.horizontal, 24)
         .padding(.bottom, max(bottomInset, 12))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background {
+            VerticalPullDownGestureView(
+                seekBarFrameBox: seekBarFrameBox,
+                presentationModel: presentationModel,
+                onChanged: { deltaY in
+                    handlePullChanged(deltaY, isSplit: isSplit)
+                },
+                onEnded: { deltaY, velocityY in
+                    handlePullEnded(deltaY: deltaY, velocityY: velocityY, isSplit: isSplit)
+                },
+                onCancelled: {
+                    handlePullCancelled()
+                }
+            )
+        }
     }
 
     // MARK: - Transport Row
@@ -1847,6 +2613,9 @@ private struct HorizontalPagePanGestureView: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
             guard isEnabled,
+                  presentationModel.isOpen,
+                  presentationModel.isVisible,
+                  presentationModel.isSettledOpen,
                   !presentationModel.isPulling,
                   !presentationModel.hasTriggeredDismiss,
                   let probe = probeView,
@@ -1871,6 +2640,9 @@ private struct HorizontalPagePanGestureView: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard isEnabled,
+                  presentationModel.isOpen,
+                  presentationModel.isVisible,
+                  presentationModel.isSettledOpen,
                   !presentationModel.isPulling,
                   !presentationModel.hasTriggeredDismiss,
                   let pan = gestureRecognizer as? UIPanGestureRecognizer,
@@ -1916,6 +2688,9 @@ private struct HorizontalPagePanGestureView: UIViewRepresentable {
             shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
             guard isEnabled,
+                  presentationModel.isOpen,
+                  presentationModel.isVisible,
+                  presentationModel.isSettledOpen,
                   !presentationModel.isPulling,
                   !presentationModel.hasTriggeredDismiss,
                   gestureRecognizer === panRecognizer,
@@ -1973,11 +2748,13 @@ private struct SeekBarFrameProbe: UIViewRepresentable {
     }
 }
 
-// MARK: - Strictly Vertical-Only UIPanGestureRecognizer (Window Reference Frame — Zero Offset Oscillation!)
+// MARK: - Anchor-Zeroed Vertical Pull-Down Gesture (Window Reference Frame — Zero Frame-0 Jump!)
 
 private struct VerticalPullDownGestureView: UIViewRepresentable {
     var leadingExclusionWidth: CGFloat = 0
     var trailingExclusionWidth: CGFloat = 0
+    var seekBarFrameBox: SeekBarWindowFrameBox? = nil
+    let presentationModel: FullPlayPresentationModel
     let onChanged: @MainActor (CGFloat) -> Void
     let onEnded: @MainActor (CGFloat, CGFloat) -> Void
     let onCancelled: @MainActor () -> Void
@@ -1986,6 +2763,8 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
         Coordinator(
             leadingExclusionWidth: leadingExclusionWidth,
             trailingExclusionWidth: trailingExclusionWidth,
+            seekBarFrameBox: seekBarFrameBox,
+            presentationModel: presentationModel,
             onChanged: onChanged,
             onEnded: onEnded,
             onCancelled: onCancelled
@@ -2007,6 +2786,8 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.leadingExclusionWidth = leadingExclusionWidth
         context.coordinator.trailingExclusionWidth = trailingExclusionWidth
+        context.coordinator.seekBarFrameBox = seekBarFrameBox
+        context.coordinator.presentationModel = presentationModel
         context.coordinator.onChanged = onChanged
         context.coordinator.onEnded = onEnded
         context.coordinator.onCancelled = onCancelled
@@ -2016,25 +2797,37 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var leadingExclusionWidth: CGFloat
         var trailingExclusionWidth: CGFloat
+        var seekBarFrameBox: SeekBarWindowFrameBox?
+        var presentationModel: FullPlayPresentationModel
         var onChanged: @MainActor (CGFloat) -> Void
         var onEnded: @MainActor (CGFloat, CGFloat) -> Void
         var onCancelled: @MainActor () -> Void
+        private var anchorTranslationY: CGFloat = 0
 
         init(
             leadingExclusionWidth: CGFloat,
             trailingExclusionWidth: CGFloat,
+            seekBarFrameBox: SeekBarWindowFrameBox?,
+            presentationModel: FullPlayPresentationModel,
             onChanged: @escaping @MainActor (CGFloat) -> Void,
             onEnded: @escaping @MainActor (CGFloat, CGFloat) -> Void,
             onCancelled: @escaping @MainActor () -> Void
         ) {
             self.leadingExclusionWidth = leadingExclusionWidth
             self.trailingExclusionWidth = trailingExclusionWidth
+            self.seekBarFrameBox = seekBarFrameBox
+            self.presentationModel = presentationModel
             self.onChanged = onChanged
             self.onEnded = onEnded
             self.onCancelled = onCancelled
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard presentationModel.isOpen,
+                  presentationModel.isVisible,
+                  !presentationModel.hasTriggeredDismiss else {
+                return false
+            }
             if touch.view is UIControl {
                 return false
             }
@@ -2046,19 +2839,41 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
             if trailingExclusionWidth > 0 && location.x > view.bounds.width - trailingExclusionWidth {
                 return false
             }
+            if let seekView = seekBarFrameBox?.view,
+               let window = view.window,
+               seekView.window === window {
+                let pointInSeek = touch.location(in: seekView)
+                if seekView.bounds.insetBy(dx: -12, dy: -14).contains(pointInSeek) {
+                    return false
+                }
+            }
             return true
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else {
+            guard presentationModel.isOpen,
+                  presentationModel.isVisible,
+                  !presentationModel.hasTriggeredDismiss,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let view = pan.view else {
                 return false
+            }
+            if let seekView = seekBarFrameBox?.view,
+               let window = view.window,
+               seekView.window === window {
+                let pointInSeek = pan.location(in: seekView)
+                if seekView.bounds.insetBy(dx: -12, dy: -14).contains(pointInSeek) {
+                    return false
+                }
             }
             let ref = view.window ?? view.superview ?? view
             let velocity = pan.velocity(in: ref)
             let translation = pan.translation(in: ref)
-            let verticallyDominant = abs(velocity.y) > abs(velocity.x) * 1.5
-            let clearDownwardDrag = (translation.y >= 6 && velocity.y > 0) || (translation.y >= 2 && velocity.y > 120)
-            return verticallyDominant && clearDownwardDrag
+            return FullPlayPagerMetrics.verticalPullShouldBegin(
+                velocityX: velocity.x,
+                velocityY: velocity.y,
+                translationY: translation.y
+            )
         }
 
         func gestureRecognizer(
@@ -2074,11 +2889,17 @@ private struct VerticalPullDownGestureView: UIViewRepresentable {
             let translation = pan.translation(in: ref)
             let velocity = pan.velocity(in: ref)
             switch pan.state {
-            case .began, .changed:
-                onChanged(max(0, translation.y))
+            case .began:
+                anchorTranslationY = translation.y
+                onChanged(0)
+            case .changed:
+                onChanged(translation.y - anchorTranslationY)
             case .ended:
-                onEnded(max(0, translation.y), velocity.y)
+                let deltaY = translation.y - anchorTranslationY
+                anchorTranslationY = 0
+                onEnded(deltaY, velocity.y)
             case .cancelled, .failed:
+                anchorTranslationY = 0
                 onCancelled()
             default:
                 break

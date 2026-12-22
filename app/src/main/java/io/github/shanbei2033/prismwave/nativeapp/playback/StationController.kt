@@ -223,6 +223,11 @@ internal class StationController(
         resolveRadioProgramCover(appContext, program)
     },
     private val maxConsecutiveAutoSkips: Int = 6,
+    private val radioCatalogSync: (suspend (Boolean) -> Boolean)? = appContext?.let { ctx ->
+        val repo = HitsScheduleRepository.forContext(ctx)
+        val sync: suspend (Boolean) -> Boolean = { force -> repo.refreshCloudCatalogIfNeeded(force = force) }
+        sync
+    },
 ) : Player.Listener {
     private data class Queue(
         val items: List<MediaItem>, val index: Int, val position: Long,
@@ -231,6 +236,7 @@ internal class StationController(
     private var selectedChannelId: String = readPersistedRadioChannelId(appContext, radioCatalog)
     private var schedule: HitsSchedule? = null
     private var load: Job? = null
+    private var cloudSyncJob: Job? = null
     private var resolveJob: Job? = null
     private var prewarmNextJob: Job? = null
     private var coverWarmJob: Job? = null
@@ -402,7 +408,7 @@ internal class StationController(
                 if (position.status == HitsStatus.SCHEDULE_EXPIRED &&
                     (radioCatalog != null ||
                         (active && android.os.SystemClock.elapsedRealtime() - lastFetchAt >= 60_000))) {
-                    refresh()
+                    refresh(forceCloudRefresh = false)
                 }
             }
         }
@@ -747,10 +753,12 @@ internal class StationController(
             ?.edit()
             ?.putString("radio-channel-id", resolvedId)
             ?.apply()
-        // Cancel any in-flight refresh so a stale async load for the old channel can never overwrite this selection.
+        // Cancel any in-flight refresh or cloud sync so a stale async load for the old channel can never overwrite this selection.
         revision++
         load?.cancel()
         load = null
+        cloudSyncJob?.cancel()
+        cloudSyncJob = null
         pendingStart = false
         if (resolvedId == selectedChannelId && schedule != null) {
             publish(currentDisplayedPosition())
@@ -787,17 +795,73 @@ internal class StationController(
         if (loaded == null || loaded.date != now.atZone(loaded.zoneOffset).toLocalDate()) {
             if (radioCatalog != null || lastFetchAt == 0L ||
                 android.os.SystemClock.elapsedRealtime() - lastFetchAt >= 15_000) {
-                refresh()
+                refresh(forceCloudRefresh = false)
+            }
+        } else {
+            triggerCloudCatalogRefresh(force = false)
+        }
+    }
+
+    private fun triggerCloudCatalogRefresh(force: Boolean) {
+        val catalog = radioCatalog ?: return
+        val sync = radioCatalogSync ?: return
+        if (cloudSyncJob?.isActive == true) {
+            if (!force) return
+            cloudSyncJob?.cancel()
+        }
+        val channelAtLaunch = selectedChannelId
+        val revisionAtLaunch = revision
+        cloudSyncJob = scope.launch {
+            val updated = try {
+                sync(force)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                false
+            }
+            if (!updated) return@launch
+            if (selectedChannelId != channelAtLaunch || revision != revisionAtLaunch) return@launch
+            val now = nowProvider()
+            val refreshed = withContext(Dispatchers.Default) {
+                catalog.generateSchedule(channelAtLaunch, now)
+            }
+            if (selectedChannelId != channelAtLaunch || revision != revisionAtLaunch) return@launch
+            applyCloudRefreshedSchedule(refreshed, now)
+        }
+    }
+
+    private fun applyCloudRefreshedSchedule(refreshed: HitsSchedule, now: Instant) {
+        if (active && overrideProgram == null) {
+            val playing = activeProgram
+            val refreshedCurrent = refreshed.position(now).current
+            if (playing != null && now.isBefore(playing.window.end) && refreshedCurrent?.id != playing.id) {
+                // Pin the currently playing track as an override until its window naturally ends so neither
+                // audio nor now-playing metadata cuts off mid-song while upcoming/next reflect the new cloud catalog.
+                overrideProgram = playing
+                overrideStartedAt = playing.window.start
+            }
+        }
+        schedule = refreshed
+        if (!active) {
+            val pos = refreshed.position(now)
+            publish(pos)
+            warmScheduleCovers(pos)
+        } else {
+            val displayed = currentDisplayedPosition()
+            publish(displayed)
+            if (displayed?.status == HitsStatus.LIVE) {
+                prewarmNextIfNeeded(displayed.next)
             }
         }
     }
 
-    fun refresh() {
+    fun refresh(forceCloudRefresh: Boolean = true) {
         if (load?.isActive == true) return
         revision++
         val epoch = revision
         val catalog = radioCatalog
         if (catalog != null) {
+            triggerCloudCatalogRefresh(force = forceCloudRefresh)
             load = scope.launch {
                 val now = nowProvider()
                 val next = withContext(Dispatchers.Default) {
@@ -865,7 +929,7 @@ internal class StationController(
         val loaded = schedule
         if (loaded == null) {
             pendingStart = true
-            refresh()
+            refresh(forceCloudRefresh = false)
             return
         }
         pendingStart = false
@@ -1011,6 +1075,8 @@ internal class StationController(
         clearAutoSkipState()
         revision++
         load?.cancel()
+        cloudSyncJob?.cancel()
+        cloudSyncJob = null
         cancelRadioTasks()
         timer?.cancel()
         queueEdits.finish()

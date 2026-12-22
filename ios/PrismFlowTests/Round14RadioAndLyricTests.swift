@@ -370,4 +370,325 @@ final class Round14RadioAndLyricTests: XCTestCase {
         let capped = LyricCoordinator.dedupeAndRankCandidates(many, targetDurationMs: 0, limit: 15)
         XCTAssertEqual(capped.count, 15)
     }
+
+    // MARK: - 4. Cloud-First + Local-Fallback Catalog Sync (`shanbei2033/prismwave-hits`)
+
+    private final class CloudFetchRecorder: @unchecked Sendable {
+        private let lock = NSLock()
+        private var urls: [String] = []
+        private var count: Int = 0
+        private var enabled: Bool = true
+
+        func setEnabled(_ value: Bool) {
+            lock.lock()
+            enabled = value
+            lock.unlock()
+        }
+
+        func isEnabled() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return enabled
+        }
+
+        func record(_ url: URL) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            urls.append(url.absoluteString)
+            count += 1
+            return count
+        }
+
+        func snapshotURLs() -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return urls
+        }
+
+        func snapshotCount() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
+
+        func reset() {
+            lock.lock()
+            urls.removeAll()
+            count = 0
+            lock.unlock()
+        }
+    }
+
+    private func makeSyntheticCloudCatalogData(
+        trackPrefix: String = "cloud-track",
+        schemaVersion: Int = 1,
+        algorithm: String = "prism-radio-v1",
+        channelCount: Int = 4,
+        trackCount: Int = 60,
+        overrideFirstTrackId: String? = nil
+    ) throws -> Data {
+        let allChannels = Array(PrismRadioCatalogEngine.emergencyFallbackCatalog.channels.prefix(channelCount))
+        let channelIds = allChannels.map(\.id)
+        let dayparts = ["morning", "afternoon", "evening", "latenight"]
+        let tracks: [PrismRadioCatalogTrack] = (0..<trackCount).map { idx in
+            let id = (idx == 0 && overrideFirstTrackId != nil)
+                ? overrideFirstTrackId!
+                : "\(trackPrefix)-\(String(format: "%03d", idx))"
+            return PrismRadioCatalogTrack(
+                id: id,
+                title: "Cloud Song \(idx)",
+                artist: "Cloud Artist \(idx % 20)",
+                album: "Cloud Edition",
+                durationMs: 210_000,
+                channels: channelIds.isEmpty ? ["curated-fm"] : channelIds,
+                dayparts: dayparts
+            )
+        }
+        let catalog = PrismRadioCatalog(
+            schemaVersion: schemaVersion,
+            scheduleAlgorithm: algorithm,
+            timezone: "Asia/Shanghai",
+            channels: allChannels,
+            tracks: tracks
+        )
+        return try JSONEncoder().encode(catalog)
+    }
+
+    func testCloudCatalogSyncParsesPersistsOverridesBundledRespectsTTLAndDeduplicates() async throws {
+        // Verify exact 3 China-fast CDN endpoints in race order.
+        let endpoints = HitsScheduleRepository.radioCatalogMirrorEndpoints
+        XCTAssertEqual(endpoints.count, 3)
+        XCTAssertEqual(
+            endpoints[0].url,
+            "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json"
+        )
+        XCTAssertEqual(
+            endpoints[1].url,
+            "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json"
+        )
+        XCTAssertEqual(
+            endpoints[2].url,
+            "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/radio/radio-catalog-v1.json"
+        )
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-radio-cloud-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cacheURL = tempDir
+            .appendingPathComponent("PrismRadio", isDirectory: true)
+            .appendingPathComponent("radio-catalog-v1.json")
+
+        let cloudData = try makeSyntheticCloudCatalogData(trackPrefix: "cloud-v1", trackCount: 64)
+        let recorder = CloudFetchRecorder()
+        recorder.setEnabled(false)
+
+        let bundledEngine = PrismRadioCatalogEngine.loadFromBundle()
+        XCTAssertTrue(bundledEngine.loadedFromBundle)
+
+        let repo = HitsScheduleRepository(
+            storageDirectory: tempDir,
+            catalogEngine: bundledEngine,
+            cloudCatalogCacheURL: cacheURL,
+            cloudFetch: { url in
+                guard recorder.isEnabled() else {
+                    throw URLError(.notConnectedToInternet)
+                }
+                _ = recorder.record(url)
+                if url.host == "cdn.jsdelivr.net" {
+                    throw URLError(.timedOut)
+                }
+                if url.host == "fastly.jsdelivr.net" {
+                    return cloudData
+                }
+                try await Task.sleep(nanoseconds: 500_000_000)
+                return cloudData
+            }
+        )
+
+        // Warm schedule cache before cloud sync: must serve bundled catalog synchronously.
+        let iso = ISO8601DateFormatter()
+        let midday = try XCTUnwrap(iso.date(from: "2026-12-21T04:00:00Z"))
+        let beforeSchedule = await repo.fetchSchedule(channelId: "curated-fm", date: midday, forceRefresh: false)
+        let firstBundledProgram = try XCTUnwrap(beforeSchedule?.programs.first)
+        XCTAssertFalse(firstBundledProgram.id.contains("cloud-v1-"))
+        // Drain any background refresh triggered by fetchSchedule while mock is still offline.
+        let initialOfflineSync = await repo.refreshCloudCatalogIfNeeded(force: false)
+        XCTAssertFalse(initialOfflineSync)
+
+        // Enable cloud mock: sync succeeds via fastly fallback, persists UTF-8 JSON to disk, hot-swaps engine & clears schedule cache.
+        recorder.setEnabled(true)
+        let didSync = await repo.refreshCloudCatalogIfNeeded(force: false)
+        XCTAssertTrue(didSync)
+        XCTAssertTrue(repo.catalogEngine.loadedFromCloudCache)
+        XCTAssertFalse(repo.catalogEngine.loadedFromBundle)
+        XCTAssertEqual(repo.catalogEngine.catalog.tracks.count, 64)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+        XCTAssertTrue(recorder.snapshotURLs().contains(where: { $0.contains("fastly.jsdelivr.net") }))
+
+        let persistedData = try Data(contentsOf: cacheURL)
+        let persistedEngine = try PrismRadioCatalogEngine.parse(data: persistedData, loadedFromCloudCache: true)
+        XCTAssertEqual(persistedEngine.catalog.tracks.count, 64)
+
+        let afterSchedule = await repo.fetchSchedule(channelId: "curated-fm", date: midday, forceRefresh: false)
+        let firstCloudProgram = try XCTUnwrap(afterSchedule?.programs.first)
+        XCTAssertTrue(
+            firstCloudProgram.id.contains("cloud-v1-"),
+            "Next schedule read must reflect hot-swapped cloud tracks immediately: \(firstCloudProgram.id)"
+        )
+
+        // Cold-start boot engine prioritizes valid cached cloud file ahead of bundled JSON.
+        let booted = PrismRadioCatalogEngine.loadBootEngine(cacheURL: cacheURL)
+        XCTAssertTrue(booted.loadedFromCloudCache)
+        XCTAssertEqual(booted.catalog.tracks.count, 64)
+
+        // 6-hour freshness TTL skips redundant refresh when force == false.
+        recorder.reset()
+        let skippedByTTL = await repo.refreshCloudCatalogIfNeeded(force: false)
+        XCTAssertFalse(skippedByTTL)
+        XCTAssertEqual(recorder.snapshotCount(), 0)
+
+        // Concurrent force refreshes deduplicate into a single in-flight fetch wave.
+        let dedupeRecorder = CloudFetchRecorder()
+        let dedupeRepo = HitsScheduleRepository(
+            storageDirectory: tempDir,
+            catalogEngine: bundledEngine,
+            cloudCatalogCacheURL: cacheURL,
+            cloudFetch: { url in
+                _ = dedupeRecorder.record(url)
+                try await Task.sleep(nanoseconds: 80_000_000)
+                return cloudData
+            }
+        )
+        async let r1 = dedupeRepo.refreshCloudCatalogIfNeeded(force: true)
+        async let r2 = dedupeRepo.refreshCloudCatalogIfNeeded(force: true)
+        let (res1, res2) = await (r1, r2)
+        XCTAssertTrue(res1)
+        XCTAssertTrue(res2)
+        XCTAssertLessThanOrEqual(dedupeRecorder.snapshotCount(), 3)
+    }
+
+    func testCloudCatalogSyncRejectsMalformedWrongSchemaAndAudiusWithoutOverwritingCache() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-radio-invalid-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cacheURL = tempDir
+            .appendingPathComponent("PrismRadio", isDirectory: true)
+            .appendingPathComponent("radio-catalog-v1.json")
+
+        let validData = try makeSyntheticCloudCatalogData(trackPrefix: "valid-cached", trackCount: 56)
+        try FileManager.default.createDirectory(
+            at: cacheURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try validData.write(to: cacheURL, options: .atomic)
+
+        let invalidPayloads: [(label: String, data: Data)] = [
+            ("empty", Data()),
+            ("truncated", Data("{\"schema_version\":1,\"schedule_algorithm\":\"prism-radio-v1\",\"tracks\":[".utf8)),
+            ("wrong_schema", try makeSyntheticCloudCatalogData(schemaVersion: 2, trackCount: 60)),
+            ("wrong_algorithm", try makeSyntheticCloudCatalogData(algorithm: "legacy-hits-v0", trackCount: 60)),
+            ("too_few_channels", try makeSyntheticCloudCatalogData(channelCount: 3, trackCount: 60)),
+            ("too_few_tracks", try makeSyntheticCloudCatalogData(trackCount: 49)),
+            ("audius_track_id", try makeSyntheticCloudCatalogData(trackCount: 60, overrideFirstTrackId: "audius-dead-999")),
+        ]
+
+        for entry in invalidPayloads {
+            XCTAssertThrowsError(
+                try PrismRadioCatalogEngine.parse(data: entry.data),
+                "parse(data:) must reject invalid payload: \(entry.label)"
+            )
+
+            let payload = entry.data
+            let repo = HitsScheduleRepository(
+                storageDirectory: tempDir,
+                cloudCatalogCacheURL: cacheURL,
+                cloudFetch: { _ in payload }
+            )
+            XCTAssertTrue(repo.catalogEngine.loadedFromCloudCache)
+            XCTAssertEqual(repo.catalogEngine.catalog.tracks.first?.id, "valid-cached-000")
+
+            let updated = await repo.refreshCloudCatalogIfNeeded(force: true)
+            XCTAssertFalse(updated, "refreshCloudCatalogIfNeeded must reject invalid payload: \(entry.label)")
+            XCTAssertEqual(
+                repo.catalogEngine.catalog.tracks.first?.id,
+                "valid-cached-000",
+                "Invalid cloud payload (\(entry.label)) must not overwrite active engine"
+            )
+            let onDisk = try Data(contentsOf: cacheURL)
+            XCTAssertEqual(
+                onDisk,
+                validData,
+                "Invalid cloud payload (\(entry.label)) must not overwrite valid disk cache"
+            )
+        }
+    }
+
+    func testCloudCatalogSyncOfflineAndFailedFetchPreservesBundledOrCachedEngine() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-radio-offline-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let missingCacheURL = tempDir
+            .appendingPathComponent("PrismRadio", isDirectory: true)
+            .appendingPathComponent("radio-catalog-v1.json")
+
+        // 1. Offline cold start with no disk cache falls back to bundled catalog cleanly.
+        let repo = HitsScheduleRepository(
+            storageDirectory: tempDir,
+            cloudCatalogCacheURL: missingCacheURL,
+            cloudFetch: { _ in throw URLError(.notConnectedToInternet) }
+        )
+        XCTAssertTrue(repo.catalogEngine.loadedFromBundle)
+        XCTAssertFalse(repo.catalogEngine.loadedFromCloudCache)
+
+        let updated = await repo.refreshCloudCatalogIfNeeded(force: true)
+        XCTAssertFalse(updated)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missingCacheURL.path))
+        XCTAssertTrue(repo.catalogEngine.loadedFromBundle)
+
+        let iso = ISO8601DateFormatter()
+        let midday = try XCTUnwrap(iso.date(from: "2026-12-21T04:00:00Z"))
+        let schedule = await repo.fetchSchedule(channelId: "curated-fm", date: midday, forceRefresh: false)
+        let unwrapped = try XCTUnwrap(schedule)
+        XCTAssertEqual(unwrapped.programs.count, 339)
+
+        // 2. Offline refresh when valid disk cache exists preserves cached engine with zero crash.
+        let validData = try makeSyntheticCloudCatalogData(trackPrefix: "offline-cached", trackCount: 55)
+        try FileManager.default.createDirectory(
+            at: missingCacheURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try validData.write(to: missingCacheURL, options: .atomic)
+
+        let cachedRepo = HitsScheduleRepository(
+            storageDirectory: tempDir,
+            cloudCatalogCacheURL: missingCacheURL,
+            cloudFetch: { _ in throw URLError(.notConnectedToInternet) }
+        )
+        XCTAssertTrue(cachedRepo.usesCuratedRadioCatalog)
+        XCTAssertTrue(cachedRepo.catalogEngine.loadedFromCloudCache)
+        let cachedRefresh = await cachedRepo.refreshCloudCatalogIfNeeded(force: true)
+        XCTAssertFalse(cachedRefresh)
+        XCTAssertEqual(cachedRepo.catalogEngine.catalog.tracks.first?.id, "offline-cached-000")
+
+        // 3. Cold-start repository backed by a fresh valid cache honors 6h TTL (skips CDN when force == false),
+        // and legacy customFetch repositories opt out of curated cloud catalog sync.
+        let coldRecorder = CloudFetchRecorder()
+        let coldTtlRepo = HitsScheduleRepository(
+            storageDirectory: tempDir,
+            cloudCatalogCacheURL: missingCacheURL,
+            cloudFetch: { url in
+                _ = coldRecorder.record(url)
+                return validData
+            }
+        )
+        let skippedOnColdBoot = await coldTtlRepo.refreshCloudCatalogIfNeeded(force: false)
+        XCTAssertFalse(skippedOnColdBoot)
+        XCTAssertEqual(coldRecorder.snapshotCount(), 0)
+
+        let legacyRepo = HitsScheduleRepository(
+            storageDirectory: tempDir,
+            fetch: { _ in "{}" }
+        )
+        XCTAssertFalse(legacyRepo.usesCuratedRadioCatalog)
+    }
 }

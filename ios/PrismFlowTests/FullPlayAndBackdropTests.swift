@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import SwiftUI
 import XCTest
 #if canImport(UIKit)
 import UIKit
@@ -299,43 +300,320 @@ final class FullPlayAndBackdropTests: XCTestCase {
     }
 
     @MainActor
-    func testFullPlayPresentationModelDefaultsAndPullRecedeIsolation() {
+    func testFullPlayPresentationModelDefaultsAndStatusBarDragSessionLatch() {
         let model = FullPlayPresentationModel()
-        XCTAssertEqual(model.containerOffsetY, 0, accuracy: 0.01)
-        XCTAssertEqual(model.pullOffsetY, 0, accuracy: 0.01)
-        XCTAssertEqual(model.cornerRadius, 0, accuracy: 0.01)
-        XCTAssertEqual(model.coverScale, 1.0, accuracy: 0.001)
-        XCTAssertEqual(model.recedeProgress, 0.0, accuracy: 0.001)
-        XCTAssertEqual(model.activeTopInset, 0, accuracy: 0.01)
+        XCTAssertEqual(model.progress, 0.0, accuracy: 0.0001)
+        XCTAssertFalse(model.isVisible)
         XCTAssertFalse(model.isOpen)
-        XCTAssertFalse(model.coversStatusBar)
         XCTAssertFalse(model.isPulling)
         XCTAssertFalse(model.isSettledOpen)
         XCTAssertFalse(model.hasTriggeredDismiss)
+        XCTAssertFalse(model.isHeroCoverActive)
+        XCTAssertFalse(model.coversStatusBar)
+        XCTAssertFalse(model.hasLatchedDragStatusBarClear)
+        XCTAssertEqual(model.activeTopInset, 0, accuracy: 0.01)
+        XCTAssertEqual(model.activeBottomInset, 0, accuracy: 0.01)
+        XCTAssertEqual(model.dockCoverRect, .zero)
+        XCTAssertEqual(model.fullPlayCoverRect, .zero)
 
-        // Deterministic status bar coverage flips cleanly when crossing threshold & resetting
-        model.activeTopInset = 59
+        // Opening stays coversStatusBar == false throughout animation, then flips ONCE post-settle
+        model.isVisible = true
         model.isOpen = true
-        model.containerOffsetY = 764
-        model.syncStatusBarCoverage()
+        model.isHeroCoverActive = true
+        model.progress = 0.65
         XCTAssertFalse(model.coversStatusBar)
-
-        model.containerOffsetY = 0
-        model.syncStatusBarCoverage()
+        model.markSettledOpen()
+        XCTAssertEqual(model.progress, 1.0, accuracy: 0.0001)
+        XCTAssertTrue(model.isSettledOpen)
+        XCTAssertFalse(model.isHeroCoverActive)
         XCTAssertTrue(model.coversStatusBar)
+        XCTAssertFalse(model.hasLatchedDragStatusBarClear)
 
-        model.pullOffsetY = 48
-        model.syncStatusBarCoverage()
-        XCTAssertFalse(model.coversStatusBar)
-
-        model.pullOffsetY = 0
-        model.syncStatusBarCoverage()
+        // Subtle pull staying >= 0.94 does not latch or flip status bar
+        model.isPulling = true
+        model.isSettledOpen = false
+        model.handleDragProgress(0.96)
         XCTAssertTrue(model.coversStatusBar)
+        XCTAssertFalse(model.hasLatchedDragStatusBarClear)
 
-        model.hasTriggeredDismiss = true
-        model.syncStatusBarCoverage()
+        // Crossing < 0.94 latches once and flips coversStatusBar -> false
+        model.handleDragProgress(0.90)
         XCTAssertFalse(model.coversStatusBar)
-        XCTAssertEqual(model.coverOffsetY, 0, accuracy: 0.01)
+        XCTAssertTrue(model.hasLatchedDragStatusBarClear)
+
+        // Sliding up and down 20 times in a row across 0.70 <-> 1.02 triggers ZERO status-bar oscillations!
+        var flipCount = 0
+        for cycle in 0..<20 {
+            let beforeDown = model.coversStatusBar
+            model.handleDragProgress(0.70 + CGFloat(cycle % 3) * 0.04)
+            if model.coversStatusBar != beforeDown { flipCount += 1 }
+
+            let beforeUp = model.coversStatusBar
+            model.handleDragProgress(1.02)
+            if model.coversStatusBar != beforeUp { flipCount += 1 }
+        }
+        XCTAssertEqual(flipCount, 0)
+        XCTAssertFalse(model.coversStatusBar)
+        XCTAssertTrue(model.hasLatchedDragStatusBarClear)
+
+        // Snap-back settle clears latch and restores coversStatusBar == true once settled
+        model.markSettledOpen()
+        XCTAssertTrue(model.coversStatusBar)
+        XCTAssertFalse(model.hasLatchedDragStatusBarClear)
+
+        // Dismiss completion resets warm-shell state cleanly
+        model.markDismissed()
+        XCTAssertEqual(model.progress, 0.0, accuracy: 0.0001)
+        XCTAssertFalse(model.isVisible)
+        XCTAssertFalse(model.isOpen)
+        XCTAssertFalse(model.isHeroCoverActive)
+        XCTAssertFalse(model.coversStatusBar)
+        XCTAssertFalse(model.hasLatchedDragStatusBarClear)
+    }
+
+    // MARK: - Round 15: Shared-Element Hero Cover Flight, Single-Scalar Pull Physics & No-Title-Overlap Invariant
+
+    func testFullPlayHeroCoverMetricsInterpolationCornersShadowAndNoTitleOverlapInvariant() {
+        let dockRect = CGRect(x: 26, y: 724, width: 44, height: 44)
+        let fullRect = CGRect(x: 31, y: 86.46, width: 368, height: 368)
+
+        // p = 0.0: pixel-locked to Dock 44x44 r=10 with 0 shadow
+        let s0 = FullPlayHeroCoverMetrics.interpolate(progress: 0.0, dockRect: dockRect, fullRect: fullRect)
+        XCTAssertEqual(s0.centerX, dockRect.midX, accuracy: 0.001)
+        XCTAssertEqual(s0.centerY, dockRect.midY, accuracy: 0.001)
+        XCTAssertEqual(s0.size, 44.0, accuracy: 0.001)
+        XCTAssertEqual(s0.scale, 44.0 / 368.0, accuracy: 0.0001)
+        XCTAssertEqual(s0.visualCornerRadius, 10.0, accuracy: 0.001)
+        XCTAssertEqual(s0.unscaledCornerRadius * s0.scale, 10.0, accuracy: 0.001)
+        XCTAssertEqual(s0.shadowOpacity, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(s0.shadowRadius, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(s0.shadowY, 0.0, accuracy: 0.0001)
+
+        // p = 0.5: exact midpoint, exact visual corner radius 14pt (unscaled * scale == 14pt)
+        let sMid = FullPlayHeroCoverMetrics.interpolate(progress: 0.5, dockRect: dockRect, fullRect: fullRect)
+        XCTAssertEqual(sMid.centerX, (dockRect.midX + fullRect.midX) * 0.5, accuracy: 0.001)
+        XCTAssertEqual(sMid.centerY, (dockRect.midY + fullRect.midY) * 0.5, accuracy: 0.001)
+        XCTAssertEqual(sMid.size, (44.0 + 368.0) * 0.5, accuracy: 0.001)
+        XCTAssertEqual(sMid.visualCornerRadius, 14.0, accuracy: 0.001)
+        XCTAssertEqual(sMid.unscaledCornerRadius * sMid.scale, 14.0, accuracy: 0.001)
+        XCTAssertEqual(sMid.shadowOpacity, 0.18, accuracy: 0.0001)
+        XCTAssertEqual(sMid.shadowRadius, 8.0, accuracy: 0.001)
+        XCTAssertEqual(sMid.shadowY, 4.0, accuracy: 0.001)
+
+        // p = 1.0: 100% pixel-identical to FullPlayArtworkView (r=18, scale=1, shadow 0.36/16/8)
+        let s1 = FullPlayHeroCoverMetrics.interpolate(progress: 1.0, dockRect: dockRect, fullRect: fullRect)
+        XCTAssertEqual(s1.centerX, fullRect.midX, accuracy: 0.001)
+        XCTAssertEqual(s1.centerY, fullRect.midY, accuracy: 0.001)
+        XCTAssertEqual(s1.size, 368.0, accuracy: 0.001)
+        XCTAssertEqual(s1.scale, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(s1.visualCornerRadius, 18.0, accuracy: 0.001)
+        XCTAssertEqual(s1.unscaledCornerRadius, 18.0, accuracy: 0.001)
+        XCTAssertEqual(s1.shadowOpacity, 0.36, accuracy: 0.0001)
+        XCTAssertEqual(s1.shadowRadius, 16.0, accuracy: 0.001)
+        XCTAssertEqual(s1.shadowY, 8.0, accuracy: 0.001)
+
+        // p = 1.04: slight gentle upward rubber-band overscale clamped cleanly (and 2.0 clamps to 1.04)
+        let sRubber = FullPlayHeroCoverMetrics.interpolate(progress: 1.04, dockRect: dockRect, fullRect: fullRect)
+        let sOver = FullPlayHeroCoverMetrics.interpolate(progress: 2.0, dockRect: dockRect, fullRect: fullRect)
+        XCTAssertEqual(sRubber, sOver)
+        XCTAssertGreaterThan(sRubber.scale, 1.0)
+        XCTAssertLessThanOrEqual(sRubber.scale, 1.03)
+        XCTAssertEqual(sRubber.visualCornerRadius, 18.0, accuracy: 0.001)
+        XCTAssertEqual(sRubber.unscaledCornerRadius * sRubber.scale, 18.0, accuracy: 0.001)
+
+        // NaN, negative, and zero-rect safety
+        let sNan = FullPlayHeroCoverMetrics.interpolate(progress: .nan, dockRect: .zero, fullRect: .zero)
+        XCTAssertTrue(sNan.centerX.isFinite)
+        XCTAssertTrue(sNan.centerY.isFinite)
+        XCTAssertTrue(sNan.scale.isFinite)
+        XCTAssertTrue(sNan.unscaledCornerRadius.isFinite)
+        XCTAssertGreaterThan(sNan.size, 0)
+
+        // Sheet offsetY across 0.0, 0.5, 1.0, and 1.04 upward rubber-band
+        XCTAssertEqual(FullPlayHeroCoverMetrics.sheetOffsetY(progress: 0.0, screenHeight: 932), 932, accuracy: 0.01)
+        XCTAssertEqual(FullPlayHeroCoverMetrics.sheetOffsetY(progress: 0.5, screenHeight: 932), 466, accuracy: 0.01)
+        XCTAssertEqual(FullPlayHeroCoverMetrics.sheetOffsetY(progress: 1.0, screenHeight: 932), 0, accuracy: 0.01)
+        XCTAssertEqual(
+            FullPlayHeroCoverMetrics.sheetOffsetY(progress: 1.04, screenHeight: 932),
+            -(0.04 * 932 * 0.22),
+            accuracy: 0.01
+        )
+
+        // Mathematical no-title-overlap invariant across SE, Pro, and Pro Max portrait viewports:
+        // For EVERY p in [0...1], Song Title inside FullPlay stays strictly >= 16pt below heroMaxY(p)!
+        let devices: [(name: String, screen: CGSize, insets: EdgeInsets)] = [
+            ("iPhone SE", CGSize(width: 375, height: 667), EdgeInsets(top: 20, leading: 0, bottom: 0, trailing: 0)),
+            ("iPhone 15 Pro", CGSize(width: 393, height: 852), EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)),
+            ("iPhone 15 Pro Max", CGSize(width: 430, height: 932), EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0)),
+        ]
+        for device in devices {
+            let rootSize = CGSize(
+                width: device.screen.width - device.insets.leading - device.insets.trailing,
+                height: device.screen.height - device.insets.top - device.insets.bottom
+            )
+            let devDock = FullPlayLayoutMetrics.fallbackDockCoverRectInRootSpace(
+                rootSize: rootSize,
+                safeAreaInsets: device.insets
+            )
+            let devFull = FullPlayLayoutMetrics.coverRectInRootSpace(
+                rootSize: rootSize,
+                safeAreaInsets: device.insets,
+                compact: false
+            )
+            XCTAssertEqual(devDock.width, 44, accuracy: 0.01)
+            XCTAssertEqual(devDock.height, 44, accuracy: 0.01)
+            XCTAssertEqual(devDock.minX, 26, accuracy: 0.01)
+            XCTAssertGreaterThanOrEqual(devFull.width, 160)
+            XCTAssertLessThanOrEqual(devFull.width, 368)
+
+            let restingTitleTop = devFull.maxY + 16.0
+            for step in 0...100 {
+                let p = CGFloat(step) / 100.0
+                let state = FullPlayHeroCoverMetrics.interpolate(progress: p, dockRect: devDock, fullRect: devFull)
+                let heroMaxY = state.centerY + state.size * 0.5
+                let titleTop = restingTitleTop + FullPlayHeroCoverMetrics.sheetOffsetY(
+                    progress: p,
+                    screenHeight: device.screen.height
+                )
+                XCTAssertGreaterThanOrEqual(
+                    titleTop - heroMaxY,
+                    16.0 - 0.001,
+                    "Hero cover collided with title on \(device.name) at p=\(p): gap=\(titleTop - heroMaxY)"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testSingleScalarPullProgressVelocityClampingFixedRadiusAndDismissThresholds() {
+        let travel: CGFloat = 852
+
+        // Anchor-zeroed deltaY == 0 starts at exact startProgress (zero Frame-0 jump!)
+        XCTAssertEqual(FullPlayPagerMetrics.pullProgress(startProgress: 1.0, deltaY: 0, dragTravel: travel), 1.0, accuracy: 0.0001)
+
+        // Mid-flight grab continuity: grabbing at progress == 0.63 with deltaY == 0 stays at 0.63
+        XCTAssertEqual(FullPlayPagerMetrics.pullProgress(startProgress: 0.63, deltaY: 0, dragTravel: travel), 0.63, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.pullProgress(startProgress: 0.63, deltaY: 85.2, dragTravel: travel), 0.53, accuracy: 0.0001)
+
+        // Downward full drag clamps cleanly at 0.0; upward drag rubber-bands strictly within (1.0...1.04]
+        XCTAssertEqual(FullPlayPagerMetrics.pullProgress(startProgress: 1.0, deltaY: 1400, dragTravel: travel), 0.0, accuracy: 0.0001)
+        let slightUp = FullPlayPagerMetrics.pullProgress(startProgress: 1.0, deltaY: -40, dragTravel: travel)
+        XCTAssertGreaterThan(slightUp, 1.0)
+        XCTAssertLessThan(slightUp, 1.04)
+        let extremeUp = FullPlayPagerMetrics.pullProgress(startProgress: 1.0, deltaY: -900, dragTravel: travel)
+        XCTAssertEqual(extremeUp, 1.04, accuracy: 0.0001)
+
+        // Release velocity normalization clamps strictly within [-6.0, +6.0]
+        XCTAssertEqual(FullPlayPagerMetrics.normalizedReleaseVelocity(velocityY: 852, dragTravel: travel), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.normalizedReleaseVelocity(velocityY: -852, dragTravel: travel), -1.0, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.normalizedReleaseVelocity(velocityY: 20_000, dragTravel: travel), 6.0, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.normalizedReleaseVelocity(velocityY: -20_000, dragTravel: travel), -6.0, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.normalizedReleaseVelocity(velocityY: .nan, dragTravel: travel), 0.0, accuracy: 0.0001)
+
+        // Dismiss release thresholds & decisive upward flick cancellation
+        XCTAssertFalse(FullPlayPagerMetrics.shouldDismissOnRelease(progress: 0.95, deltaY: 20, velocityY: 80))
+        XCTAssertTrue(FullPlayPagerMetrics.shouldDismissOnRelease(progress: 0.85, deltaY: 128, velocityY: 40))
+        XCTAssertTrue(FullPlayPagerMetrics.shouldDismissOnRelease(progress: 0.72, deltaY: 240, velocityY: 0))
+        XCTAssertTrue(FullPlayPagerMetrics.shouldDismissOnRelease(progress: 0.96, deltaY: 32, velocityY: 850))
+        XCTAssertFalse(FullPlayPagerMetrics.shouldDismissOnRelease(progress: 0.65, deltaY: 300, velocityY: -450))
+
+        // Symmetric 1.15 vertical pull-down axis lock & low 4pt threshold
+        XCTAssertTrue(FullPlayPagerMetrics.verticalPullShouldBegin(velocityX: 40, velocityY: 60, translationY: 4))
+        XCTAssertTrue(FullPlayPagerMetrics.verticalPullShouldBegin(velocityX: 80, velocityY: 120, translationY: 1))
+        XCTAssertFalse(FullPlayPagerMetrics.verticalPullShouldBegin(velocityX: 100, velocityY: 100, translationY: 12))
+        XCTAssertFalse(FullPlayPagerMetrics.verticalPullShouldBegin(velocityX: 10, velocityY: -200, translationY: -12))
+
+        // Fixed hardware-friendly presentation corner radius (38pt Face ID / 28pt flat bezel; 0pt strictly settled open)
+        XCTAssertEqual(
+            FullPlayPagerMetrics.fixedPresentationCornerRadius(isSettledOpen: false, isPulling: false, progress: 0.5, bottomInset: 34),
+            38,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.fixedPresentationCornerRadius(isSettledOpen: false, isPulling: true, progress: 0.98, bottomInset: 0),
+            28,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.fixedPresentationCornerRadius(isSettledOpen: true, isPulling: false, progress: 1.0, bottomInset: 34),
+            0,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            FullPlayPagerMetrics.fixedPresentationCornerRadius(isSettledOpen: true, isPulling: true, progress: 1.0, bottomInset: 34),
+            38,
+            accuracy: 0.01
+        )
+
+        // Single-scalar veil opacity & PrismFullPlayVeilOverlay initialization
+        XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: 0.0), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: 0.5), 0.11, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: 1.0), 0.22, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: 1.04), 0.22, accuracy: 0.0001)
+        XCTAssertEqual(FullPlayPagerMetrics.backgroundVeilOpacity(progress: .nan), 0.0, accuracy: 0.0001)
+
+        let model = FullPlayPresentationModel()
+        let veil = PrismFullPlayVeilOverlay(model: model)
+        XCTAssertTrue(veil.model === model)
+        let hero = FullPlayHeroCoverOverlay(
+            model: model,
+            fallbackDockRect: CGRect(x: 26, y: 724, width: 44, height: 44),
+            fallbackFullRect: CGRect(x: 31, y: 86, width: 368, height: 368)
+        )
+        XCTAssertTrue(hero.model === model)
+    }
+
+    @MainActor
+    func testLiveProgressMidFlightGrabContinuityAndTransitionEpochInvalidation() {
+        let model = FullPlayPresentationModel()
+        XCTAssertEqual(model.liveProgress, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(model.transitionEpoch, 0)
+
+        // Open spring sets model.progress = 1.0 while live rendered progress is mid-flight at 0.58
+        let openEpoch = model.bumpTransitionEpoch()
+        XCTAssertEqual(openEpoch, 1)
+        model.isVisible = true
+        model.isOpen = true
+        model.isHeroCoverActive = true
+        model.progress = 1.0
+        model.liveProgress = 0.58
+
+        // Grabbing mid-open bumps shared epoch (invalidating stale open completion) & locks onto liveProgress
+        let pullEpoch = model.bumpTransitionEpoch()
+        XCTAssertNotEqual(openEpoch, pullEpoch)
+        XCTAssertEqual(model.transitionEpoch, pullEpoch)
+
+        let dragStart = model.liveProgress
+        let frame0 = FullPlayPagerMetrics.pullProgress(startProgress: dragStart, deltaY: 0, dragTravel: 852)
+        XCTAssertEqual(frame0, 0.58, accuracy: 0.0001)
+        model.handleDragProgress(frame0)
+        XCTAssertEqual(model.progress, 0.58, accuracy: 0.0001)
+        XCTAssertEqual(model.liveProgress, 0.58, accuracy: 0.0001)
+
+        // Continuing downward by 85.2pt moves 1:1 from 0.58 -> 0.48 with zero snap
+        let frame1 = FullPlayPagerMetrics.pullProgress(startProgress: dragStart, deltaY: 85.2, dragTravel: 852)
+        model.handleDragProgress(frame1)
+        XCTAssertEqual(model.progress, 0.48, accuracy: 0.0001)
+        XCTAssertEqual(model.liveProgress, 0.48, accuracy: 0.0001)
+
+        // Snap-back bumps epoch again; stale openEpoch and pullEpoch both fail guard
+        let snapBackEpoch = model.bumpTransitionEpoch()
+        XCTAssertEqual(snapBackEpoch, 3)
+        XCTAssertFalse(model.transitionEpoch == openEpoch)
+        XCTAssertFalse(model.transitionEpoch == pullEpoch)
+
+        // markSettledOpen & markDismissed keep progress and liveProgress strictly synchronized
+        model.markSettledOpen()
+        XCTAssertEqual(model.progress, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(model.liveProgress, 1.0, accuracy: 0.0001)
+        XCTAssertTrue(model.isSettledOpen)
+
+        let dismissEpoch = model.bumpTransitionEpoch()
+        XCTAssertEqual(dismissEpoch, 4)
+        model.markDismissed()
+        XCTAssertEqual(model.progress, 0.0, accuracy: 0.0001)
+        XCTAssertEqual(model.liveProgress, 0.0, accuracy: 0.0001)
+        XCTAssertFalse(model.isSettledOpen)
     }
 
     // MARK: - Round 14: Interactive Pull-Down Cover Shrink, Stationary Background Veil, Bouncy Controls & Home Feather

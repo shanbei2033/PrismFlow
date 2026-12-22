@@ -602,3 +602,95 @@ public sealed class PrismRadioCatalogEngine
     }
 }
 ```
+
+---
+
+## 7. Cloud-First + Local-Fallback Catalog Sync (`shanbei2033/prismwave-hits`)
+
+> Companion Desktop Guide: [`docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md §9.8`](../../docs/PRISMWAVE-DESKTOP-SYNC-GUIDE.md#98-cloud-first-catalog-refresh-from-shanbei2033prismwave-hits)
+
+All 3 platforms (iOS Swift, Android Kotlin, Desktop `.NET 10` C#) stay in daily track parity by syncing `radio/radio-catalog-v1.json` from `shanbei2033/prismwave-hits` **non-blockingly** while preserving `0ms` cold-start playback and complete offline resilience:
+
+### 7.1 Cold-Start Priority & China-Fast CDN Race Ladder
+
+1. **Cold-Start Load Priority (Synchronous, `0ms` Network Wait)**:
+   - **(a)** Valid cached cloud `radio-catalog-v1.json` on disk:
+     - iOS: `Caches/PrismRadio/radio-catalog-v1.json`
+     - Android: `<cacheDir>/PrismRadio/radio-catalog-v1.json`
+     - Desktop `PrismWave`: `%LocalAppData%\PrismWave\radio\radio-catalog-v1.json`
+   - **(b)** Bundled / `<EmbeddedResource>` `radio-catalog-v1.json`
+   - **(c)** Minimal embedded emergency fallback
+2. **Cloud Refresh Race Order (Same CDN Ladder as Home Trends)**:
+   1. `https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json` (`0ms` stagger)
+   2. `https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json` (`0ms` stagger)
+   3. `https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/radio/radio-catalog-v1.json` (`250ms` stagger)
+3. **Mandatory Guardrails**:
+   - **Freshness TTL**: `6 hours` (bypassed only on explicit manual user refresh `force = true`), with single-flight concurrent call deduplication.
+   - **Time & Size Caps**: Total race budget `<= 5s`, maximum payload `<= 2 MB`, no non-allowlisted redirects.
+   - **Strict Validation Before Caching / Hot-Swap**: Must parse as valid UTF-8 JSON (stripping optional UTF-8 BOM), with `schema_version == 1`, `schedule_algorithm == "prism-radio-v1"`, `channels.count >= 4`, `tracks.count >= 50`, unique IDs, positive `duration_ms`, and **zero `audius` track IDs**.
+   - **Atomic Persistence & Live Hot-Swap**: Write clean UTF-8 JSON to a sibling `.tmp` file + atomic move/replace, then atomically swap the active `PrismRadioCatalogEngine` reference and clear any cached schedules. Malformed or failed downloads MUST NEVER overwrite an existing valid disk cache or active engine. While live radio playback is active, defer switching away from the currently playing track until its natural slot rollover (or stop) so audio never cuts off mid-song.
+
+### 7.2 §9.8 Drop-In `.NET 10` C# Cloud Refresh for `HitsService.cs`
+
+Requires **zero rework** to `PrismRadioCatalogEngine.cs` or the existing 4-channel UI (`HitsStatusPage`):
+
+```csharp
+private static readonly string[] CloudCatalogUrls = [
+    "https://cdn.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json",
+    "https://fastly.jsdelivr.net/gh/shanbei2033/prismwave-hits@main/radio/radio-catalog-v1.json",
+    "https://raw.githubusercontent.com/shanbei2033/prismwave-hits/main/radio/radio-catalog-v1.json"
+];
+private static readonly string CatalogCachePath = Path.Combine(
+    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+    "PrismWave", "radio", "radio-catalog-v1.json");
+private static readonly HttpClient FallbackCloudHttp = new();
+private readonly SemaphoreSlim _cloudSyncGate = new(1, 1);
+private PrismRadioCatalogEngine _engine = LoadBootEngine(CatalogCachePath); // disk cache -> embedded resource
+private DateTimeOffset _lastCloudSyncUtc;
+
+public async Task<bool> RefreshCloudCatalogIfNeededAsync(bool force = false, CancellationToken ct = default)
+{
+    if (!force && DateTimeOffset.UtcNow - _lastCloudSyncUtc < TimeSpan.FromHours(6)) return false;
+    if (!await _cloudSyncGate.WaitAsync(0, ct).ConfigureAwait(false)) return false;
+    try
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(5));
+        var tasks = CloudCatalogUrls.Select(u => FetchValidCloudCatalogAsync(u, cts.Token)).ToList();
+        while (tasks.Count > 0)
+        {
+            var done = await Task.WhenAny(tasks).ConfigureAwait(false);
+            tasks.Remove(done);
+            if (await done.ConfigureAwait(false) is not { } hit) continue;
+            await cts.CancelAsync().ConfigureAwait(false);
+            Directory.CreateDirectory(Path.GetDirectoryName(CatalogCachePath)!);
+            var tmp = $"{CatalogCachePath}.{Guid.NewGuid():N}.tmp";
+            await File.WriteAllBytesAsync(tmp, hit.Utf8, ct).ConfigureAwait(false);
+            File.Move(tmp, CatalogCachePath, overwrite: true);
+            Volatile.Write(ref _engine, hit.Engine);
+            _lastCloudSyncUtc = DateTimeOffset.UtcNow;
+            return true;
+        }
+        return false;
+    }
+    finally { _cloudSyncGate.Release(); }
+}
+
+private async Task<(byte[] Utf8, PrismRadioCatalogEngine Engine)?> FetchValidCloudCatalogAsync(string url, CancellationToken ct)
+{
+    try
+    {
+        var http = _httpClient ?? FallbackCloudHttp;
+        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode || resp.Content.Headers.ContentLength > 2 * 1024 * 1024) return null;
+        var bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+        if (bytes.Length is 0 or > 2 * 1024 * 1024) return null;
+        var engine = PrismRadioCatalogEngine.Parse(bytes);
+        var c = engine.Catalog;
+        if (c.SchemaVersion != 1 || c.ScheduleAlgorithm != "prism-radio-v1" || c.Channels.Count < 4 || c.Tracks.Count < 50
+            || c.Tracks.Any(t => t.Id.Contains("audius", StringComparison.OrdinalIgnoreCase))) return null;
+        return (bytes, engine);
+    }
+    catch { return null; }
+}
+```

@@ -184,11 +184,10 @@ private struct PrismThemeHostView: View {
     @State private var baseSystemScheme: ColorScheme = .dark
     @State private var didCaptureBaseScheme = false
 
-    /// Tracks whether FullPlay is currently open and whether it physically covers the iOS status bar
-    /// so Light Mode status bar icons stay crisp BLACK whenever the white top edge is exposed during
-    /// open/pull-down and flip to crisp WHITE only while FullPlay covers the status bar.
-    @State private var isFullPlayOpen = false
-    @State private var fullPlayCoversStatusBar = false
+    /// Hoisted single-scalar FullPlay presentation model passed by reference into `PrismRootShellView`
+    /// so opening, 120Hz pull-down drags, and closing trigger ZERO `PrismThemeHostView.body` or
+    /// `PrismRootShellView.body` re-evaluations!
+    @State private var fullPlayPresentation = FullPlayPresentationModel()
 
     private var preferredScheme: ColorScheme? {
         switch uiState.settings.themeMode {
@@ -214,17 +213,19 @@ private struct PrismThemeHostView: View {
     var body: some View {
         let palette = PrismPaletteColors.forScheme(effectiveAppScheme)
         let activeLanguage = appLanguage
-        let statusBarScheme: ColorScheme? = (effectiveAppScheme == .light && fullPlayCoversStatusBar)
-            ? .dark
-            : preferredScheme
 
         PrismRootShellView(
             effectiveAppScheme: effectiveAppScheme,
-            isFullPlayOpen: $isFullPlayOpen,
-            fullPlayCoversStatusBar: $fullPlayCoversStatusBar
+            presentationModel: fullPlayPresentation
         )
         .environment(\.colorScheme, effectiveAppScheme)
-        .preferredColorScheme(statusBarScheme)
+        .modifier(
+            PrismStatusBarSchemeModifier(
+                model: fullPlayPresentation,
+                effectiveAppScheme: effectiveAppScheme,
+                preferredScheme: preferredScheme
+            )
+        )
         .tint(palette.primary)
         .environment(\.prismColors, palette)
         .environment(\.prismLanguage, activeLanguage)
@@ -232,7 +233,7 @@ private struct PrismThemeHostView: View {
         .environment(\.prismLiquidGlassEnabled, uiState.settings.liquidGlassEnabled)
         .environment(\.prismAnimationsEnabled, !uiState.settings.reduceAnimations)
         .onAppear {
-            if !isFullPlayOpen && !fullPlayCoversStatusBar {
+            if !fullPlayPresentation.isOpen && !fullPlayPresentation.coversStatusBar {
                 baseSystemScheme = systemColorScheme
                 didCaptureBaseScheme = true
             }
@@ -242,13 +243,16 @@ private struct PrismThemeHostView: View {
             appActions?.setAppForeground(nextPhase == .active)
         }
         .onChange(of: systemColorScheme) { _, newScheme in
-            if !isFullPlayOpen && !fullPlayCoversStatusBar {
+            if !fullPlayPresentation.isOpen && !fullPlayPresentation.coversStatusBar {
                 baseSystemScheme = newScheme
                 didCaptureBaseScheme = true
             }
         }
         .onChange(of: effectiveAppScheme) { oldScheme, newScheme in
-            guard oldScheme != newScheme, animateThemeSwitch, !isFullPlayOpen, !fullPlayCoversStatusBar else { return }
+            guard oldScheme != newScheme,
+                  animateThemeSwitch,
+                  !fullPlayPresentation.isOpen,
+                  !fullPlayPresentation.coversStatusBar else { return }
             #if canImport(UIKit)
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             let activeScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
@@ -275,8 +279,7 @@ public struct PrismRootShellView: View {
     @Environment(\.prismApp) private var appActions
 
     private let effectiveAppScheme: ColorScheme
-    @Binding private var isFullPlayOpen: Bool
-    @Binding private var fullPlayCoversStatusBar: Bool
+    private let externalPresentationModel: FullPlayPresentationModel?
 
     // Independent NavigationStack paths for all 5 tabs (lazy-mounted on first visit, then kept alive!)
     @State private var mountedTabs: Set<Int> = [0]
@@ -286,20 +289,20 @@ public struct PrismRootShellView: View {
     @State private var playlistsPath: [PrismPlaylistRoute] = []
     @State private var morePath: [PrismMoreRoute] = []
 
-    // Single atomic GPU FullPlay container presentation model (ZERO detached hero cover, ZERO opacity over glass!)
+    // Warm-shell FullPlay lifecycle: mounted once on first open, kept warm off-screen while currentTrack != nil
     @State private var isFullPlayMounted: Bool = false
-    @State private var fullPlayPresentation = FullPlayPresentationModel()
-    @State private var presentationToken: Int = 0
-    @State private var statusBarSyncTask: Task<Void, Never>?
+    @State private var fallbackPresentationModel = FullPlayPresentationModel()
 
     public init(
         effectiveAppScheme: ColorScheme = .dark,
-        isFullPlayOpen: Binding<Bool> = .constant(false),
-        fullPlayCoversStatusBar: Binding<Bool> = .constant(false)
+        presentationModel: FullPlayPresentationModel? = nil
     ) {
         self.effectiveAppScheme = effectiveAppScheme
-        self._isFullPlayOpen = isFullPlayOpen
-        self._fullPlayCoversStatusBar = fullPlayCoversStatusBar
+        self.externalPresentationModel = presentationModel
+    }
+
+    private var fullPlayPresentation: FullPlayPresentationModel {
+        externalPresentationModel ?? fallbackPresentationModel
     }
 
     private var animate: Bool {
@@ -345,6 +348,13 @@ public struct PrismRootShellView: View {
         rootProxy.size.height + rootProxy.safeAreaInsets.top + rootProxy.safeAreaInsets.bottom
     }
 
+    private static func rectsNearlyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+        abs(lhs.origin.x - rhs.origin.x) <= 0.25
+            && abs(lhs.origin.y - rhs.origin.y) <= 0.25
+            && abs(lhs.size.width - rhs.size.width) <= 0.25
+            && abs(lhs.size.height - rhs.size.height) <= 0.25
+    }
+
     public var body: some View {
         let _ = appLanguage
 
@@ -354,12 +364,22 @@ public struct PrismRootShellView: View {
             let chromeBottomPadding: CGFloat = rootProxy.safeAreaInsets.bottom >= 20
                 ? PrismMetrics.chromeBottomMarginFaceID
                 : PrismMetrics.chromeBottomMarginCompact
+            let fallbackDockRect = FullPlayLayoutMetrics.fallbackDockCoverRectInRootSpace(
+                rootSize: rootProxy.size,
+                safeAreaInsets: rootProxy.safeAreaInsets,
+                chromeBottomPadding: chromeBottomPadding
+            )
+            let fallbackFullRect = FullPlayLayoutMetrics.coverRectInRootSpace(
+                rootSize: rootProxy.size,
+                safeAreaInsets: rootProxy.safeAreaInsets,
+                compact: false
+            )
 
             ZStack(alignment: .bottom) {
                 colors.background.ignoresSafeArea()
 
-                // Background Tabs + Floating Chrome Layer: explicitly pinned to `effectiveAppScheme`
-                // and kept strictly at scale = 1.0 (zero Dock/TabBar vertical jump on open/dismiss!).
+                // Background Tabs + Floating Chrome Layer: explicitly pinned to `effectiveAppScheme`,
+                // kept strictly at scale = 1.0, and 100% free of any 120Hz presentation wrapper!
                 ZStack(alignment: .bottom) {
                     ZStack {
                         homeTabStack
@@ -402,6 +422,7 @@ public struct PrismRootShellView: View {
                             onlineAllowed: uiState.settings.onlineMaterialsEnabled,
                             transitionDirection: uiState.lastTrackTransitionDirection,
                             activeTab: activeTab,
+                            presentationModel: fullPlayPresentation,
                             onOpenFullPlay: { openFullPlay(in: rootProxy) },
                             onTogglePlay: { appActions?.togglePlayPause() },
                             onNext: { appActions?.nextTrack() },
@@ -422,58 +443,92 @@ public struct PrismRootShellView: View {
                             .frame(height: chromeBottomPadding + 36)
                             .allowsHitTesting(false)
                         }
-                        .allowsHitTesting(!isFullPlayOpen)
+                        .modifier(PrismFullPlayOpenHitTestModifier(model: fullPlayPresentation, enabledWhenOpen: false))
                     }
                     .ignoresSafeArea(.container, edges: .bottom)
                 }
                 .environment(\.colorScheme, effectiveAppScheme)
-                .allowsHitTesting(!isFullPlayOpen)
-                .accessibilityHidden(isFullPlayOpen)
-                .modifier(PrismBackgroundRecedeModifier(model: fullPlayPresentation))
+                .modifier(PrismBackgroundInteractionModifier(model: fullPlayPresentation))
                 .zIndex(0)
 
-                // Top status-bar protection backdrop pinned strictly to physical `0..<topInset` + 6pt soft fade
-                // (zIndex 5: above tabs zIndex 0, below FullPlay zIndex 10), mirroring `PrismBackgroundRecedeModifier`'s
-                // exact lightweight veil opacity so pulling down FullPlay shows zero horizontal color seam.
+                // 100% static top status-bar protection backdrop pinned to `0..<topInset` + 6pt soft fade
+                // (zIndex 5: above tabs zIndex 0, below sibling veil zIndex 6 & FullPlay zIndex 10).
                 if rootProxy.safeAreaInsets.top > 0 {
                     PrismStatusBarBackdrop(
                         color: colors.background,
-                        topInset: rootProxy.safeAreaInsets.top,
-                        presentationModel: fullPlayPresentation
+                        topInset: rootProxy.safeAreaInsets.top
                     )
                     .ignoresSafeArea(edges: .top)
                     .allowsHitTesting(false)
                     .zIndex(5)
                 }
 
-                // Single Atomic GPU FullPlay Overlay:
-                // Mounted at opacity 1.0 from Frame 0 with real artwork, real AmbientFluidBackdrop,
-                // and Frame-0 native `.glassEffect(.clear.interactive())` buttons (ZERO tree swap, ZERO flash!).
+                // 1-line sibling dark veil at zIndex 6 (ABOVE static status bar backdrop, BELOW FullPlay)
+                // so ZERO modifiers wrapping the 5 tabs or Dock ever invalidate at 120Hz!
+                PrismFullPlayVeilOverlay(model: fullPlayPresentation)
+                    .zIndex(6)
+
+                // Warm-shell GPU FullPlay Overlay (zIndex 10):
+                // Mounted once on first open at opacity 1.0 and kept warm off-screen while currentTrack != nil.
                 if isFullPlayMounted && currentTrack != nil {
                     FullPlayPullContainer(
                         presentationModel: fullPlayPresentation,
                         externalSafeAreaInsets: rootProxy.safeAreaInsets
-                    ) { pullOffsetY, activePage in
-                        dismissFullPlay(pullOffsetY: pullOffsetY, activePage: activePage, in: rootProxy)
+                    ) { velocityY, activePage in
+                        dismissFullPlay(velocityY: velocityY, activePage: activePage, in: rootProxy)
                     }
-                    .allowsHitTesting(isFullPlayOpen)
                     .zIndex(10)
                 }
+
+                // Shared-Element Hero Cover Overlay (zIndex 15):
+                // Flies clock-locked between Dock (44x44 r=10) and FullPlay (artSize x artSize r=18).
+                FullPlayHeroCoverOverlay(
+                    model: fullPlayPresentation,
+                    fallbackDockRect: fallbackDockRect,
+                    fallbackFullRect: fallbackFullRect
+                )
+                .frame(width: rootProxy.size.width, height: rootProxy.size.height)
+                .allowsHitTesting(false)
+                .zIndex(15)
             }
             .coordinateSpace(name: "PrismRootSpace")
-            .background {
-                FullPlayStatusBarSyncView(
-                    model: fullPlayPresentation,
-                    coversStatusBar: $fullPlayCoversStatusBar
-                )
+            .onPreferenceChange(PrismDockCoverFrameKey.self) { rect in
+                guard rect.width > 1, rect.height > 1 else { return }
+                if !Self.rectsNearlyEqual(fullPlayPresentation.dockCoverRect, rect) {
+                    fullPlayPresentation.dockCoverRect = rect
+                }
+            }
+            .onPreferenceChange(PrismFullPlayCoverFrameKey.self) { rect in
+                guard rect.width > 1,
+                      rect.height > 1,
+                      rect.minX >= -1,
+                      rect.maxX <= rootProxy.size.width + 1,
+                      fullPlayPresentation.isSettledOpen,
+                      !fullPlayPresentation.isPulling,
+                      abs(fullPlayPresentation.progress - 1.0) < 0.001 else {
+                    return
+                }
+                if !Self.rectsNearlyEqual(fullPlayPresentation.fullPlayCoverRect, rect) {
+                    fullPlayPresentation.fullPlayCoverRect = rect
+                }
             }
             .onAppear {
+                fullPlayPresentation.activeScreenHeight = fullScreenHeight(in: rootProxy)
                 fullPlayPresentation.activeTopInset = rootProxy.safeAreaInsets.top
-                fullPlayPresentation.syncStatusBarCoverage()
+                fullPlayPresentation.activeBottomInset = rootProxy.safeAreaInsets.bottom
+            }
+            .onChange(of: rootProxy.size) { _, _ in
+                fullPlayPresentation.activeScreenHeight = fullScreenHeight(in: rootProxy)
+                fullPlayPresentation.dockCoverRect = .zero
+                fullPlayPresentation.fullPlayCoverRect = .zero
             }
             .onChange(of: rootProxy.safeAreaInsets.top) { _, nextTop in
                 fullPlayPresentation.activeTopInset = nextTop
-                fullPlayPresentation.syncStatusBarCoverage()
+                fullPlayPresentation.activeScreenHeight = fullScreenHeight(in: rootProxy)
+            }
+            .onChange(of: rootProxy.safeAreaInsets.bottom) { _, nextBottom in
+                fullPlayPresentation.activeBottomInset = nextBottom
+                fullPlayPresentation.activeScreenHeight = fullScreenHeight(in: rootProxy)
             }
             .overlay(alignment: .top) {
                 if let notice = uiState.notice, !notice.isEmpty {
@@ -499,7 +554,7 @@ public struct PrismRootShellView: View {
                     .padding(.vertical, 8)
                     .prismLiquidGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), kind: .control)
                     .padding(.horizontal, 18)
-                    .padding(.top, isFullPlayMounted ? 62 : 10)
+                    .modifier(PrismNoticeTopPaddingModifier(model: fullPlayPresentation))
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .zIndex(20)
                 }
@@ -541,25 +596,17 @@ public struct PrismRootShellView: View {
             }
         }
         .onChange(of: uiState.currentTrackId == nil) { _, isNil in
-            if isNil && (isFullPlayMounted || isFullPlayOpen) {
-                presentationToken &+= 1
-                statusBarSyncTask?.cancel()
-                statusBarSyncTask = nil
-                isFullPlayOpen = false
-                isFullPlayMounted = false
-                fullPlayPresentation.isOpen = false
-                fullPlayPresentation.containerOffsetY = 0
-                fullPlayPresentation.pullOffsetY = 0
-                fullPlayPresentation.cornerRadius = 0
-                fullPlayPresentation.coverScale = 1.0
-                fullPlayPresentation.coverOffsetY = 0
-                fullPlayPresentation.recedeProgress = 0.0
-                fullPlayPresentation.isPulling = false
-                fullPlayPresentation.isSettledOpen = false
-                fullPlayPresentation.hasTriggeredDismiss = false
-                fullPlayPresentation.syncStatusBarCoverage()
-                appActions?.isFullPlayPresented = false
-                appActions?.setLyricsPageActive(false)
+            if isNil && (isFullPlayMounted || fullPlayPresentation.isVisible || fullPlayPresentation.isOpen) {
+                fullPlayPresentation.bumpTransitionEpoch()
+                var resetTx = Transaction()
+                resetTx.disablesAnimations = true
+                withTransaction(resetTx) {
+                    isFullPlayMounted = false
+                    fullPlayPresentation.markDismissed()
+                    fullPlayPresentation.fullPlayCoverRect = .zero
+                    appActions?.isFullPlayPresented = false
+                    appActions?.setLyricsPageActive(false)
+                }
             }
         }
     }
@@ -792,239 +839,220 @@ public struct PrismRootShellView: View {
         appActions?.selectedPage = page
     }
 
-    // MARK: - Single Atomic GPU FullPlay Presentation (Open & Dismiss)
+    // MARK: - Single-Scalar 120Hz FullPlay Presentation (Open, Mid-Flight Retarget & Dismiss)
 
     private func openFullPlay(in rootProxy: GeometryProxy) {
-        guard !isFullPlayOpen else { return }
+        guard !fullPlayPresentation.isOpen else { return }
         guard uiState.playbackState.currentTrack != nil else {
             selectTopTab(.library)
             return
         }
 
-        presentationToken &+= 1
-        let token = presentationToken
-        statusBarSyncTask?.cancel()
-        statusBarSyncTask = nil
+        let epoch = fullPlayPresentation.bumpTransitionEpoch()
         appActions?.activeSheet = nil
 
         let screenH = fullScreenHeight(in: rootProxy)
         let topInset = rootProxy.safeAreaInsets.top
+        let bottomInset = rootProxy.safeAreaInsets.bottom
+        let chromeBottomPadding: CGFloat = bottomInset >= 20
+            ? PrismMetrics.chromeBottomMarginFaceID
+            : PrismMetrics.chromeBottomMarginCompact
+        let fallbackDock = FullPlayLayoutMetrics.fallbackDockCoverRectInRootSpace(
+            rootSize: rootProxy.size,
+            safeAreaInsets: rootProxy.safeAreaInsets,
+            chromeBottomPadding: chromeBottomPadding
+        )
+        let fallbackFull = FullPlayLayoutMetrics.coverRectInRootSpace(
+            rootSize: rootProxy.size,
+            safeAreaInsets: rootProxy.safeAreaInsets,
+            compact: false
+        )
+
         fullPlayPresentation.activeScreenHeight = screenH
         fullPlayPresentation.activeTopInset = topInset
-
-        if !animate {
-            fullPlayPresentation.containerOffsetY = 0
-            fullPlayPresentation.pullOffsetY = 0
-            fullPlayPresentation.cornerRadius = 0
-            fullPlayPresentation.coverScale = 1.0
-            fullPlayPresentation.coverOffsetY = 0
-            fullPlayPresentation.recedeProgress = 1.0
-            fullPlayPresentation.isPulling = false
-            fullPlayPresentation.isSettledOpen = true
-            fullPlayPresentation.hasTriggeredDismiss = false
-            fullPlayPresentation.isOpen = true
-            fullPlayPresentation.syncStatusBarCoverage()
-            isFullPlayMounted = true
-            isFullPlayOpen = true
-            appActions?.isFullPlayPresented = true
-            return
+        fullPlayPresentation.activeBottomInset = bottomInset
+        if fullPlayPresentation.dockCoverRect.width <= 1 || fullPlayPresentation.dockCoverRect.height <= 1 {
+            fullPlayPresentation.dockCoverRect = fallbackDock
         }
-
-        if isFullPlayMounted {
-            // Re-open smoothly from an interrupted dismiss mid-flight without resetting position or skipping a frame.
-            let wasBelowStatusBar = !FullPlayPagerMetrics.coversStatusBar(
-                isOpen: true,
-                hasTriggeredDismiss: false,
-                containerOffsetY: fullPlayPresentation.containerOffsetY,
-                pullOffsetY: fullPlayPresentation.pullOffsetY,
-                topInset: topInset
-            )
-            fullPlayPresentation.hasTriggeredDismiss = false
-            fullPlayPresentation.isPulling = false
-            fullPlayPresentation.isSettledOpen = false
-            fullPlayPresentation.isOpen = true
-            isFullPlayOpen = true
-            appActions?.isFullPlayPresented = true
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) {
-                fullPlayPresentation.containerOffsetY = 0
-                fullPlayPresentation.pullOffsetY = 0
-                fullPlayPresentation.cornerRadius = 0
-                fullPlayPresentation.coverScale = 1.0
-                fullPlayPresentation.coverOffsetY = 0
-                fullPlayPresentation.recedeProgress = 1.0
-            } completion: {
-                guard presentationToken == token,
-                      isFullPlayOpen,
-                      !fullPlayPresentation.isPulling,
-                      !fullPlayPresentation.hasTriggeredDismiss else { return }
-                fullPlayPresentation.isSettledOpen = true
-                fullPlayPresentation.syncStatusBarCoverage()
-            }
-            if !wasBelowStatusBar {
-                fullPlayPresentation.syncStatusBarCoverage()
-            } else {
-                statusBarSyncTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 140_000_000)
-                    guard !Task.isCancelled,
-                          presentationToken == token,
-                          isFullPlayOpen,
-                          !fullPlayPresentation.hasTriggeredDismiss else { return }
-                    fullPlayPresentation.syncStatusBarCoverage()
-                }
-            }
-            return
+        if fullPlayPresentation.fullPlayCoverRect.width <= 1 || fullPlayPresentation.fullPlayCoverRect.height <= 1 {
+            fullPlayPresentation.fullPlayCoverRect = fallbackFull
         }
-
-        // Stage Frame 0 cleanly at the bottom Mini-Player Dock (opacity 1.0, native glass mounted stably!)
-        let startY = FullPlayPagerMetrics.collapsedContainerOffsetY(screenHeight: screenH)
-        var initTx = Transaction()
-        initTx.disablesAnimations = true
-        withTransaction(initTx) {
-            fullPlayPresentation.containerOffsetY = startY
-            fullPlayPresentation.pullOffsetY = 0
-            fullPlayPresentation.cornerRadius = 36
-            fullPlayPresentation.coverScale = FullPlayPagerMetrics.openStartCoverScale
-            fullPlayPresentation.coverOffsetY = 24
-            fullPlayPresentation.recedeProgress = 0.0
-            fullPlayPresentation.isPulling = false
-            fullPlayPresentation.isSettledOpen = false
-            fullPlayPresentation.hasTriggeredDismiss = false
-            fullPlayPresentation.isOpen = true
-            fullPlayPresentation.syncStatusBarCoverage()
-            isFullPlayMounted = true
-            isFullPlayOpen = true
-            appActions?.isFullPlayPresented = true
-        }
-
-        // Launch ONE unified GPU expansion spring (0.36s, damping 0.88) expanding cover 0.56 -> 1.0 in lockstep.
-        DispatchQueue.main.async {
-            guard presentationToken == token,
-                  isFullPlayOpen,
-                  !fullPlayPresentation.isPulling,
-                  !fullPlayPresentation.hasTriggeredDismiss else { return }
-            withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
-                fullPlayPresentation.containerOffsetY = 0
-                fullPlayPresentation.pullOffsetY = 0
-                fullPlayPresentation.cornerRadius = 0
-                fullPlayPresentation.coverScale = 1.0
-                fullPlayPresentation.coverOffsetY = 0
-                fullPlayPresentation.recedeProgress = 1.0
-            } completion: {
-                guard presentationToken == token,
-                      isFullPlayOpen,
-                      !fullPlayPresentation.isPulling,
-                      !fullPlayPresentation.hasTriggeredDismiss else { return }
-                fullPlayPresentation.isSettledOpen = true
-                fullPlayPresentation.syncStatusBarCoverage()
-            }
-            // Flip Light Mode status bar to white right as the rising FullPlay sheet reaches the top edge.
-            statusBarSyncTask = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 180_000_000)
-                guard !Task.isCancelled,
-                      presentationToken == token,
-                      isFullPlayOpen,
-                      !fullPlayPresentation.hasTriggeredDismiss else { return }
-                fullPlayPresentation.syncStatusBarCoverage()
-            }
-        }
-    }
-
-    private func dismissFullPlay(pullOffsetY: CGFloat, activePage: Int, in rootProxy: GeometryProxy) {
-        _ = pullOffsetY
-        _ = activePage
-        guard isFullPlayMounted else { return }
-
-        presentationToken &+= 1
-        let token = presentationToken
-        statusBarSyncTask?.cancel()
-        statusBarSyncTask = nil
-        isFullPlayOpen = false
-        fullPlayPresentation.activeTopInset = rootProxy.safeAreaInsets.top
-        fullPlayPresentation.isOpen = false
-        fullPlayPresentation.isSettledOpen = false
-        fullPlayPresentation.isPulling = false
-        fullPlayPresentation.hasTriggeredDismiss = true
-        fullPlayPresentation.syncStatusBarCoverage()
 
         if !animate {
             var tx = Transaction()
             tx.disablesAnimations = true
             withTransaction(tx) {
-                isFullPlayMounted = false
-                fullPlayPresentation.isOpen = false
-                fullPlayPresentation.containerOffsetY = 0
-                fullPlayPresentation.pullOffsetY = 0
-                fullPlayPresentation.cornerRadius = 0
-                fullPlayPresentation.coverScale = 1.0
-                fullPlayPresentation.coverOffsetY = 0
-                fullPlayPresentation.recedeProgress = 0.0
+                if !isFullPlayMounted { isFullPlayMounted = true }
+                fullPlayPresentation.markSettledOpen()
+                appActions?.isFullPlayPresented = true
+            }
+            return
+        }
+
+        // Mid-dismiss interruption: smoothly retarget from current live progress -> 1.0 synchronously!
+        if isFullPlayMounted && fullPlayPresentation.isVisible {
+            var resumeTx = Transaction()
+            resumeTx.disablesAnimations = true
+            withTransaction(resumeTx) {
                 fullPlayPresentation.hasTriggeredDismiss = false
-                fullPlayPresentation.syncStatusBarCoverage()
+                fullPlayPresentation.isPulling = false
+                fullPlayPresentation.isSettledOpen = false
+                fullPlayPresentation.hasLatchedDragStatusBarClear = false
+                fullPlayPresentation.isOpen = true
+                appActions?.isFullPlayPresented = true
+            }
+            withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: 0)) {
+                fullPlayPresentation.progress = 1.0
+            } completion: {
+                guard fullPlayPresentation.transitionEpoch == epoch,
+                      fullPlayPresentation.isOpen,
+                      !fullPlayPresentation.isPulling,
+                      !fullPlayPresentation.hasTriggeredDismiss else { return }
+                var settleTx = Transaction()
+                settleTx.disablesAnimations = true
+                withTransaction(settleTx) {
+                    fullPlayPresentation.markSettledOpen()
+                }
+            }
+            return
+        }
+
+        // Cold 1st open OR warm 2nd+ open from closed state:
+        // Stage Frame 0 cleanly at Dock (`progress = 0.0`, `isHeroCoverActive = true`, `opacity = 1.0`).
+        var initTx = Transaction()
+        initTx.disablesAnimations = true
+        withTransaction(initTx) {
+            fullPlayPresentation.progress = 0.0
+            fullPlayPresentation.liveProgress = 0.0
+            fullPlayPresentation.isVisible = true
+            fullPlayPresentation.isOpen = true
+            fullPlayPresentation.isPulling = false
+            fullPlayPresentation.isSettledOpen = false
+            fullPlayPresentation.hasTriggeredDismiss = false
+            fullPlayPresentation.hasLatchedDragStatusBarClear = false
+            fullPlayPresentation.isHeroCoverActive = true
+            if !isFullPlayMounted { isFullPlayMounted = true }
+            appActions?.isFullPlayPresented = true
+        }
+
+        // Wait strictly until the next display vsync AFTER CA::Transaction::commit() renders Frame 0
+        // so Hero Cover and FullPlay always launch cleanly from `progress = 0.0` (never teleporting!).
+        PrismNextFrameScheduler.schedule {
+            guard fullPlayPresentation.transitionEpoch == epoch,
+                  fullPlayPresentation.isOpen,
+                  !fullPlayPresentation.isPulling,
+                  !fullPlayPresentation.hasTriggeredDismiss else { return }
+            withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: 0)) {
+                fullPlayPresentation.progress = 1.0
+            } completion: {
+                guard fullPlayPresentation.transitionEpoch == epoch,
+                      fullPlayPresentation.isOpen,
+                      !fullPlayPresentation.isPulling,
+                      !fullPlayPresentation.hasTriggeredDismiss else { return }
+                var settleTx = Transaction()
+                settleTx.disablesAnimations = true
+                withTransaction(settleTx) {
+                    fullPlayPresentation.markSettledOpen()
+                }
+            }
+        }
+    }
+
+    private func dismissFullPlay(velocityY: CGFloat, activePage: Int, in rootProxy: GeometryProxy) {
+        guard isFullPlayMounted && fullPlayPresentation.isVisible else { return }
+
+        let epoch = fullPlayPresentation.bumpTransitionEpoch()
+
+        let screenH = fullScreenHeight(in: rootProxy)
+        let topInset = rootProxy.safeAreaInsets.top
+        let bottomInset = rootProxy.safeAreaInsets.bottom
+        let chromeBottomPadding: CGFloat = bottomInset >= 20
+            ? PrismMetrics.chromeBottomMarginFaceID
+            : PrismMetrics.chromeBottomMarginCompact
+        let fallbackDock = FullPlayLayoutMetrics.fallbackDockCoverRectInRootSpace(
+            rootSize: rootProxy.size,
+            safeAreaInsets: rootProxy.safeAreaInsets,
+            chromeBottomPadding: chromeBottomPadding
+        )
+        let fallbackFull = FullPlayLayoutMetrics.coverRectInRootSpace(
+            rootSize: rootProxy.size,
+            safeAreaInsets: rootProxy.safeAreaInsets,
+            compact: false
+        )
+
+        fullPlayPresentation.activeScreenHeight = screenH
+        fullPlayPresentation.activeTopInset = topInset
+        fullPlayPresentation.activeBottomInset = bottomInset
+        if fullPlayPresentation.dockCoverRect.width <= 1 || fullPlayPresentation.dockCoverRect.height <= 1 {
+            fullPlayPresentation.dockCoverRect = fallbackDock
+        }
+        if fullPlayPresentation.fullPlayCoverRect.width <= 1 || fullPlayPresentation.fullPlayCoverRect.height <= 1 {
+            fullPlayPresentation.fullPlayCoverRect = fallbackFull
+        }
+
+        if !animate {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                fullPlayPresentation.markDismissed()
                 appActions?.isFullPlayPresented = false
                 appActions?.setLyricsPageActive(false)
             }
             return
         }
 
-        let screenH = fullScreenHeight(in: rootProxy)
-        fullPlayPresentation.activeScreenHeight = screenH
+        let shouldShowHero = (activePage == FullPlayPagerMetrics.coverPage)
+        let needsHeroStageFrame = shouldShowHero && !fullPlayPresentation.isHeroCoverActive
+        let springVelocity = Double(
+            FullPlayPagerMetrics.normalizedReleaseVelocity(
+                velocityY: velocityY,
+                dragTravel: max(screenH, 1)
+            )
+        )
 
-        // Fold live pullOffsetY into containerOffsetY and lock recedeProgress / cornerRadius / coverScale /
-        // coverOffsetY to their exact current visual values in a disabled transaction so releasing a pull-down
-        // NEVER snaps artwork or background dim before gliding smoothly into the Mini-Player Dock!
-        let currentTotalY = max(0, fullPlayPresentation.containerOffsetY + fullPlayPresentation.pullOffsetY)
-        let currentRecede = FullPlayPagerMetrics.effectiveRecede(
-            recedeProgress: fullPlayPresentation.recedeProgress,
-            pullOffsetY: fullPlayPresentation.pullOffsetY,
-            screenHeight: screenH
-        )
-        let currentRadius = FullPlayPagerMetrics.containerCornerRadius(
-            baseRadius: fullPlayPresentation.cornerRadius,
-            totalOffsetY: currentTotalY
-        )
-        let currentCoverScale = FullPlayPagerMetrics.interactiveCoverScale(
-            baseCoverScale: fullPlayPresentation.coverScale,
-            pullOffsetY: fullPlayPresentation.pullOffsetY,
-            screenHeight: screenH
-        )
-        let currentCoverOffsetY = FullPlayPagerMetrics.interactiveCoverOffsetY(
-            baseCoverOffsetY: fullPlayPresentation.coverOffsetY,
-            pullOffsetY: fullPlayPresentation.pullOffsetY,
-            screenHeight: screenH
-        )
-        var foldTx = Transaction()
-        foldTx.disablesAnimations = true
-        withTransaction(foldTx) {
-            fullPlayPresentation.containerOffsetY = currentTotalY
-            fullPlayPresentation.pullOffsetY = 0
-            fullPlayPresentation.cornerRadius = currentRadius
-            fullPlayPresentation.coverScale = currentCoverScale
-            fullPlayPresentation.coverOffsetY = currentCoverOffsetY
-            fullPlayPresentation.recedeProgress = currentRecede
+        // Stage discrete flags cleanly without flipping `coversStatusBar` on Frame 0 (zero Back-tap stall!).
+        var stageTx = Transaction()
+        stageTx.disablesAnimations = true
+        withTransaction(stageTx) {
+            fullPlayPresentation.isOpen = false
+            fullPlayPresentation.isSettledOpen = false
+            fullPlayPresentation.isPulling = false
+            fullPlayPresentation.hasTriggeredDismiss = true
+            fullPlayPresentation.isHeroCoverActive = shouldShowHero
         }
 
-        // Single continuous GPU spring smoothly shrinks cover -> 0.42 & glides past bottom bezel before unmount!
-        withAnimation(.spring(response: 0.34, dampingFraction: 0.90)) {
-            fullPlayPresentation.containerOffsetY = screenH + 24
-            fullPlayPresentation.cornerRadius = 36
-            fullPlayPresentation.coverScale = FullPlayPagerMetrics.dismissTargetCoverScale
-            fullPlayPresentation.coverOffsetY = FullPlayPagerMetrics.maxInteractiveCoverOffsetY
-            fullPlayPresentation.recedeProgress = 0.0
-        } completion: {
-            guard presentationToken == token, !isFullPlayOpen else { return }
+        if needsHeroStageFrame {
+            // Back-button tap from settled Cover page: wait strictly for Frame 0 commit at `progress = 1.0`
+            // so the Hero Cover renders at full FullPlay position before flying cleanly into the 44x44 Dock!
+            PrismNextFrameScheduler.schedule {
+                runDismissSpring(epoch: epoch, springVelocity: springVelocity)
+            }
+        } else {
+            // Drag release (hero already mounted) or Queue/Lyrics dismiss: launch synchronously with zero delay!
+            runDismissSpring(epoch: epoch, springVelocity: springVelocity)
+        }
+    }
+
+    private func runDismissSpring(epoch: Int, springVelocity: Double) {
+        guard fullPlayPresentation.transitionEpoch == epoch, !fullPlayPresentation.isOpen else { return }
+        if fullPlayPresentation.progress <= 0.0001 {
             var settleTx = Transaction()
             settleTx.disablesAnimations = true
             withTransaction(settleTx) {
-                isFullPlayMounted = false
-                fullPlayPresentation.isOpen = false
-                fullPlayPresentation.containerOffsetY = 0
-                fullPlayPresentation.pullOffsetY = 0
-                fullPlayPresentation.cornerRadius = 0
-                fullPlayPresentation.coverScale = 1.0
-                fullPlayPresentation.coverOffsetY = 0
-                fullPlayPresentation.recedeProgress = 0.0
-                fullPlayPresentation.hasTriggeredDismiss = false
-                fullPlayPresentation.syncStatusBarCoverage()
+                fullPlayPresentation.markDismissed()
+                appActions?.isFullPlayPresented = false
+                appActions?.setLyricsPageActive(false)
+            }
+            return
+        }
+        withAnimation(.interpolatingSpring(mass: 1.0, stiffness: 320, damping: 32, initialVelocity: springVelocity)) {
+            fullPlayPresentation.progress = 0.0
+        } completion: {
+            guard fullPlayPresentation.transitionEpoch == epoch, !fullPlayPresentation.isOpen else { return }
+            var settleTx = Transaction()
+            settleTx.disablesAnimations = true
+            withTransaction(settleTx) {
+                fullPlayPresentation.markDismissed()
                 appActions?.isFullPlayPresented = false
                 appActions?.setLyricsPageActive(false)
             }
@@ -1048,6 +1076,7 @@ private struct PrismFloatingChromeBar: View {
     let onlineAllowed: Bool
     let transitionDirection: TrackTransitionDirection
     let activeTab: PrismPage
+    let presentationModel: FullPlayPresentationModel
     let onOpenFullPlay: () -> Void
     let onTogglePlay: () -> Void
     let onNext: () -> Void
@@ -1070,6 +1099,7 @@ private struct PrismFloatingChromeBar: View {
                 artworkRevision: artworkRevision,
                 onlineAllowed: onlineAllowed,
                 hideArtwork: false,
+                presentationModel: presentationModel,
                 transitionDirection: transitionDirection,
                 includeGlassBackground: false,
                 externalSwipeUpOffset: $dockSwipeUpOffset,
@@ -1102,39 +1132,26 @@ private struct PrismFloatingChromeBar: View {
     }
 }
 
-/// Top status-bar protection backdrop pinned strictly to physical `0..<topInset` plus a 6pt soft fade
-/// (inside `PrismPageHeader`'s 10pt top padding). Mirrors `PrismBackgroundRecedeModifier`'s exact lightweight
-/// veil opacity (`0.22 * effectiveRecede`) so pulling down FullPlay shows zero horizontal color seam.
+/// 100% static top status-bar protection backdrop pinned strictly to physical `0..<topInset` plus a
+/// 6pt soft fade (zero `presentationModel` dependency; darkened uniformly by `PrismFullPlayVeilOverlay` at zIndex 6).
 private struct PrismStatusBarBackdrop: View {
     let color: Color
     let topInset: CGFloat
-    let presentationModel: FullPlayPresentationModel
 
     var body: some View {
-        let veilOpacity = FullPlayPagerMetrics.backgroundVeilOpacity(
-            recedeProgress: presentationModel.recedeProgress,
-            pullOffsetY: presentationModel.pullOffsetY,
-            screenHeight: presentationModel.activeScreenHeight
-        )
         VStack(spacing: 0) {
-            ZStack {
-                color
-                Color.black.opacity(veilOpacity)
-            }
-            .frame(height: topInset)
+            color
+                .frame(height: topInset)
 
-            ZStack {
-                color
-                Color.black.opacity(veilOpacity)
-            }
-            .frame(height: 6)
-            .mask(
-                LinearGradient(
-                    colors: [.black, .clear],
-                    startPoint: .top,
-                    endPoint: .bottom
+            color
+                .frame(height: 6)
+                .mask(
+                    LinearGradient(
+                        colors: [.black, .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 )
-            )
 
             Spacer(minLength: 0)
         }
@@ -1142,26 +1159,47 @@ private struct PrismStatusBarBackdrop: View {
     }
 }
 
-/// Isolated boolean observer syncing `FullPlayPresentationModel.coversStatusBar` into `PrismThemeHostView`
-/// ONLY when crossing the status-bar threshold (zero 120Hz body re-evaluations during pull-down drags).
-private struct FullPlayStatusBarSyncView: View {
+/// Isolated status-bar scheme modifier reading ONLY `model.coversStatusBar` so `PrismThemeHostView.body`
+/// and `PrismRootShellView.body` NEVER re-evaluate on FullPlay open, drag, dismiss, or settle.
+private struct PrismStatusBarSchemeModifier: ViewModifier {
     let model: FullPlayPresentationModel
-    @Binding var coversStatusBar: Bool
+    let effectiveAppScheme: ColorScheme
+    let preferredScheme: ColorScheme?
 
-    var body: some View {
-        let covers = model.coversStatusBar
-        Color.clear
-            .frame(width: 0, height: 0)
-            .onAppear {
-                if coversStatusBar != covers {
-                    coversStatusBar = covers
-                }
-            }
-            .onChange(of: covers) { _, next in
-                if coversStatusBar != next {
-                    coversStatusBar = next
-                }
-            }
+    func body(content: Content) -> some View {
+        let statusBarScheme: ColorScheme? = (effectiveAppScheme == .light && model.coversStatusBar)
+            ? .dark
+            : preferredScheme
+        content.preferredColorScheme(statusBarScheme)
+    }
+}
+
+/// Isolated interaction gate disabling background tab hit-testing & accessibility ONLY when `model.isOpen` flips.
+private struct PrismBackgroundInteractionModifier: ViewModifier {
+    let model: FullPlayPresentationModel
+
+    func body(content: Content) -> some View {
+        let open = model.isOpen
+        content
+            .allowsHitTesting(!open)
+            .accessibilityHidden(open)
+    }
+}
+
+private struct PrismFullPlayOpenHitTestModifier: ViewModifier {
+    let model: FullPlayPresentationModel
+    let enabledWhenOpen: Bool
+
+    func body(content: Content) -> some View {
+        content.allowsHitTesting(enabledWhenOpen ? model.isOpen : !model.isOpen)
+    }
+}
+
+private struct PrismNoticeTopPaddingModifier: ViewModifier {
+    let model: FullPlayPresentationModel
+
+    func body(content: Content) -> some View {
+        content.padding(.top, model.isVisible ? 62 : 10)
     }
 }
 

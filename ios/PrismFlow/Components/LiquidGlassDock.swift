@@ -39,6 +39,7 @@ public struct LiquidGlassDock: View {
     public let artworkRevision: Int
     public let onlineAllowed: Bool
     public let hideArtwork: Bool
+    public let presentationModel: FullPlayPresentationModel?
     public let transitionDirection: TrackTransitionDirection
     public let includeGlassBackground: Bool
     public let externalSwipeUpOffset: Binding<CGFloat>?
@@ -71,6 +72,7 @@ public struct LiquidGlassDock: View {
         artworkRevision: Int = 0,
         onlineAllowed: Bool = true,
         hideArtwork: Bool = false,
+        presentationModel: FullPlayPresentationModel? = nil,
         transitionDirection: TrackTransitionDirection = .neutral,
         includeGlassBackground: Bool = true,
         externalSwipeUpOffset: Binding<CGFloat>? = nil,
@@ -87,6 +89,7 @@ public struct LiquidGlassDock: View {
         self.artworkRevision = artworkRevision
         self.onlineAllowed = onlineAllowed
         self.hideArtwork = hideArtwork
+        self.presentationModel = presentationModel
         self.transitionDirection = transitionDirection
         self.includeGlassBackground = includeGlassBackground
         self.externalSwipeUpOffset = externalSwipeUpOffset
@@ -241,13 +244,18 @@ public struct LiquidGlassDock: View {
                         }
                         .frame(width: 44, height: 44)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .opacity(hideArtwork ? 0 : 1)
+                        .modifier(
+                            DockArtworkVisibilityModifier(
+                                hideArtwork: hideArtwork,
+                                presentationModel: presentationModel
+                            )
+                        )
                         .background(
                             GeometryReader { geo in
                                 Color.clear.preference(
                                     key: PrismDockCoverFrameKey.self,
                                     value: abs(effectiveSwipeUpOffset) < 0.5
-                                        ? geo.frame(in: .global)
+                                        ? geo.frame(in: .named("PrismRootSpace"))
                                         : .zero
                                 )
                             }
@@ -386,5 +394,17 @@ public struct LiquidGlassDock: View {
                 presentedArtist = displayArtist(for: track)
             }
         }
+    }
+}
+
+/// Isolated observer reading ONLY `presentationModel?.isHeroCoverActive` so `LiquidGlassDock.body`
+/// NEVER re-evaluates during 120Hz pull-down drags or hero cover springs.
+private struct DockArtworkVisibilityModifier: ViewModifier {
+    let hideArtwork: Bool
+    let presentationModel: FullPlayPresentationModel?
+
+    func body(content: Content) -> some View {
+        let isHidden = hideArtwork || (presentationModel?.isHeroCoverActive ?? false)
+        content.opacity(isHidden ? 0 : 1)
     }
 }

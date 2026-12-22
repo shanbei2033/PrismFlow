@@ -466,8 +466,8 @@ public enum PrismMetrics {
     public static let dockHeight: CGFloat = 64
     public static let navigationHeight: CGFloat = 64
     public static let chromeGap: CGFloat = 8
-    /// Bottom padding from physical screen edge on Face ID iPhones (hugs the 13pt Home Indicator pill closely).
-    public static let chromeBottomMarginFaceID: CGFloat = 17
+    /// Bottom padding from physical screen edge on Face ID iPhones (clears the 13pt Home Indicator pill by 10pt while staying 11pt lower than the 34pt safe area).
+    public static let chromeBottomMarginFaceID: CGFloat = 23
     /// Bottom padding from physical screen edge on non-Home-Indicator devices.
     public static let chromeBottomMarginCompact: CGFloat = 10
     public static let chromeBottomMargin: CGFloat = 8

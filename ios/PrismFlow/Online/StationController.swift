@@ -9,6 +9,7 @@ private final class StationTasksBox: @unchecked Sendable {
     var tickTask: Task<Void, Never>?
     var playResolveTask: Task<Void, Never>?
     var prewarmTask: Task<Void, Never>?
+    var cloudSyncTask: Task<Void, Never>?
 
     func setLoad(_ task: Task<Void, Never>?) {
         lock.withLock { loadTask = task }
@@ -43,13 +44,21 @@ private final class StationTasksBox: @unchecked Sendable {
         }
         prev?.cancel()
     }
+    func setCloudSync(_ task: Task<Void, Never>?) {
+        let prev = lock.withLock { () -> Task<Void, Never>? in
+            let old = cloudSyncTask
+            cloudSyncTask = task
+            return old
+        }
+        prev?.cancel()
+    }
     func cancelAll() {
-        let (l, t, p, w) = lock.withLock { () -> (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
-            let snapshot = (loadTask, tickTask, playResolveTask, prewarmTask)
-            loadTask = nil; tickTask = nil; playResolveTask = nil; prewarmTask = nil
+        let (l, t, p, w, c) = lock.withLock { () -> (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+            let snapshot = (loadTask, tickTask, playResolveTask, prewarmTask, cloudSyncTask)
+            loadTask = nil; tickTask = nil; playResolveTask = nil; prewarmTask = nil; cloudSyncTask = nil
             return snapshot
         }
-        l?.cancel(); t?.cancel(); p?.cancel(); w?.cancel()
+        l?.cancel(); t?.cancel(); p?.cancel(); w?.cancel(); c?.cancel()
     }
 }
 
@@ -77,6 +86,7 @@ public final class StationController: ObservableObject {
     private let tasksBox = StationTasksBox()
 
     private var schedule: HitsSchedule?
+    private var pendingCloudSchedule: HitsSchedule?
     private var lastFetchAtMs: Int64 = 0
     private var pendingStart = false
     private var isViewVisible = false
@@ -355,12 +365,17 @@ public final class StationController: ObservableObject {
         let task = Task { [weak self] in
             guard let self else { return }
             defer { self.tasksBox.setLoad(nil) }
-            if !self.connectivity.isOnline && self.schedule == nil {
+            let concreteRepo = (self.repository as? HitsScheduleRepository).flatMap {
+                $0.usesCuratedRadioCatalog ? $0 : nil
+            }
+            let engineBefore = concreteRepo?.catalogEngine
+            if concreteRepo == nil && !self.connectivity.isOnline && self.schedule == nil {
                 self.pendingStart = false
                 self.state.phase = .offline
                 return
             }
             if let loaded = await self.repository.fetchSchedule(forceRefresh: force) {
+                self.pendingCloudSchedule = nil
                 self.schedule = loaded
                 let now = Date()
                 if self.pendingStart && !self.session.isActive {
@@ -369,12 +384,18 @@ public final class StationController: ObservableObject {
                         let pos = self.session.start(schedule: loaded, now: now)
                         self.syncTicker()
                         self.publish(position: pos)
+                        if let concreteRepo, let engineBefore {
+                            self.scheduleCloudCatalogSync(repo: concreteRepo, engineBefore: engineBefore, force: force)
+                        }
                         return
                     }
                 }
                 self.syncTicker()
                 let pos = self.session.tick(schedule: loaded, now: now)
                 self.publish(position: pos)
+                if let concreteRepo, let engineBefore {
+                    self.scheduleCloudCatalogSync(repo: concreteRepo, engineBefore: engineBefore, force: force)
+                }
             } else {
                 self.pendingStart = false
                 self.state.phase = self.connectivity.isOnline ? .error : .offline
@@ -384,7 +405,62 @@ public final class StationController: ObservableObject {
         tasksBox.setLoad(task)
     }
 
+    private func scheduleCloudCatalogSync(
+        repo: HitsScheduleRepository,
+        engineBefore: PrismRadioCatalogEngine,
+        force: Bool
+    ) {
+        let task = Task { [weak self] in
+            let updated = await repo.refreshCloudCatalogIfNeeded(force: force)
+            guard !Task.isCancelled, let self else { return }
+            let engineAfter = repo.catalogEngine
+            guard updated || engineAfter !== engineBefore else { return }
+            let now = Date()
+            let fresh = engineAfter.generateSchedule(
+                channelId: PrismRadioCatalog.defaultChannelId,
+                date: now
+            )
+            // Never interrupt a currently playing track mid-song when cloud catalog hot-swaps;
+            // defer promotion until natural track rollover in startTicker() or stop().
+            if self.session.isActive,
+               let activeProgram = self.currentActiveProgram,
+               now < activeProgram.window.end,
+               fresh.position(at: now).current?.id != activeProgram.id {
+                self.pendingCloudSchedule = fresh
+                return
+            }
+            self.pendingCloudSchedule = nil
+            self.schedule = fresh
+            self.syncTicker()
+            if self.session.isActive {
+                self.publish(position: self.session.tick(schedule: fresh, now: now))
+            } else {
+                self.publish(position: fresh.position(at: now))
+            }
+        }
+        tasksBox.setCloudSync(task)
+    }
+
+    private func promotePendingCloudScheduleIfReady(now: Date, force: Bool = false) {
+        guard let pending = pendingCloudSchedule else { return }
+        if force || !session.isActive {
+            schedule = pending
+            pendingCloudSchedule = nil
+            return
+        }
+        guard let activeProgram = currentActiveProgram else {
+            schedule = pending
+            pendingCloudSchedule = nil
+            return
+        }
+        if now >= activeProgram.window.end {
+            schedule = pending
+            pendingCloudSchedule = nil
+        }
+    }
+
     public func start() {
+        promotePendingCloudScheduleIfReady(now: Date(), force: true)
         guard let loaded = schedule else {
             pendingStart = true
             refresh(force: false)
@@ -409,6 +485,7 @@ public final class StationController: ObservableObject {
         lastPrewarmedKey = nil
         retriedFailureProgramIds.removeAll()
         session.stop()
+        promotePendingCloudScheduleIfReady(now: Date(), force: true)
         syncTicker()
         if let loaded = schedule {
             publish(position: loaded.position(at: Date()))
@@ -420,6 +497,7 @@ public final class StationController: ObservableObject {
 
     public func retry() {
         retriedFailureProgramIds.removeAll()
+        promotePendingCloudScheduleIfReady(now: Date(), force: true)
         if state.phase == .error || state.phase == .expired || state.phase == .offline {
             refresh(force: true)
         } else if let loaded = schedule {
@@ -469,11 +547,13 @@ public final class StationController: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, !Task.isCancelled else { break }
+                let now = Date()
+                self.promotePendingCloudScheduleIfReady(now: now)
                 guard self.isViewVisible || self.session.isActive, let loaded = self.schedule else {
                     self.tasksBox.setTick(nil)
                     break
                 }
-                let pos = self.session.tick(schedule: loaded, now: Date())
+                let pos = self.session.tick(schedule: loaded, now: now)
                 self.publish(position: pos)
                 if self.session.isActive && pos.status == .scheduleExpired &&
                     monotonicMillis() - self.lastFetchAtMs >= 60_000 {

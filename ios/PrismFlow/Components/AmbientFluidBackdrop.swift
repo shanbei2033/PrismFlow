@@ -941,79 +941,78 @@ public struct AmbientFluidBackdrop: View {
         let currentSilkLum = AmbientBackdropLuminanceGuard.cachedSilkLuminance(for: silkImage)
         let previousSilkLum = AmbientBackdropLuminanceGuard.cachedSilkLuminance(for: previousSilkImage)
 
-        ZStack {
-            // Deep luminous resting canvas derived from dominant cover swatch
-            baseSwatches.deepBase
-
-            // 30fps GPU-composited Apple Music organic fluid engine (near-0% CPU, 0 vertical stripes!):
-            // 3 counter-rotating scaled-up (2.0x-2.3x) 72x72 silk-blurred artwork layers orbiting
-            // on non-periodic cycles (18s, 26s, 34s) + 2 vibrant Accent Color radial light orbs
-            // drifting along gentle Lissajous orbits (15s, 23s), followed by GlowMusic's continuous
-            // adaptive velvet darkening pass so ALL covers (dark jewel-tone to bright B&W) stay legible!
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isMoving)) { timeline in
-                let elapsed: Double = {
-                    guard isMoving, let resume = resumeDate else { return accumulatedElapsed }
-                    return accumulatedElapsed + max(0, timeline.date.timeIntervalSince(resume))
-                }()
-                let blendProgress = min(max(timeline.date.timeIntervalSince(transitionStartDate) / Self.transitionDuration, 0), 1)
-                let eased = isMoving ? (blendProgress * blendProgress * (3 - 2 * blendProgress)) : 1.0
-                let activeMesh = (eased < 0.999) ? previousMesh.blend(with: mesh, t: Float(eased)) : mesh
-                let swatches = (eased < 0.999) ? accentColors(for: activeMesh) : baseSwatches
-                let activeSilkLum: Double? = {
-                    if eased < 0.999, let prev = previousSilkLum, let cur = currentSilkLum {
-                        return prev + (cur - prev) * eased
-                    }
-                    return currentSilkLum
-                }()
-                let activeBrightness = AmbientBackdropLuminanceGuard.coverBrightness(
-                    mesh: activeMesh,
-                    silkLuminance: activeSilkLum
-                )
-                let profile = AmbientBackdropLuminanceGuard.profile(for: activeBrightness)
-                let baseVelvet = min(max(profile.velvetGuard, scrimAlpha), 0.88)
-                let topVelvet = min(max(profile.topGuard, scrimAlpha), 0.88)
-                let bottomMidVelvet = min(max(profile.velvetGuard + 0.04, scrimAlpha), 0.88)
-                let bottomEdgeVelvet = min(max(profile.bottomTransportGuard, scrimAlpha), 0.88)
-
-                GeometryReader { geo in
-                    let span = max(geo.size.width, geo.size.height)
-                    ZStack {
-                        // Outgoing silk artwork crossfade during 0.85s track transition
-                        if eased < 0.999, let prevImg = previousSilkImage, prevImg !== silkImage {
-                            silkArtworkLayers(image: prevImg, span: span, seconds: elapsed, profile: profile)
-                                .opacity(1.0 - eased)
-                        }
-
-                        if let curImg = silkImage {
-                            silkArtworkLayers(image: curImg, span: span, seconds: elapsed, profile: profile)
-                                .opacity(previousSilkImage !== silkImage && eased < 0.999 ? eased : 1.0)
-                        } else {
-                            // Clean rich multi-orb ambient fallback when track has no cover image
-                            noCoverOrganicGradient(swatches: swatches, span: span, seconds: elapsed)
-                        }
-
-                        // 2 Vibrant Accent Color Radial Light Orbs (Lissajous orbits, adaptively attenuated on bright covers)
-                        accentLightOrbs(swatches: swatches, size: geo.size, seconds: elapsed, profile: profile)
-
-                        // Continuous full-height adaptive velvet darkening pass across ALL vertical stops
-                        // (including the middle 0.24..0.48 Queue & Lyrics band — zero bright washout hole,
-                        // >= 5.5:1 WCAG contrast on pale/white covers while dark covers stay vivid!).
-                        LinearGradient(
-                            stops: [
-                                .init(color: Color.black.opacity(topVelvet), location: 0.0),
-                                .init(color: Color.black.opacity(baseVelvet), location: 0.14),
-                                .init(color: Color.black.opacity(baseVelvet), location: 0.48),
-                                .init(color: Color.black.opacity(baseVelvet), location: 0.72),
-                                .init(color: Color.black.opacity(bottomMidVelvet), location: 0.88),
-                                .init(color: Color.black.opacity(bottomEdgeVelvet), location: 1.0),
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    }
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .clipped()
+        // 30fps GPU-composited Apple Music organic fluid engine (near-0% CPU, 0 vertical stripes!):
+        // 3 counter-rotating scaled-up (2.0x-2.3x) 72x72 silk-blurred artwork layers orbiting
+        // on non-periodic cycles (18s, 26s, 34s) + 2 vibrant Accent Color radial light orbs
+        // drifting along gentle Lissajous orbits (15s, 23s), followed by GlowMusic's continuous
+        // adaptive velvet darkening pass so ALL covers (dark jewel-tone to bright B&W) stay legible!
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isMoving)) { timeline in
+            let elapsed: Double = {
+                guard isMoving, let resume = resumeDate else { return accumulatedElapsed }
+                return accumulatedElapsed + max(0, timeline.date.timeIntervalSince(resume))
+            }()
+            let blendProgress = min(max(timeline.date.timeIntervalSince(transitionStartDate) / Self.transitionDuration, 0), 1)
+            let eased = isMoving ? (blendProgress * blendProgress * (3 - 2 * blendProgress)) : 1.0
+            let activeMesh = (eased < 0.999) ? previousMesh.blend(with: mesh, t: Float(eased)) : mesh
+            let swatches = (eased < 0.999) ? accentColors(for: activeMesh) : baseSwatches
+            let activeSilkLum: Double? = {
+                if eased < 0.999, let prev = previousSilkLum, let cur = currentSilkLum {
+                    return prev + (cur - prev) * eased
                 }
+                return currentSilkLum
+            }()
+            let activeBrightness = AmbientBackdropLuminanceGuard.coverBrightness(
+                mesh: activeMesh,
+                silkLuminance: activeSilkLum
+            )
+            let profile = AmbientBackdropLuminanceGuard.profile(for: activeBrightness)
+            let baseVelvet = min(max(profile.velvetGuard, scrimAlpha), 0.88)
+            let topVelvet = min(max(profile.topGuard, scrimAlpha), 0.88)
+            let bottomMidVelvet = min(max(profile.velvetGuard + 0.04, scrimAlpha), 0.88)
+            let bottomEdgeVelvet = min(max(profile.bottomTransportGuard, scrimAlpha), 0.88)
+
+            GeometryReader { geo in
+                let span = max(geo.size.width, geo.size.height)
+                ZStack {
+                    // Deep luminous opaque resting canvas derived from dominant cover swatch
+                    swatches.deepBase
+
+                    // Outgoing silk artwork crossfade during 0.85s track transition
+                    if eased < 0.999, let prevImg = previousSilkImage, prevImg !== silkImage {
+                        silkArtworkLayers(image: prevImg, span: span, seconds: elapsed, profile: profile)
+                            .opacity(1.0 - eased)
+                    }
+
+                    if let curImg = silkImage {
+                        silkArtworkLayers(image: curImg, span: span, seconds: elapsed, profile: profile)
+                            .opacity(previousSilkImage !== silkImage && eased < 0.999 ? eased : 1.0)
+                    } else {
+                        // Clean rich multi-orb ambient fallback when track has no cover image
+                        noCoverOrganicGradient(swatches: swatches, span: span, seconds: elapsed)
+                    }
+
+                    // 2 Vibrant Accent Color Radial Light Orbs (Lissajous orbits, adaptively attenuated on bright covers)
+                    accentLightOrbs(swatches: swatches, size: geo.size, seconds: elapsed, profile: profile)
+
+                    // Continuous full-height adaptive velvet darkening pass across ALL vertical stops
+                    // (including the middle 0.24..0.48 Queue & Lyrics band — zero bright washout hole,
+                    // >= 5.5:1 WCAG contrast on pale/white covers while dark covers stay vivid!).
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(topVelvet), location: 0.0),
+                            .init(color: Color.black.opacity(baseVelvet), location: 0.14),
+                            .init(color: Color.black.opacity(baseVelvet), location: 0.48),
+                            .init(color: Color.black.opacity(baseVelvet), location: 0.72),
+                            .init(color: Color.black.opacity(bottomMidVelvet), location: 0.88),
+                            .init(color: Color.black.opacity(bottomEdgeVelvet), location: 1.0),
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+                .drawingGroup(opaque: true)
             }
         }
         .ignoresSafeArea()
@@ -1074,7 +1073,7 @@ public struct AmbientFluidBackdrop: View {
         return ZStack {
             Image(uiImage: image)
                 .resizable()
-                .interpolation(.high)
+                .interpolation(.medium)
                 .scaledToFill()
                 .frame(width: span * 2.00, height: span * 2.00)
                 .rotationEffect(.radians(angle1))
@@ -1083,7 +1082,7 @@ public struct AmbientFluidBackdrop: View {
 
             Image(uiImage: image)
                 .resizable()
-                .interpolation(.high)
+                .interpolation(.medium)
                 .scaledToFill()
                 .frame(width: span * 2.15, height: span * 2.15)
                 .rotationEffect(.radians(angle2))
@@ -1093,7 +1092,7 @@ public struct AmbientFluidBackdrop: View {
 
             Image(uiImage: image)
                 .resizable()
-                .interpolation(.high)
+                .interpolation(.medium)
                 .scaledToFill()
                 .frame(width: span * 2.30, height: span * 2.30)
                 .rotationEffect(.radians(angle3))
