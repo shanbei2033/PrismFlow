@@ -11,6 +11,8 @@
 
 [English README](./README.md)
 
+> **分支提示：** 当前位于独立 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android) 分支（仅包含 Android 应用与 Gradle 工程）。完整双端代码请见 [`main`](https://github.com/shanbei2033/PrismFlow/tree/main)，iOS 独立代码库请见 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios)。
+
 **PrismFlow** 是 [PrismWave](https://github.com/shanbei2033/PrismWave) 的官方移动版，采用 **Android（Kotlin + Jetpack Compose + Media3）** 与 **iOS（Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass）** 原生双端实现。
 与桌面端共享在线歌单与电台生态（[prismwave-hits](https://github.com/shanbei2033/prismwave-hits)），并针对中国大陆网络与弱网环境进行了专项调优。
 
@@ -102,7 +104,7 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 ```
 
-仓库通过 [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) 与 [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml) 在 GitHub Actions 中自动执行测试与打包。
+仓库通过 [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) 与 [`.github/workflows/ios-build.yml`](https://github.com/shanbei2033/PrismFlow/blob/ios/.github/workflows/ios-build.yml) 在 GitHub Actions 中自动执行测试与打包。
 
 ## 最新测试版 v0.2.0-beta.10
 

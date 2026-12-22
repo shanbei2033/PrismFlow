@@ -11,6 +11,8 @@
 
 [中文说明](./README_zh.md)
 
+> **Branch note:** You are viewing the standalone [`android`](https://github.com/shanbei2033/PrismFlow/tree/android) branch (Android app & Gradle project only). See [`main`](https://github.com/shanbei2033/PrismFlow/tree/main) for the unified repository or [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios) for the standalone iOS codebase.
+
 **PrismFlow** is the official mobile edition of [PrismWave](https://github.com/shanbei2033/PrismWave), built natively for **Android (Kotlin + Jetpack Compose + Media3)** and **iOS (Swift + SwiftUI + AVFoundation + iOS 26 Liquid Glass)**.
 It shares PrismWave's online catalog and radio ecosystem ([prismwave-hits](https://github.com/shanbei2033/prismwave-hits)) and is tuned for mainland China networks and weak-network resilience.
 
@@ -102,7 +104,7 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
 ```
 
-GitHub Actions CI runs automated tests and builds via [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) and [`.github/workflows/ios-build.yml`](.github/workflows/ios-build.yml).
+GitHub Actions CI runs automated tests and builds via [`.github/workflows/android-build.yml`](.github/workflows/android-build.yml) and [`.github/workflows/ios-build.yml`](https://github.com/shanbei2033/PrismFlow/blob/ios/.github/workflows/ios-build.yml).
 
 ## Latest release: v0.2.0-beta.10
 
