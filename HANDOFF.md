@@ -1,20 +1,39 @@
-# PrismFlow 当前交接｜2026-12-22（`v0.2.0-beta.11`：Android 纯 Kotlin 位精确 ALAC `.m4a` 解码与 8-PCM 均衡器 + 在线搜索 IME 防清空/自动防抖/大陆流式并发）
+# PrismFlow 当前交接｜2026-12-22（`v0.2.0-beta.12`：`Pw × Pf` 双端品牌图标焕新 + Android 在线/电台秒播提速、GDStudio 521 熔断、通知自动收起、SF 刷新图标与 FullPlay 紫黑闪屏根治）
 
-> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.10` 至 `v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；最新双端统一代码库位于 `shanbei2033/PrismFlow` 主线 `main`（本地活跃 worktree `F:\Project\PrismFlow-ios`，同步分支 `feat/ios-and-android-fixes`），并维护独立 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android) 与 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios) 双端纯净分支；云端电台仓库位于 `F:\Project\prismwave-hits`（`shanbei2033/prismwave-hits` `main`）。
+> 本节是当前唯一有效交接摘要。其后保留 `v0.2.0-beta.11` 至 `v0.2.0-beta.1`、v18 与 v10 历史资料作演进背景；与本节冲突时一律以本节为准。工作区保护：`F:\Project\PrismFlow` 仍留在历史分支 `work/v11-enrichment-artwork`，`C:\Users\Admin\orca\workspaces\PrismFlow\prismflow-sidecar-covers` 保持干净 v18 基线；最新双端统一代码库位于 `shanbei2033/PrismFlow` 主线 `main`（本地活跃 worktree `F:\Project\PrismFlow-ios`，同步分支 `feat/ios-and-android-fixes`），并维护独立 [`android`](https://github.com/shanbei2033/PrismFlow/tree/android) 与 [`ios`](https://github.com/shanbei2033/PrismFlow/tree/ios) 双端纯净分支；云端电台仓库位于 `F:\Project\prismwave-hits`（`shanbei2033/prismwave-hits` `main`）。
 
-## 当前状态（`v0.2.0-beta.11 (Beta)` Latest Release 已上线）
+## 当前状态（`v0.2.0-beta.12 (Beta)` Latest Release 已上线）
 
-- **Latest Release**：[PrismFlow v0.2.0-beta.11 (Beta)](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.11)（版本说明见 [docs/releases/v0.2.0-beta.11.md](docs/releases/v0.2.0-beta.11.md)）。
-- **Android 产物、CI 与真机模拟实测（Round 17 终版）**：
-  - 宿主全量测试（Gradle 8.13 clean `--no-daemon`）：**345 / 345 活跃用例通过（60 套件 / 346 总计，1 项可选跳过 `EmbeddedAudioTagsTest`，0 失败、0 错误、0 Kotlin 警告**；`AlacDecoderTest` 9/9、`PrismEqualizerTest` 6/6、`PrismSearchStateTest` 5/5、`PublicSearchRepositoryTest` 5/5）。
-  - 模拟器实机验收（`Pixel_8_API_35`，无原生 AOSP `audio/alac` MediaCodec，`adb install -r`）：
-    - 在线搜索：输入 `Eason` **无需按回车**，450ms 自动防抖 + 流式秒出 `在线歌曲 (61)`，`全部 / 本地曲库 / 在线歌曲` 胶囊与 `搜在线` 对齐清晰、零重叠；「曲库」搜索支持一键 `在全网在线搜索「Eason」` 跳转。
-    - `.m4a` 播放：实测 FFmpeg 16-bit 44.1kHz ALAC、24-bit 48kHz ALAC、41.18 MB 商业 Apple Music 24-bit ALAC（`陈奕迅 - 无条件`）均由纯 Kotlin `AlacAudioRenderer` 软解（0 `MediaCodec` 分配），`AudioFlinger` 活跃输出 PCM `Underruns=0`；AAC-LC `.m4a` 正常走 `c2.android.aac.decoder`；6,210 行 Logcat **0 崩溃、0 无声不支持格式错误**。
-  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.11.apk`（`46,670,582` bytes，SHA-256：`90800C2AADA24CCC45163606E58CEA41EFB16A15538BCCD3129F797BD8989CDC`）。
-- **iOS 产物与云构建（维持 Build `27`，本轮未改 `ios/`）**：
-  - `macos-26` Xcode 26.6 [Run #50978677663](https://github.com/shanbei2033/PrismFlow/actions/runs/50978677663) 及独立 `ios` 分支 [Run #50984404637](https://github.com/shanbei2033/PrismFlow/actions/runs/50984404637) 全绿 — **154 / 154 XCTest 通过，0 Swift 警告**；`PrismFlow-iOS.ipa`（Build `27`，`4,813,352` bytes，SHA-256 `B1BF5ED2484B8673237AE39850EFCE83E310884BC490E689081D394D1D392AF3`）。
+- **Latest Release**：[PrismFlow v0.2.0-beta.12 (Beta)](https://github.com/shanbei2033/PrismFlow/releases/tag/v0.2.0-beta.12)（版本说明见 [docs/releases/v0.2.0-beta.12.md](docs/releases/v0.2.0-beta.12.md)）。
+- **Android 产物、CI 与真机模拟实测（Round 18 终版，`versionCode = 19`）**：
+  - 宿主全量测试（Gradle 8.13 clean `--no-daemon`）：**360 / 360 活跃用例通过（62 套件 / 361 总计，1 项可选跳过 `EmbeddedAudioTagsTest`，0 失败、0 错误、0 Kotlin 警告**）；`aapt2 dump badging` 确认 `versionCode='19'`、`versionName='0.2.0-beta.12'`、`application-icon='res/mipmap-anydpi-v26/ic_launcher.xml'`。
+  - GitHub Actions 独立 `android` 分支 CI：[Run #51070315764](https://github.com/shanbei2033/PrismFlow/actions/runs/51070315764) 全绿（`ubuntu-latest`，`3m8s`，0 警告）。
+  - 模拟器实机验收（`Pixel_8_API_35`，`adb install -r`）：
+    - **SF Symbols `arrow.clockwise` 刷新图标**：首页「为你推荐」、设置「重新扫描」与电台顶栏全部切换为顺时针圆弧箭头，彻底消除旧折钩图标。
+    - **顶部通知条自动收起**：点击「重新扫描」后顶部提示胶囊自动滑入并在 **~1.8s** 后自动淡出消失，同时保留右侧 `×` 手动关闭。
+    - **FullPlay 零紫黑棋盘格 GPU 闪屏**：快速连续两次开关全屏播放页，有机流光背景平滑稳定，Logcat **0 回收位图/Skia 错误、0 紫黑棋盘格**。
+    - **在线点歌 / HITS 电台提速与 GDStudio 521/5xx 熔断**：打开「华语金曲 FM」设备侧 **1.97s** 进入 `PLAYING(3)`（缓冲 `64.7s → 111.8s`），GDStudio 仅 1 次 `503`（`534ms`）即触发熔断、0 次重试风暴、0 崩溃。
+  - 最新构建产物：`PrismFlow-Android-v0.2.0-beta.12.apk`（`46,728,631` bytes，SHA-256：`9d82bcbe663099690caeb526db642e5585017e4821ac395bc68375bea05dcc6e`）。
+- **iOS 产物与云构建（Build `28`，全新 `Pw × Pf` 零 Alpha AppIcon）**：
+  - GitHub Actions 独立 `ios` 分支 `macos-26` / Xcode 26.6：[Run #51070296428](https://github.com/shanbei2033/PrismFlow/actions/runs/51070296428) 全绿（`10m3s`）— **154 / 154 XCTest 通过，0 Swift 警告，0 `actool` 告警**，`ios-latest` 预发布已同步。
+  - 图标合规审计：Light / Dark / Tinted 全部 3 张 `1024×1024` 经 Pillow + PNG IHDR 双重校验为纯 RGB（`color_type=2`，**零 Alpha 通道**），字形边界严格同帧 `(261, 304, 765, 705)`，`LaunchBackground` 浅色校准为 `#FFFFFF`。
+  - 最新构建产物：`PrismFlow-iOS.ipa`（Build `28`，`4,818,433` bytes，SHA-256：`21326688c1ba41defa62649767238d1c28bddfd3dc498103a64d3d401e1f090f`）。
 
-## Round 17（`v0.2.0-beta.11`）核心修复与交付清单
+## Round 18（`v0.2.0-beta.12`）核心修复与交付清单
+
+1. **双端 `Pw × Pf` 同网格品牌图标焕新（`PrismFlow-Icon-Handoff`）**
+   - **iOS（Build 28）**：替换 `ios/PrismFlow/Resources/Assets.xcassets/AppIcon.appiconset/` 三变体（Light 直出 `pf-icon-ios-1024-opaque.png`，Dark `#111216/#FFFFFF` 与 Tinted `#121212/#F5F5F5` 线性墨色反演、均纯 RGB 无 Alpha），更新 `LaunchBackground.colorset` 浅色为 `#FFFFFF`，升级 `ios/project.yml` `CURRENT_PROJECT_VERSION: "28"`。
+   - **Android（v19）**：新增 `values/ic_launcher_background.xml`（`#FFFFFF`）、`drawable-nodpi/ic_launcher_{foreground,monochrome}.png`（66% 安全区前景 + Android 13+ Material You 单色层）、`mipmap-anydpi-v26/ic_launcher{,_round}.xml` 与全套 5 密度（`mdpi`–`xxxhdpi`）方形/圆形旧版兜底图标；更新 `AndroidManifest.xml` 并清理 4 份旧 `prismwave_icon`/`prismflow_icon_foreground` 冗余文件；升级 `app/build.gradle.kts` 至 `versionCode = 19`、`versionName = "0.2.0-beta.12"`（保持 `applicationId` 不变）。
+   - **仓库视觉与文档**：同步根 `assets/pf-icon-rounded-1024.png`、`assets/pf-mark.svg` 与 `assets/logo.svg`，升级中英双语 README 头图（`width="128"`）与家族口号，零泄漏 `assets/reference/*` 或内部交接文档。
+2. **Android 在线点歌与 HITS 电台全链路提速 + GDStudio `HTTP 521/5xx` 宕机熔断**
+   - `GdStudioApi.kt`：新增 `502..504` 与 Cloudflare `520..526`（含 `521`）指数退避宕机熔断器（`30s→60s→120s`，`2xx` 自动清零，熔断期间跨播放/电台/搜索/封面 **0ms 短路**，并即时终止 `resolveUrl` 码率循环）。
+   - `OnlinePlaybackResolver.kt` & `MusicSourcesRepository.kt` & `OnlineSourceModels.kt` & `PublicSearchRepository.kt`：QQ 音乐检索改为 `smartbox_new.fcg` + `shc6.y.qq.com` 并发竞速（移除死链 `c.y.qq.com/soso/...`）；新增 Top-2 直连推测竞速与非 VIP `150ms` 放行；0ms 跳过已熔断纯 GDStudio 音源组、压缩健康组错峰至 `80ms*i`（上限 `320ms`）、冷却 HTTP `401/403`（如失效 Meting）、收紧探活超时、修复 `SourcePriority.rank` 过期冷却被误推至 `-1.0` 首位的问题（改为 `2_500.0`），并隔离 4 线程后台封面 `QuietSearchPool`。
+   - `PrismPlaybackService.kt` & `NativeAudioCache.kt` & `StationController.kt`：新增 `createPrismLoadControl()`（`bufferForPlaybackMs = 900ms` / `rebuffer = 1800ms`，严守 `enableFloatOutput = false` 保护 10 段 EQ）与 `5000ms` 连接超时；HITS 电台冷启 0ms 读缓存/内置目录后后台同步云端、`preview()` 轻预解析、`retry()` 补齐 `resetActiveSlot()`，并将 2 槽位后台预热严格延后至 `Player.STATE_READY` 避免首播抢带宽。
+3. **Android UI 细节与 FullPlay GPU 紫黑棋盘格闪屏根治**
+   - `PrismNativeApp.kt` & `PrismUiContract.kt`：顶部悬浮提示条新增 `PRISM_NOTICE_AUTO_DISMISS_MS = 1_800L`、`noticeId` 去重重置与 `AnimatedVisibility` 滑入/淡出，保留手动 `×`；重绘 `Glyph.Refresh` / `Glyph.RadioRefresh` 为 iOS SF Symbols `arrow.clockwise` 风格圆弧箭头。
+   - `PrismOrganicAmbientArt.kt` & `PrismFullPlay.kt`：彻底移除可变 `Bitmap.setPixels` 双缓冲复写、`DisposableEffect` `Bitmap.recycle()` 与 `nativeCanvas.drawBitmap`，改为每帧不可变 Compose `ImageBitmap`（~29.9 KB）+ `prepareToDraw()` + 先行绘制不透明丝绒底色，同时加固 API 31–32 `LyricsPage` 合并 `graphicsLayer` 与 `TileMode.Clamp`。
+
+## Round 17（`v0.2.0-beta.11`）历史摘要（已全部继承）
 
 1. **Android 纯 Kotlin 位精确 ALAC `.m4a` 解码 + 8-PCM 均衡器 + 解码回退**
    - 新增零依赖 `AlacDecoder.kt` + `AlacAudioRenderer.kt`（支持 24/28/36/48B `ALACSpecificConfig`、`ID_SCE/CPE/LFE/DSE/FIL/END`、16/20/24/32-bit 压缩与未压缩帧、6/7/8 声道映射与 OOM/截断守卫），插入 `PrismPlaybackService` 首个音频渲染器位（保留 `enableFloatOutput = false` 绝不绕过 `PrismEqualizerAudioProcessor`），开启 `.setEnableDecoderFallback(true)` 与 CBR 寻址；`PrismEqualizerAudioProcessor` 扩展支持全部 8 种 Media3 线性 PCM；`NativePlayback.onTracksChanged` 补齐无可用音轨错误提示及状态清理。
