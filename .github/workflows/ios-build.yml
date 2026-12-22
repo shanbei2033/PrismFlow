@@ -117,10 +117,7 @@ jobs:
           retention-days: 30
 
       - name: Publish ios-latest GitHub prerelease
-        if: >-
-          github.ref == 'refs/heads/ios' ||
-          github.ref == 'refs/heads/main' ||
-          github.ref == 'refs/heads/feat/ios-and-android-fixes'
+        if: github.ref == 'refs/heads/ios'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
