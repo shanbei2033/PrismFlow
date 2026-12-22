@@ -186,4 +186,162 @@ class PrismEqualizerTest {
         processor.queueInput(monoBuf)
         assertEquals(32, processor.output.remaining())
     }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun audioProcessorSupportsAllMedia3LinearPcmEncodingsPassthroughAndActiveEq() {
+        val sampleRate = 48_000
+        val frames = 2_400
+        val channels = 2
+        val encodings = listOf(
+            C.ENCODING_PCM_8BIT to 1,
+            C.ENCODING_PCM_16BIT to 2,
+            C.ENCODING_PCM_16BIT_BIG_ENDIAN to 2,
+            C.ENCODING_PCM_24BIT to 3,
+            C.ENCODING_PCM_24BIT_BIG_ENDIAN to 3,
+            C.ENCODING_PCM_32BIT to 4,
+            C.ENCODING_PCM_32BIT_BIG_ENDIAN to 4,
+            C.ENCODING_PCM_FLOAT to 4,
+        )
+
+        fun encodeSine(encoding: Int, bytesPerSample: Int): ByteArray {
+            val buf = ByteBuffer.allocate(frames * channels * bytesPerSample).order(ByteOrder.nativeOrder())
+            for (i in 0 until frames) {
+                val sample = 0.5 * sin(2.0 * PI * 1_000.0 * i / sampleRate)
+                for (ch in 0 until channels) {
+                    when (encoding) {
+                        C.ENCODING_PCM_8BIT -> buf.put(((sample * 127.0).toInt() + 128).toByte())
+                        C.ENCODING_PCM_16BIT -> buf.putShort((sample * 32_767.0).toInt().toShort())
+                        C.ENCODING_PCM_16BIT_BIG_ENDIAN -> {
+                            val q = (sample * 32_767.0).toInt()
+                            buf.put((q ushr 8).toByte())
+                            buf.put((q and 0xFF).toByte())
+                        }
+                        C.ENCODING_PCM_24BIT -> {
+                            val q = (sample * 8_388_607.0).toInt()
+                            buf.put((q and 0xFF).toByte())
+                            buf.put(((q ushr 8) and 0xFF).toByte())
+                            buf.put(((q ushr 16) and 0xFF).toByte())
+                        }
+                        C.ENCODING_PCM_24BIT_BIG_ENDIAN -> {
+                            val q = (sample * 8_388_607.0).toInt()
+                            buf.put(((q ushr 16) and 0xFF).toByte())
+                            buf.put(((q ushr 8) and 0xFF).toByte())
+                            buf.put((q and 0xFF).toByte())
+                        }
+                        C.ENCODING_PCM_32BIT -> {
+                            val q = (sample * 2_147_483_647.0).toLong().toInt()
+                            buf.put((q and 0xFF).toByte())
+                            buf.put(((q ushr 8) and 0xFF).toByte())
+                            buf.put(((q ushr 16) and 0xFF).toByte())
+                            buf.put(((q ushr 24) and 0xFF).toByte())
+                        }
+                        C.ENCODING_PCM_32BIT_BIG_ENDIAN -> {
+                            val q = (sample * 2_147_483_647.0).toLong().toInt()
+                            buf.put(((q ushr 24) and 0xFF).toByte())
+                            buf.put(((q ushr 16) and 0xFF).toByte())
+                            buf.put(((q ushr 8) and 0xFF).toByte())
+                            buf.put((q and 0xFF).toByte())
+                        }
+                        C.ENCODING_PCM_FLOAT -> buf.putFloat(sample.toFloat())
+                    }
+                }
+            }
+            return buf.array()
+        }
+
+        fun measureSteadyRms(bytes: ByteArray, encoding: Int): Double {
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder())
+            var sumSq = 0.0
+            var count = 0
+            for (i in 0 until frames) {
+                for (ch in 0 until channels) {
+                    val v = when (encoding) {
+                        C.ENCODING_PCM_8BIT -> ((buf.get().toInt() and 0xFF) - 128) / 128.0
+                        C.ENCODING_PCM_16BIT -> buf.short.toDouble() / 32_768.0
+                        C.ENCODING_PCM_16BIT_BIG_ENDIAN -> {
+                            val hi = buf.get().toInt()
+                            val lo = buf.get().toInt() and 0xFF
+                            ((hi shl 8) or lo).toDouble() / 32_768.0
+                        }
+                        C.ENCODING_PCM_24BIT -> {
+                            val b0 = buf.get().toInt() and 0xFF
+                            val b1 = buf.get().toInt() and 0xFF
+                            val b2 = buf.get().toInt()
+                            ((b2 shl 16) or (b1 shl 8) or b0).toDouble() / 8_388_608.0
+                        }
+                        C.ENCODING_PCM_24BIT_BIG_ENDIAN -> {
+                            val b2 = buf.get().toInt()
+                            val b1 = buf.get().toInt() and 0xFF
+                            val b0 = buf.get().toInt() and 0xFF
+                            ((b2 shl 16) or (b1 shl 8) or b0).toDouble() / 8_388_608.0
+                        }
+                        C.ENCODING_PCM_32BIT -> {
+                            val b0 = buf.get().toInt() and 0xFF
+                            val b1 = buf.get().toInt() and 0xFF
+                            val b2 = buf.get().toInt() and 0xFF
+                            val b3 = buf.get().toInt()
+                            ((b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0).toDouble() / 2_147_483_648.0
+                        }
+                        C.ENCODING_PCM_32BIT_BIG_ENDIAN -> {
+                            val b3 = buf.get().toInt()
+                            val b2 = buf.get().toInt() and 0xFF
+                            val b1 = buf.get().toInt() and 0xFF
+                            val b0 = buf.get().toInt() and 0xFF
+                            ((b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0).toDouble() / 2_147_483_648.0
+                        }
+                        C.ENCODING_PCM_FLOAT -> buf.float.toDouble()
+                        else -> 0.0
+                    }
+                    assertTrue("Sample must be finite for encoding=$encoding", v.isFinite())
+                    if (i >= frames / 2 && ch == 0) {
+                        sumSq += v * v
+                        count++
+                    }
+                }
+            }
+            return sqrt(sumSq / count)
+        }
+
+        for ((encoding, bytesPerSample) in encodings) {
+            val fmt = AudioProcessor.AudioFormat(sampleRate, channels, encoding)
+            val inputBytes = encodeSine(encoding, bytesPerSample)
+
+            // 1) Disabled EQ -> exact byte-for-byte passthrough
+            var activeSnapshot = PrismEqualizerBridge.Snapshot(false, IntArray(10), 1L)
+            val processor = PrismEqualizerAudioProcessor { activeSnapshot }
+            assertEquals(fmt, processor.configure(fmt))
+            assertTrue(processor.isActive())
+            processor.flush()
+
+            val passIn = ByteBuffer.wrap(inputBytes.copyOf()).order(ByteOrder.nativeOrder())
+            processor.queueInput(passIn)
+            val passOutBuf = processor.output
+            val passOut = ByteArray(passOutBuf.remaining())
+            passOutBuf.get(passOut)
+            assertArrayEquals("Passthrough mismatch for encoding=$encoding", inputBytes, passOut)
+
+            // 2) Active EQ (-12 dB cut at 1 kHz) -> preserves size and attenuates 1 kHz by > 10 dB
+            activeSnapshot = PrismEqualizerBridge.Snapshot(true, IntArray(10).apply { this[5] = -12 }, 2L)
+            processor.flush()
+            val eqIn = ByteBuffer.wrap(inputBytes.copyOf()).order(ByteOrder.nativeOrder())
+            processor.queueInput(eqIn)
+            val eqOutBuf = processor.output
+            val eqOut = ByteArray(eqOutBuf.remaining())
+            eqOutBuf.get(eqOut)
+            assertEquals(inputBytes.size, eqOut.size)
+
+            val inputRms = measureSteadyRms(inputBytes, encoding)
+            val cutRms = measureSteadyRms(eqOut, encoding)
+            assertTrue(
+                "Expected >= 10 dB cut at 1 kHz for encoding=$encoding (in=$inputRms, out=$cutRms)",
+                inputRms / cutRms > 3.2,
+            )
+            processor.reset()
+        }
+
+        // Non-PCM encoding must still throw UnhandledAudioFormatException
+        val nonPcm = AudioProcessor.AudioFormat(48_000, 2, C.ENCODING_MP3)
+        val processor = PrismEqualizerAudioProcessor { PrismEqualizerBridge.Snapshot(false, IntArray(10), 1L) }
+        assertTrue(runCatching { processor.configure(nonPcm) }.exceptionOrNull() is AudioProcessor.UnhandledAudioFormatException)
+    }
 }

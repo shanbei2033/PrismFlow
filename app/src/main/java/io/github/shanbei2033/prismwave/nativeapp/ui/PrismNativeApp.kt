@@ -139,6 +139,8 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
     var featuredId by rememberSaveable { mutableStateOf<String?>(null) }
     var settingsReturn by rememberSaveable { mutableStateOf(PrismPage.More) }
     var radioReturn by rememberSaveable { mutableStateOf(PrismPage.More) }
+    var searchReturn by rememberSaveable { mutableStateOf(PrismPage.Home) }
+    var pendingSearchQuery by rememberSaveable { mutableStateOf("") }
     var eqReturn by rememberSaveable { mutableStateOf(PrismPage.Settings) }
     var eqReturnFullPlay by rememberSaveable { mutableStateOf(false) }
     var trackMenu by remember { mutableStateOf<PrismTrackMenuRequest?>(null) }
@@ -192,6 +194,8 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
         }
         if (target == PrismPage.Radio && page != PrismPage.Radio)
             radioReturn = if (page == PrismPage.Home) PrismPage.Home else PrismPage.More
+        if (target == PrismPage.Search && page != PrismPage.Search)
+            searchReturn = if (page == PrismPage.Library) PrismPage.Library else PrismPage.Home
         pickedPage = if (target==PrismPage.Favorites) PrismPage.Playlists else target
         featuredId = null
         playlistId = FavoritePlaylistId.takeIf { target==PrismPage.Favorites }
@@ -212,7 +216,7 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
             }
             page == PrismPage.OnlineSources -> navigate(PrismPage.Settings)
             page == PrismPage.LyricsSettings -> navigate(PrismPage.Settings)
-            page == PrismPage.Search -> navigate(PrismPage.Home)
+            page == PrismPage.Search -> navigate(searchReturn)
             page == PrismPage.Albums -> navigate(PrismPage.More)
             page == PrismPage.Settings -> navigate(settingsReturn)
             page == PrismPage.Radio -> navigate(radioReturn)
@@ -285,8 +289,27 @@ private fun PrismShell(state: PrismUiState, action: (PrismAction) -> Unit, modif
                                     PrismTrackPage(featureTitle, feature.tracks, bottom, action, onMenu, goBack, showInformationBadge = false, currentTrackId = staticState.current?.id, resolvingTrackId = staticState.resolvingTrackId, enrichThisViewport = ownsViewport)
                                 } else when (route) {
                                     PrismPage.Home -> PrismHome(staticState, bottom, action, navigate, onMenu) { featuredId = it }
-                                    PrismPage.Search -> PrismSearch(staticState, bottom, action, onMenu, goBack)
-                                    PrismPage.Library -> PrismLibrary(staticState, bottom, action, onMenu, onManage={ navigate(PrismPage.Settings) }, enrichThisViewport = ownsViewport)
+                                    PrismPage.Search -> PrismSearch(
+                                        state = staticState,
+                                        bottom = bottom,
+                                        action = action,
+                                        menu = onMenu,
+                                        back = goBack,
+                                        initialQuery = pendingSearchQuery,
+                                        onInitialQueryConsumed = { pendingSearchQuery = "" },
+                                    )
+                                    PrismPage.Library -> PrismLibrary(
+                                        state = staticState,
+                                        bottom = bottom,
+                                        action = action,
+                                        menu = onMenu,
+                                        onManage = { navigate(PrismPage.Settings) },
+                                        enrichThisViewport = ownsViewport,
+                                        onSearchOnline = { queryText ->
+                                            pendingSearchQuery = queryText
+                                            navigate(PrismPage.Search)
+                                        },
+                                    )
                                     PrismPage.Playlists -> if (playlist == null) {
                                         PrismPlaylists(staticState, favorite, bottom, action) { playlistId = it }
                                     } else PrismTrackPage(playlist.title, playlist.tracks, bottom, action, onMenu, goBack, playlist, currentTrackId = staticState.current?.id, resolvingTrackId = staticState.resolvingTrackId, enrichThisViewport = ownsViewport)

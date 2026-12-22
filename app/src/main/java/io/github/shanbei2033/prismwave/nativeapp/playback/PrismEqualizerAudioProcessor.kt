@@ -9,6 +9,7 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sin
 
 /**
@@ -156,7 +157,7 @@ internal class PrismEqualizerAudioProcessor(
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         val encoding = inputAudioFormat.encoding
-        if (encoding != C.ENCODING_PCM_16BIT && encoding != C.ENCODING_PCM_FLOAT) {
+        if (!isSupportedPcmEncoding(encoding)) {
             throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
         }
         if (inputAudioFormat.channelCount <= 0 || inputAudioFormat.sampleRate <= 0) {
@@ -187,28 +188,132 @@ internal class PrismEqualizerAudioProcessor(
 
         val channels = inputAudioFormat.channelCount.coerceAtLeast(1)
         when (inputAudioFormat.encoding) {
-            C.ENCODING_PCM_16BIT -> {
-                val sampleCount = remaining / 2
-                val frameCount = sampleCount / channels
+            C.ENCODING_PCM_8BIT -> {
+                val frameCount = remaining / channels
                 for (frame in 0 until frameCount) {
                     for (ch in 0 until channels) {
-                        val s = inputBuffer.short.toDouble() / 32768.0
-                        val processed = currentBank.processSample(ch, s)
-                        val safe = if (processed.isFinite()) processed.coerceIn(-1.0, 1.0) else 0.0
-                        val quantized = (safe * 32767.0).roundToInt().coerceIn(-32768, 32767)
+                        val s = ((inputBuffer.get().toInt() and 0xFF) - 128) / 128.0
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
+                        val quantized = ((safe * 127.0).roundToInt() + 128).coerceIn(0, 255)
+                        out.put(quantized.toByte())
+                    }
+                }
+                while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
+            }
+            C.ENCODING_PCM_16BIT -> {
+                val frameCount = (remaining / 2) / channels
+                for (frame in 0 until frameCount) {
+                    for (ch in 0 until channels) {
+                        val s = inputBuffer.short.toDouble() / 32_768.0
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
+                        val quantized = (safe * 32_767.0).roundToInt().coerceIn(-32_768, 32_767)
                         out.putShort(quantized.toShort())
                     }
                 }
                 while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
             }
+            C.ENCODING_PCM_16BIT_BIG_ENDIAN -> {
+                val frameCount = (remaining / 2) / channels
+                for (frame in 0 until frameCount) {
+                    for (ch in 0 until channels) {
+                        val hi = inputBuffer.get().toInt()
+                        val lo = inputBuffer.get().toInt() and 0xFF
+                        val sample = (hi shl 8) or lo
+                        val s = sample.toDouble() / 32_768.0
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
+                        val quantized = (safe * 32_767.0).roundToInt().coerceIn(-32_768, 32_767)
+                        out.put((quantized ushr 8).toByte())
+                        out.put((quantized and 0xFF).toByte())
+                    }
+                }
+                while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
+            }
+            C.ENCODING_PCM_24BIT -> {
+                val frameCount = (remaining / 3) / channels
+                for (frame in 0 until frameCount) {
+                    for (ch in 0 until channels) {
+                        val b0 = inputBuffer.get().toInt() and 0xFF
+                        val b1 = inputBuffer.get().toInt() and 0xFF
+                        val b2 = inputBuffer.get().toInt()
+                        val sample = (b2 shl 16) or (b1 shl 8) or b0
+                        val s = sample.toDouble() / PCM_24_SCALE
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
+                        val quantized = (safe * PCM_24_MAX).roundToInt().coerceIn(PCM_24_MIN_INT, PCM_24_MAX_INT)
+                        out.put((quantized and 0xFF).toByte())
+                        out.put(((quantized ushr 8) and 0xFF).toByte())
+                        out.put(((quantized ushr 16) and 0xFF).toByte())
+                    }
+                }
+                while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
+            }
+            C.ENCODING_PCM_24BIT_BIG_ENDIAN -> {
+                val frameCount = (remaining / 3) / channels
+                for (frame in 0 until frameCount) {
+                    for (ch in 0 until channels) {
+                        val b2 = inputBuffer.get().toInt()
+                        val b1 = inputBuffer.get().toInt() and 0xFF
+                        val b0 = inputBuffer.get().toInt() and 0xFF
+                        val sample = (b2 shl 16) or (b1 shl 8) or b0
+                        val s = sample.toDouble() / PCM_24_SCALE
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
+                        val quantized = (safe * PCM_24_MAX).roundToInt().coerceIn(PCM_24_MIN_INT, PCM_24_MAX_INT)
+                        out.put(((quantized ushr 16) and 0xFF).toByte())
+                        out.put(((quantized ushr 8) and 0xFF).toByte())
+                        out.put((quantized and 0xFF).toByte())
+                    }
+                }
+                while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
+            }
+            C.ENCODING_PCM_32BIT -> {
+                val frameCount = (remaining / 4) / channels
+                for (frame in 0 until frameCount) {
+                    for (ch in 0 until channels) {
+                        val b0 = inputBuffer.get().toInt() and 0xFF
+                        val b1 = inputBuffer.get().toInt() and 0xFF
+                        val b2 = inputBuffer.get().toInt() and 0xFF
+                        val b3 = inputBuffer.get().toInt()
+                        val sample = (b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0
+                        val s = sample.toDouble() / PCM_32_SCALE
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
+                        val quantized = (safe * PCM_32_MAX).roundToLong()
+                            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                            .toInt()
+                        out.put((quantized and 0xFF).toByte())
+                        out.put(((quantized ushr 8) and 0xFF).toByte())
+                        out.put(((quantized ushr 16) and 0xFF).toByte())
+                        out.put(((quantized ushr 24) and 0xFF).toByte())
+                    }
+                }
+                while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
+            }
+            C.ENCODING_PCM_32BIT_BIG_ENDIAN -> {
+                val frameCount = (remaining / 4) / channels
+                for (frame in 0 until frameCount) {
+                    for (ch in 0 until channels) {
+                        val b3 = inputBuffer.get().toInt()
+                        val b2 = inputBuffer.get().toInt() and 0xFF
+                        val b1 = inputBuffer.get().toInt() and 0xFF
+                        val b0 = inputBuffer.get().toInt() and 0xFF
+                        val sample = (b3 shl 24) or (b2 shl 16) or (b1 shl 8) or b0
+                        val s = sample.toDouble() / PCM_32_SCALE
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
+                        val quantized = (safe * PCM_32_MAX).roundToLong()
+                            .coerceIn(Int.MIN_VALUE.toLong(), Int.MAX_VALUE.toLong())
+                            .toInt()
+                        out.put(((quantized ushr 24) and 0xFF).toByte())
+                        out.put(((quantized ushr 16) and 0xFF).toByte())
+                        out.put(((quantized ushr 8) and 0xFF).toByte())
+                        out.put((quantized and 0xFF).toByte())
+                    }
+                }
+                while (inputBuffer.hasRemaining()) out.put(inputBuffer.get())
+            }
             C.ENCODING_PCM_FLOAT -> {
-                val sampleCount = remaining / 4
-                val frameCount = sampleCount / channels
+                val frameCount = (remaining / 4) / channels
                 for (frame in 0 until frameCount) {
                     for (ch in 0 until channels) {
                         val s = inputBuffer.float.toDouble()
-                        val processed = currentBank.processSample(ch, s)
-                        val safe = if (processed.isFinite()) processed.coerceIn(-1.0, 1.0) else 0.0
+                        val safe = sanitizeSample(currentBank.processSample(ch, s))
                         out.putFloat(safe.toFloat())
                     }
                 }
@@ -232,5 +337,29 @@ internal class PrismEqualizerAudioProcessor(
         bank = null
         pendingBank = null
         appliedGeneration = -1L
+    }
+
+    private companion object {
+        const val PCM_24_SCALE = 8_388_608.0
+        const val PCM_24_MAX = 8_388_607.0
+        const val PCM_24_MIN_INT = -8_388_608
+        const val PCM_24_MAX_INT = 8_388_607
+        const val PCM_32_SCALE = 2_147_483_648.0
+        const val PCM_32_MAX = 2_147_483_647.0
+
+        fun sanitizeSample(value: Double): Double =
+            if (value.isFinite()) value.coerceIn(-1.0, 1.0) else 0.0
+
+        fun isSupportedPcmEncoding(encoding: Int): Boolean = when (encoding) {
+            C.ENCODING_PCM_8BIT,
+            C.ENCODING_PCM_16BIT,
+            C.ENCODING_PCM_16BIT_BIG_ENDIAN,
+            C.ENCODING_PCM_24BIT,
+            C.ENCODING_PCM_24BIT_BIG_ENDIAN,
+            C.ENCODING_PCM_32BIT,
+            C.ENCODING_PCM_32BIT_BIG_ENDIAN,
+            C.ENCODING_PCM_FLOAT -> true
+            else -> false
+        }
     }
 }

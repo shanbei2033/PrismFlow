@@ -903,21 +903,40 @@ class MainActivity : ComponentActivity() {
         if (!shouldSearch) return
         val requested = lastSearch
         searchJob = lifecycleScope.launch {
-            val result = publicSearch.search(requested)
-            val searchTracks = result.items.map { it.track }
-            searchTracks.forEach { searchRemote[it.id] = it }
-            while (searchRemote.size > 180) searchRemote.remove(searchRemote.keys.first())
-            PublicArtworkSeeds.rememberTracks(searchTracks)
-            ui.update { it.copy(onlineSearch = searchTracks.map(::uiTrack), isSearching = false) }
-            fillMissingOnlineCovers(searchTracks, isSearch = true)
-            prefetchOnlineTracks(searchTracks, limit = 3)
-            if (result.failures.isNotEmpty()) {
-                val reason = result.failures.entries.joinToString("；") { (source, why) ->
+            var latestResult = PublicSearchResult(emptyList(), emptyMap())
+            var latestTracks: List<CatalogTrack> = emptyList()
+            var emittedAnyTracks = false
+            publicSearch.searchStreaming(requested, debounceMs = 0L).collect { batch ->
+                latestResult = batch
+                val searchTracks = batch.items.map { it.track }
+                latestTracks = searchTracks
+                if (searchTracks.isNotEmpty()) {
+                    emittedAnyTracks = true
+                    searchTracks.forEach { searchRemote[it.id] = it }
+                    while (searchRemote.size > 180) searchRemote.remove(searchRemote.keys.first())
+                    PublicArtworkSeeds.rememberTracks(searchTracks)
+                    ui.update { state ->
+                        state.copy(
+                            onlineSearch = searchTracks.map(::uiTrack),
+                            isSearching = false,
+                        )
+                    }
+                }
+            }
+            if (!emittedAnyTracks) {
+                ui.update { it.copy(onlineSearch = emptyList(), isSearching = false) }
+            }
+            if (latestTracks.isNotEmpty()) {
+                fillMissingOnlineCovers(latestTracks, isSearch = true)
+                prefetchOnlineTracks(latestTracks, limit = 3)
+            } else if (latestResult.failures.isNotEmpty()) {
+                val reason = latestResult.failures.entries.joinToString("；") { (source, why) ->
                     val name = when (source) {
                         PublicSource.NETEASE -> "网易云音乐"
                         PublicSource.AUDIUS -> "Audius"
                         PublicSource.QQ -> "QQ 音乐"
                         PublicSource.GDSTUDIO -> "GDStudio"
+                        PublicSource.KUWO -> "酷我音乐"
                     }
                     val message = when (why) {
                         PublicSearchIssue.SIGN_IN_REQUIRED -> "需要登录"

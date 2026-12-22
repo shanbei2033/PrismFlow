@@ -155,4 +155,71 @@ class PrismSearchStateTest {
         val combinedKeys = localKeys + onlineKeys
         assertEquals("All LazyColumn keys across local and online sections must be unique", combinedKeys.size, combinedKeys.toSet().size)
     }
+
+    @Test
+    fun shouldClearSubmittedPreservesSubmittedWhenImeCommitsIdenticalTextOrWhitespace() {
+        // Real Chinese Pinyin IME fires onValueChange with the same text right after clearFocus().
+        assertFalse(prismSearchShouldClearSubmitted(newQuery = "周杰伦", submitted = "周杰伦"))
+        assertFalse(prismSearchShouldClearSubmitted(newQuery = " 周杰伦 ", submitted = "周杰伦"))
+        assertFalse(prismSearchShouldClearSubmitted(newQuery = "\t晴天\n", submitted = "晴天"))
+        assertFalse(prismSearchShouldClearSubmitted(newQuery = "", submitted = ""))
+
+        // Genuine edits or clearing the field MUST clear submitted so a fresh search can run.
+        assertTrue(prismSearchShouldClearSubmitted(newQuery = "周杰伦 晴天", submitted = "周杰伦"))
+        assertTrue(prismSearchShouldClearSubmitted(newQuery = "周杰", submitted = "周杰伦"))
+        assertTrue(prismSearchShouldClearSubmitted(newQuery = "", submitted = "周杰伦"))
+        assertTrue(prismSearchShouldClearSubmitted(newQuery = "   ", submitted = "周杰伦"))
+    }
+
+    @Test
+    fun scopeFilteringAndAutoCollapseRespectAllLocalAndOnlineScopes() {
+        // Scope visibility rules
+        assertTrue(prismSearchShowsLocal(PrismSearchScope.All))
+        assertTrue(prismSearchShowsOnline(PrismSearchScope.All))
+
+        assertTrue(prismSearchShowsLocal(PrismSearchScope.Local))
+        assertFalse(prismSearchShowsOnline(PrismSearchScope.Local))
+
+        assertFalse(prismSearchShowsLocal(PrismSearchScope.Online))
+        assertTrue(prismSearchShowsOnline(PrismSearchScope.Online))
+
+        // Auto-collapse only applies in All scope; Local scope stays expanded even with >= 3 local hits
+        assertTrue(
+            prismSearchShouldAutoCollapseLocal(
+                localCount = 5,
+                showingOnline = true,
+                onlineCount = 12,
+                isSearching = false,
+                scope = PrismSearchScope.All,
+            ),
+        )
+        assertFalse(
+            prismSearchShouldAutoCollapseLocal(
+                localCount = 5,
+                showingOnline = true,
+                onlineCount = 12,
+                isSearching = false,
+                scope = PrismSearchScope.Local,
+            ),
+        )
+        assertFalse(
+            prismSearchShouldAutoCollapseLocal(
+                localCount = 5,
+                showingOnline = true,
+                onlineCount = 12,
+                isSearching = false,
+                scope = PrismSearchScope.Online,
+            ),
+        )
+        assertFalse(
+            prismSearchIsLocalCollapsed(
+                userLocalExpanded = false,
+                localCount = 6,
+                showingOnline = true,
+                onlineCount = 12,
+                isSearching = false,
+                scope = PrismSearchScope.Local,
+            ),
+        )
+    }
 }

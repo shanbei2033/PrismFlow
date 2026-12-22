@@ -15,9 +15,13 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
@@ -74,6 +78,34 @@ class PrismPlaybackService : MediaSessionService() {
         PrismEqualizerStore.shared(this)
         val equalizerProcessor = PrismEqualizerAudioProcessor()
         val renderersFactory = object : DefaultRenderersFactory(this) {
+            override fun buildAudioRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: AudioSink,
+                eventHandler: Handler,
+                eventListener: AudioRendererEventListener,
+                out: ArrayList<Renderer>,
+            ) {
+                super.buildAudioRenderers(
+                    context,
+                    extensionRendererMode,
+                    mediaCodecSelector,
+                    enableDecoderFallback,
+                    audioSink,
+                    eventHandler,
+                    eventListener,
+                    out,
+                )
+                // Insert our pure-Kotlin ALAC renderer ahead of MediaCodecAudioRenderer (preserving
+                // video renderers first) so .m4a ALAC tracks always decode bit-exactly even when
+                // AOSP/vendor codecs omit audio/alac.
+                val audioInsertIndex = out.indexOfFirst { it.trackType == C.TRACK_TYPE_AUDIO }
+                    .takeIf { it >= 0 } ?: out.size
+                out.add(audioInsertIndex, AlacAudioRenderer(eventHandler, eventListener, audioSink))
+            }
+
             override fun buildAudioSink(
                 context: Context,
                 enableFloatOutput: Boolean,
@@ -84,9 +116,16 @@ class PrismPlaybackService : MediaSessionService() {
                 .setAudioProcessors(arrayOf(equalizerProcessor))
                 .build()
         }
+            .setEnableDecoderFallback(true)
+
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+
         val player = ExoPlayer.Builder(this, renderersFactory)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(this)
-                .setDataSourceFactory(NativeAudioCache.dataSourceFactory(this)))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(this, extractorsFactory)
+                    .setDataSourceFactory(NativeAudioCache.dataSourceFactory(this))
+            )
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
